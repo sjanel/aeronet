@@ -66,26 +66,25 @@ class Http2WriterTransport final : public IWriterTransport {
       return false;
     }
 
-    // Determine END_STREAM: headers-only response if HEAD request, or no body expected and no trailers.
-    // For streaming, we generally do NOT set END_STREAM on HEADERS because body follows.
-    // However, if isHead is true, end() will be called but no body data is sent.
-    // We delay END_STREAM to emitEnd() since the writer always calls end().
-    static constexpr bool kEndStream = false;
+    // END_STREAM is sent by emitEnd(), the writer not knowing when the head is sent whether more data follows. A file
+    // body is complete when its head is sent (the writer refuses writes and trailers after file(), and does not call
+    // emitEnd()): the protocol handler sends its bytes, the last DATA frame ending the stream. A file without bytes to
+    // send (HEAD request, empty file or slice) has no DATA frame: its HEADERS end the stream.
+    FilePayload* pFilePayload = response.filePayloadPtr();
+    const bool hasFileBody = pFilePayload != nullptr && !isHead && pFilePayload->length != 0;
+    const bool endStream = pFilePayload != nullptr && !hasFileBody;
 
     const ErrorCode err = _pConnection->sendHeaders(_streamId, response.status(),
-                                                    HeadersView(response.headersFlatViewWithDate()), kEndStream);
+                                                    HeadersView(response.headersFlatViewWithDate()), endStream);
     if (err != ErrorCode::NoError) {
       log::error("HTTP/2 streaming: failed to send headers on stream {}: {}", _streamId, ErrorCodeName(err));
       return false;
     }
 
-    // If the response carries a file payload, extract it for deferred sending.
-    if (!isHead) {
-      auto* fp = response.filePayloadPtr();
-      if (fp != nullptr) {
-        _pendingFile = true;
-        _filePayload = std::move(*fp);
-      }
+    if (hasFileBody) {
+      // Extracted for the deferred send of the protocol handler.
+      _pendingFile = true;
+      _filePayload = std::move(*pFilePayload);
     }
 
     return true;

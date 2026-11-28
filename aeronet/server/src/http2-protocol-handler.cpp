@@ -749,6 +749,9 @@ ErrorCode Http2ProtocolHandler::sendPendingFileBody(uint32_t streamId, FilePaylo
   // frame by frame would cost a read syscall and an allocation per 16 KiB (the default maximum frame size).
   static constexpr std::size_t kMaxReadSize = 256UL << 10U;  // 256 KiB
 
+  // Its last DATA frame ends the stream: a file without bytes is answered by headers ending it.
+  assert(pending.length != 0);
+
   while (pending.length != 0 && maxBytes != 0) {
     Http2Stream* pStream = _connection.getStream(streamId);
     // Stream cannot vanish during synchronous output buffer writes - only processInput

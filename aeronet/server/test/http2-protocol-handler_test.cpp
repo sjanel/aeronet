@@ -4287,6 +4287,68 @@ TEST(Http2ProtocolHandler, StreamingHandlerFilePayloadDeferred) {
   EXPECT_EQ(receivedData, fileContent);
 }
 
+TEST(Http2ProtocolHandler, StreamingHandlerFileWithoutBodyEndsTheStreamOnItsHeaders) {
+  // A HEAD request of a file, an empty file and an empty slice of a file have no DATA to carry END_STREAM: the HEADERS
+  // end the stream. More streams than the concurrency limit are answered, one after the other.
+  test::ScopedTempDir tmpDir;
+  const std::string fileContent(2048, 'D');
+  test::ScopedTempFile tmpFile(tmpDir, fileContent);
+  test::ScopedTempFile emptyFile(tmpDir, std::string_view{});
+
+  Router router;
+  const auto filePath = tmpFile.filePath().string();
+  const auto emptyFilePath = emptyFile.filePath().string();
+  router.setPath(http::Method::GET, "/file",
+                 StreamingHandler{[&filePath](const HttpRequestView&, HttpResponseWriter& writer) {
+                   writer.file(File(filePath), "text/plain");
+                   writer.end();
+                 }});
+  router.setPath(http::Method::GET, "/empty-file",
+                 StreamingHandler{[&emptyFilePath](const HttpRequestView&, HttpResponseWriter& writer) {
+                   // Ended by the protocol handler.
+                   writer.file(File(emptyFilePath), "text/plain");
+                 }});
+  router.setPath(http::Method::GET, "/empty-slice",
+                 StreamingHandler{[&filePath, &fileContent](const HttpRequestView&, HttpResponseWriter& writer) {
+                   writer.file(File(filePath), fileContent.size(), 0, "text/plain");
+                   writer.end();
+                 }});
+
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+
+  struct Case {
+    std::string_view method;
+    std::string_view path;
+    std::string_view contentLength;
+  };
+  static constexpr std::array kCases{Case{"HEAD", "/file", "2048"}, Case{"GET", "/empty-file", "0"},
+                                     Case{"HEAD", "/empty-file", "0"}, Case{"GET", "/empty-slice", "0"}};
+  const uint32_t nbStreams = loop.serverConfig.http2.maxConcurrentStreams + 10U;
+  for (uint32_t idx = 0; idx < nbStreams; ++idx) {
+    const Case& testCase = kCases[idx % kCases.size()];
+    const uint32_t streamId = (2U * idx) + 1U;
+    RawChars hdrs;
+    hdrs.append(MakeHttp1HeaderLine(":method", testCase.method));
+    hdrs.append(MakeHttp1HeaderLine(":scheme", "https"));
+    hdrs.append(MakeHttp1HeaderLine(":authority", "example.com"));
+    hdrs.append(MakeHttp1HeaderLine(":path", testCase.path));
+    ASSERT_EQ(loop.client.sendHeaders(streamId, http::StatusCode{}, HeadersView(hdrs), true), ErrorCode::NoError);
+    loop.pumpClientToServer();
+    loop.pumpServerToClient();
+
+    ASSERT_FALSE(loop.clientHeaders.empty());
+    const HeaderEvent& response = loop.clientHeaders.back();
+    ASSERT_EQ(response.streamId, streamId) << testCase.method << ' ' << testCase.path;
+    EXPECT_EQ(GetHeaderValue(response, ":status"), "200");
+    EXPECT_EQ(GetHeaderValue(response, "content-length"), testCase.contentLength);
+    EXPECT_TRUE(response.endStream) << testCase.method << ' ' << testCase.path;
+    EXPECT_EQ(loop.handler.connection().activeStreamCount(), 0U) << testCase.method << ' ' << testCase.path;
+  }
+  EXPECT_TRUE(loop.clientData.empty());
+  EXPECT_EQ(loop.clientHeaders.size(), nbStreams);
+}
+
 // ============== Window Update Tunnel Callback Tests ==============
 
 TEST(Http2ProtocolHandler, ConnectTunnelWindowUpdateConnectionLevel) {
