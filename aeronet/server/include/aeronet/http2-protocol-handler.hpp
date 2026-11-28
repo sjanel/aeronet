@@ -101,12 +101,10 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
 
   [[nodiscard]] std::size_t pendingOutputSize() const noexcept override { return _connection.pendingOutputSize(); }
 
-  void onOutputWritten(std::size_t bytesWritten) override {
-    _connection.onOutputWritten(bytesWritten);
-    if (_nbPendingSends != 0 && !_connection.hasPendingOutput()) {
-      flushPendingSends();
-    }
-  }
+  /// Records the write as progress of the client: of the responses waiting for the output (see
+  /// StreamState::waitsForOutput), and of the connection for its PING keepalive. Resumes the pending sends once the
+  /// output is written.
+  void onOutputWritten(std::size_t bytesWritten) override;
 
   void discardPendingOutput() noexcept override { _connection.discardPendingOutput(); }
 
@@ -133,8 +131,9 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   }
 
   /// Sends the GOAWAY of a drain first (see initiateGoAway()), then answers 408 + RST_STREAM to the streams whose
-  /// per-route request deadline expired, then runs the timers of the connection (SETTINGS acknowledgement and PING
-  /// keepalive, see Http2Connection::checkTimeouts()).
+  /// per-route request deadline expired, resets the streams that waited for their client longer than
+  /// Http2Config::streamIdleTimeout, then runs the timers of the connection (SETTINGS acknowledgement and PING
+  /// keepalive, see Http2Connection::checkTimeouts(), the writes of the output counting as activity).
   /// @return false when a timer of the connection expired: it should be closed.
   [[nodiscard]] bool onSweep(std::chrono::steady_clock::time_point now, bool draining) override;
 
@@ -299,6 +298,11 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
     /// already ended its side.
     bool tunnelPending{false};
     bool tunnelPendingEndStream{false};
+    /// True while the pending send of the stream waits for the output of the connection to be written: the last flush
+    /// of the pending sends (or the response) queued frames of the stream, and the next one only runs once the whole
+    /// output is written (see flushPendingSends()). The writes of the output are then the progress of the stream (see
+    /// onSweep()).
+    bool waitsForOutput{false};
     /// The deadline of the stream, the epoch when none (swept by onSweep()): while its request body is received, or
     /// while the rest of its response waits for the client, the end of its idle time (Http2Config::streamIdleTimeout,
     /// see streamIdleDeadline()); while its handler runs, its per-route request deadline.
@@ -331,8 +335,8 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// written.
   void requestCloseIfGoAwayCompleted();
 
-  /// The end of the idle time of a stream waiting for the client from now (see Http2Config::streamIdleTimeout), the
-  /// epoch without timeout.
+  /// The end of the idle time of a stream waiting for the client from now (see Http2Config::streamIdleTimeout),
+  /// time_point::max() without timeout.
   [[nodiscard]] std::chrono::steady_clock::time_point streamIdleDeadline() const noexcept;
 
   [[nodiscard]] std::size_t retainedOutboundBytes() const noexcept {
@@ -374,6 +378,10 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
 
   /// Continue the pending sends of the streams, as far as the flow-control windows allow.
   void flushPendingSends();
+
+  /// Whether the flow-control windows of the connection and of the stream (known to the connection) allow sending DATA
+  /// on it.
+  [[nodiscard]] bool hasSendCredit(uint32_t streamId) noexcept;
 
   /// The most bytes of their file that each of 'nbFileSends' file sends may read now (see the definition).
   [[nodiscard]] std::size_t fileReadBudget(std::size_t nbFileSends) const noexcept;
@@ -465,6 +473,9 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
 
   // Bytes owned by flow-control-deferred in-memory response bodies and trailers across all streams.
   std::size_t _deferredOutputBytes{0};
+
+  // The time of the event loop iteration of the last write of the output (see onOutputWritten()).
+  std::chrono::steady_clock::time_point _lastOutputWrite;
 
   ::aeronet::internal::ServerContext* _pCtx;
   // Connection owning this handler.

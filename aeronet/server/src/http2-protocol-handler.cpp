@@ -701,9 +701,10 @@ void Http2ProtocolHandler::releaseStreamAfterResponse(StreamsMap::iterator it) {
   assert(it != _streams.end());
   recycleRequest(it->second.request);
   if (it->second.pending) {
-    // The rest of the response waits for the client (flow-control credit, or the reads of the output): the stream is
-    // closed once it is sent (flushPendingSends()).
+    // The rest of the response waits for the client (flow-control credit, or the reads of the output holding its first
+    // frames): the stream is closed once it is sent (flushPendingSends()).
     it->second.deadline = streamIdleDeadline();
+    it->second.waitsForOutput = true;
   } else {
     closeAnsweredStream(it);
   }
@@ -792,6 +793,21 @@ ErrorCode Http2ProtocolHandler::sendPendingFileBody(uint32_t streamId, FilePaylo
   return ErrorCode::NoError;
 }
 
+void Http2ProtocolHandler::onOutputWritten(std::size_t bytesWritten) {
+  _connection.onOutputWritten(bytesWritten);
+  _lastOutputWrite = _pCtx->connections.now;
+  if (_nbPendingSends != 0 && !_connection.hasPendingOutput()) {
+    flushPendingSends();
+  }
+}
+
+bool Http2ProtocolHandler::hasSendCredit(uint32_t streamId) noexcept {
+  const Http2Stream* pStream = _connection.getStream(streamId);
+  // A stream with a pending send is open (see flushPendingSends()).
+  assert(pStream != nullptr);
+  return _connection.connectionSendWindow() > 0 && pStream->sendWindow() > 0;
+}
+
 void Http2ProtocolHandler::flushPendingSends() {
   // Only the streams up to the last one with a pending send are visited: the scan stops once all of them were. Erasing
   // an entry while iterating moves another one to its place only if it was not visited yet, so each entry is visited
@@ -836,10 +852,13 @@ void Http2ProtocolHandler::flushPendingSends() {
       progressed = pending.body.size() != sizeBefore;
     }
     if (!sent) {
-      // A flush follows any input, a PING for instance: only the bytes sent on the stream restart its idle time.
-      if (progressed) {
+      // A flush follows any input, a PING for instance: only the bytes sent on the stream restart its idle time, or the
+      // write that just drained the output, if it held frames of the stream (a flush only starts on an empty output, so
+      // such a stream waited for it until now). The stream then waits for the output again, or for credit.
+      if (progressed || state.waitsForOutput) {
         state.deadline = streamIdleDeadline();
       }
+      state.waitsForOutput = progressed;
       ++it;
       continue;
     }
@@ -1652,6 +1671,17 @@ bool Http2ProtocolHandler::onSweep(std::chrono::steady_clock::time_point now, bo
     }
     const uint32_t streamId = it->first;
     if (streamState.hasPendingSend()) {
+      // A response waiting for the output, as it holds frames of the stream or as the stream has credit (granted since
+      // the last flush, which only runs once the output is written), progresses as the client reads the output: its
+      // wait restarts from the last write. A slow but steady reader keeps it, even when the output read ahead of the
+      // socket (see fileReadBudget()) takes longer than streamIdleTimeout to write.
+      const auto outputDeadline = DeadlineAfter(_lastOutputWrite, _pCtx->config.http2.streamIdleTimeout);
+      if (now <= outputDeadline && _connection.hasPendingOutput() &&
+          (streamState.waitsForOutput || hasSendCredit(streamId))) {
+        streamState.deadline = outputDeadline;
+        ++it;
+        continue;
+      }
       // The rest of the response waited for the client without progress for streamIdleTimeout: its memory is released.
       log::debug("HTTP/2 stream {} reset: its response made no progress for streamIdleTimeout", streamId);
       _pCtx->telemetry.counterAdd("aeronet.http2.streams.closed_for_idle_timeout");
@@ -1693,7 +1723,9 @@ bool Http2ProtocolHandler::onSweep(std::chrono::steady_clock::time_point now, bo
 
   _connection.reclaimOutputBufferMemory();
 
-  const auto result = _connection.checkTimeouts(now, _pConnectionState->lastActivity);
+  // A client reading the output is alive, even if it sends nothing (its windows may be large enough for the whole
+  // download): it is not pinged, and the acknowledgement of a PING may wait behind the output written before it.
+  const auto result = _connection.checkTimeouts(now, std::max(_pConnectionState->lastActivity, _lastOutputWrite));
   if (result.action == Http2Connection::ProcessResult::Action::Error) [[unlikely]] {
     log::debug("HTTP/2 connection fd # {} closed: {}", _fd, ConvertProcessResultErrorMsgToSv(result.errorMsg));
     _pCtx->telemetry.counterAdd(result.errorMsg == ErrorMsg::SETTINGSTimeout

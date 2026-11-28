@@ -349,6 +349,40 @@ class Http2ProtocolLoopback {
     feedConn(client, output);
   }
 
+  // Writes at most 'maxBytes' of the pending output of the server, like a socket taking only part of it: the client
+  // processes the frames received whole, the rest of a frame once written.
+  void writeServerOutputPart(std::size_t maxBytes) {
+    vector<std::string_view> fragments;
+    handler.getPendingOutputFragments(fragments);
+    std::size_t nbWritten = 0;
+    for (const std::string_view fragment : fragments) {
+      const std::size_t nbBytes = std::min(fragment.size(), maxBytes - nbWritten);
+      const auto bytes = std::as_bytes(std::span<const char>(fragment.data(), nbBytes));
+      clientInput.insert(clientInput.end(), bytes.begin(), bytes.end());
+      nbWritten += nbBytes;
+      if (nbWritten == maxBytes) {
+        break;
+      }
+    }
+    handler.onOutputWritten(nbWritten);
+    std::span<const std::byte> input(clientInput);
+    while (!input.empty()) {
+      const auto res = client.processInput(input);
+      if (res.bytesConsumed == 0) {
+        break;
+      }
+      input = input.subspan(res.bytesConsumed);
+    }
+    clientInput.erase(clientInput.begin(),
+                      clientInput.begin() + static_cast<std::ptrdiff_t>(clientInput.size() - input.size()));
+  }
+
+  // Moves the time of the event loop 'duration' later, without input (see feedHandler()).
+  void advanceTime(std::chrono::steady_clock::duration duration) {
+    clockAdvance += duration;
+    ctx.connections.now = std::chrono::steady_clock::now() + clockAdvance;
+  }
+
   // The DATA payloads received by the client on a stream.
   [[nodiscard]] std::string receivedData(uint32_t streamId) const {
     std::string received;
@@ -409,6 +443,8 @@ class Http2ProtocolLoopback {
   vector<HeaderEvent> clientHeaders;
   vector<DataEvent> clientData;
   vector<std::pair<uint32_t, ErrorCode>> streamResets;
+  // The bytes written by writeServerOutputPart() that do not make a whole frame yet.
+  vector<std::byte> clientInput;
 
   // Added to the time of the reads of the server (see feedHandler()): the input fed after raising it arrives that much
   // later.
@@ -8079,6 +8115,203 @@ TEST(Http2ProtocolHandler, ResponseProgressRestartsTheIdleTimeOfItsStream) {
   EXPECT_TRUE(loop.handler.onSweep(lastProgress + kDefaultStreamIdleTimeout + 1ms, false));
   loop.pumpServerToClient();
   EXPECT_TRUE(WasCancelled(loop, 1));
+  EXPECT_FALSE(loop.handler.hasRequestsInProgress());
+}
+
+namespace {
+
+// Half of the output limit of the connection is read ahead of the socket (see
+// FileReadAheadIsBoundedWhateverTheFlowControlCredit), 1 MiB shared by the file sends: more than a client reading
+// 64 KiB every 10 s reads in streamIdleTimeout.
+constexpr uint32_t kSlowReaderMaxOutboundBufferBytes = 2U << 20U;
+constexpr std::size_t kSlowReaderWriteBytes = 64UL << 10U;
+constexpr std::chrono::seconds kSlowReaderWritePeriod{10};
+constexpr std::size_t kSlowReaderBytesPerIdleTimeout =
+    kSlowReaderWriteBytes * static_cast<std::size_t>(kDefaultStreamIdleTimeout / kSlowReaderWritePeriod);
+
+void SetFileRoute(Router& router, const std::string& filePath) {
+  router.setPath(http::Method::GET, "/file", [&filePath](const HttpRequestView&) {
+    return HttpResponse(200).file(File(filePath), "application/octet-stream");
+  });
+}
+
+// The stream of a response of `body` (stream 1) waits for credit that the client does not give, while the client gave
+// a file response (stream 3) all the credit it needs: once the output holding the first frames of both is written
+// slowly (returning the time it drained), the rest of the file is read ahead of the socket, and stream 1 waits.
+std::chrono::steady_clock::time_point StartCreditStarvedResponseAndFileRead(Http2ProtocolLoopback& loop) {
+  static constexpr uint32_t kWindowSize = 8U << 20U;
+  loop.connect();
+  loop.client.sendWindowUpdate(0, kWindowSize);
+  const RawChars stringHeaders = MakeGetHeaders("/string");
+  EXPECT_EQ(loop.client.sendHeaders(1, http::StatusCode{}, HeadersView(stringHeaders), true), ErrorCode::NoError);
+  const RawChars fileHeaders = MakeGetHeaders("/file");
+  EXPECT_EQ(loop.client.sendHeaders(3, http::StatusCode{}, HeadersView(fileHeaders), true), ErrorCode::NoError);
+  loop.client.sendWindowUpdate(3, kWindowSize);
+  loop.pumpClientToServer();
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), 2U);
+
+  // The first frames of both responses, as much as the initial windows allow, written 32 KiB every 10 s: 50 s.
+  std::size_t nbToWrite = loop.handler.pendingOutputSize();
+  EXPECT_GT(nbToWrite, 2U * kDefaultInitialWindowSize);
+  while (nbToWrite != 0) {
+    loop.advanceTime(kSlowReaderWritePeriod);
+    const std::size_t nbBytes = std::min(nbToWrite, kSlowReaderWriteBytes / 2U);
+    loop.writeServerOutputPart(nbBytes);
+    nbToWrite -= nbBytes;
+    EXPECT_TRUE(loop.handler.onSweep(loop.ctx.connections.now, false));
+  }
+  EXPECT_EQ(loop.receivedData(1).size(), kDefaultInitialWindowSize);
+  EXPECT_EQ(loop.receivedData(3).size(), kDefaultInitialWindowSize);
+  // The output drained: the file is read ahead again, the first response gets no credit.
+  EXPECT_GT(loop.handler.pendingOutputSize(), kSlowReaderBytesPerIdleTimeout);
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), 2U);
+  // Its own credit, given back by the client as it consumes the data, is not sent.
+  loop.client.discardPendingOutput();
+  return loop.ctx.connections.now;
+}
+
+}  // namespace
+
+// A response whose frames wait in the output of the connection progresses as the socket writes them: a client reading
+// slowly but steadily keeps its download, although the output read ahead of the socket takes longer than
+// streamIdleTimeout to be written (only the drain of the output, which resumes the reads of the file, restarted its
+// wait).
+TEST(Http2ProtocolHandler, SlowButSteadyReaderKeepsItsResponse) {
+  test::ScopedTempDir tmpDir;
+  const std::string fileContent = MakePatternedContent(2UL << 20U, 'a');
+  test::ScopedTempFile tmpFile(tmpDir, fileContent);
+  const std::string filePath = tmpFile.filePath().string();
+
+  Router router;
+  SetFileRoute(router, filePath);
+
+  static constexpr uint32_t kWindowSize = 8U << 20U;
+  Http2ProtocolLoopback loop(router, kSlowReaderMaxOutboundBufferBytes, Http2ProtocolLoopback::kDefaultBufferBytes,
+                             kWindowSize);
+  loop.connect();
+  loop.client.sendWindowUpdate(0, kWindowSize);
+  const RawChars headers = MakeGetHeaders("/file");
+  ASSERT_EQ(loop.client.sendHeaders(1, http::StatusCode{}, HeadersView(headers), true), ErrorCode::NoError);
+  loop.pumpClientToServer();
+  ASSERT_GT(loop.handler.pendingOutputSize(), kSlowReaderBytesPerIdleTimeout);
+
+  std::size_t nbWrites = 0;
+  while (loop.handler.hasPendingOutput()) {
+    ASSERT_LT(++nbWrites, 100U);
+    loop.advanceTime(kSlowReaderWritePeriod);
+    loop.writeServerOutputPart(kSlowReaderWriteBytes);
+    ASSERT_TRUE(loop.handler.onSweep(loop.ctx.connections.now, false));
+  }
+  EXPECT_TRUE(loop.streamResets.empty());
+  EXPECT_EQ(loop.receivedData(1), fileContent);
+  ASSERT_FALSE(loop.clientData.empty());
+  EXPECT_TRUE(loop.clientData.back().endStream);
+  EXPECT_FALSE(loop.handler.hasRequestsInProgress());
+}
+
+// The socket writing nothing for streamIdleTimeout (the client stopped reading) releases the response waiting in the
+// output, from its last write.
+TEST(Http2ProtocolHandler, ResponseBehindAStalledOutputIsEventuallyReleased) {
+  using namespace std::chrono_literals;
+  test::ScopedTempDir tmpDir;
+  const std::string fileContent = MakePatternedContent(2UL << 20U, 'a');
+  test::ScopedTempFile tmpFile(tmpDir, fileContent);
+  const std::string filePath = tmpFile.filePath().string();
+
+  Router router;
+  SetFileRoute(router, filePath);
+
+  static constexpr uint32_t kWindowSize = 8U << 20U;
+  Http2ProtocolLoopback loop(router, kSlowReaderMaxOutboundBufferBytes, Http2ProtocolLoopback::kDefaultBufferBytes,
+                             kWindowSize);
+  loop.connect();
+  loop.client.sendWindowUpdate(0, kWindowSize);
+  const RawChars headers = MakeGetHeaders("/file");
+  ASSERT_EQ(loop.client.sendHeaders(1, http::StatusCode{}, HeadersView(headers), true), ErrorCode::NoError);
+  loop.pumpClientToServer();
+
+  loop.advanceTime(30s);
+  loop.writeServerOutputPart(kSlowReaderWriteBytes);
+  const auto lastWrite = loop.ctx.connections.now;
+
+  EXPECT_TRUE(loop.handler.onSweep(lastWrite + kDefaultStreamIdleTimeout, false));
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), 1U);
+
+  EXPECT_TRUE(loop.handler.onSweep(lastWrite + kDefaultStreamIdleTimeout + 1ms, false));
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), 0U);
+  loop.writeServerOutputPart(loop.handler.pendingOutputSize());
+  EXPECT_TRUE(WasCancelled(loop, 1));
+  EXPECT_LT(loop.receivedData(1).size(), fileContent.size());
+  EXPECT_FALSE(loop.handler.hasRequestsInProgress());
+}
+
+// A response waiting for credit that the client does not give waits for the client once the output holding its frames
+// is written: the writes of the frames of other streams do not restart its wait.
+TEST(Http2ProtocolHandler, ResponseWithoutCreditIsNotKeptByTheOutputOfOtherStreams) {
+  test::ScopedTempDir tmpDir;
+  const std::string fileContent = MakePatternedContent(2UL << 20U, 'a');
+  test::ScopedTempFile tmpFile(tmpDir, fileContent);
+  const std::string filePath = tmpFile.filePath().string();
+  const std::string body = MakePatternedBody(100000);
+
+  Router router;
+  SetFileRoute(router, filePath);
+  router.setPath(http::Method::GET, "/string",
+                 [&body](const HttpRequestView&) { return HttpResponse(200, std::string(body)); });
+
+  Http2ProtocolLoopback loop(router, kSlowReaderMaxOutboundBufferBytes);
+  const auto drained = StartCreditStarvedResponseAndFileRead(loop);
+
+  std::size_t nbWrites = 0;
+  while (loop.handler.hasPendingOutput()) {
+    ASSERT_LT(++nbWrites, 100U);
+    loop.advanceTime(kSlowReaderWritePeriod);
+    loop.writeServerOutputPart(kSlowReaderWriteBytes);
+    ASSERT_TRUE(loop.handler.onSweep(loop.ctx.connections.now, false));
+    const Http2Stream* pStream = loop.handler.connection().getStream(1);
+    ASSERT_NE(pStream, nullptr);
+    EXPECT_EQ(pStream->isClosed(), loop.ctx.connections.now > drained + kDefaultStreamIdleTimeout);
+  }
+  EXPECT_TRUE(WasCancelled(loop, 1));
+  EXPECT_EQ(loop.receivedData(1).size(), kDefaultInitialWindowSize);
+  EXPECT_FALSE(WasCancelled(loop, 3));
+  EXPECT_EQ(loop.receivedData(3), fileContent);
+  EXPECT_FALSE(loop.handler.hasRequestsInProgress());
+}
+
+// Credit granted while the output is not written yet is used once it is: meanwhile, the response waits for the
+// output, like the others, and each write restarts its wait.
+TEST(Http2ProtocolHandler, ResponseGrantedCreditWaitsForTheOutputLikeTheOthers) {
+  using namespace std::chrono_literals;
+  test::ScopedTempDir tmpDir;
+  const std::string fileContent = MakePatternedContent(2UL << 20U, 'a');
+  test::ScopedTempFile tmpFile(tmpDir, fileContent);
+  const std::string filePath = tmpFile.filePath().string();
+  const std::string body = MakePatternedBody(100000);
+
+  Router router;
+  SetFileRoute(router, filePath);
+  router.setPath(http::Method::GET, "/string",
+                 [&body](const HttpRequestView&) { return HttpResponse(200, std::string(body)); });
+
+  Http2ProtocolLoopback loop(router, kSlowReaderMaxOutboundBufferBytes);
+  StartCreditStarvedResponseAndFileRead(loop);
+
+  loop.advanceTime(30s);
+  loop.client.sendWindowUpdate(1, static_cast<uint32_t>(body.size()));
+  loop.pumpClientToServer();
+  ASSERT_EQ(loop.receivedData(1).size(), kDefaultInitialWindowSize);
+
+  std::size_t nbWrites = 0;
+  while (loop.handler.hasPendingOutput()) {
+    ASSERT_LT(++nbWrites, 100U);
+    loop.advanceTime(kSlowReaderWritePeriod);
+    loop.writeServerOutputPart(kSlowReaderWriteBytes);
+    ASSERT_TRUE(loop.handler.onSweep(loop.ctx.connections.now, false));
+  }
+  EXPECT_TRUE(loop.streamResets.empty());
+  EXPECT_EQ(loop.receivedData(1), body);
+  EXPECT_EQ(loop.receivedData(3), fileContent);
   EXPECT_FALSE(loop.handler.hasRequestsInProgress());
 }
 

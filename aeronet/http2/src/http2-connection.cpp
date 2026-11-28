@@ -522,7 +522,10 @@ Http2Connection::ProcessResult Http2Connection::checkTimeouts(std::chrono::stead
     }
   }
   if (_pingAckDeadline != TimePoint{}) {
-    if (now >= _pingAckDeadline) {
+    // A peer active since the PING is alive: the PING may wait behind the output queued before it, which the peer
+    // reads slowly. Its acknowledgement is awaited from the last activity (only an activity after the PING was sent
+    // moves the deadline).
+    if (now >= std::max(_pingAckDeadline, DeadlineAfter(lastActivity, _localSettings.pingTimeout))) {
       return connectionError(ErrorCode::NoError, ErrorMsg::PINGTimeout);
     }
   } else if (_activeStreamCount != 0 && now >= DeadlineAfter(lastActivity, _localSettings.pingInterval)) {
