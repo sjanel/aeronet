@@ -995,6 +995,10 @@ inline KeyedActionQueue<int, IoAction> g_write_actions;
 // connect override action queue: return (0 for success) or (-1, errno)
 inline ActionQueue<std::pair<int, int>> g_connect_actions;
 
+// The socket of the last connect() call of the override (AERONET_WANT_SOCKET_OVERRIDES) passed to the real connect(),
+// -1 until then: the upstream of a CONNECT tunnel, once its request sent (the test connecting nothing meanwhile).
+inline std::atomic<int> g_last_connect_fd{-1};
+
 inline void PushConnectAction(std::pair<int, int> action) { g_connect_actions.push(action); }
 
 // Delay applied to each getaddrinfo call (in milliseconds), simulating a slow DNS resolver.
@@ -1617,6 +1621,7 @@ extern "C" __attribute__((no_sanitize("address"))) int connect(int sockfd, const
     return -1;
   }
   auto real = aeronet::test::ResolveRealConnect();
+  aeronet::test::g_last_connect_fd.store(sockfd, std::memory_order_release);
   if (addr != nullptr && addr->sa_family == AF_INET) {
     sockaddr_in redirected{};
     if (aeronet::test::RedirectedConnectAddress(*reinterpret_cast<const sockaddr_in*>(addr), redirected)) {

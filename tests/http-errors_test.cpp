@@ -1,5 +1,4 @@
 #include <gtest/gtest.h>
-#include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 
@@ -343,7 +342,7 @@ namespace {
 // Whether the server socket of the last accepted connection, which must still be open, has TCP_NODELAY.
 bool LastAcceptedSocketHasTcpNoDelay() {
   int value = 0;
-  socklen_t len = sizeof(value);
+  socklen_t len = sizeof(value);  // NOLINT(misc-include-cleaner)
   EXPECT_EQ(
       ::getsockopt(test::g_last_accepted_fd.load(std::memory_order_acquire), IPPROTO_TCP, TCP_NODELAY, &value, &len),
       0);

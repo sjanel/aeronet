@@ -449,8 +449,9 @@ void Http2ProtocolHandler::onData(uint32_t streamId, std::span<const std::byte> 
 
   StreamState& state = it->second;
 
-  // A CONNECT waiting for its target resolution: keep the data until the tunnel is established. Its receive window is
-  // held meanwhile (see handleConnectRequest()), which bounds this buffer by the initial stream window.
+  // A CONNECT waiting for its target resolution or connection: keep the data until the tunnel is established. Its
+  // receive window is held meanwhile (see handleConnectRequest()), which bounds this buffer by the initial stream
+  // window.
   if (state.tunnelPending) {
     state.request->bodyBuffer.append(reinterpret_cast<const char*>(data.data()), data.size());
     state.tunnelPendingEndStream = state.tunnelPendingEndStream || endStream;
@@ -603,6 +604,10 @@ void Http2ProtocolHandler::onTrailersReceived(StreamsMap::iterator it, DecodedHe
 
 void Http2ProtocolHandler::onStreamClosed(uint32_t streamId) {
   if (const auto it = _streams.find(streamId); it != _streams.end()) {
+    if (it->second.tunnelPending) {
+      // Reset before its tunnel was established: its target is no longer resolved, nor connected.
+      _tunnelBridge->abandonTunnel(streamId);
+    }
     // Clean up tunnel state for a given stream (using the consolidated StreamState).
     const auto upstreamFd = it->second.tunnelUpstreamFd;
     if (upstreamFd != kInvalidHandle) {
@@ -1172,8 +1177,8 @@ void Http2ProtocolHandler::handleConnectRequest(uint32_t streamId, HttpRequestVi
       log::debug("HTTP/2 CONNECT tunnel established on stream {} → {}", streamId, request.authority());
       break;
     case ITunnelBridge::TunnelSetup::Status::Pending:
-      // The server calls onTunnelResolved() once the target host name is resolved. Until then, the client may only
-      // send the credit it has left.
+      // The server calls onTunnelResolved() once the target host name is resolved and connected. Until then, the client
+      // may only send the credit it has left.
       _streams[streamId].tunnelPending = true;
       _connection.holdStreamRecvWindow(streamId);
       break;
@@ -1267,19 +1272,6 @@ void Http2ProtocolHandler::closeTunnelByUpstreamFd(NativeHandle upstreamFd) {
   // Send empty DATA with END_STREAM to gracefully close the tunnel stream.
   (void)_connection.sendData(streamId, std::span<const std::byte>{}, /*endStream=*/true);
   _connection.finalizeSendClosedStream(streamId);
-}
-
-void Http2ProtocolHandler::tunnelConnectFailed(uint32_t streamId) {
-  auto streamIt = _streams.find(streamId);
-  if (streamIt == _streams.end()) {
-    return;  // closed meanwhile: there is nothing left to reset
-  }
-  if (streamIt->second.tunnelUpstreamFd != kInvalidHandle) {
-    _tunnelUpstreams.erase(streamIt->second.tunnelUpstreamFd);
-    streamIt->second.tunnelUpstreamFd = kInvalidHandle;
-  }
-  // Signal the tunnel failure per RFC 7540 §8.3 using CONNECT_ERROR.
-  _connection.sendRstStream(streamId, ErrorCode::ConnectError);
 }
 
 bool Http2ProtocolHandler::isTunnelStream(uint32_t streamId) const noexcept {

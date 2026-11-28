@@ -46,6 +46,7 @@ namespace {
 
 constexpr std::string_view kTooManyPendingTunnels = "Too many CONNECT targets being resolved";
 constexpr std::string_view kResolutionTimedOut = "CONNECT target resolution timed out";
+constexpr std::string_view kUnableToConnect = "Unable to establish CONNECT tunnel";
 
 }  // namespace
 
@@ -82,13 +83,14 @@ TunnelManager::LoopAction TunnelManager::startHttp1Tunnel(ConnectionIt& cnxIt, s
   // Save client fd - connectUpstream may invalidate the platform-specific connection iterator.
   const auto clientFd = cnxIt->fd();
 
+  // The connection reads nothing more until the tunnel is established (its target resolved and connected): a close of
+  // the client read with its request would not be reported by any event anymore (edge-triggered polling).
+  if (IsPeerClosed(clientFd)) {
+    state.requestDrainAndClose();
+    return LoopAction::Break;
+  }
+
   if (!IsNumericHost(target.host)) {
-    // The connection reads nothing more until the resolution completes: a close of the client read with its request
-    // would not be reported by any event anymore (edge-triggered polling).
-    if (IsPeerClosed(clientFd)) {
-      state.requestDrainAndClose();
-      return LoopAction::Break;
-    }
     if (_pendingTunnels.size() >= kMaxPendingTunnels) {
       _ctx.http1.emitSimpleError(cnxIt, http::StatusCodeServiceUnavailable, kTooManyPendingTunnels);
       return LoopAction::Break;
@@ -96,7 +98,7 @@ TunnelManager::LoopAction TunnelManager::startHttp1Tunnel(ConnectionIt& cnxIt, s
     // Resolving a host name can block for seconds: it runs in the background. Until it completes, the connection reads
     // nothing and keeps the request in its input buffer (see completeHttp1Tunnel()).
     resolveTarget(clientFd, 0, consumedBytes, target.host, target.port);
-    state.tunnelResolving = true;
+    setHttp1TunnelPending(cnxIt, true);
     return LoopAction::SwitchProtocol;
   }
 
@@ -107,14 +109,15 @@ TunnelManager::LoopAction TunnelManager::startHttp1Tunnel(ConnectionIt& cnxIt, s
   assert(cnxIt != _ctx.connections.end() && "Client connection cannot vanish during connection insertion");
 
   if (upstreamFd == kInvalidHandle) {
-    _ctx.http1.emitSimpleError(cnxIt, http::StatusCodeBadGateway, "Unable to establish CONNECT tunnel");
+    _ctx.http1.emitSimpleError(cnxIt, http::StatusCodeBadGateway, kUnableToConnect);
     return LoopAction::Break;
   }
 
-  establishHttp1Tunnel(cnxIt, upstreamFd);
-
   // From now on, both connections bypass HTTP parsing. Keep any bytes following the CONNECT head so that they are
-  // forwarded as tunnel data.
+  // forwarded as tunnel data (with the request until it is answered, if the connection is in progress).
+  if (!waitForUpstreamConnect(cnxIt, upstreamFd, consumedBytes)) {
+    establishHttp1Tunnel(cnxIt, upstreamFd);
+  }
   return LoopAction::SwitchProtocol;
 }
 
@@ -136,51 +139,81 @@ void TunnelManager::establishHttp1Tunnel(ConnectionIt cnxIt, NativeHandle upstre
 void TunnelManager::completeHttp1Tunnel(const PendingTunnel& pending) {
   const NativeHandle upstreamFd = connectUpstream(pending);
   if (upstreamFd == kInvalidHandle) {
-    refuseHttp1Tunnel(pending, http::StatusCodeBadGateway, "Unable to establish CONNECT tunnel");
+    refuseHttp1Tunnel(pending.clientFd, pending.consumedBytes, http::StatusCodeBadGateway, kUnableToConnect);
     return;
   }
-
-  // The connection insertion may have moved the client connection state.
-  auto cnxIt = _ctx.connections.iterator(pending.clientFd);
-  ConnectionState& state = _ctx.connections.connectionState(cnxIt);
-  state.tunnelResolving = false;
-  establishHttp1Tunnel(cnxIt, upstreamFd);
-  // The request was kept in the input buffer, where the request views point to, until answered.
-  state.inBuffer.erase_front(pending.consumedBytes);
-
-  // Forward the tunnel bytes received with the request, and read those left in the socket while resolving.
-  if (relayInput(cnxIt) == CloseStatus::Close) {
-    _ctx.io.closeConnection(_ctx.connections.iterator(pending.clientFd));
-    return;
-  }
-  cnxIt = _ctx.connections.iterator(pending.clientFd);
-  if (_ctx.connections.connectionState(cnxIt).canCloseConnectionForDrain()) {
-    _ctx.io.closeConnection(cnxIt);
+  // The connection insertion may have invalidated the connection iterators.
+  const auto cnxIt = _ctx.connections.iterator(pending.clientFd);
+  if (!waitForUpstreamConnect(cnxIt, upstreamFd, pending.consumedBytes)) {
+    acceptHttp1Tunnel(cnxIt, upstreamFd, pending.consumedBytes);
   }
 }
 
-void TunnelManager::refuseHttp1Tunnel(const PendingTunnel& pending, http::StatusCode statusCode,
+void TunnelManager::setHttp1TunnelPending(ConnectionIt cnxIt, bool pending) {
+  ConnectionState& state = _ctx.connections.connectionState(cnxIt);
+  if (state.tunnelPending == pending) {
+    return;  // its target was resolved, its connection is in progress
+  }
+  state.tunnelPending = pending;
+  if (!_ctx.io.updateReadInterest(cnxIt)) [[unlikely]] {
+    // Failure logged. Its input would not be reported: closed once its output is written.
+    state.requestDrainAndClose();
+  }
+}
+
+bool TunnelManager::waitForUpstreamConnect(ConnectionIt cnxIt, NativeHandle upstreamFd, std::size_t consumedBytes) {
+  // The 200 response is only sent once the connection succeeds (see completeConnection()): a failure is answered 502.
+  if (!_ctx.connections.connectionState(upstreamFd).connectPending) {
+    return false;
+  }
+  _ctx.connections.connectionState(cnxIt).peerFd = upstreamFd;
+  setHttp1TunnelPending(cnxIt, true);
+  _connectingTunnels.emplace_back(consumedBytes, cnxIt->fd(), upstreamFd, 0U);
+  return true;
+}
+
+void TunnelManager::acceptHttp1Tunnel(ConnectionIt cnxIt, NativeHandle upstreamFd, std::size_t consumedBytes) {
+  ConnectionState& state = _ctx.connections.connectionState(cnxIt);
+  setHttp1TunnelPending(cnxIt, false);
+  establishHttp1Tunnel(cnxIt, upstreamFd);
+  // The request was kept in the input buffer, where the request views point to, until answered.
+  state.inBuffer.erase_front(consumedBytes);
+  // Not relayed right away: the relay may close both connections, which the event or the resolution completing the
+  // tunnel would not expect. No event reports the bytes left in the input buffer or in the socket meanwhile.
+  _ctx.io.deferInput(cnxIt->fd(), state);
+}
+
+void TunnelManager::refuseHttp1Tunnel(NativeHandle clientFd, std::size_t consumedBytes, http::StatusCode statusCode,
                                       std::string_view reason) {
-  const auto cnxIt = _ctx.connections.iterator(pending.clientFd);
+  const auto cnxIt = _ctx.connections.iterator(clientFd);
   assert(IsValid(_ctx.connections, cnxIt));  // its close forgets its pending tunnel
   ConnectionState& state = _ctx.connections.connectionState(cnxIt);
-  state.tunnelResolving = false;
+  assert(!state.isTunneling());  // unlinked from its upstream, if any
+  setHttp1TunnelPending(cnxIt, false);
   _ctx.http1.emitSimpleError(cnxIt, statusCode, reason);
   // The request was kept in the input buffer, where the request views point to, until answered.
-  state.inBuffer.erase_front(pending.consumedBytes);
-  if (state.canCloseConnectionForDrain()) {
-    _ctx.io.closeConnection(cnxIt);
-  }
+  state.inBuffer.erase_front(consumedBytes);
+  // Its response may wait for the socket, queued behind the responses to the requests pipelined before it: the
+  // keep-alive deadline, removed while the tunnel was pending, bounds that wait again (see
+  // ConnectionIo::enableWritableInterest()). A client that never reads would keep the connection forever otherwise.
+  _ctx.maintenance.refreshKeepAliveDeadline(cnxIt);
+  // Closed once its response is written (see SingleHttpServer::resumeDeferredInput()), not right away: the event or the
+  // resolution refusing the tunnel would not expect it.
+  _ctx.io.deferInput(clientFd, state);
 }
 
 CloseStatus TunnelManager::relayInput(ConnectionIt cnxIt) {
   const auto selfFd = cnxIt->fd();
   ConnectionState& state = _ctx.connections.connectionState(cnxIt);
   // Backpressure: while a whole output buffer waits for the peer, the bytes of this endpoint stay in its socket, which
-  // slows its sender down (TCP flow control). The relay resumes once the peer wrote them (see resumeRelaysTowards()).
+  // slows its sender down (TCP flow control). So do they while the HTTP/1 output of the peer waits (the 200 response,
+  // and the responses to the requests pipelined before the CONNECT request of a client): the tunnel bytes follow it,
+  // and a file response may stage its bytes in the tunnel buffer. The relay resumes once the peer wrote them (see
+  // resumeRelaysTowards()).
   if (const auto peerIt = _ctx.connections.iterator(state.peerFd); IsValid(_ctx.connections, peerIt)) {
     ConnectionState& peerState = _ctx.connections.connectionState(peerIt);
-    if (peerState.tunnelOrFileBuffer.size() >= _ctx.config.maxOutboundBufferBytes) {
+    if (peerState.tunnelOrFileBuffer.size() >= _ctx.config.maxOutboundBufferBytes ||
+        peerState.hasPendingOutputOrFile()) {
       peerState.relayPausedByBacklog = true;
       return CloseStatus::Keep;
     }
@@ -316,7 +349,7 @@ void TunnelManager::expirePendingTunnels(std::chrono::steady_clock::time_point n
       continue;
     }
 #endif
-    refuseHttp1Tunnel(*pending, http::StatusCodeGatewayTimeout, kResolutionTimedOut);
+    refuseHttp1Tunnel(pending->clientFd, pending->consumedBytes, http::StatusCodeGatewayTimeout, kResolutionTimedOut);
   }
 }
 
@@ -345,10 +378,20 @@ void TunnelManager::completeResolvedTunnels() {
 
 CloseStatus TunnelManager::handleReadable(ConnectionIt cnxIt) {
   const ConnectionState& state = _ctx.connections.connectionState(cnxIt);
-  if (state.tunnelResolving) {
-    // Nothing is read until the CONNECT target is resolved: the tunnel then reads the bytes left in the socket. A
-    // client leaving meanwhile is closed right away, which cancels the resolution.
+  if (state.tunnelPending) {
+    // Nothing is read until the tunnel is established (its target resolved and connected), its input not even watched
+    // (see setHttp1TunnelPending()): the tunnel then reads the bytes left in the socket. A client leaving meanwhile is
+    // closed right away, which cancels the resolution, or closes the upstream connection in progress. The bytes a
+    // client sent before closing hide its close: they are forwarded once the tunnel is established, its close then
+    // half-closing the connection to the target (RFC 9110 §9.3.6 asks to forward the data from the closed side).
     return IsPeerClosed(cnxIt->fd()) ? CloseStatus::Close : CloseStatus::Keep;
+  }
+  if (state.connectPending) {
+    // An upstream whose connection is in progress is read once it completed (see completeConnection()), a poller
+    // possibly reporting its readability first (kqueue reports each filter on its own): reading it now would take a
+    // failed connection for the end of its input (closing its client without the 502 response), or relay the first
+    // bytes of the target before the 200 response.
+    return CloseStatus::Keep;
   }
 #ifdef AERONET_ENABLE_HTTP2
   if (state.peerStreamId != 0) {
@@ -362,40 +405,82 @@ CloseStatus TunnelManager::handleWritable(ConnectionIt cnxIt) {
   ConnectionState& state = _ctx.connections.connectionState(cnxIt);
   const auto fd = cnxIt->fd();
 
-  // The non-blocking connect to an upstream completed: SO_ERROR tells whether it succeeded.
-  if (state.connectPending) {
-    const int err = GetSocketError(fd);
-    state.connectPending = false;
-    if (err != 0) {
-      // Upstream connect failed. Attempt to notify the client side (peerFd) and close this upstream.
-      const auto peerIt = _ctx.connections.iterator(state.peerFd);
-      if (IsValid(_ctx.connections, peerIt)) {
-#ifdef AERONET_ENABLE_HTTP2
-        if (state.peerStreamId != 0) {
-          // HTTP/2 tunnel upstream: RST_STREAM the tunnel stream
-          ConnectionState& peerState = _ctx.connections.connectionState(peerIt);
-          auto* h2Handler = static_cast<http2::Http2ProtocolHandler*>(peerState.protocolHandler.get());
-          h2Handler->tunnelConnectFailed(state.peerStreamId);
-          _ctx.io.flushOutbound(peerIt);
-        } else
-#endif
-        {
-          _ctx.http1.emitSimpleError(peerIt, http::StatusCodeBadGateway, "Upstream connect failed");
-        }
-      } else {
-        log::error("Unable to notify client of upstream connect failure: peer fd # {} not found", state.peerFd);
-      }
-      return CloseStatus::Close;
-    }
-  }
-
-  // Write the tunneled bytes buffered for this endpoint.
-  if (!state.tunnelOrFileBuffer.empty() && !state.tunnelTransportWrite(fd)) {
+  const bool connected = state.connectPending;
+  if (connected && completeConnection(cnxIt) == CloseStatus::Close) {
     return CloseStatus::Close;
   }
-  if (state.relayPausedByBacklog && state.tunnelOrFileBuffer.empty()) {
-    resumeRelaysTowards(cnxIt);
+
+  // Write the tunneled bytes buffered for this endpoint, then its half-close if it waits for them. The relays that
+  // these bytes stopped resume once the HTTP/1 output is written too (see ConnectionIo::resumeInputIfOutputDrained()).
+  if ((!state.tunnelOrFileBuffer.empty() || state.shutdownWritePending) && !state.tunnelTransportWrite(fd)) {
+    return CloseStatus::Close;
   }
+
+  if (connected) {
+    // Registered for its writable event to learn the completion of its connection (see registerUpstream()), it is
+    // from now on only while bytes wait for it, like the other connections: a level-triggered poller (WSAPoll) would
+    // report it writable at each poll, and kqueue each time its send buffer drains.
+    const bool updated =
+        state.waitingWritable ||
+        (state.tunnelOrFileBuffer.empty() ? _ctx.eventLoop.mod(EventLoop::EventFd{fd, EventIn | EventRdHup | EventEt})
+                                          : _ctx.io.enableWritableInterest(cnxIt));
+    if (!updated) [[unlikely]] {
+      return CloseStatus::Close;
+    }
+    // The bytes of the target reported before the connection completed (see handleReadable()) are read from the end of
+    // this iteration: no event reports them again.
+    _ctx.io.deferInput(fd, state);
+  }
+  return CloseStatus::Keep;
+}
+
+CloseStatus TunnelManager::completeConnection(ConnectionIt cnxIt) {
+  ConnectionState& state = _ctx.connections.connectionState(cnxIt);
+  const auto fd = cnxIt->fd();
+  const auto connectingIt = std::ranges::find(_connectingTunnels, fd, &ConnectingTunnel::upstreamFd);
+  assert(connectingIt != _connectingTunnels.end());  // the close of the client connection, or of its stream, forgets it
+  const ConnectingTunnel connecting = *connectingIt;
+  _connectingTunnels.erase(connectingIt);
+  const auto clientIt = _ctx.connections.iterator(connecting.clientFd);
+
+  // SO_ERROR tells whether the connection succeeded.
+  const int err = GetSocketError(fd);
+  if (err != 0) {
+    log::debug("CONNECT upstream fd # {} failed to connect: err={}", fd, err);
+    state.connectPending = false;
+    // Unlinked first: this upstream closes now, the client connection once its response is written. The read of the
+    // same event, if any, only finds the end of its input (its connection failed).
+    state.peerFd = kInvalidHandle;
+#ifdef AERONET_ENABLE_HTTP2
+    if (connecting.streamId != 0) {
+      state.peerStreamId = 0;
+      ConnectionState& clientState = _ctx.connections.connectionState(clientIt);
+      static_cast<http2::Http2ProtocolHandler*>(clientState.protocolHandler.get())
+          ->onTunnelResolved(connecting.streamId, kInvalidHandle);
+      _ctx.io.flushOutbound(clientIt);
+      return CloseStatus::Close;
+    }
+#endif
+    _ctx.connections.connectionState(clientIt).peerFd = kInvalidHandle;
+    refuseHttp1Tunnel(connecting.clientFd, connecting.consumedBytes, http::StatusCodeBadGateway, kUnableToConnect);
+    return CloseStatus::Close;
+  }
+
+#ifdef AERONET_ENABLE_HTTP2
+  if (connecting.streamId != 0) {
+    // Answered while still marked connecting: the bytes its client sent meanwhile, and the end of its side, are only
+    // buffered for this upstream (see forward() and shutdownWrite()), then written by handleWritable(). Writing them
+    // now could close this connection during its own event.
+    ConnectionState& clientState = _ctx.connections.connectionState(clientIt);
+    static_cast<http2::Http2ProtocolHandler*>(clientState.protocolHandler.get())
+        ->onTunnelResolved(connecting.streamId, fd);
+    state.connectPending = false;
+    _ctx.io.flushOutbound(clientIt);
+    return CloseStatus::Keep;
+  }
+#endif
+  state.connectPending = false;
+  acceptHttp1Tunnel(clientIt, fd, connecting.consumedBytes);
   return CloseStatus::Keep;
 }
 
@@ -449,6 +534,30 @@ void TunnelManager::closeTunnelsOf(ConnectionIt cnxIt) {
         });
     _pendingTunnels.erase(first, last);
   }
+  // The client or the upstream of a tunnel whose connection to its target is in progress. An HTTP/1.1 client is linked
+  // to its upstream (see waitForUpstreamConnect()), released below: not the upstreams of the streams of an HTTP/2 one.
+  if (!_connectingTunnels.empty()) {
+#ifdef AERONET_ENABLE_HTTP2
+    const auto [first, last] =
+        std::ranges::remove_if(_connectingTunnels, [this, fd](const ConnectingTunnel& connecting) {
+#else
+    const auto [first, last] = std::ranges::remove_if(_connectingTunnels, [fd](const ConnectingTunnel& connecting) {
+#endif
+          if (connecting.upstreamFd == fd) {
+            return true;
+          }
+          if (connecting.clientFd != fd) {
+            return false;
+          }
+#ifdef AERONET_ENABLE_HTTP2
+          if (connecting.streamId != 0) {
+            releaseH2Upstream(connecting.upstreamFd);
+          }
+#endif
+          return true;
+        });
+    _connectingTunnels.erase(first, last);
+  }
 
   // Tear down the peer of a tunnel endpoint too. Otherwise, peerFd may dangle and later accidentally match a reused fd,
   // causing spurious epoll_ctl failures and incorrect forwarding.
@@ -482,14 +591,7 @@ void TunnelManager::closeTunnelsOf(ConnectionIt cnxIt) {
   if (state.protocolHandler && state.protocolHandler->type() == ProtocolType::Http2) {
     auto* h2Handler = static_cast<http2::Http2ProtocolHandler*>(state.protocolHandler.get());
     for (const auto& [upFd, streamId] : h2Handler->drainTunnelUpstreamFds()) {
-      auto upIt = _ctx.connections.iterator(upFd);
-      if (IsValid(_ctx.connections, upIt)) {
-        ConnectionState& upState = _ctx.connections.connectionState(upIt);
-        upState.peerFd = kInvalidHandle;
-        upState.peerStreamId = 0;
-        _ctx.maintenance.forgetConnectionMaintenance(upState);
-        _ctx.io.releaseConnection(upIt);
-      }
+      releaseH2Upstream(upFd);
     }
   }
 #endif
@@ -498,8 +600,15 @@ void TunnelManager::closeTunnelsOf(ConnectionIt cnxIt) {
 bool TunnelManager::forward(ConnectionIt targetIt, std::string_view data) {
   ConnectionState& target = _ctx.connections.connectionState(targetIt);
 
-  // If the target is still connecting, waiting for EPOLLOUT, or has buffered data, just buffer.
-  if (target.connectPending || target.waitingWritable || !target.tunnelOrFileBuffer.empty()) {
+  // A target still connecting (the upstream of an HTTP/2 stream taking the bytes its client sent meanwhile, see
+  // completeConnection()) is watched for its writable event already: its bytes are written once connected.
+  if (target.connectPending) {
+    target.tunnelOrFileBuffer.append(data);
+    return true;
+  }
+
+  // If the target is waiting for EPOLLOUT, or has buffered data, just buffer.
+  if (target.waitingWritable || !target.tunnelOrFileBuffer.empty()) {
     target.tunnelOrFileBuffer.append(data);
     return target.waitingWritable || _ctx.io.enableWritableInterest(targetIt);
   }
@@ -532,8 +641,12 @@ bool TunnelManager::forward(ConnectionIt targetIt, RawChars& sourceBuffer) {
     return target.waitingWritable || _ctx.io.enableWritableInterest(targetIt);
   };
 
-  // If the target is still connecting, waiting for EPOLLOUT, or has buffered data, just buffer.
-  if (target.connectPending || target.waitingWritable || !target.tunnelOrFileBuffer.empty()) {
+  // A relay waits for its peer (see handleReadable() and setHttp1TunnelPending()), and stops while the HTTP/1 output of
+  // its target waits (see relayInput()).
+  assert(!target.connectPending && !target.hasPendingOutputOrFile());
+
+  // If the target is waiting for EPOLLOUT, or has buffered data, just buffer.
+  if (target.waitingWritable || !target.tunnelOrFileBuffer.empty()) {
     return bufferRemainder();
   }
 
@@ -549,7 +662,8 @@ bool TunnelManager::forward(ConnectionIt targetIt, RawChars& sourceBuffer) {
 bool TunnelManager::shutdownWrite(ConnectionIt peerIt) {
   ConnectionState& peer = _ctx.connections.connectionState(peerIt);
   peer.shutdownWritePending = true;
-  if (peer.tunnelOrFileBuffer.empty()) {
+  // A peer still connecting half-closes once connected (see handleWritable()).
+  if (peer.tunnelOrFileBuffer.empty() && !peer.connectPending) {
     if (!ShutdownWrite(peerIt->fd())) {
       log::warn("Failed to shutdown write for peer fd # {}", peerIt->fd());
       _ctx.io.closeConnection(peerIt);
@@ -621,6 +735,8 @@ class TunnelManager::H2Bridge final : public ITunnelBridge {
 
   void onTunnelWindowUpdate(NativeHandle upstreamFd) override { Of(_ctx).resumeRelayToStream(upstreamFd); }
 
+  void abandonTunnel(uint32_t streamId) override { Of(_ctx).abandonH2Tunnel(_clientFd, streamId); }
+
  private:
   ServerContext& _ctx;
   NativeHandle _clientFd;
@@ -645,8 +761,10 @@ ITunnelBridge::TunnelSetup TunnelManager::startH2Tunnel(NativeHandle clientFd, u
   }
   setup.upstreamFd = connectUpstream(clientFd, host, port);
   if (setup.upstreamFd != kInvalidHandle) {
-    linkH2Upstream(setup.upstreamFd, streamId);
-    setup.status = ITunnelBridge::TunnelSetup::Status::Established;
+    // Like a resolved target, the request waits for the connection in progress: its 200 response only once connected.
+    setup.status = linkH2Upstream(clientFd, setup.upstreamFd, streamId)
+                       ? ITunnelBridge::TunnelSetup::Status::Pending
+                       : ITunnelBridge::TunnelSetup::Status::Established;
   }
   return setup;
 }
@@ -659,7 +777,9 @@ void TunnelManager::completeH2Tunnel(const PendingTunnel& pending) {
   }
   const NativeHandle upstreamFd = connectUpstream(pending);
   if (upstreamFd != kInvalidHandle) {
-    linkH2Upstream(upstreamFd, pending.streamId);
+    if (linkH2Upstream(pending.clientFd, upstreamFd, pending.streamId)) {
+      return;  // answered once connected (see completeConnection())
+    }
   } else {
     log::warn("HTTP/2 CONNECT stream {} failed to connect to {}:{}", pending.streamId, pending.host(), pending.port);
   }
@@ -670,10 +790,53 @@ void TunnelManager::completeH2Tunnel(const PendingTunnel& pending) {
   _ctx.io.flushOutbound(_ctx.connections.iterator(pending.clientFd));
 }
 
-void TunnelManager::linkH2Upstream(NativeHandle upstreamFd, uint32_t streamId) {
+bool TunnelManager::linkH2Upstream(NativeHandle clientFd, NativeHandle upstreamFd, uint32_t streamId) {
   auto upIt = _ctx.connections.iterator(upstreamFd);
   assert(upIt != _ctx.connections.end() && *upIt);
-  _ctx.connections.connectionState(upIt).peerStreamId = streamId;
+  ConnectionState& upState = _ctx.connections.connectionState(upIt);
+  upState.peerStreamId = streamId;
+  if (!upState.connectPending) {
+    return false;
+  }
+  _connectingTunnels.emplace_back(0U, clientFd, upstreamFd, streamId);
+  return true;
+}
+
+void TunnelManager::abandonH2Tunnel(NativeHandle clientFd, uint32_t streamId) {
+  // Its target being resolved: the resolution is forgotten (one in progress completes on its thread, its result
+  // ignored), which lets another CONNECT request take its place (see kMaxPendingTunnels).
+  const auto pendingIt =
+      std::ranges::find_if(_pendingTunnels, [clientFd, streamId](const std::shared_ptr<PendingTunnel>& pending) {
+        return pending->clientFd == clientFd && pending->streamId == streamId;
+      });
+  if (pendingIt != _pendingTunnels.end()) {
+    (*pendingIt)->cancelled = true;
+    _resolver.cancel(**pendingIt);
+    _pendingTunnels.erase(pendingIt);
+    return;
+  }
+  // Its target being connected: the connection is closed (its client being in the middle of its input, this
+  // connection only).
+  const auto connectingIt =
+      std::ranges::find_if(_connectingTunnels, [clientFd, streamId](const ConnectingTunnel& connecting) {
+        return connecting.clientFd == clientFd && connecting.streamId == streamId;
+      });
+  if (connectingIt != _connectingTunnels.end()) {
+    const NativeHandle upstreamFd = connectingIt->upstreamFd;
+    _connectingTunnels.erase(connectingIt);
+    closeUpstream(upstreamFd);
+  }
+}
+
+void TunnelManager::releaseH2Upstream(NativeHandle upstreamFd) {
+  auto upIt = _ctx.connections.iterator(upstreamFd);
+  if (IsValid(_ctx.connections, upIt)) {
+    ConnectionState& upState = _ctx.connections.connectionState(upIt);
+    upState.peerFd = kInvalidHandle;
+    upState.peerStreamId = 0;
+    _ctx.maintenance.forgetConnectionMaintenance(upState);
+    _ctx.io.releaseConnection(upIt);
+  }
 }
 
 CloseStatus TunnelManager::relayToStream(ConnectionIt cnxIt) {

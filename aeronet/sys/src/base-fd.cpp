@@ -1,7 +1,6 @@
 #include "aeronet/base-fd.hpp"
 
 #include <cstdint>
-#include <utility>
 
 #include "aeronet/log.hpp"
 #include "aeronet/system-error-message.hpp"
@@ -14,12 +13,10 @@
 #include <io.h>
 #endif
 
-#include "aeronet/native-handle.hpp"
-
 namespace aeronet {
 
 BaseFd& BaseFd::operator=(BaseFd&& other) noexcept {
-  if (this != &other) {
+  if (this != &other) [[likely]] {
     close();
     _fd = other.release();
 #ifdef AERONET_MACOS
@@ -83,7 +80,5 @@ void BaseFd::close() noexcept {
     _fd = kClosedFd;
   }
 }
-
-NativeHandle BaseFd::release() noexcept { return std::exchange(_fd, kClosedFd); }
 
 }  // namespace aeronet

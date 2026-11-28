@@ -60,6 +60,11 @@ class ConnectionIo {
   bool enableWritableInterest(ConnectionIt cnxIt);
   bool disableWritableInterest(ConnectionIt cnxIt);
 
+  // Registers the interests of the connection again once its read interest changed (none while the tunnel of its
+  // HTTP/1.1 CONNECT request is pending, see ConnectionState::tunnelPending), its writable one kept. Returns false on
+  // failure (logged).
+  bool updateReadInterest(ConnectionIt cnxIt);
+
   // Forgets the writable interest of a connection (no event loop update).
   void forgetWritableInterest(ConnectionState& state) noexcept {
     if (state.waitingWritable) {

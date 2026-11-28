@@ -946,6 +946,8 @@ TEST(WebSocketDeflateTest, BuildDeflateOffer_AllParameters) {
   EXPECT_EQ(BuildDeflateOffer(config).size(), kMaxDeflateOfferSize);
 }
 
+namespace {
+
 struct DeflateResponseCase {
   std::string_view response;
   bool valid;
@@ -954,6 +956,8 @@ struct DeflateResponseCase {
   bool serverNoContextTakeover;
   bool clientNoContextTakeover;
 };
+
+}  // namespace
 
 TEST(WebSocketDeflateTest, ParseDeflateResponse) {
   DeflateConfig config;  // the default offer: client_max_window_bits without value
@@ -967,9 +971,15 @@ TEST(WebSocketDeflateTest, ParseDeflateResponse) {
       {"permessage-deflate; server_max_window_bits=\"12\"", true, 12, 13, false, false},
       {"permessage-deflate; client_max_window_bits=10", true, 15, 10, false, false},
       {"permessage-deflate; client_max_window_bits=15", true, 15, 13, false, false},
-      {"permessage-deflate; server_no_context_takeover; client_no_context_takeover; server_max_window_bits=8; "
-       "client_max_window_bits=8",
-       true, 8, 8, true, true},
+      {
+          "permessage-deflate; server_no_context_takeover; client_no_context_takeover; server_max_window_bits=8; "
+          "client_max_window_bits=8",
+          true,
+          8,
+          8,
+          true,
+          true,
+      },
       {"x-webkit-deflate-frame", false, 0, 0, false, false},
       {"permessage-deflate; unknown", false, 0, 0, false, false},
       {"permessage-deflate; server_no_context_takeover=1", false, 0, 0, false, false},

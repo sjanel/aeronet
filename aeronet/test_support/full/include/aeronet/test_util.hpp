@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -184,6 +185,39 @@ class LoopbackPeer {
  private:
   BaseFd _listenSocket;
   BaseFd _connection;
+  uint16_t _port{0};
+};
+
+// A port of 127.0.0.1 refusing connections: an ephemeral port, released as soon as it is chosen, so nothing listens on
+// it. Keeping its socket bound would not do: macOS drops the SYN sent to a bound socket that does not listen instead of
+// answering a reset, leaving the connections in progress.
+class RefusingPort {
+ public:
+  RefusingPort();
+
+  [[nodiscard]] uint16_t port() const noexcept { return _port; }
+
+ private:
+  uint16_t _port{0};
+};
+
+// A port of 127.0.0.1 whose new connections stay in progress until release() (on Linux): its accept queue is full
+// (backlog 1, two connections not accepted), the kernel dropping the SYN of the next ones, retransmitted from 1 s
+// later.
+class StalledListener {
+ public:
+  StalledListener();
+
+  [[nodiscard]] uint16_t port() const noexcept { return _port; }
+
+  // Accepts the connections filling the accept queue, then the next one (in progress until its SYN is retransmitted),
+  // and returns it. Throws if it does not come within 'timeout'.
+  NativeHandle release(std::chrono::milliseconds timeout);
+
+ private:
+  BaseFd _listener;
+  std::array<BaseFd, 2> _queued;
+  std::array<BaseFd, 3> _accepted;
   uint16_t _port{0};
 };
 

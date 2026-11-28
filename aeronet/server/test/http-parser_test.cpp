@@ -925,6 +925,73 @@ TEST(HttpParserChunkedLimits, BodyLimitAppliesToChunksOfSeveralReads) {
   ts.resetConfig();
 }
 
+// The input of a chunked body is buffered until its end: its framing (chunk-size lines with their extensions, and the
+// CRLF ending each chunk) is bounded too, to maxHeaderBytes plus 5 bytes per byte of data. Without bound, 8,000
+// one-byte chunks with 8 KB extensions made the server buffer 62 MB for a body limited to 10,000 bytes.
+TEST(HttpParserChunkedLimits, ChunkExtensionsCannotInflateTheBufferedBody) {
+  ts.resetConfigAndPostUpdate([](HttpServerConfig& cfg) { cfg.withMaxBodyBytes(10000U); });
+  InstallEchoHandler();
+  const std::string chunk = "1;" + std::string(8000, 'e') + "\r\nz\r\n";
+  // Rejected at the size line of the second chunk, its data and the next chunks being never read.
+  const std::string resp = test::sendAndCollect(port, std::string(kChunkedHead) + chunk + chunk);
+  ASSERT_TRUE(resp.starts_with("HTTP/1.1 413")) << resp;
+  ts.resetConfig();
+}
+
+// The bound of the framing is exact, checked at each chunk-size line, whatever the reads.
+TEST(HttpParserChunkedLimits, ChunkFramingBoundary) {
+  static constexpr std::size_t kMaxHeaderBytes = 128;  // the minimum accepted value
+  ts.resetConfigAndPostUpdate([](HttpServerConfig& cfg) { cfg.withMaxHeaderBytes(kMaxHeaderBytes); });
+  InstallEchoHandler();
+
+  // Two chunks of one byte. At the size line of the second one, the framing is the line of the first chunk, the CRLF
+  // ending its data and the line itself, for kMaxHeaderBytes + 5 (one byte of data) allowed. At the last-chunk line,
+  // 5 more bytes (CRLF, "0\r\n") for 5 more allowed.
+  static constexpr std::size_t kFirstLineSize = 100;
+  static constexpr std::size_t kMaxSecondLineSize = kMaxHeaderBytes + 5 - kFirstLineSize - http::CRLF.size();
+  const std::string firstLine = "1;" + std::string(kFirstLineSize - 4, 'e') + "\r\n";
+  for (const std::size_t secondLineSize : {kMaxSecondLineSize - 1, kMaxSecondLineSize, kMaxSecondLineSize + 1}) {
+    SCOPED_TRACE(secondLineSize);
+    const std::string secondLine = "1;" + std::string(secondLineSize - 4, 'f') + "\r\n";
+    const std::string chunked = Format("{}a\r\n{}b\r\n0\r\n\r\n", firstLine, secondLine);
+    for (const std::size_t partSize : {chunked.size(), std::size_t{50}, std::size_t{1}}) {
+      SCOPED_TRACE(partSize);
+      const std::string resp = SendInParts(port, kChunkedHead, chunked, partSize, 1ms);
+      if (secondLineSize <= kMaxSecondLineSize) {
+        ASSERT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
+        EXPECT_TRUE(resp.ends_with("ab")) << resp;
+      } else {
+        ASSERT_TRUE(resp.starts_with("HTTP/1.1 413")) << resp;
+      }
+    }
+  }
+  ts.resetConfig();
+}
+
+// A stream may send its body one byte per chunk: 5 bytes of framing per byte of data, always allowed.
+TEST(HttpParserChunkedLimits, OneBytePerChunkIsAccepted) {
+  ts.resetConfigAndPostUpdate([](HttpServerConfig& cfg) { cfg.withMaxHeaderBytes(128); });
+  InstallEchoHandler();
+  static constexpr std::size_t kBodySize = 2000;
+  std::string chunked;
+  std::string body;
+  for (std::size_t pos = 0; pos < kBodySize; ++pos) {
+    const char ch = static_cast<char>('a' + (pos % 26));
+    chunked += "1\r\n";
+    chunked.push_back(ch);
+    chunked += "\r\n";
+    body.push_back(ch);
+  }
+  chunked += "0\r\n\r\n";
+  for (const std::size_t partSize : {chunked.size(), std::size_t{1000}}) {
+    SCOPED_TRACE(partSize);
+    const std::string resp = SendInParts(port, kChunkedHead, chunked, partSize, 1ms);
+    ASSERT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
+    EXPECT_TRUE(resp.ends_with(body));
+  }
+  ts.resetConfig();
+}
+
 // =============================================================================
 // Audit: the decoding of a body must not depend on how its bytes are split across reads
 // =============================================================================

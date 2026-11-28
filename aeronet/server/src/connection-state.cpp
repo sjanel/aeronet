@@ -99,15 +99,18 @@ TransportResult ConnectionState::transportRead(const HttpServerConfig& config, s
 }
 
 bool ConnectionState::tunnelTransportWrite(NativeHandle fd) {
-  const auto [written, want] = transportWrite(tunnelOrFileBuffer);
-  if (want == TransportHint::Error) [[unlikely]] {
-    // Fatal error writing tunnel data: close this connection
-    return false;
-  }
-  tunnelOrFileBuffer.erase_front(written);
-  // If still has data, keep EPOLLOUT registered
+  // Empty when only the half-close waits (requested while the connection to the upstream was in progress).
   if (!tunnelOrFileBuffer.empty()) {
-    return true;
+    const auto [written, want] = transportWrite(tunnelOrFileBuffer);
+    if (want == TransportHint::Error) [[unlikely]] {
+      // Fatal error writing tunnel data: close this connection
+      return false;
+    }
+    tunnelOrFileBuffer.erase_front(written);
+    // If still has data, keep EPOLLOUT registered
+    if (!tunnelOrFileBuffer.empty()) {
+      return true;
+    }
   }
   if (shutdownWritePending) {
     if (!ShutdownWrite(fd)) {
@@ -313,7 +316,7 @@ void ConnectionState::reset() {
   inputBlockedByOutput = false;
   relayPausedByBacklog = false;
   connectPending = false;
-  tunnelResolving = false;
+  tunnelPending = false;
   shutdownWritePending = false;
   eofReceived = false;
   corkable = false;
@@ -406,8 +409,8 @@ void ConnectionState::reclaimMemoryFromOversizedBuffers() {
   // Cannot clear - may contain a partial next request. shrink_to_fit alone is safe.
   // Both hold the request body (and the inBuffer the request head of a waiting body) of a running async handler, or of
   // an abandoned one whose deferred work still runs: they must not move then.
-  // The inBuffer also holds the CONNECT request whose target is being resolved, answered (and logged) from its views
-  // once the resolution completes: it must not move either.
+  // The inBuffer also holds the CONNECT request whose tunnel is pending, answered (and logged) from its views once the
+  // resolution of its target and the connection to it complete: it must not move either.
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   const bool shrinkAndClearBodyTrailersAndInBufferBuffers =
       !asyncState || (!asyncState->active && !asyncState->task.coroutine.valid());
@@ -420,7 +423,7 @@ void ConnectionState::reclaimMemoryFromOversizedBuffers() {
       bodyAndTrailersBuffer.shrink_to_fit();
       bodyAndTrailersBuffer.clear();
     }
-    if (!tunnelResolving) {
+    if (!tunnelPending) {
       inBuffer.shrink_to_fit();
     }
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS

@@ -345,7 +345,7 @@ void BM_ConnectionResponsesWithOwnedBodies(benchmark::State& state) {
   WriteSettingsFrame(clientInput, {});
   WriteSettingsAckFrame(clientInput);
   // Enough connection-level credit for all the bodies.
-  WriteWindowUpdateFrame(clientInput, 0, 1U << 20);
+  WriteWindowUpdateFrame(clientInput, 0, 1U << 20U);
 
   HpackEncoder encoder;
   for (uint32_t streamIndex = 0; streamIndex < responseCount; ++streamIndex) {

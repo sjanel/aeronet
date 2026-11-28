@@ -49,7 +49,7 @@ class TunnelManager {
 
   // Answer the HTTP/1.1 CONNECT request of the connection, ending at consumedBytes in its input buffer (the requests
   // served before it may precede it): the bytes erased from the input buffer once it is answered, when it waits for the
-  // resolution of its target.
+  // resolution of its target or for the connection to it (tunnelPending).
   LoopAction startHttp1Tunnel(ConnectionIt& cnxIt, std::size_t consumedBytes);
 
   // Tells whether target host names were resolved: completeResolvedTunnels() then completes their tunnels.
@@ -62,15 +62,15 @@ class TunnelManager {
   // the request), forgetting their resolution.
   void expirePendingTunnels(std::chrono::steady_clock::time_point now);
 
-  // Readable event on a tunnel endpoint (isTunneling()), or on an HTTP/1.1 client connection whose CONNECT target is
-  // being resolved (tunnelResolving).
+  // Readable event on a tunnel endpoint (isTunneling()), or on an HTTP/1.1 client connection whose CONNECT tunnel is
+  // pending (tunnelPending).
   CloseStatus handleReadable(ConnectionIt cnxIt);
 
   // Relay the input of an endpoint of an HTTP/1.1 tunnel (client or upstream) to its peer.
   CloseStatus relayInput(ConnectionIt cnxIt);
 
-  // Writable event on a tunnel endpoint: completes the connection to an upstream, and writes the bytes buffered for
-  // the endpoint.
+  // Writable event on a tunnel endpoint: completes the connection to an upstream (answering the CONNECT request of an
+  // HTTP/1.1 client), and writes the bytes buffered for the endpoint.
   CloseStatus handleWritable(ConnectionIt cnxIt);
 
   // The bytes that 'cnxIt' had to write toward the other end of its tunnels (relayPausedByBacklog) are written: resume
@@ -87,10 +87,38 @@ class TunnelManager {
   class H2Bridge;
 #endif
 
+  // A CONNECT request waiting for the connection to its target: answered once the connection completes (see
+  // completeConnection()).
+  struct ConnectingTunnel {
+    // End of the HTTP/1.1 request in the input buffer of the client connection (see PendingTunnel::consumedBytes).
+    std::size_t consumedBytes;
+    NativeHandle clientFd;
+    NativeHandle upstreamFd;
+    // The stream of the HTTP/2 request, 0 for an HTTP/1.1 one.
+    uint32_t streamId;
+  };
+
   void establishHttp1Tunnel(ConnectionIt cnxIt, NativeHandle upstreamFd);
   void completeHttp1Tunnel(const PendingTunnel& pending);
-  // Answer the HTTP/1.1 CONNECT request of a pending tunnel with an error, closing its connection.
-  void refuseHttp1Tunnel(const PendingTunnel& pending, http::StatusCode statusCode, std::string_view reason);
+  // Marks the tunnel of the HTTP/1.1 client connection 'cnxIt' pending (until it is established or refused) or not.
+  // Nothing is read from the connection meanwhile: its input is not watched either, which a level-triggered poller
+  // (WSAPoll) would report at each poll. Its hang-up is still reported (see handleReadable()).
+  void setHttp1TunnelPending(ConnectionIt cnxIt, bool pending);
+  // When the connection to the upstream of the HTTP/1.1 CONNECT request of 'cnxIt' (ending at consumedBytes in its
+  // input buffer) is in progress, records it and returns true: the request is answered once it completes, the client
+  // connection reading nothing meanwhile. Linked to its upstream, the client connection closes it if it closes first.
+  bool waitForUpstreamConnect(ConnectionIt cnxIt, NativeHandle upstreamFd, std::size_t consumedBytes);
+  // Answer 200 to the pending HTTP/1.1 CONNECT request of 'cnxIt', whose upstream is connected, then relay the tunnel
+  // bytes received with it or since, from the end of this event-loop iteration.
+  void acceptHttp1Tunnel(ConnectionIt cnxIt, NativeHandle upstreamFd, std::size_t consumedBytes);
+  // Answer the pending HTTP/1.1 CONNECT request of the client connection 'clientFd' with an error. The connection
+  // closes once the response is written, from the end of this event-loop iteration.
+  void refuseHttp1Tunnel(NativeHandle clientFd, std::size_t consumedBytes, http::StatusCode statusCode,
+                         std::string_view reason);
+  // The non-blocking connection of the upstream 'cnxIt' completed (its writable event): answers the CONNECT request
+  // waiting for it, 200 if it succeeded (its HTTP/2 stream then taking the bytes its client sent meanwhile, written by
+  // the caller), 502 otherwise. Returns Close if it failed.
+  CloseStatus completeConnection(ConnectionIt cnxIt);
 
   // Connect to a numeric host: getaddrinfo answers without any query (host names are resolved by resolveTarget()).
   NativeHandle connectUpstream(NativeHandle clientFd, std::string_view host, uint16_t port);
@@ -120,7 +148,14 @@ class TunnelManager {
   ITunnelBridge::TunnelSetup startH2Tunnel(NativeHandle clientFd, uint32_t streamId, std::string_view host,
                                            uint16_t port);
   void completeH2Tunnel(const PendingTunnel& pending);
-  void linkH2Upstream(NativeHandle upstreamFd, uint32_t streamId);
+  // Links the upstream of the CONNECT request of an HTTP/2 stream to it. When its connection is in progress, records it
+  // and returns true: the request is answered once it completes (see completeConnection()).
+  bool linkH2Upstream(NativeHandle clientFd, NativeHandle upstreamFd, uint32_t streamId);
+  // The stream of a pending HTTP/2 CONNECT request closed: forgets the resolution of its target, or closes the
+  // connection to it in progress.
+  void abandonH2Tunnel(NativeHandle clientFd, uint32_t streamId);
+  // Releases the upstream of a tunnel of a closing HTTP/2 client connection, without notifying it.
+  void releaseH2Upstream(NativeHandle upstreamFd);
 
   // Relay the input of the upstream of an HTTP/2 tunnel to its stream, within the flow-control windows.
   CloseStatus relayToStream(ConnectionIt cnxIt);
@@ -137,6 +172,8 @@ class TunnelManager {
   HostResolver _resolver;
   // CONNECT tunnels whose target host name is being resolved.
   vector<std::shared_ptr<PendingTunnel>> _pendingTunnels;
+  // CONNECT tunnels whose connection to the target is in progress.
+  vector<ConnectingTunnel> _connectingTunnels;
 };
 
 }  // namespace aeronet::internal

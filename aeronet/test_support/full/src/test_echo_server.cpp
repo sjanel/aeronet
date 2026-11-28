@@ -28,13 +28,10 @@
 #include "aeronet/errno-throw.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/native-handle.hpp"
+#include "aeronet/socket-ops.hpp"
 #include "aeronet/system-error.hpp"
 #include "aeronet/tcp-connector.hpp"
 #include "aeronet/test_util.hpp"
-
-#ifdef AERONET_WINDOWS
-#include "aeronet/socket-ops.hpp"
-#endif
 
 namespace aeronet::test {
 
@@ -183,6 +180,8 @@ EchoServer StartEchoServer(int family) {
         }
         return;  // unexpected error — exit gracefully instead of throwing
       }
+      // macOS: a send to a peer that closed (the tunnel under test) must fail with EPIPE, not kill the test process.
+      SetNoSigPipe(clientFd.fd());
       // Break out after a bounded idle period with no traffic.
       setRecvTimeout(clientFd.fd(), kStopCheckPeriod);
       const auto maxIdle = std::chrono::seconds{3};

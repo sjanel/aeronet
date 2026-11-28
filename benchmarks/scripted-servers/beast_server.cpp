@@ -467,7 +467,7 @@ class HttpSession : public std::enable_shared_from_this<HttpSession> {
  private:
   void DoRead() {
     _parser.emplace();
-    _parser->body_limit(64ULL << 20);
+    _parser->body_limit(64ULL << 20U);
 
     auto self = shared_from_this();
     http::async_read(_socket, _buffer, *_parser, [self](beast::error_code ec, std::size_t bytesTransferred) {

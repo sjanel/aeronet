@@ -90,7 +90,7 @@ std::string UntouchedString(std::size_t size) {
 // Sanitizers write the shadow memory of each allocated byte: a 2 GiB allocation would really cost memory.
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 constexpr bool kSanitized = true;
-#elif defined(__has_feature)
+#elifdef __has_feature
 #if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
 constexpr bool kSanitized = true;
 #else
@@ -109,27 +109,46 @@ constexpr bool kSanitized = false;
 TEST(ProtoFormatOf, NoContentTypeIsBinary) { EXPECT_EQ(ProtoFormatOf(""), ProtoFormat::Binary); }
 
 TEST(ProtoFormatOf, BinaryMediaTypes) {
-  for (std::string_view contentType :
-       {"application/protobuf", "application/x-protobuf", "application/x-protobuffer",
-        "application/vnd.google.protobuf", "application/proto", "application/octet-stream", "Application/X-Protobuf",
-        "APPLICATION/PROTOBUF", " application/protobuf ", "application/protobuf;"}) {
+  for (std::string_view contentType : {
+           "application/protobuf",
+           "application/x-protobuf",
+           "application/x-protobuffer",
+           "application/vnd.google.protobuf",
+           "application/proto",
+           "application/octet-stream",
+           "Application/X-Protobuf",
+           "APPLICATION/PROTOBUF",
+           " application/protobuf ",
+           "application/protobuf;",
+       }) {
     EXPECT_EQ(ProtoFormatOf(contentType), ProtoFormat::Binary) << contentType;
   }
 }
 
 TEST(ProtoFormatOf, JsonMediaTypes) {
-  for (std::string_view contentType :
-       {std::string_view("application/protobuf+json"), std::string_view("application/x-protobuf+json"),
-        std::string_view("Application/JSON"), http::ContentTypeApplicationJson,
-        http::ContentTypeApplicationProtobufJson}) {
+  for (std::string_view contentType : {
+           std::string_view("application/protobuf+json"),
+           std::string_view("application/x-protobuf+json"),
+           std::string_view("Application/JSON"),
+           http::ContentTypeApplicationJson,
+           http::ContentTypeApplicationProtobufJson,
+       }) {
     EXPECT_EQ(ProtoFormatOf(contentType), ProtoFormat::Json) << contentType;
   }
 }
 
 TEST(ProtoFormatOf, OtherMediaTypesAreUnsupported) {
-  for (std::string_view contentType :
-       {"text/plain", "application/xml", "application/protobufs", "application/protobuf+xml", "application/grpc",
-        "multipart/form-data; boundary=x", "; encoding=binary", "application", "*/*"}) {
+  for (std::string_view contentType : {
+           "text/plain",
+           "application/xml",
+           "application/protobufs",
+           "application/protobuf+xml",
+           "application/grpc",
+           "multipart/form-data; boundary=x",
+           "; encoding=binary",
+           "application",
+           "*/*",
+       }) {
     EXPECT_EQ(ProtoFormatOf(contentType), ProtoFormat::Unsupported) << contentType;
   }
 }
@@ -185,14 +204,26 @@ TEST(NegotiateProtoFormat, NoAcceptIsBinary) {
 }
 
 TEST(NegotiateProtoFormat, MediaTypesOfEachEncoding) {
-  for (std::string_view accept : {"application/protobuf", "application/x-protobuf", "application/x-protobuffer",
-                                  "application/vnd.google.protobuf", "application/proto", "application/octet-stream",
-                                  "APPLICATION/PROTOBUF", " application/protobuf ;"}) {
+  for (std::string_view accept : {
+           "application/protobuf",
+           "application/x-protobuf",
+           "application/x-protobuffer",
+           "application/vnd.google.protobuf",
+           "application/proto",
+           "application/octet-stream",
+           "APPLICATION/PROTOBUF",
+           " application/protobuf ;",
+       }) {
     EXPECT_EQ(NegotiateProtoFormat(accept, true), ProtoFormat::Binary) << accept;
     EXPECT_EQ(NegotiateProtoFormat(accept, false), ProtoFormat::Binary) << accept;
   }
-  for (std::string_view accept : {"application/protobuf+json", "application/x-protobuf+json", "application/json",
-                                  "Application/JSON", "application/protobuf+json; charset=utf-8"}) {
+  for (std::string_view accept : {
+           "application/protobuf+json",
+           "application/x-protobuf+json",
+           "application/json",
+           "Application/JSON",
+           "application/protobuf+json; charset=utf-8",
+       }) {
     EXPECT_EQ(NegotiateProtoFormat(accept, true), ProtoFormat::Json) << accept;
     // ProtoJSON cannot be sent: nothing acceptable.
     EXPECT_EQ(NegotiateProtoFormat(accept, false), ProtoFormat::Unsupported) << accept;
@@ -200,15 +231,29 @@ TEST(NegotiateProtoFormat, MediaTypesOfEachEncoding) {
 }
 
 TEST(NegotiateProtoFormat, NoProtobufMediaTypeIsUnsupported) {
-  for (std::string_view accept : {"text/html", "text/*", "image/png, text/plain;q=0.5", ",", " , ", "application/xml",
-                                  "application/protobufs", "application/grpc", "text/*;q=1"}) {
+  for (std::string_view accept : {
+           "text/html",
+           "text/*",
+           "image/png, text/plain;q=0.5",
+           ",",
+           " , ",
+           "application/xml",
+           "application/protobufs",
+           "application/grpc",
+           "text/*;q=1",
+       }) {
     EXPECT_EQ(NegotiateProtoFormat(accept, true), ProtoFormat::Unsupported) << accept;
   }
 }
 
 TEST(NegotiateProtoFormat, WildcardsPreferBinary) {
-  for (std::string_view accept : {"*/*", "application/*", "Application/*", "text/html, */*;q=0.8",
-                                  "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"}) {
+  for (std::string_view accept : {
+           "*/*",
+           "application/*",
+           "Application/*",
+           "text/html, */*;q=0.8",
+           "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+       }) {
     EXPECT_EQ(NegotiateProtoFormat(accept, true), ProtoFormat::Binary) << accept;
     EXPECT_EQ(NegotiateProtoFormat(accept, false), ProtoFormat::Binary) << accept;
   }
@@ -366,8 +411,11 @@ TEST(ParseProto, TruncatedBinaryIsMalformed) {
 TEST(ParseProto, GarbageIsMalformed) {
   Order parsed;
   // A varint of more than 10 bytes, then a field of wire type 7 (invalid).
-  for (std::string_view garbage : {std::string_view("\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01"),
-                                   std::string_view("\x0f"), std::string_view("plain text")}) {
+  for (std::string_view garbage : {
+           std::string_view("\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01"),
+           std::string_view("\x0f"),
+           std::string_view("plain text"),
+       }) {
     const auto result = ParseProto(garbage, parsed, http::ContentTypeApplicationProtobuf);
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error().code, ProtoParseErrc::Malformed);
@@ -462,8 +510,11 @@ TEST(ParseProto, JsonIsUnsupportedWithTheLiteRuntime) {
 #else
 TEST(ParseProto, Json) {
   Order parsed = MakeOrder();
-  for (std::string_view contentType : {http::ContentTypeApplicationJson, http::ContentTypeApplicationProtobufJson,
-                                       std::string_view("application/x-protobuf+json")}) {
+  for (std::string_view contentType : {
+           http::ContentTypeApplicationJson,
+           http::ContentTypeApplicationProtobufJson,
+           std::string_view("application/x-protobuf+json"),
+       }) {
     ASSERT_TRUE(ParseProto(R"({"id":"7","customer":"bob","status":"ORDER_STATUS_PENDING",)"
                            R"("items":[{"sku":"a","quantity":2,"unitPrice":1.5}],"tags":{"k":"v"}})",
                            parsed, contentType)
@@ -491,9 +542,13 @@ TEST(ParseProto, JsonAcceptsProtoFieldNames) {
 
 TEST(ParseProto, InvalidJsonIsMalformed) {
   Order parsed;
-  for (std::string_view json :
-       {std::string_view("not json"), std::string_view(R"({"id":)"), std::string_view(R"({"unknownField":1})"),
-        std::string_view(R"({"id":"abc"})"), std::string_view("")}) {
+  for (std::string_view json : {
+           std::string_view("not json"),
+           std::string_view(R"({"id":)"),
+           std::string_view(R"({"unknownField":1})"),
+           std::string_view(R"({"id":"abc"})"),
+           std::string_view(""),
+       }) {
     const auto result = ParseProto(json, parsed, http::ContentTypeApplicationJson);
     ASSERT_FALSE(result.has_value()) << json;
     EXPECT_EQ(result.error().code, ProtoParseErrc::Malformed);
@@ -559,7 +614,7 @@ TEST(HttpResponseProto, BodyProtoOfEmptyMessage) {
 
 TEST(HttpResponseProto, BodyProtoLarge) {
   Order order = MakeOrder();
-  order.set_payload(std::string(1U << 20, 'p'));
+  order.set_payload(std::string(1UL << 20U, 'p'));
   HttpResponse response(http::StatusCodeOK);
   response.bodyProto(order);
   Order parsed;

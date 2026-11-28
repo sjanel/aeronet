@@ -157,8 +157,10 @@ bool Http1Pipeline::processRequests(ConnectionIt cnxIt) {
   // Output waiting for the socket stops the reading (always true then): the response that stopped serving the
   // requests, or the batched ones that did not fit in the socket. Reading on would start the header read timer of the
   // requests left unparsed behind it, and take them for an oversized head once they exceed maxHeaderBytes, or read the
-  // end of the input before the responses are written.
+  // end of the input before the responses are written. The request received in part behind it does not time out
+  // meanwhile.
   if (state.hasPendingOutputOrFile()) [[unlikely]] {
+    ctx.maintenance.suspendReadTimers(state);
     return state.stopReadingIfOutputBlocked();
   }
   return stopReading;
@@ -167,9 +169,9 @@ bool Http1Pipeline::processRequests(ConnectionIt cnxIt) {
 bool Http1Pipeline::serveRequests(ConnectionIt cnxIt) {
   ServerContext& ctx = *_pCtx;
   ConnectionState& state = ctx.connections.connectionState(cnxIt);
-  if (state.isAnyCloseRequested() || state.tunnelResolving) {
+  if (state.isAnyCloseRequested() || state.tunnelPending) {
     // The bytes still buffered (a request answered by an error, its unread body, the CONNECT request waiting for its
-    // target resolution and the tunnel bytes behind it...) must not be served.
+    // tunnel and the tunnel bytes behind it...) must not be served.
     return true;
   }
   const NativeHandle cnxFd = cnxIt->fd();
@@ -220,28 +222,32 @@ bool Http1Pipeline::serveRequests(ConnectionIt cnxIt) {
       consumedInput.nbBytes += emptyLinesSize;
       input = input.subspan(emptyLinesSize);
     }
+    // All of the input was served.
+    if (input.empty()) {
+      break;
+    }
+    // The batched responses count as written: they will be. Checked before the header read timer of the next request
+    // starts: deferred, it is served after the other ready connections, its client not being responsible for that time.
+    if (ctx.config.fairnessBudgetExhausted(static_cast<std::size_t>(ctx.totalBytesWritten() - bytesWrittenAtStart) +
+                                           state.bufferedOutputBytes())) {
+      ctx.io.deferInput(cnxFd, state);
+      return true;
+    }
     // A request pipelined behind the one answered (received in the same read) starts its header read timer now: its
     // start is also the reference of its relative timestamps (body reception, route deadline). Not while output waits
     // for the socket (above): its client is not responsible for that time.
-    if (!input.empty() && state.headerStartTp.time_since_epoch().count() == 0) {
+    if (state.headerStartTp.time_since_epoch().count() == 0) {
       ctx.maintenance.startHeaderReadTimer(state);
     }
     // If we don't have enough bytes for the minimum request line, wait for more data, unless they can no longer start
-    // one (a bare CR or LF): answered right away, like the start of a longer head, not once a timeout expires. The
-    // input is empty when all of it was served.
+    // one (a bare CR or LF): answered right away, like the start of a longer head, not once a timeout expires.
     if (input.size() < http::kHttpReqLineMinLen) {
-      if (!input.empty() && !CanStillBeValidLines(input.data(), input.data() + input.size())) [[unlikely]] {
+      if (!CanStillBeValidLines(input.data(), input.data() + input.size())) [[unlikely]] {
         ++state.requestsServed;
         ++ctx.stats.totalRequestsServed;
         emitSimpleError(cnxIt, http::StatusCodeBadRequest);
       }
       break;
-    }
-    // The batched responses count as written: they will be.
-    if (ctx.config.fairnessBudgetExhausted(static_cast<std::size_t>(ctx.totalBytesWritten() - bytesWrittenAtStart) +
-                                           state.bufferedOutputBytes())) {
-      ctx.io.deferInput(cnxFd, state);
-      return true;
     }
 
     bool isChunked = false;
@@ -329,9 +335,9 @@ bool Http1Pipeline::serveRequests(ConnectionIt cnxIt) {
     const LoopAction action =
         processSpecialMethods(cnxIt, consumedInput.nbBytes + consumedBytes, pCorsPolicy, bodyReady);
     if (action == LoopAction::SwitchProtocol) {
-      if (state.tunnelResolving) {
-        // The CONNECT request is answered once its target is resolved: the input buffer, where the request views point
-        // to, stays as is until then. The tunnel then consumes it up to the end of the request.
+      if (state.tunnelPending) {
+        // The CONNECT request is answered once its target is resolved and connected: the input buffer, where the
+        // request views point to, stays as is until then. The tunnel then consumes it up to the end of the request.
         requestFinalizationRAII.consumedBytes = 0;
         consumedInput.nbBytes = 0;
         return true;  // stop reading
@@ -755,6 +761,11 @@ void Http1Pipeline::emitSimpleError(ConnectionIt cnxIt, http::StatusCode statusC
 
   ConnectionState& state = ctx.connections.connectionState(cnxIt);
 
+  // Answered: its header or body read timeout must not close the connection before the error response, queued behind
+  // the output waiting for the socket, is written (keepAliveTimeout bounds that wait, see
+  // ConnectionIo::enableWritableInterest()).
+  ctx.maintenance.stopHeaderReadTimer(state);
+  ctx.maintenance.endRequestTimers(state);
   state.requestDrainAndClose();
   state.endHttp1Request(statusCode);
 }

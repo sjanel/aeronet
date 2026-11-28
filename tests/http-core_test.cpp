@@ -6041,12 +6041,19 @@ TEST(HttpChunkedUpload, ConnectionClosedDuringLargeUploadHalvesItsBuffers) {
   for (std::size_t chunkPos = 0; chunkPos < kUploadNbChunks / 2; ++chunkPos) {
     test::sendAll(fd, chunk, 5s);
   }
-  // Received by the server: the request so far and its decoded chunks, of kUploadBodySize / 2 bytes each.
-  const auto deadline = std::chrono::steady_clock::now() + 5s;
-  while (HeapBytes() < *baseline + kUploadBodySize && std::chrono::steady_clock::now() < deadline) {
+  // Received by the server: the request so far and its decoded chunks, of kUploadBodySize / 2 bytes each. Read while
+  // the server receives them, the heap may hold both the old and the new block of a buffer being grown (the macOS
+  // allocator reallocates a block of several MiB by copying it): the heap must stay above the target, the buffers then
+  // being complete.
+  static constexpr int kNbStableReads = 10;
+  std::size_t beforeClose = 0;
+  int nbReadsAbove = 0;
+  for (const auto deadline = std::chrono::steady_clock::now() + 5s;
+       nbReadsAbove < kNbStableReads && std::chrono::steady_clock::now() < deadline;) {
     std::this_thread::sleep_for(5ms);
+    beforeClose = HeapBytes();
+    nbReadsAbove = beforeClose >= *baseline + kUploadBodySize ? nbReadsAbove + 1 : 0;
   }
-  const std::size_t beforeClose = HeapBytes();
   ASSERT_GE(beforeClose, *baseline + kUploadBodySize);
 
   cnx.close();

@@ -158,12 +158,13 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// Sends an empty DATA frame with END_STREAM to gracefully close the tunnel stream.
   void closeTunnelByUpstreamFd(NativeHandle upstreamFd);
 
-  /// Tell whether the CONNECT request of the stream waits for the resolution of its target host name
-  /// (see ITunnelBridge::TunnelSetup::Status::Pending).
+  /// Tell whether the CONNECT request of the stream waits for the resolution of its target host name, or for the
+  /// connection to it (see ITunnelBridge::TunnelSetup::Status::Pending).
   [[nodiscard]] bool isTunnelPending(uint32_t streamId) const noexcept;
 
   /// Complete the CONNECT request of a stream for which isTunnelPending() is true, now that its target host name was
-  /// resolved: answers 200 and starts tunneling with upstreamFd, or answers 502 when it is kInvalidHandle.
+  /// resolved and connected: answers 200 and starts tunneling with upstreamFd, or answers 502 when it is
+  /// kInvalidHandle.
   void onTunnelResolved(uint32_t streamId, NativeHandle upstreamFd);
 
   /// Answer the CONNECT request of a stream for which isTunnelPending() is true with an error (its target could not be
@@ -173,10 +174,6 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// The upstream of a tunnel wrote all the bytes buffered for it, after ITunnelBridge::writeTunnel() returned false:
   /// the client stream gets flow-control credit again.
   void onTunnelUpstreamDrained(NativeHandle upstreamFd);
-
-  /// Notify the handler that the async connect for a tunnel stream's upstream fd failed.
-  /// Sends RST_STREAM with CONNECT_ERROR on the stream.
-  void tunnelConnectFailed(uint32_t streamId);
 
   /// Check if a given stream is a CONNECT tunnel.
   [[nodiscard]] bool isTunnelStream(uint32_t streamId) const noexcept;
@@ -297,8 +294,9 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
     StreamRequestPtr request;
     PoolPtr<PendingWork> pending;
     NativeHandle tunnelUpstreamFd{kInvalidHandle};  ///< Valid if this is a CONNECT tunnel stream
-    /// True while the target host name of the CONNECT request is resolved. The DATA received meanwhile is kept in
-    /// request.bodyBuffer, and tunnelPendingEndStream tells whether the client already ended its side.
+    /// True while the target host name of the CONNECT request is resolved, or the connection to the target in progress.
+    /// The DATA received meanwhile is kept in request.bodyBuffer, and tunnelPendingEndStream tells whether the client
+    /// already ended its side.
     bool tunnelPending{false};
     bool tunnelPendingEndStream{false};
     /// The deadline of the stream, the epoch when none (swept by onSweep()): while its request body is received, or

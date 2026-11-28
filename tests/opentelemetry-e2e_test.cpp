@@ -576,6 +576,70 @@ TEST(OpenTelemetryEndToEnd, OneSpanPerRequestWhateverTheReadsOfItsHead) {
   EXPECT_EQ(nbSpansWithDuration, 0);
 }
 
+// The span of a request whose client leaves before its end (here in the middle of its body) ends with its connection,
+// without status code. It ended once another connection reused the connection state, its duration covering the wait.
+TEST(OpenTelemetryEndToEnd, SpanOfAnAbortedRequestEndsWithItsConnection) {
+  test::OtlpTestCollector collector;
+
+  TelemetryConfig telemetryCfg;
+  telemetryCfg.otelEnabled = true;
+  telemetryCfg.withEndpoint(collector.endpointForTraces());
+  telemetryCfg.withServiceName("aeronet-aborted-request-e2e");
+  telemetryCfg.withSampleRate(1.0);
+  telemetryCfg.exportInterval = std::chrono::milliseconds{100};
+  telemetryCfg.exportTimeout = std::chrono::milliseconds{99};
+
+  HttpServerConfig serverCfg;
+  serverCfg.withTelemetryConfig(telemetryCfg);
+
+  test::TestServer server(serverCfg);
+  server.router().setDefault([](const HttpRequestView&) { return HttpResponse("never"); });
+
+  {
+    test::ClientConnection cnx(server.port());
+    test::sendAll(cnx.fd(), "POST /aborted HTTP/1.1\r\nhost: x\r\ncontent-length: 100\r\n\r\npartial");
+    std::this_thread::sleep_for(50ms);  // the server received the head
+  }
+
+  // No other request: the span is exported once the server handled the close.
+  int nbAbortedSpans = 0;
+  bool hasStatus = false;
+  uint64_t durationNs = 0;
+  for (const auto deadline = std::chrono::steady_clock::now() + 1500ms;
+       nbAbortedSpans == 0 && std::chrono::steady_clock::now() < deadline;) {
+    try {
+      const auto req = collector.waitForRequest(100ms);
+      if (req.path != "/v1/traces") {
+        continue;
+      }
+      ::opentelemetry::proto::collector::trace::v1::ExportTraceServiceRequest proto;
+      ASSERT_TRUE(proto.ParseFromString(req.body));
+      for (const auto& rs : proto.resource_spans()) {
+        for (const auto& ss : rs.scope_spans()) {
+          for (const auto& span : ss.spans()) {
+            bool aborted = false;
+            bool spanHasStatus = false;
+            for (const auto& attr : span.attributes()) {
+              aborted = aborted || (attr.key() == "http.target" && attr.value().string_value() == "/aborted");
+              spanHasStatus = spanHasStatus || attr.key() == "http.status_code";
+            }
+            if (span.name() == "http.request" && aborted) {
+              ++nbAbortedSpans;
+              hasStatus = spanHasStatus;
+              durationNs = span.end_time_unix_nano() - span.start_time_unix_nano();
+            }
+          }
+        }
+      }
+    } catch (const std::exception&) {
+      log::error("periodic exports are asynchronous: keep polling until the deadline.");
+    }
+  }
+  EXPECT_EQ(nbAbortedSpans, 1);
+  EXPECT_FALSE(hasStatus);
+  EXPECT_LT(durationNs, 1000000000ULL);
+}
+
 // Spans end on the event loop thread. Exporting them there would stall all the connections of the server until the
 // collector answers - here until the exporter timeout (10 s by default) after each request.
 TEST(OpenTelemetryEndToEnd, UnresponsiveCollectorDoesNotDelayRequests) {

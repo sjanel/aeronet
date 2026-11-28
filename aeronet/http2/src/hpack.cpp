@@ -1691,14 +1691,14 @@ uint64_t HpackEncoder::encode(RawBytes& output, std::string_view name, std::stri
   if (lookup.match == HpackLookupResult::Match::Full) {
     // Indexed Header Field (RFC 7541 §6.1)
     // Format: 1xxxxxxx
-    EncodeInteger(output, lookup.index, 7, 0x80);
+    EncodeInteger(output, lookup.index, 7, 0x80U);
     return headerFieldSize;
   }
 
   if (mode == IndexingMode::Indexed) {
     // Literal Header Field with Incremental Indexing (RFC 7541 §6.2.1)
     // Format: 01xxxxxx
-    EncodeNameValue(output, name, value, lookup, 6, 0x40);
+    EncodeNameValue(output, name, value, lookup, 6, 0x40U);
 
     // Add to dynamic table. Large tables get a lazy encoder-only index once a linear scan becomes expensive.
     const bool added = _dynamicTable.add(name, value, fingerprint);

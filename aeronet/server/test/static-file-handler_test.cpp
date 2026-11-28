@@ -73,6 +73,7 @@ std::atomic<const char*> gReplaceWithFifoBeforeOpen{nullptr};
 }  // namespace
 
 // Interposes open(): libaeronet_sys (File) calls it through the PLT.
+// NOLINTNEXTLINE(readability-inconsistent-declaration-parameter-name)
 extern "C" int open(const char* path, int flags, ...) {
   mode_t mode = 0;
   if ((flags & (O_CREAT | O_TMPFILE)) != 0) {  // NOLINT(bugprone-signed-bitwise) int flags of open()

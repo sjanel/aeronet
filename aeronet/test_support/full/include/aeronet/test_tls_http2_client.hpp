@@ -107,6 +107,10 @@ class TlsHttp2Client {
   /// @return True if successful
   bool sendTunnelData(uint32_t streamId, std::span<const std::byte> data, bool endStream = false);
 
+  /// Reset a stream with RST_STREAM CANCEL.
+  /// @return True if successful
+  bool resetStream(uint32_t streamId);
+
   /// Wait for data on a tunnel stream.
   /// @param streamId Stream ID
   /// @param out Output buffer to fill with received data
@@ -135,6 +139,11 @@ class TlsHttp2Client {
   /// Wait for a response on a specific stream.
   std::optional<Response> waitAndGetResponse(uint32_t streamId,
                                              std::chrono::milliseconds timeout = std::chrono::milliseconds{5000});
+
+  /// Wait for the headers of the response on a stream, not for its end (a CONNECT response opening a tunnel does not
+  /// end its stream).
+  std::optional<Response> waitForResponseHeaders(uint32_t streamId,
+                                                 std::chrono::milliseconds timeout = std::chrono::milliseconds{5000});
 
  private:
   /// Write data to TLS connection.

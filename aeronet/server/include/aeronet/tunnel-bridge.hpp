@@ -23,10 +23,12 @@ class ITunnelBridge {
   /// Outcome of setupTunnel().
   struct TunnelSetup {
     enum class Status : uint8_t {
-      Established,  // upstreamFd is the connection to the target (possibly still connecting)
-      Pending,      // the target host name is resolved in the background, see Http2ProtocolHandler::onTunnelResolved()
-      Failed,       // the target could not be reached
-      Overloaded,   // too many target host names are being resolved
+      Established,  // upstreamFd is the connection to the target, connected
+      // The target host name is resolved, or the connection to the target is in progress, in the background: see
+      // Http2ProtocolHandler::onTunnelResolved().
+      Pending,
+      Failed,      // the target could not be reached
+      Overloaded,  // too many target host names are being resolved
     };
 
     NativeHandle upstreamFd{kInvalidHandle};
@@ -51,6 +53,10 @@ class ITunnelBridge {
   /// Notify the server that a WINDOW_UPDATE was received for a tunnel stream,
   /// allowing the server to resume forwarding buffered upstream data.
   virtual void onTunnelWindowUpdate(NativeHandle upstreamFd) = 0;
+
+  /// The stream of a pending CONNECT request (TunnelSetup::Status::Pending) closed before its tunnel was established:
+  /// forget the resolution of its target, or close the connection to it in progress.
+  virtual void abandonTunnel(uint32_t streamId) = 0;
 };
 
 }  // namespace aeronet

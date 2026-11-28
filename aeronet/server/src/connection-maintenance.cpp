@@ -89,8 +89,9 @@ void ConnectionMaintenance::refreshKeepAliveDeadline(ConnectionIt cnxIt) {
     armDeadlineIfUnset(state, cnxIt->fd(), state.lastActivity + config.lingeringCloseTimeout);
     return;
   }
-  // A CONNECT waiting for its target resolution has a deadline of its own (TunnelManager::expirePendingTunnels()).
-  if (state.isTunneling() || state.tunnelResolving || AsyncHandlerWorking(state) ||
+  // A CONNECT waiting for its target resolution has a deadline of its own (TunnelManager::expirePendingTunnels()), and
+  // the connection to its target the timeout of the system.
+  if (state.isTunneling() || state.tunnelPending || AsyncHandlerWorking(state) ||
       (!config.enableKeepAlive && !HasPendingHttp1Output(state))) {
 #ifdef AERONET_LINUX
     // Still watched while its zerocopy sends are in flight (see watchZerocopySends()).
@@ -212,7 +213,7 @@ bool ConnectionMaintenance::closeExpiredKeepAliveConnections() {
 #endif
     // A handler still working gets here when the deadline was armed to watch a zerocopy send since completed: its
     // completion arms it again.
-    if (state.isTunneling() || state.tunnelResolving || AsyncHandlerWorking(state)) {
+    if (state.isTunneling() || state.tunnelPending || AsyncHandlerWorking(state)) {
       continue;
     }
     const bool outputPending = HasPendingHttp1Output(state);
@@ -283,7 +284,7 @@ bool ConnectionMaintenance::watchZerocopySends(ConnectionIt cnxIt) {
 #else
   static constexpr bool asyncHandlerActive = false;
 #endif
-  if (config.enableKeepAlive && !state.isTunneling() && !state.tunnelResolving && !state.isSendingFile() &&
+  if (config.enableKeepAlive && !state.isTunneling() && !state.tunnelPending && !state.isSendingFile() &&
       !asyncHandlerActive) {
     // Idle for keepAliveTimeout: close it once its sends complete, as the kernel finishes sending copied data after a
     // close.
