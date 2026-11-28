@@ -130,9 +130,10 @@ class Http2Connection {
   /// - The SETTINGS of this endpoint must be acknowledged within Http2Config::settingsTimeout of the first call after
   ///   their sending: a connection error SETTINGS_TIMEOUT otherwise (RFC 9113 §6.5.3).
   /// - While streams are open, a PING is sent once nothing happened on the connection for Http2Config::pingInterval,
-  ///   and must be acknowledged within pingTimeout. An idle connection is not pinged: its keep-alive timeout applies.
+  ///   and must be acknowledged within pingTimeout of its sending, or of the last activity after it (the PING may wait
+  ///   behind output that the peer reads slowly). An idle connection is not pinged: its keep-alive timeout applies.
   /// @param now The current time
-  /// @param lastActivity The last time the connection received (or sent) bytes
+  /// @param lastActivity The last time the connection received bytes, or wrote some to the peer
   /// @return Error when a timeout elapsed (a GOAWAY is queued, with SETTINGS_TIMEOUT or NO_ERROR for a PING): the
   ///         connection should be closed. OutputReady when a PING was queued, Continue otherwise.
   [[nodiscard]] ProcessResult checkTimeouts(std::chrono::steady_clock::time_point now,

@@ -3948,6 +3948,30 @@ TEST(Http2Connection, PingKeepAliveDetectsADeadPeer) {
   EXPECT_EQ(ParseSingleGoAway(goAwayOutput).errorCode, ErrorCode::NoError);
 }
 
+// A peer active after the PING (reading the output queued before it, slowly) is alive: its acknowledgement is awaited
+// from its last activity (the activity before the PING does not move the deadline, see PingKeepAliveDetectsADeadPeer).
+TEST(Http2Connection, PingAcknowledgementIsAwaitedFromTheLastActivityAfterIt) {
+  using namespace std::chrono_literals;
+  using Action = Http2Connection::ProcessResult::Action;
+  Http2Config config;
+  config.pingInterval = 1s;
+  config.pingTimeout = 2s;
+  Http2Connection conn(config, true);
+  RecordingEventSink connSink(conn);
+  AdvanceToOpenAndDrainSettingsAck(conn);
+  AcknowledgeSettings(conn);
+  OpenClientStream(conn, 1);
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_EQ(conn.checkTimeouts(start + 1s, start).action, Action::OutputReady);
+  (void)DrainPendingOutput(conn);
+
+  EXPECT_EQ(conn.checkTimeouts(start + 3s, start + 2500ms).action, Action::Continue);
+  EXPECT_EQ(conn.checkTimeouts(start + 4499ms, start + 2500ms).action, Action::Continue);
+  const auto res = conn.checkTimeouts(start + 4500ms, start + 2500ms);
+  EXPECT_EQ(res.action, Action::Error);
+  EXPECT_EQ(res.errorMsg, ErrorMsg::PINGTimeout);
+}
+
 // A dynamic table size update above our SETTINGS_HEADER_TABLE_SIZE is a connection error (RFC 7541 §6.3): the peer
 // could otherwise make the dynamic table of the decoder hold up to 4 GiB.
 TEST(Http2Connection, DynamicTableSizeUpdateAboveHeaderTableSizeIsCompressionError) {

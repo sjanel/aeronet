@@ -250,14 +250,17 @@ struct Http2Config {
   std::chrono::milliseconds settingsTimeout{std::chrono::seconds{5}};
 
   /// Server only: time without any activity on a connection whose streams are open after which the server sends it a
-  /// PING, to detect a client that disappeared (see pingTimeout). Such a connection is never idle:
-  /// HttpServerConfig::keepAliveTimeout does not apply to it. A connection without open stream is not pinged.
+  /// PING, to detect a client that disappeared (see pingTimeout). The frames received and the writes of the output
+  /// are activity: a client reading a response slowly, without sending anything, is not pinged. Such a connection is
+  /// never idle: HttpServerConfig::keepAliveTimeout does not apply to it. A connection without open stream is not
+  /// pinged.
   /// Must be positive. std::chrono::milliseconds::max() means no PING.
   /// Default: 30 seconds.
   std::chrono::milliseconds pingInterval{std::chrono::seconds{30}};
 
   /// Server only: time the client has to acknowledge a PING sent after pingInterval, after which the connection is
-  /// closed.
+  /// closed. The wait restarts with each activity after the PING: it may wait behind output that the client reads
+  /// slowly.
   /// Must be positive. std::chrono::milliseconds::max() means no timeout.
   /// Default: 10 seconds.
   std::chrono::milliseconds pingTimeout{std::chrono::seconds{10}};
@@ -265,10 +268,12 @@ struct Http2Config {
   /// Server only: time a stream may wait for the client without progress. A request whose body stalls that long is
   /// answered 408 Request Timeout, then its stream is reset with NO_ERROR; a response waiting that long for
   /// flow-control credit, or for the client to read it, is reset with CANCEL. Each DATA frame received with data
-  /// restarts the wait of a request body, each DATA frame sent restarts the wait of a response: the frames of other
-  /// streams, or PING frames, do not. A connection with open streams is never idle (HttpServerConfig::keepAliveTimeout
-  /// does not apply to it): this bounds the time a client keeps the memory of its streams without using it. CONNECT
-  /// tunnels and streams whose handler runs are not concerned.
+  /// restarts the wait of a request body, each DATA frame sent restarts the wait of a response, and so does each write
+  /// of the output while it holds frames of the response (or while the response has the credit to send more, as the
+  /// next frames are sent once the output is written): a slow but steady reader keeps its response. The frames of
+  /// other streams, or PING frames, do not. A connection with open streams is never idle
+  /// (HttpServerConfig::keepAliveTimeout does not apply to it): this bounds the time a client keeps the memory of its
+  /// streams without using it. CONNECT tunnels and streams whose handler runs are not concerned.
   /// Must be positive. std::chrono::milliseconds::max() means no timeout.
   /// Default: 60 seconds.
   std::chrono::milliseconds streamIdleTimeout{std::chrono::seconds{60}};
