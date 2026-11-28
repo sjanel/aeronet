@@ -274,7 +274,7 @@ TEST(RequestTask, ResultDoesNotNeedDefaultConstruction) {
     int value;
   };
 
-  auto makeTask = []() -> RequestTask<NoDefaultConstructor> { co_return NoDefaultConstructor(42); };
+  auto makeTask = [] -> RequestTask<NoDefaultConstructor> { co_return NoDefaultConstructor(42); };
   RequestTask<NoDefaultConstructor> task = makeTask();
   EXPECT_EQ(task.runSynchronously().value, 42);
 }

@@ -34,6 +34,10 @@ void ConnectionStorage::recycleOrRelease(ConnectionIt cnxIt, uint32_t maxCachedC
   const auto connectionIdx = ConnectionItToIdx(cnxIt);
   ConnectionState* pConnectionState = _activeConnectionStates[connectionIdx];
 #endif
+  // The span of an HTTP/1 request left unanswered (its client leaving in the middle of its body, say) ends now, without
+  // status code (a SpanPtr ends its span when released): not once the state is reused or destroyed, nor once the
+  // deferred work still using the request completes.
+  pConnectionState->request._traceSpan.reset();
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   // Deferred work still running may use the request and the coroutine frame: keep them until it completes.
   const bool keepForAsyncWork = pConnectionState->hasAsyncWorkInFlight();

@@ -7,6 +7,8 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <thread>
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/http-server-config.hpp"
@@ -128,33 +130,38 @@ TEST(Http2ConnectTest, HostNameTargetIsResolvedInBackground) {
   EXPECT_EQ(std::string_view(received.data(), received.size()), payload);
 }
 
-TEST(Http2ConnectTest, UpstreamConnectFailureResetsTheStream) {
+// The 200 response waits for the connection to the target: a target refusing it is answered 502, its address numeric
+// or a host name. The stream got its 200, then a RST_STREAM CONNECT_ERROR once the connection failed.
+TEST(Http2ConnectTest, RefusingTargetIsAnswered502) {
   test::TlsHttp2TestServer ts;
-  AllowConnectHost(ts, "127.0.0.1");
+  AllowConnectHost(ts, "*");
   test::TlsHttp2Client client(ts.port());
   ASSERT_TRUE(client.isConnected());
 
-  // Nothing listens on the port of a stopped echo server anymore: the connection to the target is refused, which the
-  // server only learns once the stream got its 200 response.
+  // Nothing listens on the port of a stopped echo server anymore: the connection to the target is refused.
   uint16_t closedPort = 0;
   {
     auto echoSrv = test::startEchoServer();
     closedPort = echoSrv.port;
   }
-  const uint32_t streamId = client.connect("127.0.0.1:" + std::to_string(closedPort));
-  ASSERT_GT(streamId, 0);
+  for (const std::string_view host : {"127.0.0.1", "localhost"}) {
+    SCOPED_TRACE(host);
+    const uint32_t streamId = client.sendConnect(std::string(host) + ":" + std::to_string(closedPort));
+    ASSERT_GT(streamId, 0U);
+    const auto response = client.waitAndGetResponse(streamId, 5s).value_or(test::TlsHttp2Client::Response{});
+    EXPECT_EQ(response.statusCode, 502);
+  }
 
-  constexpr std::string_view payload = "never-delivered";
+  // The connection survives the refused tunnels.
+  auto echoSrv = test::startEchoServer();
+  const uint32_t streamId = client.connect("127.0.0.1:" + std::to_string(echoSrv.port));
+  ASSERT_GT(streamId, 0U);
+  constexpr std::string_view payload = "after-refused-tunnels";
   const std::span<const std::byte> data(reinterpret_cast<const std::byte*>(payload.data()), payload.size());
-  client.sendTunnelData(streamId, data);
-
+  ASSERT_TRUE(client.sendTunnelData(streamId, data));
   RawChars received;
-  client.receiveTunnelData(received, streamId, 500ms);
-  EXPECT_TRUE(received.empty());
-
-  // The connection survives the failed tunnel.
-  const uint32_t nextStreamId = client.connect("127.0.0.1:" + std::to_string(closedPort));
-  EXPECT_GT(nextStreamId, streamId);
+  client.receiveTunnelData(received, streamId);
+  EXPECT_EQ(std::string_view(received.data(), received.size()), payload);
 }
 
 TEST(Http2ConnectTest, AllowlistRejectsTarget) {
@@ -425,5 +432,80 @@ TEST(Http2ConnectTest, TooManyUnresolvedTargetsAreAnswered503) {
   const auto response = client.waitAndGetResponse(streamId, 1500ms).value_or(test::TlsHttp2Client::Response{});
   EXPECT_EQ(response.statusCode, 503);
   EXPECT_LT(std::chrono::steady_clock::now() - start, 1000ms);
+}
+
+// A stream reset while its target is resolved forgets its resolution: it no longer takes one of the 256 places. A
+// client resetting its CONNECT streams kept them, the next CONNECT requests (of any client) being answered 503.
+TEST(Http2ConnectTest, StreamsResetWhileTheirTargetIsResolvedFreeTheirPlace) {
+  static constexpr uint32_t kMaxPendingTunnels = 256;
+  test::TlsHttp2TestServer ts;
+  AllowConnectHost(ts, "localhost");
+  test::TlsHttp2Client client(ts.port());
+  ASSERT_TRUE(client.isConnected());
+
+  test::GetAddrInfoDelayGuard getAddrInfoDelayGuard(300);
+  for (uint32_t idx = 0; idx <= kMaxPendingTunnels; ++idx) {
+    const uint32_t resetStreamId = client.sendConnect("localhost:9");
+    ASSERT_GT(resetStreamId, 0U);
+    ASSERT_TRUE(client.resetStream(resetStreamId));
+  }
+  const uint32_t streamId = client.sendConnect("localhost:9");
+  ASSERT_GT(streamId, 0U);
+  // Resolved after the resolutions in progress (not interrupted), then refused: nothing listens on the discard port.
+  const auto response = client.waitAndGetResponse(streamId, 5s).value_or(test::TlsHttp2Client::Response{});
+  EXPECT_EQ(response.statusCode, 502);
+}
+#endif
+
+#ifdef AERONET_LINUX
+// The 200 response of a CONNECT stream waits for the connection to its target, as over HTTP/1.1: its client may only
+// send the credit it has left meanwhile, forwarded once connected.
+TEST(Http2ConnectTest, ConnectResponseWaitsForTheConnectionToTheTarget) {
+  test::TlsHttp2TestServer ts;
+  AllowConnectHost(ts, "127.0.0.1");
+  test::TlsHttp2Client client(ts.port());
+  ASSERT_TRUE(client.isConnected());
+  test::StalledListener target;
+
+  const uint32_t streamId = client.sendConnect("127.0.0.1:" + std::to_string(target.port()));
+  ASSERT_GT(streamId, 0U);
+  EXPECT_FALSE(client.waitForResponseHeaders(streamId, 300ms).has_value());  // the connection is in progress
+  constexpr std::string_view kEarly = "sent-before-the-200";
+  ASSERT_TRUE(client.sendTunnelData(streamId, std::as_bytes(std::span(kEarly))));
+
+  const NativeHandle upstream = target.release(5s);
+  const auto response = client.waitForResponseHeaders(streamId, 5s).value_or(test::TlsHttp2Client::Response{});
+  ASSERT_EQ(response.statusCode, 200);
+  EXPECT_EQ(test::recvWithTimeout(upstream, 2s, kEarly.size()), kEarly);
+  constexpr std::string_view kReply = "sent-by-the-target";
+  test::sendAll(upstream, kReply);
+  RawChars received;
+  client.receiveTunnelData(received, streamId);
+  EXPECT_EQ(std::string_view(received.data(), received.size()), kReply);
+}
+
+// A stream reset while the connection to its target is in progress closes it, and so does the close of its client
+// connection: it never comes, even once its SYN would be retransmitted.
+TEST(Http2ConnectTest, ConnectionInProgressClosesWithItsStreamOrItsClient) {
+  test::TlsHttp2TestServer ts;
+  AllowConnectHost(ts, "127.0.0.1");
+  for (const bool closeClient : {false, true}) {
+    SCOPED_TRACE(closeClient ? "client closed" : "stream reset");
+    test::StalledListener target;
+    {
+      test::TlsHttp2Client client(ts.port());
+      ASSERT_TRUE(client.isConnected());
+      const uint32_t streamId = client.sendConnect("127.0.0.1:" + std::to_string(target.port()));
+      ASSERT_GT(streamId, 0U);
+      EXPECT_FALSE(client.waitForResponseHeaders(streamId, 100ms).has_value());  // the connection is in progress
+      if (!closeClient) {
+        ASSERT_TRUE(client.resetStream(streamId));
+        // The connection survives its stream.
+        EXPECT_EQ(client.get("/").statusCode, 404);
+      }
+    }
+    std::this_thread::sleep_for(100ms);
+    EXPECT_THROW((void)target.release(1500ms), std::system_error);
+  }
 }
 #endif

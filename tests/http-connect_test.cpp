@@ -2,6 +2,7 @@
 
 #ifdef AERONET_WINDOWS
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #else
 #include <sys/socket.h>
 #endif
@@ -12,8 +13,10 @@
 #include <cstddef>
 #include <exception>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -22,6 +25,7 @@
 #define AERONET_WANT_READ_WRITE_OVERRIDES
 
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/format-lite.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request-view.hpp"
@@ -33,14 +37,16 @@
 #include "aeronet/request-metrics.hpp"
 #include "aeronet/socket-ops.hpp"
 #include "aeronet/sys-test-support.hpp"
+#include "aeronet/tcp-connector.hpp"
 #include "aeronet/test_echo_server.hpp"
 #include "aeronet/test_server_fixture.hpp"
 #include "aeronet/test_util.hpp"
 #include "aeronet/transport-result.hpp"
+#include "aeronet/transport.hpp"
+#include "aeronet/zerocopy-mode.hpp"
 #ifdef AERONET_ENABLE_TEST_HOOKS
 #include "aeronet/transport-test-hook.hpp"
 #endif
-#include "aeronet/transport.hpp"
 
 using namespace std::chrono_literals;
 using namespace aeronet;
@@ -80,7 +86,7 @@ class PausingWriteTransport final : public TransportBackend<PausingWriteTranspor
   PausingWriteTransport(Transport inner, NativeHandle fd) : _inner(std::move(inner)), _fd(fd) {}
 
   TransportResult read(char* buf, std::size_t len) {
-    auto result = _inner.read(buf, len);
+    TransportResult result = _inner.read(buf, len);
     // Only the connection carrying the CONNECT request publishes its fd: any other accepted connection (e.g. the
     // TestServer readiness probe) must not overwrite it.
     if (std::string_view(buf, result.bytesProcessed).starts_with("CONNECT ")) {
@@ -176,8 +182,8 @@ bool WaitForFlag(const std::atomic<bool>& flag, std::chrono::milliseconds timeou
   return false;
 }
 
-// Runs on the server thread right after accept4(), so the last accepted fd is this connection's fd. Sampling it later
-// (e.g. on the first read) is racy: another accept() can update the process-wide value in between.
+// Runs on the server thread right after accept4() (accept() on macOS), so the last accepted fd is this connection's fd.
+// Sampling it later (e.g. on the first read) is racy: another accept() can update the process-wide value in between.
 Transport PauseAcceptedWriteCompletion(Transport transport) {
   const NativeHandle fd = test::g_last_accepted_fd.load(std::memory_order_acquire);
   return Transport(std::make_unique<PausingWriteTransport>(std::move(transport), fd));
@@ -335,15 +341,29 @@ TEST_F(HttpConnectDefaultConfig, PartialWriteForwardsRemainingBytes) {
 #else
   std::string payload(16UL << 20U, 'a');
 #endif
-  test::sendAll(fd, payload, std::chrono::milliseconds{10000});
+  // The payload is received while it is sent: a client sending everything first would need every buffer on the way to
+  // hold it (sockets, and the tunnel buffers of the server bounded by maxOutboundBufferBytes), which the smaller socket
+  // buffers of macOS do not: the echo server gives up on a peer that does not read it for a while.
+  std::atomic<bool> payloadSent{false};
+  std::jthread sender([this, &payload, &payloadSent] {
+    try {
+      test::sendAll(fd, payload, std::chrono::milliseconds{10000});
+      payloadSent.store(true, std::memory_order_release);
+    } catch (const std::exception& ex) {
+      log::error("Failed to send the payload through the tunnel: {}", ex.what());
+    }
+  });
 
   // Wait to receive the full payload (some arrives quickly, remainder after upstream sleeps)
   auto echoed = test::recvWithTimeout(fd, std::chrono::milliseconds{20000}, payload.size());
+  sender.join();
+  EXPECT_TRUE(payloadSent.load(std::memory_order_acquire));
   EXPECT_TRUE(echoed.starts_with("aaaaaaaaaaaaaaaaaa"));
   EXPECT_TRUE(echoed.ends_with("aaaaaaaaaaaaaaaaaa"));
   EXPECT_EQ(echoed.size(), payload.size());
   EXPECT_TRUE(echoed.contains(payload));
 
+#if AERONET_WANT_SYS_OVERRIDES
   // now simulate some epoll mod failures, server should be able to recover from these
   test::EventLoopHookGuard guard;
   test::FailAllEpollCtlMod(EACCES);
@@ -361,6 +381,28 @@ TEST_F(HttpConnectDefaultConfig, PartialWriteForwardsRemainingBytes) {
     // tunneled data survives fault injection.
     log::error("Caught exception during send/recv with epoll_ctl MOD failures: {}", ex.what());
   }
+#endif
+}
+
+// A write to a target that closed its connection fails (EPIPE) rather than raising SIGPIPE, which would terminate the
+// server: the upstream sockets of the tunnels carry SO_NOSIGPIPE on macOS, MSG_NOSIGNAL being used elsewhere.
+TEST(HttpConnectUpstreamSocket, WriteToAClosedTargetFailsWithoutSigpipe) {
+  ConnectResult upstream;
+  {
+    const auto target = test::startEchoServer();
+    char host[] = "127.0.0.1";
+    upstream = ConnectTCP(std::span<char>(host, sizeof(host) - 1U), target.port, AF_INET, 5000);
+  }  // the target closed its connection
+  ASSERT_FALSE(upstream.failure);
+  Transport transport(upstream.cnx.fd());
+  // The first writes may succeed: the target answers them with a reset.
+  TransportResult result;
+  for (const auto deadline = std::chrono::steady_clock::now() + 5s;
+       result.want != TransportHint::Error && std::chrono::steady_clock::now() < deadline;
+       std::this_thread::sleep_for(1ms)) {
+    result = transport.write("x");
+  }
+  EXPECT_EQ(result.want, TransportHint::Error);
 }
 
 namespace {
@@ -602,6 +644,33 @@ TEST_F(HttpConnectDefaultConfig, ClientClosingWithItsRequestIsClosedRightAway) {
   ts.server.setMetricsCallback({});
   EXPECT_EQ(nbTunnels.load(), 0);
 }
+
+// A client half-closing while the event loop is busy, the resolution of its CONNECT target completing meanwhile. The
+// tunnel started with the end of its input, while the connection to the target (refusing it) was failing: relaying
+// that end closed both connections, the closed client connection being used next (a crash).
+TEST_F(HttpConnectDefaultConfig, ClientHalfClosingWhileItsTargetIsResolvedAndRefused) {
+  const test::RefusingPort target;
+  AllowConnectHost(ts, "localhost");
+  test::EventLoopBlocker blocker;
+  ts.router().setPath(http::Method::GET, "/block-loop", blocker.handler());
+  ts.router().setPath(http::Method::GET, "/hello",
+                      [](const HttpRequestView& req) { return req.makeResponse(http::StatusCodeOK, "world"); });
+
+  test::GetAddrInfoDelayGuard getAddrInfoDelayGuard(100);
+  test::sendAll(fd, "CONNECT localhost:" + std::to_string(target.port()) + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  std::this_thread::sleep_for(30ms);  // read by the server, its target now being resolved
+  test::ClientConnection blockerCnx(ts.port());
+  test::sendAll(blockerCnx.fd(), "GET /block-loop HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+  blocker.runWhileBlocked([this] {
+    std::this_thread::sleep_for(200ms);  // the resolution completes meanwhile
+    ASSERT_EQ(::shutdown(fd, SHUT_WR), 0);
+  });
+  EXPECT_TRUE(test::recvUntilClosed(blockerCnx.fd()).ends_with("blocked"));
+  // Closed (the client leaving while its tunnel is pending), or answered 502: never 200.
+  const std::string resp = test::recvUntilClosed(fd, 5s);
+  EXPECT_TRUE(resp.empty() || resp.starts_with("HTTP/1.1 502")) << resp;
+  EXPECT_TRUE(test::simpleGet(ts.port(), "/hello").starts_with("HTTP/1.1 200"));
+}
 #endif
 
 TEST_F(HttpConnectDefaultConfig, NumericTargetConnectFailureReturns502) {
@@ -611,6 +680,236 @@ TEST_F(HttpConnectDefaultConfig, NumericTargetConnectFailureReturns502) {
   test::sendAll(fd, "CONNECT 127.0.0.1:9 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
   const std::string resp = RecvConnectResponseHead(fd, 1000ms);
   EXPECT_TRUE(resp.starts_with("HTTP/1.1 502")) << resp;
+}
+
+// A target refusing the connection in progress is answered 502, its address numeric or a host name: the 200 response
+// waits for the connection to succeed. It was sent first, the 502 following it as tunnel bytes.
+TEST_F(HttpConnectDefaultConfig, RefusingTargetIsOnlyAnswered502) {
+  const test::RefusingPort target;
+  AllowConnectHost(ts, "*");
+  for (const std::string host : {"127.0.0.1", "localhost"}) {
+    SCOPED_TRACE(host);
+    test::ClientConnection cnx(ts.port());
+    test::sendAll(cnx.fd(), Format("CONNECT {}:{} HTTP/1.1\r\nHost: {} \r\n\r\n", host, target.port(), host));
+    const std::string resp = test::recvUntilClosed(cnx.fd(), 5s);
+    EXPECT_TRUE(resp.starts_with("HTTP/1.1 502")) << resp;
+    EXPECT_EQ(test::countOccurrences(resp, http::HTTP11SPSv), 1) << resp;
+  }
+}
+
+// The connection to a resolved target may complete right away: the tunnel is then established at once.
+TEST_F(HttpConnectDefaultConfig, ResolvedTargetConnectedRightAway) {
+  test::QueueResetGuard connectActionsGuard(test::g_connect_actions);
+  AllowConnectHost(ts, "localhost");
+  // Report a successful connect without connecting the socket: the tunnel bytes, forwarded, fail with ENOTCONN.
+  test::PushConnectAction({0, 0});
+  test::sendAll(fd, "CONNECT localhost:9 HTTP/1.1\r\nHost: localhost\r\n\r\ncoalesced-write-error");
+  const std::string head = RecvConnectResponseHead(fd, 5000ms);
+  EXPECT_TRUE(head.empty() || head.starts_with("HTTP/1.1 200")) << head;
+  EXPECT_TRUE(test::WaitForPeerClose(fd, 2s));
+}
+
+#ifdef AERONET_LINUX
+// The CONNECT request is answered once the connection to its target is established, its connection reading nothing
+// meanwhile: the tunnel bytes sent with the request are forwarded then.
+TEST_F(HttpConnectDefaultConfig, ConnectResponseWaitsForTheConnectionToTheTarget) {
+  test::StalledListener target;
+  AllowConnectHost(ts, "127.0.0.1");
+  constexpr std::string_view payload = "sent-with-the-connect-head";
+  test::sendAll(fd, "CONNECT 127.0.0.1:" + std::to_string(target.port()) + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n" +
+                        std::string(payload));
+  EXPECT_EQ(test::recvWithTimeout(fd, 300ms), "");  // the connection to the target is in progress
+  const NativeHandle upstream = target.release(5s);
+  const std::string head = RecvConnectResponseHead(fd, 5000ms);
+  ASSERT_TRUE(head.starts_with("HTTP/1.1 200")) << head;
+  EXPECT_EQ(test::recvWithTimeout(upstream, 2000ms, payload.size()), payload);
+  constexpr std::string_view reply = "sent-by-the-target";
+  test::sendAll(upstream, reply);
+  EXPECT_EQ(test::recvWithTimeout(fd, 2000ms, reply.size()), reply);
+}
+
+// A client leaving while the connection to its target is in progress closes that connection: no tunnel is
+// established, nor reported to the metrics.
+TEST_F(HttpConnectDefaultConfig, ClientClosingWhileItsTargetConnectsCancelsTheTunnel) {
+  test::StalledListener target;
+  AllowConnectHost(ts, "127.0.0.1");
+  ts.router().setPath(http::Method::GET, "/hello",
+                      [](const HttpRequestView& req) { return req.makeResponse(http::StatusCodeOK, "world"); });
+  std::atomic<int> nbTunnels{0};
+  ts.server.setMetricsCallback([&nbTunnels](const RequestMetrics& metrics) {
+    if (metrics.method == http::Method::CONNECT) {
+      nbTunnels.fetch_add(1);
+    }
+  });
+
+  {
+    test::ClientConnection leaving(ts.port());
+    test::sendAll(leaving.fd(),
+                  "CONNECT 127.0.0.1:" + std::to_string(target.port()) + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    std::this_thread::sleep_for(100ms);
+  }
+  std::this_thread::sleep_for(100ms);
+  EXPECT_TRUE(test::simpleGet(ts.port(), "/hello").starts_with("HTTP/1.1 200"));
+  // The connection in progress was closed with the client: it never comes, even once its SYN would be retransmitted.
+  EXPECT_THROW((void)target.release(1500ms), std::system_error);
+  ts.server.setMetricsCallback({});
+  EXPECT_EQ(nbTunnels.load(), 0);
+}
+
+// Same for a client closing its connection with its request, both read in the same event: its target numeric, the
+// connection to it was kept in progress (until the connect timeout of the system), no later event reporting the close.
+TEST_F(HttpConnectDefaultConfig, ClientClosingWithItsRequestToAConnectingTargetIsClosedRightAway) {
+  test::StalledListener target;
+  AllowConnectHost(ts, "127.0.0.1");
+  test::EventLoopBlocker blocker;
+  ts.router().setPath(http::Method::GET, "/block-loop", blocker.handler());
+  test::ClientConnection blockerCnx(ts.port());
+  test::sendAll(blockerCnx.fd(), "GET /block-loop HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+  blocker.runWhileBlocked([this, &target] {
+    test::sendAll(fd, "CONNECT 127.0.0.1:" + std::to_string(target.port()) + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    ASSERT_EQ(::shutdown(fd, SHUT_WR), 0);
+  });
+  EXPECT_TRUE(test::recvUntilClosed(blockerCnx.fd()).ends_with("blocked"));
+  EXPECT_TRUE(test::WaitForPeerClose(fd, 500ms));
+  EXPECT_THROW((void)target.release(1500ms), std::system_error);
+}
+
+namespace {
+
+// Sends the CONNECT request of 'fd' to 'target', and returns the socket of the connection of the server to it (in
+// progress), once registered by the server.
+int SendConnectToStalledTarget(NativeHandle fd, const test::StalledListener& target) {
+  test::g_last_connect_fd.store(-1, std::memory_order_release);
+  test::sendAll(fd, "CONNECT 127.0.0.1:" + std::to_string(target.port()) + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+  int upstreamFd = -1;
+  for (const auto deadline = std::chrono::steady_clock::now() + 2s;
+       upstreamFd == -1 && std::chrono::steady_clock::now() < deadline; std::this_thread::sleep_for(1ms)) {
+    upstreamFd = test::g_last_connect_fd.load(std::memory_order_acquire);
+  }
+  std::this_thread::sleep_for(50ms);  // registered by the server, the request waiting for it
+  return upstreamFd;
+}
+
+}  // namespace
+
+// A poller may report the readability of a connection in progress before its writability, which tells that it
+// completed: kqueue reports each filter on its own (the read one first for a refused connection). The connection is
+// not read until it completed. Reading it took the end of its input (here injected) for the end of the tunnel: its
+// client was closed without any response, as for a refused connection. The bytes of the target could also come before
+// the 200 response.
+TEST_F(HttpConnectDefaultConfig, TargetReadableBeforeItsConnectionCompletesIsNotReadUntilThen) {
+  test::EventLoopHookGuard hookGuard;
+  test::QueueResetGuard readActionsGuard(test::g_read_actions);
+  test::StalledListener target;
+  AllowConnectHost(ts, "127.0.0.1");
+  const int upstreamFd = SendConnectToStalledTarget(fd, target);
+  ASSERT_NE(upstreamFd, -1);
+
+  test::SetReadActions(upstreamFd, {{0, 0}});  // the end of its input, if read
+  test::PushEpollWaitAction(test::WaitReturn(1, {test::MakeEvent(upstreamFd, EPOLLIN | EPOLLRDHUP)}));
+  EXPECT_FALSE(test::WaitForPeerClose(fd, 300ms));
+
+  test::g_read_actions.reset();
+  const NativeHandle upstream = target.release(5s);
+  const std::string head = RecvConnectResponseHead(fd, 5000ms);
+  ASSERT_TRUE(head.starts_with("HTTP/1.1 200")) << head;
+  constexpr std::string_view reply = "sent-by-the-target";
+  test::sendAll(upstream, reply);
+  EXPECT_EQ(test::recvWithTimeout(fd, 2000ms, reply.size()), reply);
+}
+
+// The connection of a pending tunnel is not watched for its input. A failure to change its interests closes it (once
+// its output is written, none here): its input would not be reported. Its connection to the target is closed with it.
+TEST_F(HttpConnectDefaultConfig, FailureToStopWatchingThePendingClientClosesIt) {
+  test::EventLoopHookGuard hookGuard;
+  test::QueueResetGuard epollCtlGuard(test::g_epoll_ctl_actions);
+  test::StalledListener target;
+  AllowConnectHost(ts, "127.0.0.1");
+  test::g_epoll_ctl_actions.push({-1, ENOMEM});
+  ASSERT_NE(SendConnectToStalledTarget(fd, target), -1);
+  EXPECT_EQ(test::recvUntilClosed(fd, 2s), "");
+  EXPECT_THROW((void)target.release(1500ms), std::system_error);
+}
+
+// Once connected, the connection to the target is only watched for its writability while bytes wait for it. A failure
+// to change its interests closes the tunnel.
+TEST_F(HttpConnectDefaultConfig, FailureToStopWatchingTheConnectedTargetClosesTheTunnel) {
+  test::EventLoopHookGuard hookGuard;
+  test::QueueResetGuard epollCtlGuard(test::g_epoll_ctl_actions);
+  test::StalledListener target;
+  AllowConnectHost(ts, "127.0.0.1");
+  ASSERT_NE(SendConnectToStalledTarget(fd, target), -1);
+  // The client watched for its input again, then the target.
+  test::g_epoll_ctl_actions.push({0, 0});
+  test::g_epoll_ctl_actions.push({-1, ENOMEM});
+  (void)target.release(5s);
+  EXPECT_TRUE(test::WaitForPeerClose(fd, 2s));
+}
+
+// A CONNECT request refused while the responses before it wait for a client that stopped reading them: keepAliveTimeout
+// bounds that wait, as for any response (see HttpKeepAlive.StalledReaderIsClosedAfterKeepAliveTimeout). The keep-alive
+// deadline, removed while the tunnel was pending, was not armed again: the connection stayed open as long as its client
+// did not read. Linux only, as that test: the minimal receive buffer of the client keeps the response waiting for the
+// socket there only.
+TEST(HttpConnectStalledReader, RefusedTunnelIsClosedAfterKeepAliveTimeout) {
+  static constexpr std::chrono::milliseconds kKeepAliveTimeout{200};
+  HttpServerConfig cfg;
+  cfg.withZerocopyMode(ZerocopyMode::Disabled).withKeepAliveTimeout(kKeepAliveTimeout).withSocketSendBufferBytes(4096);
+  test::TestServer server(std::move(cfg));
+  AllowConnectHost(server, "*");
+  // Batched (at most 64 KiB): the CONNECT request is served before the batch waits for the socket.
+  const std::string body(60000, 'b');
+  server.router().setPath(http::Method::GET, "/body",
+                          [&body](const HttpRequestView& req) { return req.makeResponse(body); });
+  const test::RefusingPort target;
+  for (const std::string host : {"127.0.0.1", "localhost"}) {
+    SCOPED_TRACE(host);
+    // The minimal receive buffer keeps the response waiting for the socket.
+    test::ClientConnection cnx(server.port(), 500ms, 1);
+
+    test::sendAll(cnx.fd(), Format("GET /body HTTP/1.1\r\nHost: x\r\n\r\nCONNECT {}:{} HTTP/1.1\r\nHost: {}\r\n\r\n",
+                                   host, target.port(), host));
+    std::this_thread::sleep_for(10 * kKeepAliveTimeout);  // reading nothing meanwhile
+    test::SetReceiveBufferSize(cnx.fd(), 65536);
+    const test::ReceivedUntilEnd received = test::RecvUntilEnd(cnx.fd(), 1s);
+    // Closed during the stall: the rest of the output, the 502 response included, was dropped.
+    EXPECT_FALSE(received.data.contains("HTTP/1.1 502"))
+        << "connection kept through 10 keepAliveTimeouts without reading: the whole output came afterwards";
+    EXPECT_NE(received.end, test::ReceivedUntilEnd::End::TimedOut);
+  }
+}
+#endif
+
+// The bytes the target sends first come after the responses to the requests pipelined before the CONNECT request, and
+// after its 200 response, while they wait for the client. They were written first, inside the response before them.
+TEST(HttpConnectStalledReader, TargetBytesFollowTheResponsesBeforeTheTunnel) {
+  HttpServerConfig cfg;
+  cfg.withZerocopyMode(ZerocopyMode::Disabled).withSocketSendBufferBytes(4096);
+  test::TestServer server(std::move(cfg));
+  AllowConnectHost(server, "127.0.0.1");
+  // Batched (at most 64 KiB): the CONNECT request is served before the batch waits for the socket.
+  const std::string body(60000, 'b');
+  server.router().setPath(http::Method::GET, "/body",
+                          [&body](const HttpRequestView& req) { return req.makeResponse(body); });
+  test::LoopbackPeer target;
+  // The minimal receive buffer keeps the response waiting for the socket.
+  test::ClientConnection cnx(server.port(), 500ms, 1);
+  test::sendAll(cnx.fd(), "GET /body HTTP/1.1\r\nHost: x\r\n\r\nCONNECT 127.0.0.1:" + std::to_string(target.port()) +
+                              " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+  const NativeHandle upstream = target.accept(5s);
+  constexpr std::string_view kGreeting = "sent-by-the-target-first";
+  test::sendAll(upstream, kGreeting);
+  std::this_thread::sleep_for(100ms);  // received by the server, its output waiting for the client
+
+  test::SetReceiveBufferSize(cnx.fd(), 65536);
+  std::string received;
+  for (const auto deadline = std::chrono::steady_clock::now() + 5s;
+       !received.ends_with(kGreeting) && std::chrono::steady_clock::now() < deadline;) {
+    received += test::recvWithTimeout(cnx.fd(), 100ms);
+  }
+  EXPECT_TRUE(received.ends_with(kGreeting)) << "received " << received.size() << " bytes";
+  EXPECT_EQ(test::countOccurrences(received, kGreeting), 1);
+  EXPECT_TRUE(received.contains(body + "HTTP/1.1 200")) << "received " << received.size() << " bytes";
 }
 
 TEST_F(HttpConnectDefaultConfig, EstablishedTunnelIsReportedToMetrics) {

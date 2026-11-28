@@ -723,6 +723,66 @@ void setSendTimeout(NativeHandle fd, SysDuration timeout) {
   }
 }
 
+namespace {
+
+// Binds the socket 'fd' to an ephemeral port of 127.0.0.1, and returns it.
+uint16_t BindLoopback(NativeHandle fd) {
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t addrLen = sizeof(addr);  // NOLINT(misc-include-cleaner) sys/socket.h is the correct header
+  if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), addrLen) != 0 ||
+      ::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &addrLen) != 0) {
+    ThrowSystemError("Unable to bind a socket to 127.0.0.1");
+  }
+  return ntohs(addr.sin_port);
+}
+
+BaseFd NewStreamSocket() {
+#ifdef AERONET_WINDOWS
+  EnsureWinsockInitialized();
+#endif
+  BaseFd socket(::socket(AF_INET, SOCK_STREAM, 0));
+  if (!socket) {
+    ThrowSystemError("Error from ::socket");
+  }
+  return socket;
+}
+
+}  // namespace
+
+RefusingPort::RefusingPort() {
+  const BaseFd socket = NewStreamSocket();
+  _port = BindLoopback(socket.fd());
+}
+
+StalledListener::StalledListener() : _listener(NewStreamSocket()), _port(BindLoopback(_listener.fd())) {
+  if (::listen(_listener.fd(), 1) != 0) {
+    ThrowSystemError("Unable to listen");
+  }
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = htons(_port);
+  for (BaseFd& queued : _queued) {
+    queued = NewStreamSocket();
+    if (::connect(queued.fd(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+      ThrowSystemError("Unable to fill the accept queue");
+    }
+  }
+}
+
+NativeHandle StalledListener::release(std::chrono::milliseconds timeout) {
+  setRecvTimeout(_listener.fd(), timeout);  // bounds accept() too
+  for (BaseFd& accepted : _accepted) {
+    accepted = BaseFd(::accept(_listener.fd(), nullptr, nullptr));
+    if (!accepted) {
+      ThrowSystemError("No connection accepted");
+    }
+  }
+  return _accepted.back().fd();
+}
+
 LoopbackPeer::LoopbackPeer(int bufferSize) {
 #ifdef AERONET_WINDOWS
   EnsureWinsockInitialized();
@@ -773,6 +833,7 @@ NativeHandle LoopbackPeer::accept(std::chrono::milliseconds timeout) {
   if (!SetNonBlocking(_connection.fd())) {
     ThrowSystemError("Unable to set the loopback peer connection non-blocking");
   }
+  SetNoSigPipe(_connection.fd());  // macOS: a send after the tunnel closed fails with EPIPE, not SIGPIPE
   return _connection.fd();
 }
 

@@ -205,7 +205,7 @@ Without handler code, each server emits:
 
 | Signal | Name | Content |
 | --- | --- | --- |
-| Span | `http.request` | One per sampled request, created once its head is received (whatever the number of reads), none for a rejected head, with `http.method`, `http.target`, `http.scheme` (`https` over TLS), `http.host`, and `http.status_code`. Its duration is the one of the request, from its head to its response. |
+| Span | `http.request` | One per sampled request, created once its head is received (whatever the number of reads), none for a rejected head, with `http.method`, `http.target`, `http.scheme` (`https` over TLS), `http.host`, and `http.status_code`. Its duration is the one of the request, from its head to its response. The span of an HTTP/1.1 request left unanswered (its client leaving in the middle of its body, say) ends with its connection, without `http.status_code`. |
 | Span | `aeronet.middleware` | One per middleware call, with its phase, scope, index, and whether it short-circuited, threw, or ran for a streaming route. |
 | Counters | `aeronet.connections.accepted`, `aeronet.events.processed`, `aeronet.events.errors`, `aeronet.bytes.read` | Connection and event loop activity. `aeronet.events.errors` counts the failed polls, each of which stops its server (see [Stopping](../guides/server-lifecycle.md#stopping)). |
 | Counters | `aeronet.connections.closed_for_*` | Connections closed by a timeout (`keep_alive`, `stalled_output` for a response that made no progress for `keepAliveTimeout`, `header_read_timeout`, `body_read_timeout`, `request_timeout`, `handshake_timeout`, `lingering_close_timeout`, `websocket_idle_timeout`, `websocket_close_timeout`, `http2_settings_timeout`, `http2_ping_timeout`), a drain (`drain`), or [`MSG_ZEROCOPY`](performance.md#msg_zerocopy) sends without progress (`zerocopy_stall`). |
@@ -256,7 +256,7 @@ Read [Health probes](health-probes.md), then use the [Kubernetes deployment guid
 
 ## Tests
 
-- OpenTelemetry export end to end, with one `http.request` span for a head received in several reads and its attributes (`OneSpanPerRequestWhateverTheReadsOfItsHead`): [tests/opentelemetry-e2e_test.cpp](../../tests/opentelemetry-e2e_test.cpp). The scheme over TLS: `HttpRequestViewTest.TraceSpanSchemeIsTheOneOfTheConnection` in [http-request-view_test.cpp](../../aeronet/http/test/http-request-view_test.cpp).
+- OpenTelemetry export end to end, with one `http.request` span for a head received in several reads and its attributes (`OneSpanPerRequestWhateverTheReadsOfItsHead`), and the span of a request left unanswered (`SpanOfAnAbortedRequestEndsWithItsConnection`): [tests/opentelemetry-e2e_test.cpp](../../tests/opentelemetry-e2e_test.cpp). The scheme over TLS: `HttpRequestViewTest.TraceSpanSchemeIsTheOneOfTheConnection` in [http-request-view_test.cpp](../../aeronet/http/test/http-request-view_test.cpp).
 - Sampling before the span is created: [span-sampler_test.cpp](../../aeronet/objects/test/span-sampler_test.cpp) and `OpenTelemetryIntegration.SpanSampling` in [opentelemetry-integration_test.cpp](../../aeronet/objects/test/opentelemetry-integration_test.cpp).
 - Span encoding and batching: [span-recorder_test.cpp](../../aeronet/objects/test/span-recorder_test.cpp) (see [Spans](#spans)).
 - DogStatsD: [dogstatsd_test.cpp](../../aeronet/objects/test/dogstatsd_test.cpp).

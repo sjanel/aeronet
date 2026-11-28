@@ -120,6 +120,8 @@ class MockTunnelBridge final : public ITunnelBridge {
   std::function<void(NativeHandle)> onShutdownWrite;
   std::function<void(NativeHandle)> onClose;
   std::function<void(NativeHandle)> onWindowUpdate;
+  // The streams whose pending tunnel was abandoned (see abandonTunnel()).
+  vector<uint32_t> abandonedStreams;
   // Answer Pending, as the server does for a host name resolved in the background.
   bool resolveInBackground{false};
   // Returned by writeTunnel(): false when the upstream does not keep up.
@@ -160,6 +162,8 @@ class MockTunnelBridge final : public ITunnelBridge {
       onWindowUpdate(upstreamFd);
     }
   }
+
+  void abandonTunnel(uint32_t streamId) override { abandonedStreams.push_back(streamId); }
 };
 template <class OutputSource>
 [[nodiscard]] vector<std::byte> DrainPendingOutput(OutputSource& source, std::size_t maxChunks) {
@@ -1435,45 +1439,6 @@ TEST(Http2ProtocolHandler, ConnectTunnelClosedByUpstreamSendsEndStream) {
   EXPECT_TRUE(loop.clientData.back().endStream);
 }
 
-TEST(Http2ProtocolHandler, ConnectTunnelConnectFailedSendsRstStream) {
-  Router router;
-  router.setDefault([](const HttpRequestView&) { return HttpResponse(200); });
-
-  Http2ProtocolLoopback loop(router, WithTunnelBridge{});
-  loop.connect();
-
-  constexpr NativeHandle kFakeUpstreamFd = 42;
-
-  MockTunnelBridge& bridge = *loop.tunnelBridge;
-  bridge.onSetup = [](uint32_t, std::string_view, uint16_t) -> NativeHandle { return kFakeUpstreamFd; };
-
-  // Establish tunnel.
-  RawChars conn;
-  conn.append(MakeHttp1HeaderLine(":method", "CONNECT"));
-  conn.append(MakeHttp1HeaderLine(":authority", "example.com:443"));
-  ASSERT_EQ(loop.client.sendHeaders(1, http::StatusCode{}, HeadersView(conn), false), ErrorCode::NoError);
-
-  loop.pumpClientToServer();
-  loop.pumpServerToClient();
-  EXPECT_TRUE(loop.handler.isTunnelStream(1));
-
-  // Async connect failed → handler sends RST_STREAM with CONNECT_ERROR.
-  loop.handler.tunnelConnectFailed(1);
-  // A stream unknown to the handler is not reset: never opened (a RST_STREAM on an idle stream is a connection error
-  // for the client, RFC 9113 §6.4), or closed already.
-  loop.handler.tunnelConnectFailed(42);
-  loop.handler.tunnelConnectFailed(1);
-  EXPECT_FALSE(loop.handler.isTunnelStream(1));
-
-  loop.pumpServerToClient();
-
-  // Client should receive RST_STREAM with CONNECT_ERROR, once.
-  ASSERT_EQ(loop.streamResets.size(), 1U);
-  EXPECT_EQ(loop.streamResets.back().first, 1U);
-  EXPECT_EQ(loop.streamResets.back().second, ErrorCode::ConnectError);
-  EXPECT_TRUE(loop.client.isOpen());
-}
-
 TEST(Http2ProtocolHandler, ConnectTunnelStreamResetCleanupsTunnel) {
   Router router;
   router.setDefault([](const HttpRequestView&) { return HttpResponse(200); });
@@ -1584,6 +1549,8 @@ TEST(Http2ProtocolHandler, ConnectPendingResolutionFailureReturns502) {
   EXPECT_FALSE(loop.handler.isTunnelStream(1));
   ASSERT_FALSE(loop.clientHeaders.empty());
   EXPECT_EQ(GetHeaderValue(loop.clientHeaders.back(), ":status"), "502");
+  // Answered: the stream closing with its response has no pending tunnel to abandon.
+  EXPECT_TRUE(bridge.abandonedStreams.empty());
 }
 
 TEST(Http2ProtocolHandler, ConnectPendingResolutionAbandonedOnStreamReset) {
@@ -1603,10 +1570,14 @@ TEST(Http2ProtocolHandler, ConnectPendingResolutionAbandonedOnStreamReset) {
   loop.pumpClientToServer();
   ASSERT_TRUE(loop.handler.isTunnelPending(1));
 
-  // The server checks isTunnelPending() before completing a resolution.
+  // The server forgets the resolution of its target, or closes the connection to it in progress, at once: a client
+  // resetting such streams would otherwise make it keep connections in progress (until the connect timeout of the
+  // system) or resolutions (taking the places of other CONNECT requests).
   loop.client.sendRstStream(1, ErrorCode::Cancel);
   loop.pumpClientToServer();
   EXPECT_FALSE(loop.handler.isTunnelPending(1));
+  ASSERT_EQ(bridge.abandonedStreams.size(), 1U);
+  EXPECT_EQ(bridge.abandonedStreams.front(), 1U);
 }
 
 TEST(Http2ProtocolHandler, ConnectTunnelBidirectionalDataFlow) {
@@ -4602,38 +4573,6 @@ TEST(Http2ProtocolHandler, OutputWrittenFlushesRemainingPendingStreamingSends) {
 }
 
 // ============== ConnectTunnel edge cases ==============
-
-TEST(Http2ProtocolHandler, TunnelConnectFailedOnExistingStreamSendsRst) {
-  Router router;
-  router.setDefault([](const HttpRequestView&) { return HttpResponse(200); });
-
-  Http2ProtocolLoopback loop(router, WithTunnelBridge{});
-  loop.connect();
-
-  constexpr NativeHandle kFakeUpstreamFd = 42;
-
-  MockTunnelBridge& bridge = *loop.tunnelBridge;
-  bridge.onSetup = [](uint32_t, std::string_view, uint16_t) -> NativeHandle { return kFakeUpstreamFd; };
-  bridge.onClose = [](NativeHandle) {};
-
-  // Establish a tunnel
-  RawChars conn;
-  conn.append(MakeHttp1HeaderLine(":method", "CONNECT"));
-  conn.append(MakeHttp1HeaderLine(":authority", "example.com:443"));
-  ASSERT_EQ(loop.client.sendHeaders(1, http::StatusCode{}, HeadersView(conn), false), ErrorCode::NoError);
-  loop.pumpClientToServer();
-  loop.pumpServerToClient();
-  ASSERT_TRUE(loop.handler.isTunnelStream(1));
-
-  // Simulate tunnel connect failure
-  loop.handler.tunnelConnectFailed(1);
-  loop.pumpServerToClient();
-
-  // Should have received RST_STREAM
-  ASSERT_FALSE(loop.streamResets.empty());
-  EXPECT_EQ(loop.streamResets.back().first, 1U);
-  EXPECT_EQ(loop.streamResets.back().second, ErrorCode::ConnectError);
-}
 
 TEST(Http2ProtocolHandler, CloseTunnelByUpstreamFdWithUnknownFdIsNoOp) {
   Router router;

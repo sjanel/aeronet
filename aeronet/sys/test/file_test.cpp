@@ -7,6 +7,8 @@
 #ifdef AERONET_POSIX
 #include <fcntl.h>
 #include <sys/stat.h>
+
+#include <ctime>
 #endif
 
 #include <bit>
@@ -379,8 +381,7 @@ TEST(FileTest, ModificationTimeBeyondClockRangeIsClamped) {
   ScopedTempDir tmpDir;
   ScopedTempFile tmpFile(tmpDir, "content");
   const std::chrono::sys_seconds year2300{std::chrono::sys_days{std::chrono::year{2300} / std::chrono::January / 1}};
-  const struct timespec times[2]{{year2300.time_since_epoch().count(), 500},
-                                 {year2300.time_since_epoch().count(), 500}};
+  const struct timespec times[]{{year2300.time_since_epoch().count(), 500}, {year2300.time_since_epoch().count(), 500}};
   ASSERT_EQ(::utimensat(AT_FDCWD, tmpFile.filePath().c_str(), times, 0), 0);
   const File file(tmpFile.filePath().string());
   EXPECT_EQ(file.lastModified(), SaturatedSysTimePoint(year2300.time_since_epoch().count(), 500));

@@ -37,6 +37,13 @@ constexpr bool ExceedsLimit(std::size_t current, std::size_t size, std::size_t l
   return size > limit || current > limit - size;
 }
 
+// The framing of a chunked body (its chunk-size lines with their extensions, and the CRLF ending the data of each
+// chunk) may take, beyond maxHeaderBytes, this many bytes per byte of data received: the framing of a body sent one
+// byte per chunk ("1\r\nX\r\n"), which streams can legitimately do. The body is buffered as received until it ends:
+// without such a bound, the chunk extensions (ignored, RFC 9112 §7.1.1) could make the server buffer any amount of
+// input for a body within maxBodyBytes.
+constexpr std::size_t kMaxChunkFramingBytesPerDataByte = 5;
+
 // Collects in 'chunks' the data of the chunks of the body in 'input' starting at the offset 'pos', up to its
 // last-chunk. The body was validated while it was received: only its framing is read again.
 void CollectChunks(std::span<const char> input, std::size_t pos, vector<std::string_view>& chunks) {
@@ -139,6 +146,7 @@ Http1Pipeline::BodyDecodeStatus Http1Pipeline::decodeChunkedBody(ConnectionIt cn
   char* const pInputBeg = input.data();
   char* const pLast = pInputBeg + input.size();
   const std::size_t maxLineSize = _pCtx->config.maxHeaderBytes;
+  const std::size_t bodyStart = request.headSpanSize();
   while (true) {
     const http::ChunkSizeLine line =
         http::ParseChunkSizeLine(pInputBeg + pos, pLast, maxLineSize, maxBodyBytes, http::ChunkSizeSyntax::Strict);
@@ -153,8 +161,12 @@ Http1Pipeline::BodyDecodeStatus Http1Pipeline::decodeChunkedBody(ConnectionIt cn
     const std::size_t dataPos = pos + line.size;
 
     // A chunk making the body exceed its limits is rejected as soon as it is announced, instead of buffering it first.
+    // So is a size line making its framing exceed its bound (the line being itself bounded by maxHeaderBytes): the
+    // input buffered for the body stays within (1 + kMaxChunkFramingBytesPerDataByte) times its limit, plus about
+    // twice maxHeaderBytes.
     if (ExceedsLimit(bodySize, chunkSize, maxBodyBytes) ||
-        (decompressFromChunks && ExceedsLimit(bodySize, chunkSize, _pCtx->config.decompression.maxCompressedBytes))) {
+        (decompressFromChunks && ExceedsLimit(bodySize, chunkSize, _pCtx->config.decompression.maxCompressedBytes)) ||
+        dataPos - bodyStart - bodySize > maxLineSize + (kMaxChunkFramingBytesPerDataByte * bodySize)) {
       emitSimpleError(cnxIt, http::StatusCodePayloadTooLarge);
       return BodyDecodeStatus::Error;
     }

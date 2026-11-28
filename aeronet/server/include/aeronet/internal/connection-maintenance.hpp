@@ -112,6 +112,19 @@ class ConnectionMaintenance {
     state.headerStartTp = {};
   }
 
+  // The HTTP/1 output waits for the socket, which stops the reading until it is written: the header or body read timer
+  // of the request received in part behind it stops, its client not being responsible for that time. It starts again
+  // when the input is served once the output is written (see Http1Pipeline::serveRequests()). The start of a head is
+  // the reference of no other timestamp yet. The per-route deadline of a request goes on.
+  void suspendReadTimers(ConnectionState& state) noexcept {
+    if (state.parsingHeaders) {
+      stopHeaderReadTimer(state);
+      state.headerStartTp = {};
+    } else if (state.waitingForBody) {
+      state.bodyLastActivityMs = ConnectionState::kInactiveRelativeMs;
+    }
+  }
+
 #ifdef AERONET_ENABLE_HTTP2
   // Counts a connection switched to HTTP/2, whose stream deadlines are swept.
   void trackHttp2Connection() noexcept { ++_sweepState.http2Connections; }

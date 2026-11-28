@@ -136,7 +136,6 @@ void UpgradeHandshake::connect(HttpClient& client) {
   }
   _cnx = std::move(result.cnx);
   const NativeHandle fd = _cnx.fd();
-  SetNoSigPipe(fd);
   if (client.config().tcpNoDelay != TcpNoDelayMode::Disabled) {
     SetTcpNoDelay(fd);  // the request is sent without waiting for more data to coalesce
   }

@@ -6189,8 +6189,8 @@ TEST_F(HttpResponseTest, ReservedHeadersAreRejected) {
       EXPECT_THROW(resp.headerAppendValueIfAbsent(key, "chunked"), std::invalid_argument) << name;
       EXPECT_THROW(HttpResponse("hello").headerAddLine(key, "chunked"), std::invalid_argument) << name;
       const auto writeChunked = [](char* out) -> std::size_t {
-        std::memcpy(out, "chunked", 7U);
-        return 7U;
+        std::memcpy(out, http::chunked.data(), http::chunked.size());
+        return http::chunked.size();
       };
       if (withBody) {
         EXPECT_THROW(resp.headerInlineAddLine(key, 7U, writeChunked), std::logic_error) << name;

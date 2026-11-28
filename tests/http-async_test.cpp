@@ -1622,7 +1622,7 @@ TEST(Http2AsyncHandlers, WorkOfResetStreamsCountsAgainstMaxConcurrentStreams) {
   // Flushes the last RST_STREAM. No slot is left: this stream is refused, like the last /slow ones.
   const auto refused = client.waitAndGetResponse(client.sendAsyncRequest("GET", "/fast"), 5000ms);
   ASSERT_TRUE(refused.has_value());
-  EXPECT_EQ(refused->statusCode, 0);
+  EXPECT_EQ(refused.value_or(test::TlsHttp2Client::Response{}).statusCode, 0);
   EXPECT_EQ(nbDispatched.load(std::memory_order_relaxed), kMaxConcurrentStreams);
 
   // The slots come back once the work completes.

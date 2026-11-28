@@ -194,10 +194,15 @@ void Http1Pipeline::resumeAsyncHandler(ConnectionIt cnxIt) {
 
   if (asyncHandlerState.active) {
     // It may have just started waiting for its body, or stopped: the timers of its client follow. They restart now, the
-    // client not being responsible for the time spent by the deferred work.
+    // client not being responsible for the time spent by the deferred work. Not while output waits for the socket (its
+    // 100 Continue, or the responses to the requests pipelined before it), which stops the reading: once it is written,
+    // from the serving of the input (see handleAsyncBodyProgress()), as after Http1Pipeline::processRequests().
     state.lastActivity = std::chrono::steady_clock::now();
     _pCtx->maintenance.refreshKeepAliveDeadline(cnxIt);
     _pCtx->maintenance.trackBodyReception(state, asyncHandlerState.isWorking());
+    if (state.hasPendingOutputOrFile()) {
+      _pCtx->maintenance.suspendReadTimers(state);
+    }
   }
 }
 
@@ -247,6 +252,11 @@ void Http1Pipeline::handleAsyncBodyProgress(ConnectionIt cnxIt) {
       return;
     }
     if (status == BodyDecodeStatus::NeedMore) {
+      // The rest of the body is awaited: its read timer runs from the last activity, as for a synchronous handler (see
+      // Http1Pipeline::serveRequests()), also when it was suspended by output waiting for the socket (see
+      // ConnectionMaintenance::suspendReadTimers()), now written. Not while the deferred work of the handler runs,
+      // needing nothing from its client.
+      _pCtx->maintenance.trackBodyReception(state, async.isWorking());
       return;
     }
 

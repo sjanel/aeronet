@@ -516,8 +516,8 @@ TEST(WebSocketUtf8, LargePayload) {
 const std::unordered_set<std::string>& ReferenceSequencePrefixes() {
   static const auto kPrefixes = [] {
     std::unordered_set<std::string> prefixes;
-    for (uint32_t codePoint = 0x80; codePoint <= 0x10FFFF; codePoint += 0x40) {
-      if (codePoint >= 0xD800 && codePoint <= 0xDFFF) {
+    for (uint32_t codePoint = 0x80U; codePoint <= 0x10FFFFU; codePoint += 0x40U) {
+      if (codePoint >= 0xD800U && codePoint <= 0xDFFFU) {
         continue;  // surrogates
       }
       unsigned nbContinuations = 3;
@@ -525,7 +525,7 @@ const std::unordered_set<std::string>& ReferenceSequencePrefixes() {
       if (codePoint < 0x800) {
         nbContinuations = 1;
         leadBits = 0xC0;
-      } else if (codePoint < 0x10000) {
+      } else if (codePoint < 0x10000U) {
         nbContinuations = 2;
         leadBits = 0xE0;
       }

@@ -36,6 +36,9 @@
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/native-handle.hpp"
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+#include "aeronet/request-task.hpp"
+#endif
 #include "aeronet/single-http-server.hpp"
 #include "aeronet/socket-ops.hpp"
 #include "aeronet/socket.hpp"
@@ -523,6 +526,217 @@ TEST(HttpBackpressure, HalfCloseWhileTheResponseWaitsForTheSocketStillGetsTheWho
     EXPECT_TRUE(received.data.ends_with(body)) << "received " << received.data.size() << " bytes";
     EXPECT_EQ(received.end, test::ReceivedUntilEnd::End::Closed);
   }
+}
+
+namespace {
+
+// Reads 'fd' in bursts until its peer closes it, or 'timeout' elapses: what the socket holds, then a pause of 'pause'.
+std::string RecvInBursts(NativeHandle fd, std::chrono::milliseconds pause, std::chrono::milliseconds timeout) {
+  std::string received;
+  char buf[16384];
+  for (const auto deadline = std::chrono::steady_clock::now() + timeout; std::chrono::steady_clock::now() < deadline;
+       std::this_thread::sleep_for(pause)) {
+    while (true) {
+      const auto nb = ::recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+      if (nb > 0) {
+        received.append(buf, static_cast<std::size_t>(nb));
+        continue;
+      }
+      if (nb == 0 || !test::IsTransientRecvError(errno)) {
+        return received;
+      }
+      break;  // nothing more to read for now
+    }
+  }
+  return received;
+}
+
+}  // namespace
+
+// A client reading its pipelined responses in bursts, pausing longer than headerReadTimeout. Once the fairness budget
+// defers the next request, the reading stops while the responses before it wait for the socket, its head received. Its
+// header read timer started before the deferral: it was answered 408 during a pause of the client, the connection
+// closing before the responses queued before it were written.
+TEST(HttpBackpressure, PipelinedRequestsDeferredByTheFairnessBudgetAreNotTimedOut) {
+  static constexpr std::chrono::milliseconds kHeaderReadTimeout{100};
+  static constexpr int kNbRequests = 20;
+  HttpServerConfig cfg;
+  // The fairness budget is reached every 2 responses, batched, then written once the next request is deferred.
+  cfg.withZerocopyMode(ZerocopyMode::Disabled)
+      .withSocketSendBufferBytes(16U << 10U)
+      .withMaxPerEventReadBytes(32U << 10U)
+      .withHeaderReadTimeout(kHeaderReadTimeout)
+      .withPollInterval(10ms);
+  test::TestServer server(std::move(cfg));
+  test::EventLoopBlocker blocker;
+  const std::string body(20000, 'f');
+  AddBlockingOutputRoutes(server, blocker, body);
+  std::atomic<int> parserError{0};
+  server.server.setParserErrorCallback([&parserError](http::StatusCode status) { parserError.store(status); });
+
+  test::ClientConnection cnx(server.port(), 500ms, kLargeReceiveBufferSize);
+  std::string requests;
+  for (int requestPos = 1; requestPos < kNbRequests; ++requestPos) {
+    requests += "GET /body HTTP/1.1\r\nHost: x\r\n\r\n";
+  }
+  requests += "GET /body HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+  test::sendAll(cnx.fd(), requests);
+  const std::string received = RecvInBursts(cnx.fd(), 3 * kHeaderReadTimeout, 10s);
+  server.server.setParserErrorCallback({});
+  EXPECT_EQ(parserError.load(), 0);
+  EXPECT_EQ(test::countOccurrences(received, "HTTP/1.1 200"), kNbRequests);
+  EXPECT_TRUE(received.ends_with(body)) << "received " << received.size() << " bytes";
+}
+
+// An error response queued behind output waiting for the socket closes the connection once written. The header read
+// timer of the refused request, left running, closed it first: the output was cut short, without the error response.
+TEST(HttpBackpressure, ErrorResponseBehindBlockedOutputIsWrittenInFull) {
+  static constexpr std::chrono::milliseconds kHeaderReadTimeout{100};
+  test::EventLoopBlocker blocker;
+  HttpServerConfig cfg = BlockingOutputConfig();
+  cfg.withHeaderReadTimeout(kHeaderReadTimeout).withPollInterval(10ms);
+  test::TestServer server(std::move(cfg));
+  const std::string body(60000, 'e');  // batched with the error response (at most 64 KiB)
+  AddBlockingOutputRoutes(server, blocker, body);
+  std::atomic<int> nbParserErrors{0};
+  std::atomic<int> parserError{0};
+  server.server.setParserErrorCallback([&nbParserErrors, &parserError](http::StatusCode status) {
+    nbParserErrors.fetch_add(1);
+    parserError.store(status);
+  });
+
+  const test::ClientConnection cnx = ConnectSlowReader(server.port(), 4096);
+  const NativeHandle fd = cnx.fd();
+  test::sendAll(fd, "GET /body HTTP/1.1\r\nHost: x\r\n\r\nGET /s HTTP/9.9\r\nHost: x\r\n\r\n");
+  std::this_thread::sleep_for(5 * kHeaderReadTimeout);  // the output waits for the client meanwhile
+  test::SetReceiveBufferSize(fd, kLargeReceiveBufferSize);
+  const test::ReceivedUntilEnd received = test::RecvUntilEnd(fd, 5s);
+  server.server.setParserErrorCallback({});
+  EXPECT_EQ(received.end, test::ReceivedUntilEnd::End::Closed);
+  EXPECT_TRUE(received.data.contains(body)) << "received " << received.data.size() << " bytes";
+  EXPECT_TRUE(received.data.contains("HTTP/1.1 505")) << "received " << received.data.size() << " bytes";
+  EXPECT_EQ(nbParserErrors.load(), 1);
+  EXPECT_EQ(parserError.load(), http::StatusCodeHTTPVersionNotSupported);
+}
+
+// Same for the body read timeout: the body of a request pipelined behind output waiting for the socket is not read
+// meanwhile. It was answered 408 during the wait, the connection closing before the output was written.
+TEST(HttpBackpressure, BodyBehindBlockedOutputIsNotTimedOut) {
+  static constexpr std::chrono::milliseconds kBodyReadTimeout{100};
+  test::EventLoopBlocker blocker;
+  HttpServerConfig cfg = BlockingOutputConfig();
+  cfg.withBodyReadTimeout(kBodyReadTimeout).withPollInterval(10ms);
+  test::TestServer server(std::move(cfg));
+  // Batched (at most 64 KiB): the next request is parsed, its body awaited, before the batch waits for the socket.
+  const std::string body(60000, 'b');
+  AddBlockingOutputRoutes(server, blocker, body);
+  server.router().setPath(http::Method::POST, "/up",
+                          [](const HttpRequestView& req) { return req.makeResponse(req.body()); });
+
+  const test::ClientConnection cnx = ConnectSlowReader(server.port(), 4096);
+  const NativeHandle fd = cnx.fd();
+  test::sendAll(fd,
+                "GET /body HTTP/1.1\r\nHost: x\r\n\r\n"
+                "POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhello");
+  std::this_thread::sleep_for(5 * kBodyReadTimeout);  // the output waits for the client meanwhile
+  // The rest of the body, read once the response before it is written.
+  test::sendAll(fd, "world");
+  test::SetReceiveBufferSize(fd, kLargeReceiveBufferSize);
+  const test::ReceivedUntilEnd received = test::RecvUntilEnd(fd, 5s);
+  EXPECT_EQ(received.end, test::ReceivedUntilEnd::End::Closed);
+  EXPECT_TRUE(received.data.contains(body)) << "received " << received.data.size() << " bytes";
+  EXPECT_TRUE(received.data.ends_with("helloworld")) << "received " << received.data.size() << " bytes";
+}
+
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+// The same for an async handler waiting for its body. Its body read timer also runs again once the output is written:
+// the rest of the body never coming is answered 408. It did not, the connection staying open (until keepAliveTimeout).
+TEST(HttpBackpressure, AsyncBodyBehindBlockedOutputTimesOutOnceTheOutputIsWritten) {
+  static constexpr std::chrono::milliseconds kBodyReadTimeout{100};
+  test::EventLoopBlocker blocker;
+  HttpServerConfig cfg = BlockingOutputConfig();
+  cfg.withBodyReadTimeout(kBodyReadTimeout).withKeepAliveTimeout(std::chrono::seconds{20}).withPollInterval(10ms);
+  test::TestServer server(std::move(cfg));
+  // Batched (at most 64 KiB): the next request is parsed, its body awaited, before the batch waits for the socket.
+  const std::string body(60000, 'b');
+  AddBlockingOutputRoutes(server, blocker, body);
+  server.router().setPath(http::Method::POST, "/up", [](HttpRequestView& req) -> RequestTask<HttpResponse> {
+    co_return HttpResponse(co_await req.bodyAwaitable());
+  });
+
+  const test::ClientConnection cnx = ConnectSlowReader(server.port(), 4096);
+  const NativeHandle fd = cnx.fd();
+  test::sendAll(fd,
+                "GET /body HTTP/1.1\r\nHost: x\r\n\r\n"
+                "POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nhello");
+  std::this_thread::sleep_for(5 * kBodyReadTimeout);  // the output waits for the client meanwhile: not timed out
+  test::SetReceiveBufferSize(fd, kLargeReceiveBufferSize);
+  const test::ReceivedUntilEnd received = test::RecvUntilEnd(fd, 5s);
+  EXPECT_EQ(received.end, test::ReceivedUntilEnd::End::Closed);
+  EXPECT_TRUE(received.data.contains(body)) << "received " << received.data.size() << " bytes";
+  EXPECT_TRUE(received.data.contains("HTTP/1.1 408")) << "received " << received.data.size() << " bytes";
+}
+
+// An async handler starting to wait for its body once its deferred work completed, while the output before it waits
+// for the socket: its body read timer waits for the output to be written. It was started at once: the request was
+// answered 408 during the wait, the connection closing before the output was written.
+TEST(HttpBackpressure, AsyncBodyAwaitedAfterDeferredWorkBehindBlockedOutputIsNotTimedOut) {
+  static constexpr std::chrono::milliseconds kBodyReadTimeout{100};
+  // Before the server, which waits for the deferred work when destroyed.
+  std::atomic_bool workDone{false};
+  test::EventLoopBlocker blocker;
+  HttpServerConfig cfg = BlockingOutputConfig();
+  cfg.withBodyReadTimeout(kBodyReadTimeout).withPollInterval(10ms);
+  test::TestServer server(std::move(cfg));
+  // Batched (at most 64 KiB): the next request is parsed before the batch waits for the socket.
+  const std::string body(60000, 'b');
+  AddBlockingOutputRoutes(server, blocker, body);
+  server.router().setPath(http::Method::POST, "/up", [&workDone](HttpRequestView& req) -> RequestTask<HttpResponse> {
+    co_await req.deferWork([] { std::this_thread::sleep_for(kBodyReadTimeout); });
+    workDone.store(true, std::memory_order_release);
+    co_return HttpResponse(co_await req.bodyAwaitable());
+  });
+
+  const test::ClientConnection cnx = ConnectSlowReader(server.port(), 4096);
+  const NativeHandle fd = cnx.fd();
+  test::sendAll(fd,
+                "GET /body HTTP/1.1\r\nHost: x\r\n\r\n"
+                "POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhello");
+  for (const auto deadline = std::chrono::steady_clock::now() + 5s;
+       !workDone.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline;) {
+    std::this_thread::sleep_for(1ms);
+  }
+  ASSERT_TRUE(workDone.load(std::memory_order_acquire));
+  std::this_thread::sleep_for(5 * kBodyReadTimeout);  // the output waits for the client meanwhile
+  // The rest of the body, read once the response before it is written.
+  test::sendAll(fd, "world");
+  test::SetReceiveBufferSize(fd, kLargeReceiveBufferSize);
+  const test::ReceivedUntilEnd received = test::RecvUntilEnd(fd, 5s);
+  EXPECT_EQ(received.end, test::ReceivedUntilEnd::End::Closed);
+  EXPECT_TRUE(received.data.contains(body)) << "received " << received.data.size() << " bytes";
+  EXPECT_TRUE(received.data.ends_with("helloworld")) << "received " << received.data.size() << " bytes";
+}
+#endif
+
+// maxOutboundBufferBytes bounds the output waiting for the socket: a larger response written at once keeps its
+// persistent connection. Pipelined behind responses batched for the requests before it, it is written with them: queued
+// behind them first, it exceeded the limit, the connection closing after a response announcing a persistent one.
+TEST(HttpBackpressure, LargeResponseBehindBatchedOnesKeepsItsConnection) {
+  HttpServerConfig cfg;
+  cfg.withZerocopyMode(ZerocopyMode::Disabled)
+      .withMaxOutboundBufferBytes(128U << 10U)
+      .withSocketSendBufferBytes(4U << 20U);  // the whole response fits in the socket
+  test::TestServer server(std::move(cfg));
+  test::EventLoopBlocker blocker;
+  const std::string body(150000, 'l');
+  AddBlockingOutputRoutes(server, blocker, body);
+
+  test::ClientConnection cnx(server.port(), 500ms, 4 * 1024 * 1024);
+  test::sendAll(cnx.fd(),
+                std::string(kSmallRequest) + "GET /body HTTP/1.1\r\nHost: x\r\n\r\n" + std::string(kSmallRequest));
+  EXPECT_EQ(test::RecvPipelinedResponses(cnx.fd(), 3, 5s), 3);
+  test::sendAll(cnx.fd(), "GET /s HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+  EXPECT_TRUE(test::recvUntilClosed(cnx.fd(), 5s).ends_with("ok"));
 }
 
 #ifdef AERONET_POSIX

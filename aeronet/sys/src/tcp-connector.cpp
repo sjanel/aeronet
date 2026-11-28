@@ -134,6 +134,8 @@ ConnectResult StartConnectTCP(const addrinfo*& pAddress, AddressSpace minAddress
       SetNonBlocking(connectResult.cnx.fd());
 #ifdef AERONET_POSIX
       SetCloseOnExec(connectResult.cnx.fd());
+      // macOS has no MSG_NOSIGNAL: without it, a write to a target that closed the connection raises SIGPIPE.
+      SetNoSigPipe(connectResult.cnx.fd());
 #endif
     }
 #endif

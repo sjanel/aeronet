@@ -1,5 +1,7 @@
 #pragma once
 
+#include <utility>
+
 #include "aeronet/amc-type-traits.hpp"
 #include "aeronet/native-handle.hpp"
 
@@ -67,7 +69,7 @@ class BaseFd {
 
   // Release ownership of the underlying fd without closing it.
   // Returns the raw fd and sets this object to closed state.
-  [[nodiscard]] NativeHandle release() noexcept;
+  [[nodiscard]] NativeHandle release() noexcept { return std::exchange(_fd, kClosedFd); }
 
   // Close the underlying file descriptor immediately.
   // Typically you should rely on RAII (destructor) except when you need to:

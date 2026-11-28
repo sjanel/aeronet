@@ -117,7 +117,8 @@ struct ConnectionState : public ConnectionInfo {
 
   TransportResult transportWrite(std::span<const std::string_view> buffers) { return transport.write(buffers); }
 
-  // Return true if success, false if fatal error.
+  // Writes the tunnel buffer, then shuts the write side down once it is empty if shutdownWritePending. Return true if
+  // success, false if fatal error.
   bool tunnelTransportWrite(NativeHandle fd);
 
   // Result of a kernel sendfile operation performed on this connection's fileSend state.
@@ -292,9 +293,10 @@ struct ConnectionState : public ConnectionInfo {
   // Tunnel state: true when peerFd != -1. Use accessor isTunneling() to query.
   // True when a non-blocking connect() was issued and completion is pending (EPOLLOUT will signal).
   bool connectPending : 1 {false};
-  // True while the target host name of the HTTP/1.1 CONNECT request in inBuffer is resolved in the background: the
-  // connection reads nothing until the tunnel is established (or refused).
-  bool tunnelResolving : 1 {false};
+  // True while the tunnel of the HTTP/1.1 CONNECT request in inBuffer is not established yet: its target host name is
+  // resolved in the background, or the connection to its target is in progress. The connection reads nothing until
+  // the tunnel is established (or refused).
+  bool tunnelPending : 1 {false};
   bool shutdownWritePending : 1 {false};  // true when we should shutdown(SHUT_WR) after tunnelOrFileBuffer is drained
   bool eofReceived : 1 {false};           // true when transportRead returned 0 (EOF), or failed (HTTP/1)
   bool corkable : 1 {false};              // true when TCP_NODELAY is active; enables TCP_CORK coalescing

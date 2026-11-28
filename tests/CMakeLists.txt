@@ -15,10 +15,16 @@ if(AERONET_ENABLE_PROTOBUF AND AERONET_ENABLE_HTTP_CLIENT)
 	target_link_libraries(http-additional_test PRIVATE aeronet_client aeronet_test_protos)
 endif()
 
+# These integration tests use POSIX syscall overrides (dlsym/RTLD_NEXT): those that are Linux-specific (epoll, the
+# connection in progress to a full accept queue) are compiled on Linux only. The CONNECT tunnels also run on kqueue,
+# which reports the read and write events of a socket on their own.
+if(NOT WIN32)
+  aeronet_http_test(http-connect)
+endif()
+
 # These integration tests use Linux-specific syscall overrides (epoll, sendfile/pread,
 # /proc/self/fd, MSG_PEEK|MSG_DONTWAIT) or dlsym/RTLD_NEXT.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  aeronet_http_test(http-connect)
   aeronet_http_test(http-errors)
 endif()
 

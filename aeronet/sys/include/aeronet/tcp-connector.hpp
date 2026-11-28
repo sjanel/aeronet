@@ -69,6 +69,8 @@ using AddrInfoPtr = std::unique_ptr<addrinfo, AddrInfoDeleter>;
 // (connectPending), 'pAddress' then pointing to its address: when the pending connect fails, the next attempt starts
 // from pAddress->ai_next. Returns a failure when no address is left, 'pAddress' then null, with blocked when none was
 // tried. For an event loop driving the connects itself, whose completion it learns from the writability of the socket.
+// The sockets of every connect function here are non-blocking, close-on-exec on POSIX and SO_NOSIGPIPE on macOS:
+// callers need not set these.
 [[nodiscard]] ConnectResult StartConnectTCP(const addrinfo*& pAddress,
                                             AddressSpace minAddressSpace = AddressSpace::Loopback);
 

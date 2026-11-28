@@ -550,7 +550,6 @@ std::expected<HttpClient::ActiveConnection, HttpClientErrc> HttpClient::connectN
   conn.cnx = std::move(cr.cnx);
   conn.addressSpace = proxied ? proxiedAddressSpace : cr.addressSpace;
   const NativeHandle fd = conn.cnx.fd();
-  SetNoSigPipe(fd);
   // Disable Nagle unless explicitly turned off: a request/response client wants the request flushed
   // without waiting for more data to coalesce (Auto resolves to enabled here).
   if (_config.tcpNoDelay != TcpNoDelayMode::Disabled) {

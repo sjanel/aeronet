@@ -47,6 +47,12 @@ namespace {
 // Maximum number of buffers gathered in a write of the HTTP/1 output (up to 2 per message: its head and its payload).
 constexpr std::size_t kMaxGatheredBuffers = ZeroCopyState::kMaxBuffers;
 
+// The events of a connection watched besides its writability: not its input while the tunnel of its HTTP/1.1 CONNECT
+// request is pending, nothing being read until it is established (see TunnelManager::setHttp1TunnelPending()).
+constexpr EventBmp ReadInterest(const ConnectionState& state) noexcept {
+  return (state.tunnelPending ? 0U : EventIn) | EventRdHup | EventEt;
+}
+
 #ifdef AERONET_ENABLE_WEBSOCKET
 // Tells the WebSocket handler of a connection being closed that its transport closes: its application gets onClose
 // with AbnormalClosure, unless the connection already ended (closing handshake, failure). Its callback may throw: the
@@ -170,21 +176,24 @@ void ConnectionIo::queueData(ConnectionIt cnxIt, HttpMessageData httpResponseDat
   }
 
   if (state.hasPendingOutputOrFile()) {
-    // Previous output still waits for the socket to become writable: queue this data (its file payload included)
-    // after it.
+    // Previous output is queued: the output batched for the requests served before this one, or output waiting for the
+    // socket to become writable. Queue this data (its file payload included) after it.
     const bool merged = state.queueOutput(std::move(httpResponseData));
     ctx.stats.totalBytesQueued += static_cast<uint64_t>(bufferedSz + extraQueuedBytes);
+    // The batched output is written first, with this data: maxOutboundBufferBytes bounds the output left waiting for
+    // the socket, as for a response written alone (queued in full, a large response behind batched ones would close
+    // the connection, after a response announcing a persistent one). While the socket is full (its writable event
+    // awaited), small data merged into the waiting output leaves the write to that event: retrying it would most often
+    // fail, for each event of a stream. A new queued entry (at most every OutputQueue::kMaxMergedSize bytes) retries
+    // it, so that a handler writing a long response without returning to the event loop keeps it flowing out as the
+    // peer reads.
+    if (!merged || !state.waitingWritable) {
+      flushOutbound(cnxIt);
+    }
     const std::size_t bufferedBytes = state.bufferedOutputBytes();
     ctx.stats.maxConnectionOutboundBuffer.updateMax(bufferedBytes);
     if (bufferedBytes > ctx.config.maxOutboundBufferBytes) {
       state.requestDrainAndClose();
-    }
-    // While the socket is full (its writable event awaited), small data merged into the waiting output leaves the write
-    // to that event: retrying it would most often fail, for each event of a stream. A new queued entry (at most every
-    // OutputQueue::kMaxMergedSize bytes) retries it, so that a handler writing a long response without returning to
-    // the event loop keeps it flowing out as the peer reads.
-    if (!merged || !state.waitingWritable) {
-      flushOutbound(cnxIt);
     }
     return;
   }
@@ -366,13 +375,19 @@ void ConnectionIo::resumeInputIfOutputDrained(NativeHandle fd, ConnectionState& 
       deferInput(fd, state);
     }
   }
-  // Same for the tunnel relays toward an HTTP/2 connection, stopped by its output (those toward an HTTP/1.1 tunnel
-  // endpoint resume once its tunnel buffer is written, see TunnelManager::handleWritable()). They resume below half of
-  // the limit that stopped them: the other streams of the connection could keep its output from ever being empty.
-  if (state.relayPausedByBacklog && state.protocolHandler != nullptr &&
-      state.protocolHandler->pendingOutputSize() < _pCtx->config.maxOutboundBufferBytes / 2) {
-    assert(_pCtx->tunnels != nullptr);
-    _pCtx->tunnels->resumeRelaysTowards(_pCtx->connections.iterator(fd));
+  // Same for the tunnel relays toward this connection, stopped by its output (see TunnelManager::relayInput()). Those
+  // toward an HTTP/1.1 tunnel endpoint resume once its HTTP/1 output (the 200 response, and the responses before it)
+  // and its tunnel buffer are written (see TunnelManager::handleWritable()). Those toward an HTTP/2 connection resume
+  // below half of the limit that stopped them: the other streams of the connection could keep its output from ever
+  // being empty.
+  if (state.relayPausedByBacklog) [[unlikely]] {
+    const bool drained = state.protocolHandler != nullptr
+                             ? state.protocolHandler->pendingOutputSize() < _pCtx->config.maxOutboundBufferBytes / 2
+                             : !state.hasPendingOutputOrFile() && state.tunnelOrFileBuffer.empty();
+    if (drained) {
+      assert(_pCtx->tunnels != nullptr);
+      _pCtx->tunnels->resumeRelaysTowards(_pCtx->connections.iterator(fd));
+    }
   }
 }
 
@@ -512,7 +527,7 @@ bool ConnectionIo::enableWritableInterest(ConnectionIt cnxIt) {
   ServerContext& ctx = *_pCtx;
   ConnectionState& state = ctx.connections.connectionState(cnxIt);
   assert(!state.waitingWritable);
-  if (ctx.eventLoop.mod(EventLoop::EventFd{cnxIt->fd(), EventIn | EventOut | EventRdHup | EventEt})) [[likely]] {
+  if (ctx.eventLoop.mod(EventLoop::EventFd{cnxIt->fd(), ReadInterest(state) | EventOut})) [[likely]] {
     state.waitingWritable = true;
     ++_nbWritableConnections;
     ++ctx.stats.deferredWriteEvents;
@@ -535,11 +550,22 @@ bool ConnectionIo::disableWritableInterest(ConnectionIt cnxIt) {
   ConnectionState& state = ctx.connections.connectionState(cnxIt);
   assert(state.waitingWritable);
   forgetWritableInterest(state);
-  if (ctx.eventLoop.mod(EventLoop::EventFd{cnxIt->fd(), EventIn | EventRdHup | EventEt})) [[likely]] {
+  if (ctx.eventLoop.mod(EventLoop::EventFd{cnxIt->fd(), ReadInterest(state)})) [[likely]] {
     return true;
   }
   ++ctx.stats.epollModFailures;
   state.clearBuffers();
+  return false;
+}
+
+bool ConnectionIo::updateReadInterest(ConnectionIt cnxIt) {
+  ServerContext& ctx = *_pCtx;
+  const ConnectionState& state = ctx.connections.connectionState(cnxIt);
+  const EventBmp writeInterest = state.waitingWritable ? EventOut : 0U;
+  if (ctx.eventLoop.mod(EventLoop::EventFd{cnxIt->fd(), ReadInterest(state) | writeInterest})) [[likely]] {
+    return true;
+  }
+  ++ctx.stats.epollModFailures;
   return false;
 }
 

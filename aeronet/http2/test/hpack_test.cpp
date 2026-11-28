@@ -279,8 +279,8 @@ TEST(HpackDecoder, DecodeLiteralWithIndexing) {
   // 0x0d = value length 13
   // "custom-header" = value
   static constexpr uint8_t encoded[]{
-      0x40, 0x0a, 'c', 'u', 's', 't', 'o', 'm', '-', 'k', 'e', 'y', 0x0c,
-      'c',  'u',  's', 't', 'o', 'm', '-', 'v', 'a', 'l', 'u', 'e',
+      0x40U, 0x0AU, 'c', 'u', 's', 't', 'o', 'm', '-', 'k', 'e', 'y', 0x0c,
+      'c',   'u',   's', 't', 'o', 'm', '-', 'v', 'a', 'l', 'u', 'e',
   };
 
   auto result = decoder.decode(AsBytes(encoded));
@@ -302,8 +302,8 @@ TEST(HpackDecoder, RejectsUppercaseInNewLiteralName) {
 
   // Literal with incremental indexing, new name "Custom-Key" (uppercase C, K)
   static constexpr uint8_t encoded[]{
-      0x40, 0x0A, 'C', 'u', 's', 't', 'o', 'm', '-', 'K', 'e', 'y', 0x0C,
-      'c',  'u',  's', 't', 'o', 'm', '-', 'v', 'a', 'l', 'u', 'e',
+      0x40U, 0x0AU, 'C', 'u', 's', 't', 'o', 'm', '-', 'K', 'e', 'y', 0x0C,
+      'c',   'u',   's', 't', 'o', 'm', '-', 'v', 'a', 'l', 'u', 'e',
   };
 
   auto result = decoder.decode(AsBytes(encoded));
@@ -519,8 +519,8 @@ TEST(HpackDecoder, IndexedReferenceToPreviouslyPoisonedDynamicEntryIsRejected) {
   // but per RFC 9113 §4.3 it must still land in the dynamic table at index 62
   // (61 static entries + 1).
   static constexpr uint8_t firstBlock[]{
-      0x40, 0x0A, 'C', 'u', 's', 't', 'o', 'm', '-', 'K', 'e', 'y', 0x0C,
-      'c',  'u',  's', 't', 'o', 'm', '-', 'v', 'a', 'l', 'u', 'e',
+      0x40U, 0x0AU, 'C', 'u', 's', 't', 'o', 'm', '-', 'K', 'e', 'y', 0x0C,
+      'c',   'u',   's', 't', 'o', 'm', '-', 'v', 'a', 'l', 'u', 'e',
   };
   auto firstResult = decoder.decode(AsBytes(firstBlock));
   ASSERT_FALSE(firstResult.isSuccess());
@@ -3388,7 +3388,7 @@ TEST(HpackAppendixC, IntegerExamples) {
 
   // C.1.3: 42 starting at an octet boundary is how the length of a 42-byte string would be written with a 7-bit prefix:
   // here, the index 42 (if-range) of an indexed field.
-  static constexpr uint8_t fortyTwo[]{0x80 | 42};
+  static constexpr uint8_t fortyTwo[]{0x80U | 42U};
   const auto result = decoder.decode(AsBytes(fortyTwo));
   ASSERT_TRUE(result.isSuccess());
   EXPECT_TRUE(result.decodedHeaders.headers.contains("if-range"));
@@ -3618,16 +3618,16 @@ TEST(HpackAudit, HuffmanStringLengthIsTheOneOfItsEncodedBytes) {
 TEST(HpackAudit, IndexesAtTheBoundaryOfTheStaticAndDynamicTables) {
   auto decoder = CreateHpackDecoder();
 
-  static constexpr uint8_t zero[]{0x80};
+  static constexpr uint8_t zero[]{0x80U};
   EXPECT_EQ(decoder.decode(AsBytes(zero)).error, AuditError::InvalidIndexZeroInIndexedHeaderField);
 
-  static constexpr uint8_t last[]{0x80 | 61};
+  static constexpr uint8_t last[]{0x80U | 61U};
   const auto lastResult = decoder.decode(AsBytes(last));
   ASSERT_TRUE(lastResult.isSuccess());
   EXPECT_EQ(lastResult.decodedHeaders.headers.at("www-authenticate"), "");
 
   // 62 is the first entry of the dynamic table, empty for now: as an index and as a name index of each literal form.
-  static constexpr uint8_t first[]{0x80 | 62};
+  static constexpr uint8_t first[]{0x80U | 62U};
   EXPECT_EQ(decoder.decode(AsBytes(first)).error, AuditError::IndexOutOfBoundsInIndexedHeaderField);
   for (const uint8_t flags : {uint8_t{0x40}, uint8_t{0x00}, uint8_t{0x10}}) {
     vector<uint8_t> block;
@@ -3641,7 +3641,7 @@ TEST(HpackAudit, IndexesAtTheBoundaryOfTheStaticAndDynamicTables) {
   }
 
   // Name index 61 (www-authenticate), the last of the static table, with indexing: it becomes the entry 62.
-  static constexpr uint8_t literal[]{0x40 | 61, 0x01, 'v'};
+  static constexpr uint8_t literal[]{0x40U | 61U, 0x01U, 'v'};
   const auto literalResult = decoder.decode(AsBytes(literal));
   ASSERT_TRUE(literalResult.isSuccess());
   EXPECT_EQ(literalResult.decodedHeaders.headers.at("www-authenticate"), "v");
@@ -3650,7 +3650,7 @@ TEST(HpackAudit, IndexesAtTheBoundaryOfTheStaticAndDynamicTables) {
   ASSERT_TRUE(firstResult.isSuccess());
   EXPECT_EQ(firstResult.decodedHeaders.headers.at("www-authenticate"), "v");
 
-  static constexpr uint8_t second[]{0x80 | 63};
+  static constexpr uint8_t second[]{0x80U | 63U};
   EXPECT_EQ(decoder.decode(AsBytes(second)).error, AuditError::IndexOutOfBoundsInIndexedHeaderField);
 
   // The name of the entry 62 in each literal form: only the one with indexing adds an entry.
@@ -3771,15 +3771,20 @@ TEST(HpackAudit, DecodedFieldsOutliveTheEntriesEvictedByTheirBlock) {
   //  - 40 bytes: evicts the only entry, the one of the name, whose buffer is large enough for the new one
   //  - 90 bytes: the same with a buffer to enlarge
   //  - 120 bytes: an entry larger than the table, which empties it
-  vector<uint8_t> block{0xBF, 0xBE};
-  const std::string values[]{std::string(60, 'c'), std::string(40, 'd'), std::string(90, 'f'), std::string(120, 'e')};
+  vector<uint8_t> block{0xBFU, 0xBEU};
+  const std::string values[]{
+      std::string(60, 'c'),
+      std::string(40UL, 'd'),
+      std::string(90UL, 'f'),
+      std::string(120UL, 'e'),
+  };
   for (const std::string& value : values) {
-    block.push_back(0x40 | 62);
+    block.push_back(0x40U | 62U);
     block.push_back(static_cast<uint8_t>(value.size()));
     block.insert(block.end(), value.begin(), value.end());
   }
   // The block is freed before the decoded fields are read: none points into it either.
-  auto ownedBlock = std::make_unique<uint8_t[]>(block.size());
+  auto ownedBlock = std::make_unique_for_overwrite<uint8_t[]>(block.size());
   std::memcpy(ownedBlock.get(), block.data(), block.size());
   const auto result = decoder.decode(AsBytes(std::span<const uint8_t>(ownedBlock.get(), block.size())));
   ownedBlock.reset();
@@ -4470,7 +4475,7 @@ class ModelHpackDecoder {
     bool onlyOnes = true;
     for (; _pos < end; ++_pos) {
       for (uint32_t bit = 8; bit != 0; --bit) {
-        const std::size_t side = (byteAt(_pos) >> (bit - 1U)) & 1U;
+        const std::size_t side = (static_cast<uint32_t>(byteAt(_pos)) >> (bit - 1U)) & 1U;
         node = _nodes[node].next[side];
         if (node == 0) {
           return false;  // not a code
@@ -4616,7 +4621,7 @@ TEST(HpackAudit, EncoderBlocksAreDecodedByTheModelUnderTableSizeChanges) {
   using Mode = HpackEncoder::IndexingMode;
 
   std::mt19937 rng(7541);  // NOLINT(bugprone-random-generator-seed)
-  const auto randomValue = [&rng]() {
+  const auto randomValue = [&rng] {
     std::string value;
     switch (rng() % 8U) {
       case 0:

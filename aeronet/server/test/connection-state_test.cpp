@@ -120,12 +120,12 @@ TEST(ConnectionStateTest, InBufferIsNotShrunkWhileTheConnectTargetIsResolved) {
   const auto capacity = state.inBuffer.capacity();
 
   // The request views point into the inBuffer until the CONNECT is answered.
-  state.tunnelResolving = true;
+  state.tunnelPending = true;
   state.reclaimMemoryFromOversizedBuffers();
   EXPECT_EQ(state.inBuffer.data(), storage);
   EXPECT_EQ(state.inBuffer.capacity(), capacity);
 
-  state.tunnelResolving = false;
+  state.tunnelPending = false;
   state.reclaimMemoryFromOversizedBuffers();
   EXPECT_LT(state.inBuffer.capacity(), capacity);
   EXPECT_EQ(std::string_view(state.inBuffer.data(), state.inBuffer.size()), kConnectRequest);

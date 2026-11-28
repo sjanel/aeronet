@@ -198,7 +198,7 @@ TEST(ZstdEncoderDecoderTest, ZstdEndWithoutEnoughBufferShouldFail) {
 
 // Without enough output room, encodeChunk() leaves the rest of its input, taken by the next calls with more room.
 TEST(ZstdEncoderDecoderTest, EncodeChunkWithoutEnoughOutputRoom) {
-  const RawChars payload = test::MakeRandomPayload(1UL << 20);
+  const RawChars payload = test::MakeRandomPayload(1UL << 20U);
   CompressionConfig cfg;
   ZstdEncoder encoder(cfg.zstd);
   auto* ctx = encoder.makeContext();
@@ -220,7 +220,7 @@ TEST(ZstdEncoderDecoderTest, EncodeChunkWithoutEnoughOutputRoom) {
 // minEncodeChunkCapacity() is the output of one zstd block, whatever the chunk size: a call to encodeChunk() with that
 // room stops reading a large incompressible chunk after a few blocks.
 TEST(ZstdEncoderDecoderTest, LargeIncompressibleChunkWithMinEncodeChunkCapacity) {
-  const RawChars payload = test::MakeRandomPayload(1UL << 20);
+  const RawChars payload = test::MakeRandomPayload(1UL << 20U);
   CompressionConfig cfg;
   ZstdEncoder encoder(cfg.zstd);
   auto* ctx = encoder.makeContext();

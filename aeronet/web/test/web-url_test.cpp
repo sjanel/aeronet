@@ -1,6 +1,3 @@
-// The URL helpers of the pages: DocumentUrl (the URL of a document, with its origin as prefix), SplitUrl().
-#include "../src/web-url.hpp"
-
 #include <gtest/gtest.h>
 
 #include <string_view>

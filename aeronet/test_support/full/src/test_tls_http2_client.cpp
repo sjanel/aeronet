@@ -180,6 +180,14 @@ std::optional<TlsHttp2Client::Response> TlsHttp2Client::waitAndGetResponse(uint3
   return iter->second.response;
 }
 
+std::optional<TlsHttp2Client::Response> TlsHttp2Client::waitForResponseHeaders(uint32_t streamId,
+                                                                               std::chrono::milliseconds timeout) {
+  if (!waitForResponse(streamId, timeout, false)) {
+    return std::nullopt;
+  }
+  return _streamResponses.find(streamId)->second.response;
+}
+
 TlsHttp2Client::Response TlsHttp2Client::request(std::string_view method, std::string_view path,
                                                  const std::vector<std::pair<std::string, std::string>>& headers,
                                                  std::string_view body) {
@@ -593,6 +601,14 @@ void TlsHttp2Client::processPendingInput() {
       break;
     }
   }
+}
+
+bool TlsHttp2Client::resetStream(uint32_t streamId) {
+  if (!_connected) {
+    return false;
+  }
+  _http2Connection->sendRstStream(streamId, http2::ErrorCode::Cancel);
+  return flushConnectionOutput();
 }
 
 bool TlsHttp2Client::sendTunnelData(uint32_t streamId, std::span<const std::byte> data, bool endStream) {

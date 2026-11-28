@@ -105,17 +105,17 @@ TEST(JsEngineTest, FailedConversionsKeepNoString) {
     {
       const JsValue value = engine.eval(source, "test");
       // Room for a joined rope or a toString() result, not for their UTF-8.
-      JS_SetMemoryLimit(pRuntime, static_cast<std::size_t>(MallocSize(pRuntime)) + (std::size_t{5} << 19));
+      JS_SetMemoryLimit(pRuntime, static_cast<std::size_t>(MallocSize(pRuntime)) + (std::size_t{5} << 19U));
       EXPECT_TRUE(JsString(pCtx, value.get()).failed()) << source;
       EXPECT_TRUE(engine.takeException().contains("out of memory"));
       JS_SetMemoryLimit(pRuntime, 0);  // no limit
     }
-    EXPECT_LT(MallocSize(pRuntime), before + (int64_t{1} << 20)) << source;
+    EXPECT_LT(MallocSize(pRuntime), before + static_cast<int64_t>(1UL << 20U)) << source;
   }
 
   const JsValue rope = engine.eval(kRope, "test");
   ASSERT_EQ(JS_VALUE_GET_TAG(rope.get()), JS_TAG_STRING_ROPE);
-  EXPECT_EQ(JsString(pCtx, rope.get()).view().size(), std::size_t{3} << 20);
+  EXPECT_EQ(JsString(pCtx, rope.get()).view().size(), std::size_t{3} << 20U);
 }
 
 // Defining the JS_EXCEPTION of a failed creation fails without defining anything.

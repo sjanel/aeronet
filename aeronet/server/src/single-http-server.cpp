@@ -635,7 +635,7 @@ SingleHttpServer::CloseStatus SingleHttpServer::handleReadableClient(ConnectionI
   }
 
   // A tunnel endpoint relays raw bytes to its peer.
-  if (pCnx->isTunneling() || pCnx->tunnelResolving) {
+  if (pCnx->isTunneling() || pCnx->tunnelPending) {
     return _ctx.tunnels->handleReadable(cnxIt);
   }
 
