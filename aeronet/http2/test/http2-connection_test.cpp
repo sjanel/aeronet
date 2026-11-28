@@ -4764,6 +4764,84 @@ TEST(Http2Connection, MalformedContinuationFieldSectionResetsStreamWithoutClosin
   EXPECT_EQ(reset.errorCode, ErrorCode::ProtocolError);
 }
 
+// A field block rejected after its END_STREAM closed the stream (a response head to a complete request, or trailers
+// after a complete response), malformed or above maxHeaderListSize, in a HEADERS frame or in CONTINUATION frames: no
+// RST_STREAM can be sent on the closed stream (RFC 9113 §5.1), but the sink is told that the stream was reset, once.
+// The connection stays open.
+TEST(Http2Connection, RejectedFieldBlockEndingTheStreamResetsItWithoutAFrame) {
+  Http2Config config;
+  config.maxHeaderListSize = 200;
+  RawChars request;
+  request.append(MakeHttp1HeaderLine(":method", "GET"));
+  request.append(MakeHttp1HeaderLine(":scheme", "https"));
+  request.append(MakeHttp1HeaderLine(":authority", "example.com"));
+  request.append(MakeHttp1HeaderLine(":path", "/"));
+  const std::string largeValue(config.maxHeaderListSize, 'v');
+
+  struct Case {
+    std::string_view name;
+    std::string_view value;
+    bool inTrailers;
+    bool continuation;
+    ErrorCode errorCode;
+  };
+  for (const Case& testCase : {
+           Case{"X-Upper", "v", false, false, ErrorCode::ProtocolError},
+           Case{"X-Upper", "v", false, true, ErrorCode::ProtocolError},
+           Case{"x-large", largeValue, false, false, ErrorCode::EnhanceYourCalm},
+           Case{"X-Upper", "v", true, false, ErrorCode::ProtocolError},
+           Case{"x-large", largeValue, true, true, ErrorCode::EnhanceYourCalm},
+       }) {
+    Http2Connection client(config, false);
+    RecordingEventSink clientSink(client);
+    AdvanceClientToOpen(client);
+    int headerBlocks = 0;
+    vector<ErrorCode> resets;
+    vector<uint32_t> closedStreams;
+    clientSink.onHeadersDecodedFn = [&](uint32_t, const SvToSvMap&, bool) { ++headerBlocks; };
+    clientSink.onStreamResetFn = [&](uint32_t streamId, ErrorCode errorCode) {
+      EXPECT_EQ(streamId, 1U);
+      resets.push_back(errorCode);
+    };
+    clientSink.onStreamClosedFn = [&](uint32_t streamId) { closedStreams.push_back(streamId); };
+
+    ASSERT_EQ(client.sendHeaders(1, http::StatusCode{}, HeadersView(request), true), ErrorCode::NoError);
+    (void)DrainPendingOutput(client);
+
+    HpackEncoder encoder(config.headerTableSize);
+    static constexpr auto kLiteral = HpackEncoder::IndexingMode::WithoutIndexing;
+    RawBytes block;
+    encoder.encode(block, http::PseudoHeaderStatus, "200", kLiteral);
+    if (testCase.inTrailers) {
+      FeedConnection(client, HeadersFrame(1, block, FrameFlags::HeadersEndHeaders));
+      ASSERT_EQ(headerBlocks, 1) << testCase.name;
+      block.clear();
+    }
+    AppendLiteralField(block, testCase.name, testCase.value);
+
+    const std::span<const std::byte> blockSpan(block.data(), block.size());
+    vector<std::byte> lastFrame;
+    if (testCase.continuation) {
+      FeedConnection(client, HeadersFrame(1, blockSpan.first(1), FrameFlags::HeadersEndStream));
+      lastFrame = LastContinuationFrame(1, blockSpan.subspan(1));
+    } else {
+      lastFrame = HeadersFrame(1, blockSpan, FrameFlags::HeadersEndHeaders | FrameFlags::HeadersEndStream);
+    }
+    const auto res = client.processInput(lastFrame);
+
+    EXPECT_EQ(res.action, Http2Connection::ProcessResult::Action::Continue) << testCase.name;  // no frame to send
+    EXPECT_EQ(res.bytesConsumed, lastFrame.size()) << testCase.name;
+    EXPECT_TRUE(client.isOpen()) << testCase.name;
+    EXPECT_FALSE(client.hasPendingOutput()) << testCase.name;
+    EXPECT_EQ(headerBlocks, testCase.inTrailers ? 1 : 0) << testCase.name;
+    EXPECT_EQ(resets, vector<ErrorCode>{testCase.errorCode}) << testCase.name;
+    EXPECT_EQ(closedStreams, vector<uint32_t>{1U}) << testCase.name;
+    EXPECT_EQ(client.activeStreamCount(), 0U) << testCase.name;
+    ASSERT_NE(client.getStream(1), nullptr) << testCase.name;
+    EXPECT_EQ(client.getStream(1)->errorCode(), testCase.errorCode) << testCase.name;
+  }
+}
+
 // ============================
 // PRIORITY frame error path coverage
 // ============================

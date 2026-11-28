@@ -1699,14 +1699,24 @@ Http2Connection::ProcessResult Http2Connection::processFieldBlock(StreamsMap::it
 
   const ErrorCode decodeErr = decodeAndEmitHeaders(streamId, headerBlock, endStream);
   if (decodeErr != ErrorCode::NoError) [[unlikely]] {
+    if (decodeErr == ErrorCode::CompressionError) {
+      return connectionError(decodeErr, ErrorMsg::HPACKDecodingFailed);
+    }
+    if (it->second.isClosed()) {
+      // The END_STREAM of this rejected field block closed the stream (a response to a complete request, or trailers
+      // after a complete response): no RST_STREAM can be sent on it anymore (RFC 9113 §5.1), but the sink learns that
+      // the message failed, as if it was reset. The reset below then sends nothing.
+      closeStream(it, decodeErr);
+      if (_pSink != nullptr) {
+        _pSink->onStreamReset(streamId, decodeErr);
+      }
+    }
     if (decodeErr == ErrorCode::EnhanceYourCalm) {
       return streamError(streamId, decodeErr, ErrorMsg::HeaderListTooLarge);
     }
-    if (decodeErr == ErrorCode::ProtocolError) {
-      resetMalformedStream(streamId);
-      return ProcessResult{ProcessResult::Action::OutputReady, decodeErr, ErrorMsg::MalformedFieldSection};
-    }
-    return connectionError(decodeErr, ErrorMsg::HPACKDecodingFailed);
+    assert(decodeErr == ErrorCode::ProtocolError);
+    resetMalformedStream(streamId);
+    return ProcessResult{ProcessResult::Action::OutputReady, decodeErr, ErrorMsg::MalformedFieldSection};
   }
 
   // The sink may have closed streams (this one with its response, for instance): they are pruned after the frame.
