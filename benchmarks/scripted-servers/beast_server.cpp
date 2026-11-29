@@ -247,7 +247,12 @@ HttpResponse MakeFileResponse(http::status statusCode, unsigned version, bool ke
                               const std::filesystem::path& path, std::string_view contentType) {
   beast::error_code ec;
   http::file_body::value_type body;
+#ifdef _WIN32
+  const auto utf8Path = path.u8string();
+  body.open(reinterpret_cast<const char*>(utf8Path.c_str()), beast::file_mode::scan, ec);
+#else
   body.open(path.c_str(), beast::file_mode::scan, ec);
+#endif
   if (ec) {
     return MakeBaseResponse(http::status::not_found, version, keepAlive, "Not Found");
   }
@@ -571,7 +576,9 @@ class Listener : public std::enable_shared_from_this<Listener> {
 }  // namespace
 
 int main(int argc, char* argv[]) {
+#ifdef SIGPIPE
   std::signal(SIGPIPE, SIG_IGN);  // NOLINT(misc-include-cleaner)
+#endif
   RaiseFileDescriptorLimit();
 
   auto state = std::make_shared<BeastRuntimeState>(bench::BenchConfig(8089, argc, argv));

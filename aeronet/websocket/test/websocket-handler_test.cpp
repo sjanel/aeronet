@@ -1965,10 +1965,9 @@ TEST_F(WebSocketHandlerTest, CompressedFragmentedMessageWithRsv1OnContinuation) 
       .serverNoContextTakeover = false,
       .clientNoContextTakeover = false,
   };
-  int messageCount = 0;
   CloseCode errorCode{CloseCode::Normal};
   WebSocketCallbacks callbacks;
-  callbacks.onMessage = [&messageCount](std::span<const std::byte>, bool) { ++messageCount; };
+  callbacks.onMessage = [this](std::span<const std::byte>, bool) { ++messageCount; };
   callbacks.onError = [&errorCode](CloseCode code, std::string_view) { errorCode = code; };
   auto compressHandler = std::make_unique<WebSocketHandler>(config, std::move(callbacks), deflateParams);
 

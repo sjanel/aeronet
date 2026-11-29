@@ -96,7 +96,8 @@ configure_file(
   COPYONLY
 )
 
-if(AERONET_BUILD_TESTS)
+# The runner shares the POSIX-only helpers of the scripted-servers runner (taskset, /proc, the resource module).
+if(AERONET_BUILD_TESTS AND NOT WIN32)
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)
     add_test(

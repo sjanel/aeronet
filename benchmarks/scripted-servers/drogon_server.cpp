@@ -325,9 +325,9 @@ int main(int argc, char* argv[]) {
                             return;
                           }
 
-                          static constexpr std::string kAttachmentFileName{};
+                          static const std::string kAttachmentFileName{};
 
-                          auto resp = drogon::HttpResponse::newFileResponse(fullPath, kAttachmentFileName,
+                          auto resp = drogon::HttpResponse::newFileResponse(fullPath.string(), kAttachmentFileName,
                                                                             GetContentType(filePath));
                           resp->setStatusCode(drogon::k200OK);
                           callback(resp);

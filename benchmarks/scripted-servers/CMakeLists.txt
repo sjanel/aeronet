@@ -64,6 +64,34 @@ if(AERONET_BENCH_ENABLE_PISTACHE)
   FetchContent_MakeAvailable(pistache)
   unset(CMAKE_POLICY_VERSION_MINIMUM)
 
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    get_target_property(_pistache_compile_options pistache COMPILE_OPTIONS)
+    list(REMOVE_ITEM _pistache_compile_options
+      -Wall -Wextra -Wpedantic -Wconversion -Wno-sign-conversion -Wno-missing-field-initializers)
+    set_property(TARGET pistache PROPERTY COMPILE_OPTIONS "${_pistache_compile_options}")
+    target_compile_options(pistache PUBLIC /Zc:__cplusplus)
+    set_property(SOURCE "${pistache_SOURCE_DIR}/src/common/eventmeth.cc" TARGET_DIRECTORY pistache APPEND PROPERTY
+      COMPILE_OPTIONS "/FI${CMAKE_CURRENT_SOURCE_DIR}/pistache-msvc-compat.hpp")
+  endif()
+  if(WIN32)
+    find_package(Libevent CONFIG REQUIRED COMPONENTS core)
+    find_program(_pistache_mc NAMES mc.exe
+      HINTS "$ENV{ProgramFiles\(x86\)}/Windows Kits/10/bin/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/x64"
+      REQUIRED)
+    set(_pistache_log_dir "${CMAKE_CURRENT_BINARY_DIR}/pistache-winlog")
+    add_custom_command(
+      OUTPUT "${_pistache_log_dir}/pist_winlog.h"
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${_pistache_log_dir}"
+      COMMAND "${_pistache_mc}" -um -h "${_pistache_log_dir}" -r "${_pistache_log_dir}"
+              "${pistache_SOURCE_DIR}/src/winlog/pist_winlog.man"
+      DEPENDS "${pistache_SOURCE_DIR}/src/winlog/pist_winlog.man"
+      VERBATIM)
+    add_custom_target(pistache-winlog DEPENDS "${_pistache_log_dir}/pist_winlog.h")
+    add_dependencies(pistache pistache-winlog)
+    target_include_directories(pistache PRIVATE "${_pistache_log_dir}")
+    target_link_libraries(pistache PUBLIC libevent::core ws2_32 dbghelp iphlpapi mswsock)
+  endif()
+
   AeronetAddExternalExecutable(pistache-bench-server pistache_server.cpp)
   target_link_libraries(pistache-bench-server PRIVATE pistache Threads::Threads aeronet_objects)
   set_target_properties(pistache-bench-server PROPERTIES FOLDER "benchmarks/servers")
@@ -247,11 +275,20 @@ if(AERONET_BENCH_ENABLE_UWEBSOCKETS AND DEFINED uwebsockets_SOURCE_DIR AND DEFIN
 
   # Build uSockets as a static library (it is not a CMake project)
   file(GLOB USOCKETS_SOURCES "${usockets_SOURCE_DIR}/src/*.c")
-  list(APPEND USOCKETS_SOURCES "${usockets_SOURCE_DIR}/src/eventing/epoll_kqueue.c")
+  if(WIN32)
+    find_package(libuv CONFIG REQUIRED)
+    find_package(ZLIB REQUIRED)
+    list(APPEND USOCKETS_SOURCES "${usockets_SOURCE_DIR}/src/eventing/libuv.c")
+  else()
+    list(APPEND USOCKETS_SOURCES "${usockets_SOURCE_DIR}/src/eventing/epoll_kqueue.c")
+  endif()
   add_library(usockets_static STATIC ${USOCKETS_SOURCES})
   target_include_directories(usockets_static PUBLIC "${usockets_SOURCE_DIR}/src")
   # uSockets needs LIBUS_NO_SSL unless we link OpenSSL
   target_compile_definitions(usockets_static PUBLIC LIBUS_NO_SSL)
+  if(WIN32)
+    target_link_libraries(usockets_static PUBLIC $<IF:$<TARGET_EXISTS:libuv::uv_a>,libuv::uv_a,libuv::uv>)
+  endif()
   set_target_properties(usockets_static PROPERTIES FOLDER "benchmarks/deps")
 
   AeronetAddExternalExecutable(uwebsockets-bench-server uwebsockets_server.cpp)
@@ -259,7 +296,11 @@ if(AERONET_BENCH_ENABLE_UWEBSOCKETS AND DEFINED uwebsockets_SOURCE_DIR AND DEFIN
     "${uwebsockets_SOURCE_DIR}/src"
     "${usockets_SOURCE_DIR}/src"
   )
-  target_link_libraries(uwebsockets-bench-server PRIVATE usockets_static z)
+  if(WIN32)
+    target_link_libraries(uwebsockets-bench-server PRIVATE usockets_static ZLIB::ZLIB)
+  else()
+    target_link_libraries(uwebsockets-bench-server PRIVATE usockets_static z)
+  endif()
   set_target_properties(uwebsockets-bench-server PROPERTIES FOLDER "benchmarks/servers")
 
   if(AERONET_IPO_SUPPORTED AND CMAKE_BUILD_TYPE STREQUAL "Release")
@@ -337,7 +378,8 @@ configure_file(
 
 # Source script must be executable (chmod +x run_benchmarks.py)
 
-if(AERONET_BUILD_TESTS)
+# The runner drives POSIX tools (taskset, wrk, h2load, /proc, the resource module): not testable on Windows.
+if(AERONET_BUILD_TESTS AND NOT WIN32)
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)
     add_test(

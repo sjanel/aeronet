@@ -12,7 +12,7 @@
 
 #include "aeronet/errno-throw.hpp"
 
-#ifdef _WIN32
+#ifdef AERONET_WINDOWS
 #include <io.h>
 #else
 #include <unistd.h>
@@ -22,7 +22,7 @@ namespace aeronet::test {
 
 namespace {
 
-#ifdef _WIN32
+#ifdef AERONET_WINDOWS
 int StdoutFd() { return ::_fileno(stdout); }
 int FileFd(std::FILE* file) { return ::_fileno(file); }
 int DupFd(int fd) { return ::_dup(fd); }

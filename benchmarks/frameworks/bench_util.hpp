@@ -1,22 +1,31 @@
 #pragma once
 
+#ifdef AERONET_WINDOWS
+#include <winsock2.h>
+
+#include <algorithm>
+
+#else
 #include <sys/socket.h>
+#endif
 
 #include <atomic>
-#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <random>
 #include <string>
+#include <string_view>
 
 #include "aeronet/char-hexadecimal-converter.hpp"
 #include "aeronet/decimal-writer.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/memory-utils-sv.hpp"
+#include "aeronet/native-handle.hpp"
 #include "aeronet/nchars.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/system-error.hpp"
@@ -26,9 +35,6 @@
 // (Pregen pools are declared inside the benchutil namespace below)
 
 namespace aeronet::benchutil {
-
-inline constexpr std::string kBodyPath = "/body";
-inline constexpr std::string kHeaderPath = "/headers";
 
 // Pre-generated string pools to avoid per-request RNG or allocation noise during benchmarks.
 struct PregenPool {
@@ -123,16 +129,22 @@ inline void forEachHeader(std::string_view hdrBlock, Fn&& cb) {
 }
 
 // Blocking recv helper - returns bytes read, 0 on close, -1 on timeout.
-inline int64_t blockingRecv(int fd, char* buf, std::size_t len, std::chrono::steady_clock::time_point deadline) {
+inline int64_t blockingRecv(NativeHandle fd, char* buf, std::size_t len,
+                            std::chrono::steady_clock::time_point deadline) {
   while (std::chrono::steady_clock::now() < deadline) {
+#ifdef AERONET_WINDOWS
+    const auto nb =
+        ::recv(fd, buf, static_cast<int>(std::min(len, static_cast<std::size_t>(std::numeric_limits<int>::max()))), 0);
+#else
     const auto nb = ::recv(fd, buf, len, 0);
+#endif
     if (nb > 0) {
       return nb;
     }
     if (nb == 0) {
       return 0;  // connection closed
     }
-    if (errno == aeronet::error::kInterrupted) {
+    if (LastSystemError() == aeronet::error::kInterrupted) {
       continue;
     }
     return 0;  // error treated as close
@@ -176,7 +188,7 @@ inline bool isChunkedEncoding(std::string_view headers) {
 }
 
 // Issue HTTP request and return response body size. Optimized for benchmark hot path.
-inline std::optional<std::size_t> requestBodySize(std::string_view method, std::string_view path, int fd,
+inline std::optional<std::size_t> requestBodySize(std::string_view method, std::string_view path, NativeHandle fd,
                                                   std::size_t requestedSize, bool keepAlive) {
   static constexpr std::string_view kSizeParam = "?size=";
   static constexpr std::string_view kHeaders = " HTTP/1.1\r\nHost: h\r\nConnection: ";
@@ -288,8 +300,8 @@ inline std::optional<std::size_t> requestBodySize(std::string_view method, std::
     const char* lineStart = buf.data() + pos;
     const char* crlfPos = nullptr;
     while (crlfPos == nullptr) {
-      std::string_view remaining(buf.data() + pos, buf.size() - pos);
-      auto idx = remaining.find(aeronet::http::CRLF);
+      const std::string_view remaining(buf.data() + pos, buf.size() - pos);
+      const auto idx = remaining.find(aeronet::http::CRLF);
       if (idx != std::string_view::npos) {
         crlfPos = buf.data() + pos + idx;
       } else if (!ensureBytes(buf.size() + 32)) {
@@ -300,11 +312,11 @@ inline std::optional<std::size_t> requestBodySize(std::string_view method, std::
     // Parse hex chunk size
     std::size_t chunkSz = 0;
     for (const char* pc = lineStart; pc < crlfPos; ++pc) {
-      int digit = aeronet::FromHexDigit(*pc);
+      const int digit = aeronet::FromHexDigit(*pc);
       if (digit < 0) {
         break;
       }
-      chunkSz = (chunkSz << 4) | static_cast<std::size_t>(digit);
+      chunkSz = (chunkSz << 4U) | static_cast<std::size_t>(digit);
     }
 
     pos = static_cast<std::size_t>(crlfPos - buf.data()) + 2;  // past CRLF
