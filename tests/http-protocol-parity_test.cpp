@@ -2,6 +2,7 @@
 // HttpClient: both protocols must answer them the same way.
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -19,6 +20,7 @@
 #include "aeronet/compression-test-helpers.hpp"
 #include "aeronet/cors-policy.hpp"
 #include "aeronet/encoding.hpp"
+#include "aeronet/file.hpp"
 #include "aeronet/format-lite.hpp"
 #include "aeronet/http-client-config.hpp"
 #include "aeronet/http-client.hpp"
@@ -905,6 +907,58 @@ TEST_P(ProtocolParity, MultiRangeOfLargeFile) {
               [](auto& req) { req.headerAddLine(http::Range, "bytes=0-2999999,4000000-6999999"); });
   EXPECT_EQ(resp.status(), http::StatusCodeOK);
   EXPECT_EQ(resp.bodyInMemory().size(), kFileSize);
+}
+
+// A streamed file without bytes to send (HEAD request, empty file or slice) completes its response: over HTTP/2 its
+// HEADERS end the stream, which is closed. One connection answers more requests than the HTTP/2 concurrency limit (100
+// streams by default). The HTTP/2 framing: StreamingHandlerFileWithoutBodyEndsTheStreamOnItsHeaders in
+// http2-protocol-handler_test.cpp.
+TEST_P(ProtocolParity, StreamedFileWithoutBytesCompletesTheResponse) {
+  static constexpr std::string_view kContent = "file-content";
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile file(tmpDir, kContent);
+  test::ScopedTempFile emptyFile(tmpDir, std::string_view{});
+  const std::string filePath = file.filePath().string();
+  const std::string emptyFilePath = emptyFile.filePath().string();
+  static constexpr auto kGetHead = http::Method::GET | http::Method::HEAD;
+  ts.router().setPath(kGetHead, "/file", [filePath](const HttpRequestView&, HttpResponseWriter& writer) {
+    writer.file(File(filePath), "text/plain");
+    writer.end();
+  });
+  ts.router().setPath(kGetHead, "/empty-file", [emptyFilePath](const HttpRequestView&, HttpResponseWriter& writer) {
+    writer.file(File(emptyFilePath), "text/plain");
+    writer.end();
+  });
+  ts.router().setPath(http::Method::GET, "/empty-slice",
+                      [filePath](const HttpRequestView&, HttpResponseWriter& writer) {
+                        writer.file(File(filePath), kContent.size(), 0, "text/plain");
+                        writer.end();
+                      });
+
+  struct Case {
+    http::Method method;
+    std::string_view target;
+  };
+  static constexpr std::array kCases{Case{http::Method::HEAD, "/file"}, Case{http::Method::GET, "/empty-file"},
+                                     Case{http::Method::HEAD, "/empty-file"}, Case{http::Method::GET, "/empty-slice"}};
+  HttpClientConfig cfg;
+  cfg.withHttpVersion(GetParam());
+  // A response that never ends fails the test in a few seconds.
+  cfg.requestTimeout = std::chrono::seconds{5};
+  HttpClient client(std::move(cfg));
+  for (int round = 0; round < 30; ++round) {
+    for (const Case& testCase : kCases) {
+      SCOPED_TRACE(Format("{} {} round {}", http::MethodToStr(testCase.method), testCase.target, round));
+      auto resp = client.request(client.makeRequest(testCase.method, url(testCase.target)));
+      ASSERT_TRUE(resp.has_value());
+      EXPECT_EQ(resp->status(), http::StatusCodeOK);
+      EXPECT_TRUE(resp->bodyInMemory().empty());
+    }
+  }
+  // The file with bytes, on the same connection.
+  auto resp = client.request(client.makeRequest(http::Method::GET, url("/file")));
+  ASSERT_TRUE(resp.has_value());
+  EXPECT_EQ(resp->bodyInMemory(), kContent);
 }
 
 // A file that shrinks after the size of its response was announced cannot complete it. Over HTTP/2 its stream is reset
