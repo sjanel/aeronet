@@ -1,8 +1,11 @@
 #pragma once
 
 #include <cassert>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
+#include <ranges>
 #include <span>
 #include <string_view>
 
@@ -24,9 +27,6 @@
 #endif
 
 #ifdef AERONET_ENABLE_OPENSSL
-#include <concepts>
-#include <initializer_list>
-#include <ranges>
 #include <utility>
 
 #include "aeronet/tls-config.hpp"
@@ -512,13 +512,21 @@ struct HttpServerConfig {
 
   // Set the CONNECT target allowlist (hostnames or IP strings), replacing existing entries. Empty disables CONNECT;
   // "*" allows every host and port; otherwise, the target host must exactly match an entry (case-insensitive).
-  template <class InputIt>
-  HttpServerConfig& withConnectAllowlist(InputIt first, InputIt last) {
+  template <std::ranges::input_range R = std::initializer_list<std::string_view>>
+    requires std::convertible_to<std::ranges::range_reference_t<R>, std::string_view>
+  HttpServerConfig& withConnectAllowlist(R&& protos) {
     connectAllowlist.clear();
-    for (auto it = first; it != last; ++it) {
-      connectAllowlist.append(*it);
+    for (auto&& proto : protos) {
+      connectAllowlist.append(std::string_view(proto));
     }
     return *this;
+  }
+
+  // Set the CONNECT target allowlist (hostnames or IP strings), replacing existing entries. Empty disables CONNECT;
+  // "*" allows every host and port; otherwise, the target host must exactly match an entry (case-insensitive).
+  template <class InputIt>
+  HttpServerConfig& withConnectAllowlist(InputIt first, InputIt last) {
+    return withConnectAllowlist(std::ranges::subrange(first, last));
   }
 
 #ifdef AERONET_ENABLE_OPENSSL
@@ -541,10 +549,10 @@ struct HttpServerConfig {
   HttpServerConfig& withTlsKtlsMode(TLSConfig::KtlsMode mode);
 
   // Set (overwrite) ALPN protocol preference list. Order matters; first matching protocol is selected.
-  template <std::ranges::input_range R>
+  template <std::ranges::input_range R = std::initializer_list<std::string_view>>
     requires std::convertible_to<std::ranges::range_reference_t<R>, std::string_view>
   HttpServerConfig& withTlsAlpnProtocols(R&& protos) {
-    auto& tlsCfg = ensureTls();
+    TLSConfig& tlsCfg = ensureTls();
     tlsCfg.withTlsAlpnProtocols(std::forward<R>(protos));
     return *this;
   }
@@ -553,13 +561,6 @@ struct HttpServerConfig {
   template <class InputIt>
   HttpServerConfig& withTlsAlpnProtocols(InputIt first, InputIt last) {
     return withTlsAlpnProtocols(std::ranges::subrange(first, last));
-  }
-
-  // Set (overwrite) ALPN protocol preference list. Order matters; first matching protocol is selected.
-  template <typename T>
-    requires std::convertible_to<T, std::string_view>
-  HttpServerConfig& withTlsAlpnProtocols(std::initializer_list<T> protos) {
-    return withTlsAlpnProtocols(std::ranges::subrange(protos.begin(), protos.end()));
   }
 
   // Require ALPN negotiation success (handshake aborts if client and server share no protocol).

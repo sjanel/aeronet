@@ -2,7 +2,6 @@
 
 #include <gtest/gtest.h>
 
-#include <array>
 #include <string_view>
 #include <utility>
 
@@ -45,10 +44,10 @@ TEST(MergeableHeaders, CookieIsSemicolon) {
 TEST(MergeableHeaders, MergeSeparators) {
   static constexpr std::pair<char, std::string_view> kSeparators[]{{';', "; "}, {',', ","}, {' ', " "}, {'\n', "\n"}};
   for (const auto& [mergeSep, expected] : kSeparators) {
-    std::array<char, 3> buf{'x', 'x', 'x'};
+    char buf[]{'x', 'x', 'x'};
     EXPECT_EQ(http::MergeSeparatorSize(mergeSep), expected.size());
-    const char* pEnd = http::AppendMergeSeparator(mergeSep, buf.data());
-    EXPECT_EQ(std::string_view(buf.data(), pEnd), expected);
+    const char* pEnd = http::AppendMergeSeparator(mergeSep, buf);
+    EXPECT_EQ(std::string_view(buf, static_cast<std::size_t>(pEnd - buf)), expected);
     EXPECT_EQ(buf[expected.size()], 'x');
   }
 }
@@ -93,8 +92,8 @@ TEST(MergeableHeaders, UnknownHeaderHonorsMergeFlag) {
 TEST(MergeableHeaders, NoAccidentalTableCollisions) {
   // Sanity: calling the function with each known header twice produces stable result; acts as a rudimentary
   // duplicate guard (compile-time table already static_asserts ordering, but not duplicates).
-  static constexpr std::array<std::pair<std::string_view, char>, 5> probe{
-      {{"accept", ','}, {"cookie", ';'}, {"user-agent", ' '}, {"authorization", '\0'}, {"host", '\0'}},
+  static constexpr std::pair<std::string_view, char> probe[]{
+      {"accept", ','}, {"cookie", ';'}, {"user-agent", ' '}, {"authorization", '\0'}, {"host", '\0'},
   };
   for (auto [key, expected] : probe) {
     EXPECT_EQ(expected, http::ReqHeaderValueSeparator(key, true));

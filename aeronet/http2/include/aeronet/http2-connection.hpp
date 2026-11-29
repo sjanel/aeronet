@@ -1,6 +1,5 @@
 #pragma once
 
-#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -391,7 +390,7 @@ class Http2Connection {
     [[nodiscard]] std::size_t framePayloadSize(uint32_t frameIndex) const noexcept;
 
     [[nodiscard]] const std::byte* frameHeader(uint32_t frameIndex) const noexcept {
-      return frameIndex == 0 ? _firstHeader.data()
+      return frameIndex == 0 ? _firstHeader
                              : _continuationHeaders.data() + (static_cast<std::ptrdiff_t>(frameIndex - 1U) *
                                                               static_cast<std::ptrdiff_t>(FrameHeader::kSize));
     }
@@ -406,7 +405,7 @@ class Http2Connection {
     uint32_t _maxFrameSize{0};
     uint32_t _frameIndex{0};
     uint32_t _framePayloadOffset{0};
-    std::array<std::byte, FrameHeader::kSize> _firstHeader{};
+    std::byte _firstHeader[FrameHeader::kSize]{};
     uint8_t _headerOffset{0};
   };
 

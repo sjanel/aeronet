@@ -22,7 +22,6 @@
 #include <sys/types.h>
 
 #include <algorithm>
-#include <array>
 #include <bit>
 #include <cerrno>
 #include <cstddef>
@@ -691,7 +690,7 @@ TEST(TlsContextTest, InvalidMaxVersionThrows) {
 TEST(TlsContextTest, CipherPolicyAppliesPredefinedSuites) {
   auto certKey = CertKeyCache::Get().localhost;
 
-  constexpr std::array policies{
+  constexpr TLSConfig::CipherPolicy policies[]{
       TLSConfig::CipherPolicy::Modern,
       TLSConfig::CipherPolicy::Compatibility,
       TLSConfig::CipherPolicy::Legacy,

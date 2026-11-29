@@ -6,6 +6,7 @@
 
 #include <quickjs.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -20,6 +21,7 @@
 #include "aeronet/http-client.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-header-is-valid.hpp"
+#include "aeronet/http-header-value-reverse-tokens-iterator.hpp"
 #include "aeronet/http-message-common.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request.hpp"
@@ -29,6 +31,8 @@
 #include "aeronet/log.hpp"
 #include "aeronet/lower-ascii-key.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/string-equal-ignore-case.hpp"
+#include "aeronet/string-trim.hpp"
 #include "aeronet/web-client-config.hpp"
 #include "cors.hpp"
 #include "html-encoding.hpp"
@@ -194,6 +198,133 @@ class BodyBytes {
 // What request() and requestSync() do with the request of their arguments: queue it with its callback, or send it.
 using RequestUse = JSValue (*)(Page& page, RequestQueue::Request&& request, JSValueConst callback);
 
+// The forbidden request-header names of the Fetch Standard, lower-case, but for the prefixes and the method overrides.
+constexpr LowerAsciiKey kForbiddenRequestHeaders[]{
+    "accept-charset",
+    "accept-encoding",
+    "access-control-request-headers",
+    "access-control-request-method",
+    "connection",
+    "content-length",
+    "cookie",
+    "cookie2",
+    "date",
+    "dnt",
+    "expect",
+    "host",
+    "keep-alive",
+    "origin",
+    "referer",
+    "set-cookie",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "via",
+};
+
+// The headers that override the method of a request for some servers.
+constexpr std::string_view kMethodOverrideHeaders[]{"x-http-method", "x-http-method-override", "x-method-override"};
+
+// Whether the header 'name' (lower-case) is set by the browser, never by a script (Fetch "forbidden request-header"):
+// Host, Cookie, Origin, Referer, Content-Length... and the names starting with "proxy-" or "sec-". 'value' is that of
+// the header: the X-HTTP-Method(-Override) headers are only forbidden with the CONNECT, TRACE and TRACK methods.
+[[nodiscard]] bool IsForbiddenRequestHeader(LowerAsciiKey name, std::string_view value) noexcept {
+  if (name.get().starts_with("proxy-") || name.get().starts_with("sec-") ||
+      std::ranges::contains(kForbiddenRequestHeaders, name)) {
+    return true;
+  }
+  if (!std::ranges::contains(kMethodOverrideHeaders, name)) {
+    return false;
+  }
+  return http::HeaderValueListContainsCI(value, "connect") || http::HeaderValueListContainsCI(value, "trace") ||
+         http::HeaderValueListContainsCI(value, "track");
+}
+
+// The maximum size of the value of a CORS-safelisted request header.
+constexpr std::size_t kMaxSafelistedValueSize = 128;
+
+// Fetch "CORS-unsafe request-header byte".
+constexpr bool IsCorsUnsafeByte(char ch) noexcept {
+  const auto byte = static_cast<unsigned char>(ch);
+  if (byte < 0x20U) {
+    return byte != '\t';
+  }
+  return std::string_view("\"():<>?@[\\]{}\x7F").contains(ch);
+}
+
+constexpr bool HasCorsUnsafeByte(std::string_view value) noexcept {
+  return std::ranges::any_of(value, IsCorsUnsafeByte);
+}
+
+// The value of Accept-Language and Content-Language: only these bytes.
+constexpr bool IsLanguageByte(char ch) noexcept {
+  return (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+         std::string_view(" *,-.;=").contains(ch);
+}
+
+// Whether the Content-Type 'value' is of a type that an HTML form can send: its essence (before the parameters) is
+// application/x-www-form-urlencoded, multipart/form-data or text/plain, case-insensitively.
+constexpr bool IsFormContentType(std::string_view value) noexcept {
+  const std::string_view essence = TrimOws(value.substr(0, value.find(';')));
+  return CaseInsensitiveEqual(essence, "application/x-www-form-urlencoded") ||
+         CaseInsensitiveEqual(essence, "multipart/form-data") || CaseInsensitiveEqual(essence, "text/plain");
+}
+
+constexpr bool IsDigit(char ch) noexcept { return ch >= '0' && ch <= '9'; }
+
+// Fetch "simple range header value": "bytes=" followed by a start and an optional end, or by "-" and an end... only the
+// forms with a start are safelisted: "bytes=N-" and "bytes=N-M" with N <= M.
+constexpr bool IsSimpleRange(std::string_view value) noexcept {
+  if (!value.starts_with("bytes=")) {
+    return false;
+  }
+
+  value.remove_prefix(std::string_view("bytes=").size());
+
+  const auto dash = value.find('-');
+  if (dash == 0 || dash == std::string_view::npos) {
+    return false;
+  }
+
+  const std::string_view start = value.substr(0, dash);
+  const std::string_view end = value.substr(dash + 1);
+  if (!std::ranges::all_of(start, IsDigit) || !std::ranges::all_of(end, IsDigit)) {
+    return false;
+  }
+
+  // Without leading zeros, a longer number is a larger one.
+  const auto significant = [](std::string_view digits) {
+    return digits.substr(std::min(digits.find_first_not_of('0'), digits.size()));
+  };
+
+  const std::string_view first = significant(start);
+  const std::string_view last = significant(end);
+  return end.empty() || first.size() < last.size() || (first.size() == last.size() && first <= last);
+}
+
+// Whether the header 'name' (lower-case) of 'value' can be sent to another origin without a preflight (Fetch
+// "CORS-safelisted request-header"): Accept, Accept-Language, Content-Language, a Content-Type of a form or of text,
+// a simple Range, within 128 bytes.
+[[nodiscard]] bool IsCorsSafelistedRequestHeader(LowerAsciiKey name, std::string_view value) noexcept {
+  if (value.size() > kMaxSafelistedValueSize) {
+    return false;
+  }
+  if (name == http::Accept) {
+    return !HasCorsUnsafeByte(value);
+  }
+  if (name == "accept-language" || name == "content-language") {
+    return std::ranges::all_of(value, IsLanguageByte);
+  }
+  if (name == http::ContentType) {
+    return !HasCorsUnsafeByte(value) && IsFormContentType(value);
+  }
+  if (name == http::Range) {
+    return IsSimpleRange(value);
+  }
+  return false;
+}
+
 // The request of the arguments of request() or requestSync(), given to use(page, request, callback) whose result is
 // returned. JS_EXCEPTION, with a TypeError thrown, for a request that fetch() refuses: an unsupported method or URL, a
 // request to another origin in the same-origin mode, an unsafe one in the no-cors mode, a body with GET or HEAD, an
@@ -287,27 +418,29 @@ JSValue MakeRequest(JSContext* pCtx, JSValueConst* argv, RequestUse use, JSValue
                                static_cast<int>(value.size()), value.data());
     }
 
-    if (IsForbiddenRequestHeader(name, value)) {
+    LowerAsciiKey key(name);
+
+    if (IsForbiddenRequestHeader(key, value)) {
       continue;  // set by the browser: ignored, as by the Headers of a request
     }
 
     // The values of a name are combined, each within 128 bytes when safelisted: the total of the safelisted values
     // stays below 1024 bytes (Fetch "CORS-unsafe request-header names").
-    if (!IsCorsSafelistedRequestHeader(name, value)) {
+    if (!IsCorsSafelistedRequestHeader(key, value)) {
       request.corsHeaders.append(request.corsHeaders.empty() ? std::string_view{} : std::string_view(","));
       request.corsHeaders.append(name);
     }
 
-    accept = accept || name == "accept";
+    accept = accept || key == http::Accept;
 
-    if (name == "content-type") {
+    if (key == http::ContentType) {
       if (!body.empty() && !IsValidContentType(value)) {
         return JS_ThrowTypeError(pCtx, "aeronet: unsupported Content-Type '%.*s'", static_cast<int>(value.size()),
                                  value.data());
       }
       contentType = value;
     } else {
-      request.http.header(LowerAsciiKey(name), value);
+      request.http.header(key, value);
     }
   }
   if (requestMode == RequestMode::NoCors && !request.corsHeaders.empty()) {

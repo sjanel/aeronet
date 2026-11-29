@@ -2,7 +2,6 @@
 
 #include <gtest/gtest.h>
 
-#include <array>
 #include <bit>
 #include <cstdint>
 #include <filesystem>
@@ -1686,7 +1685,7 @@ TopLevelConfig MakeNonDefaultTopLevelConfig() {
       .withTlsOcspStapleFile("/tls/ocsp.der")
       .withTlsCrlFile("/tls/crl.pem", true)
       .withTlsKeyLogFile("/tmp/keys.log")
-      .withTlsAlpnProtocols(std::array<std::string_view, 2>{"h2", "http/1.1"})
+      .withTlsAlpnProtocols({"h2", "http/1.1"})
       .withTlsTrustedClientCert("TRUSTED CERT 1")
       .withTlsTrustedClientCert("TRUSTED CERT 2")
       .withTlsSniCertificateFiles("example.com", "/tls/example.crt", "/tls/example.key")
@@ -1718,8 +1717,7 @@ TopLevelConfig MakeNonDefaultTopLevelConfig() {
   server.globalHeaders.clear();
   server.globalHeaders.append("server: test");
   server.globalHeaders.append("x-frame-options: DENY");
-  const std::string_view connectTargets[]{"example.com", "10.0.0.1"};
-  server.withConnectAllowlist(std::begin(connectTargets), std::end(connectTargets));
+  server.withConnectAllowlist({"example.com", "10.0.0.1"});
   server.builtinProbes.withLivenessPath("/live")
       .withReadinessPath("/ready")
       .withStartupPath("/startup")

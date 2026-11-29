@@ -3,7 +3,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -196,7 +195,7 @@ TEST(PlainTransport, GatherWriteReturnsEarlyOnZeroWriteAfterPartialBatch) {
   test::SetSendmsgActions(writeFd, {IoAction{6, 0}, IoAction{0, 0}});
 
   PlainTransport transport(writeFd);
-  const std::array<std::string_view, 3> fragments{"HEAD", "BODY", "TAIL"};
+  const std::string_view fragments[]{"HEAD", "BODY", "TAIL"};
 
   const auto result = transport.write(std::span<const std::string_view>(fragments));
   EXPECT_EQ(result.bytesProcessed, 6U);
@@ -256,16 +255,16 @@ TEST(PlainTransport, GatherWriteUsesSendmsgForAllFragments) {
   BaseFd writeFdGuard(fds[1]);
 
   PlainTransport transport(fds[1]);
-  const std::array<std::string_view, 4> fragments{"HEAD", "", "BODY", "TAIL"};
+  const std::string_view fragments[]{"HEAD", "", "BODY", "TAIL"};
 
   const auto result = transport.write(std::span<const std::string_view>(fragments));
   EXPECT_EQ(result.bytesProcessed, 12U);
   EXPECT_EQ(result.want, TransportHint::None);
 
-  std::array<char, 16> received{};
-  const auto bytesRead = ::read(fds[0], received.data(), received.size());
+  char received[16]{};
+  const auto bytesRead = ::read(fds[0], received, std::size(received));
   ASSERT_EQ(bytesRead, 12);
-  EXPECT_EQ(std::string_view(received.data(), 12), "HEADBODYTAIL");
+  EXPECT_EQ(std::string_view(received, 12), "HEADBODYTAIL");
 }
 
 TEST(PlainTransport, GatherWriteProcessesMoreThanOneSystemBatch) {
@@ -275,16 +274,16 @@ TEST(PlainTransport, GatherWriteProcessesMoreThanOneSystemBatch) {
   BaseFd writeFdGuard(fds[1]);
 
   PlainTransport transport(fds[1]);
-  std::array<std::string_view, 70> fragments;
-  fragments.fill("x");
+  std::string_view fragments[70];
+  std::ranges::fill(fragments, "x");
 
   const auto result = transport.write(std::span<const std::string_view>(fragments));
-  EXPECT_EQ(result.bytesProcessed, fragments.size());
+  EXPECT_EQ(result.bytesProcessed, std::size(fragments));
   EXPECT_EQ(result.want, TransportHint::None);
 
-  std::array<char, 70> received{};
-  const auto bytesRead = ::read(fds[0], received.data(), received.size());
-  ASSERT_EQ(bytesRead, static_cast<int64_t>(received.size()));
+  char received[70]{};
+  const auto bytesRead = ::read(fds[0], received, std::size(received));
+  ASSERT_EQ(bytesRead, static_cast<int64_t>(std::size(received)));
   EXPECT_TRUE(std::ranges::all_of(received, [](char ch) { return ch == 'x'; }));
 }
 
@@ -297,7 +296,7 @@ TEST(PlainTransport, GatherWriteTracksPartialProgressAcrossFragments) {
   test::SetSendmsgActions(fds[1], {IoAction{6, 0}, IoAction{-1, error::kWouldBlock}});
 
   PlainTransport transport(fds[1]);
-  const std::array<std::string_view, 3> fragments{"HEAD", "BODY", "TAIL"};
+  const std::string_view fragments[]{"HEAD", "BODY", "TAIL"};
 
   const auto result = transport.write(std::span<const std::string_view>(fragments));
   EXPECT_EQ(result.bytesProcessed, 6U);
@@ -310,7 +309,7 @@ TEST(PlainTransport, GatherWriteTracksPartialProgressAcrossFragments) {
 TEST(PlainTransport, WritesToClosedPeerFailWithoutSigpipe) {
   test::DefaultSigpipeScope sigpipeScope;
 
-  const std::array<std::string_view, 3> fragments{"HEAD", "BODY", "TAIL"};
+  const std::string_view fragments[]{"HEAD", "BODY", "TAIL"};
   for (int writePath = 0; writePath < 3; ++writePath) {
     int fds[2];
     ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
@@ -520,7 +519,7 @@ TEST(TransportTest, CustomBackendDispatchesProvidedOperations) {
   EXPECT_EQ(transport.write("abc").bytesProcessed, 3U);
   EXPECT_EQ(transport.write("HEAD", "BODY").bytesProcessed, 8U);
 
-  const std::array<std::string_view, 3> fragments{"A", "", "BC"};
+  const std::string_view fragments[]{"A", "", "BC"};
   EXPECT_EQ(transport.write(std::span<const std::string_view>(fragments)).bytesProcessed, 3U);
   EXPECT_TRUE(transport.supportsSendfile());
   EXPECT_FALSE(transport.handshakeDone());
@@ -533,7 +532,7 @@ TEST(TransportTest, CustomBackendDispatchesProvidedOperations) {
 }
 
 TEST(TransportTest, GatherFallbackPreservesOrderingAndStopsOnShortWrite) {
-  const std::array<std::string_view, 3> fragments{"HEAD", "", "BODY"};
+  const std::string_view fragments[]{"HEAD", "", "BODY"};
 
   OrderedDefaultsTransport complete(false);
   Transport completeBase = Transport::Borrow(complete);
@@ -601,10 +600,10 @@ TEST(PlainTransport, SendFileTransfersFileToSocketPeer) {
     remaining -= res.bytesProcessed;
   }
 
-  std::array<char, 64> buf{};
-  const auto nbRead = ::read(sv[1], buf.data(), buf.size());
+  char buf[64]{};
+  const auto nbRead = ::read(sv[1], buf, std::size(buf));
   ASSERT_EQ(nbRead, static_cast<int64_t>(kPayload.size()));
-  EXPECT_EQ(std::string_view(buf.data(), kPayload.size()), kPayload);
+  EXPECT_EQ(std::string_view(buf, kPayload.size()), kPayload);
 }
 
 TEST(PlainTransport, SendFileReportsWriteReadyOnWouldBlockAndRetriesOnEINTR) {
@@ -703,9 +702,9 @@ TEST(PlainTransport, TwoBufWriteWithEmptySecondBufferUsesSingleSend) {
   EXPECT_EQ(test::g_sendmsg_actions.size(fds[1]), 1U);
   test::g_sendmsg_actions.reset();
 
-  std::array<char, 16> received{};
-  ASSERT_EQ(::read(fds[0], received.data(), received.size()), 13);
-  EXPECT_EQ(std::string_view(received.data(), 13), "HEAD-AND-BODY");
+  char received[16]{};
+  ASSERT_EQ(::read(fds[0], received, std::size(received)), 13);
+  EXPECT_EQ(std::string_view(received, 13), "HEAD-AND-BODY");
 
   // send() faults on the single buffer path are reported as for any other write.
   test::SetWriteActions(fds[1], {IoAction{4, 0}, IoAction{-1, error::kWouldBlock}});
@@ -737,21 +736,21 @@ TEST(PlainTransport, GatherWriteWithSingleFragmentUsesSend) {
   PlainTransport transport(fds[1]);
   // Empty fragments are skipped: a single remaining buffer is written with send(), not sendmsg().
   test::SetSendmsgActions(fds[1], {IoAction{-1, error::kBrokenPipe}});
-  const std::array<std::string_view, 3> fragments{"", "FRAME", ""};
+  const std::string_view fragments[]{"", "FRAME", ""};
   const auto res = transport.write(std::span<const std::string_view>(fragments));
   EXPECT_EQ(res.bytesProcessed, 5U);
   EXPECT_EQ(res.want, TransportHint::None);
   EXPECT_EQ(test::g_sendmsg_actions.size(fds[1]), 1U);
   test::g_sendmsg_actions.reset();
 
-  std::array<char, 8> received{};
-  ASSERT_EQ(::read(fds[0], received.data(), received.size()), 5);
-  EXPECT_EQ(std::string_view(received.data(), 5), "FRAME");
+  char received[8]{};
+  ASSERT_EQ(::read(fds[0], received, std::size(received)), 5);
+  EXPECT_EQ(std::string_view(received, 5), "FRAME");
 
   // After a partial sendmsg of two fragments, the single remaining part goes through send().
   test::SetSendmsgActions(fds[1], {IoAction{6, 0}});
   test::SetWriteActions(fds[1], {IoAction{-1, error::kWouldBlock}});
-  const std::array<std::string_view, 2> twoFragments{"HEAD", "BODY"};
+  const std::string_view twoFragments[]{"HEAD", "BODY"};
   const auto partial = transport.write(std::span<const std::string_view>(twoFragments));
   EXPECT_EQ(partial.bytesProcessed, 6U);
   EXPECT_EQ(partial.want, TransportHint::WriteReady);

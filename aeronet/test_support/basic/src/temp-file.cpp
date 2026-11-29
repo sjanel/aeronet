@@ -16,7 +16,6 @@
 #define AERONET_UNLINK ::unlink
 #endif
 
-#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -59,8 +58,8 @@ std::mt19937_64& threadRng() {
     const auto now = static_cast<uint64_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count());
     const auto tid = static_cast<uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
     const auto addr = reinterpret_cast<uint64_t>(&rd);
-    std::array<uint64_t, 4> seeds{static_cast<uint64_t>(rd()), now, tid, addr};
-    std::seed_seq seq(seeds.begin(), seeds.end());
+    uint64_t seeds[]{static_cast<uint64_t>(rd()), now, tid, addr};
+    std::seed_seq seq(std::begin(seeds), std::end(seeds));
     return std::mt19937_64(seq);
   }();
   return engine;

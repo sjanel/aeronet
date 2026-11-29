@@ -1,7 +1,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -148,7 +147,7 @@ struct ParsedFrame {
 
 [[nodiscard]] RawBytes BuildSettingsFrame(const Http2Config& cfg) {
   // Keep the same order as Http2Connection::sendSettings().
-  std::array<SettingsEntry, 6> entries = {
+  const SettingsEntry entries[]{
       SettingsEntry{SettingsParameter::HeaderTableSize, cfg.headerTableSize},
       SettingsEntry{SettingsParameter::EnablePush, 0U},
       SettingsEntry{SettingsParameter::MaxConcurrentStreams, cfg.maxConcurrentStreams},
@@ -824,7 +823,7 @@ TEST(Http2Core, DrainSendsAGoAwayAndClosesTheConnectionsOnceTheirStreamsAreAnswe
   EXPECT_EQ(goAwayLastStreamIds, vector<uint32_t>{1});
 
   // Its open stream is still served.
-  const std::array body{std::byte{'d'}, std::byte{'o'}, std::byte{'n'}, std::byte{'e'}};
+  const std::byte body[]{std::byte{'d'}, std::byte{'o'}, std::byte{'n'}, std::byte{'e'}};
   ASSERT_EQ(busy.client.sendData(1, body, true), ErrorCode::NoError);
   busy.writePending();
   const auto responseDeadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
@@ -1214,9 +1213,9 @@ TEST(Http2Core, ContinuationFrameOnWrongStreamIsProtocolError) {
 
   // Start a HEADERS frame that requires continuation (END_HEADERS not set).
   RawBytes buf;
-  std::array<std::byte, 1> headerBlock = {std::byte{0x82}};  // :method: GET
+  std::byte headerBlock[]{std::byte{0x82}};  // :method: GET
   WriteFrame(buf, FrameType::Headers, ComputeHeaderFrameFlags(false, false), 1,
-             static_cast<uint32_t>(headerBlock.size()));
+             static_cast<uint32_t>(std::size(headerBlock)));
   buf.append(headerBlock);
 
   auto res1 = conn.processInput(AsSpan(buf));
@@ -1225,7 +1224,7 @@ TEST(Http2Core, ContinuationFrameOnWrongStreamIsProtocolError) {
   // Send CONTINUATION on a different stream.
   RawBytes cont;
   WriteFrame(cont, FrameType::Continuation, FrameFlags::ContinuationEndHeaders, 3,
-             static_cast<uint32_t>(headerBlock.size()));
+             static_cast<uint32_t>(std::size(headerBlock)));
   cont.unchecked_append(headerBlock);
 
   auto res2 = conn.processInput(AsSpan(cont));
@@ -1241,16 +1240,17 @@ TEST(Http2Core, MissingContinuationThenOtherFrameIsProtocolError) {
 
   // HEADERS without END_HEADERS.
   RawBytes headers;
-  std::array<std::byte, 1> hb = {std::byte{0x82}};
-  WriteFrame(headers, FrameType::Headers, ComputeHeaderFrameFlags(false, false), 1, static_cast<uint32_t>(hb.size()));
+  std::byte hb[]{std::byte{0x82}};
+  WriteFrame(headers, FrameType::Headers, ComputeHeaderFrameFlags(false, false), 1,
+             static_cast<uint32_t>(std::size(hb)));
   headers.append(hb);
   auto res1 = conn.processInput(AsSpan(headers));
   ASSERT_NE(res1.action, Http2Connection::ProcessResult::Action::Error);
 
   // Now send DATA frame instead of CONTINUATION.
   RawBytes data;
-  std::array<std::byte, 1> payload{std::byte{'x'}};
-  PrepareDataFrameGetStartPtr(data, 1, static_cast<uint32_t>(payload.size()), false);
+  std::byte payload[]{std::byte{'x'}};
+  PrepareDataFrameGetStartPtr(data, 1, static_cast<uint32_t>(std::size(payload)), false);
 
   auto res2 = conn.processInput(AsSpan(data));
   EXPECT_EQ(res2.action, Http2Connection::ProcessResult::Action::Error);
@@ -1281,7 +1281,7 @@ TEST(Http2Core, DataIsDeliveredToPeer) {
   // Pump back to process any server responses (e.g., WINDOW_UPDATE).
   Http2Loopback::pump(h2.server, h2.client);
 
-  std::array<std::byte, 5> payload = {std::byte{'h'}, std::byte{'e'}, std::byte{'l'}, std::byte{'l'}, std::byte{'o'}};
+  std::byte payload[]{std::byte{'h'}, std::byte{'e'}, std::byte{'l'}, std::byte{'l'}, std::byte{'o'}};
   ASSERT_EQ(h2.client.sendData(streamId, payload, true), ErrorCode::NoError);
 
   Http2Loopback::pump(h2.client, h2.server);
@@ -1289,7 +1289,7 @@ TEST(Http2Core, DataIsDeliveredToPeer) {
   ASSERT_EQ(h2.serverData.size(), 1U);
   EXPECT_EQ(h2.serverData[0].streamId, streamId);
   EXPECT_TRUE(h2.serverData[0].endStream);
-  ASSERT_EQ(h2.serverData[0].data.size(), payload.size());
+  ASSERT_EQ(h2.serverData[0].data.size(), std::size(payload));
   EXPECT_EQ(static_cast<char>(h2.serverData[0].data[0]), 'h');
 }
 
@@ -1300,7 +1300,7 @@ TEST(Http2Core, SendDataOnUnknownStreamIsProtocolError) {
   auto preface = MakePreface();
   (void)conn.processInput(preface);
 
-  std::array<std::byte, 1> payload = {std::byte{'x'}};
+  std::byte payload[]{std::byte{'x'}};
   EXPECT_EQ(conn.sendData(1, payload, false), ErrorCode::ProtocolError);
 }
 
@@ -1329,7 +1329,7 @@ TEST(Http2Core, SendingMoreThanConnectionSendWindowFails) {
   ASSERT_EQ(h2.client.sendData(streamId, big, false), ErrorCode::NoError);
 
   // One more byte must fail.
-  std::array<std::byte, 1> extra = {std::byte{'b'}};
+  std::byte extra[]{std::byte{'b'}};
   EXPECT_EQ(h2.client.sendData(streamId, extra, false), ErrorCode::FlowControlError);
 }
 
@@ -1361,7 +1361,7 @@ TEST(Http2Core, StreamSendWindowIsEnforced) {
   vector<std::byte> payload(static_cast<std::size_t>(1024), std::byte{'x'});
   ASSERT_EQ(h2.client.sendData(streamId, payload, false), ErrorCode::NoError);
 
-  std::array<std::byte, 1> extra = {std::byte{'y'}};
+  std::byte extra[]{std::byte{'y'}};
   EXPECT_EQ(h2.client.sendData(streamId, extra, false), ErrorCode::FlowControlError);
 }
 
@@ -1376,8 +1376,8 @@ TEST(Http2Core, DataOnStreamZeroIsProtocolError) {
   FeedPrefaceAndSettings(conn);
 
   RawBytes data;
-  std::array<std::byte, 1> payload{std::byte{'x'}};
-  PrepareDataFrameGetStartPtr(data, 0, static_cast<uint32_t>(payload.size()), false);
+  std::byte payload[]{std::byte{'x'}};
+  PrepareDataFrameGetStartPtr(data, 0, static_cast<uint32_t>(std::size(payload)), false);
 
   auto res = conn.processInput(AsSpan(data));
   EXPECT_EQ(res.action, Http2Connection::ProcessResult::Action::Error);
@@ -1391,8 +1391,9 @@ TEST(Http2Core, HeadersOnStreamZeroIsProtocolError) {
   FeedPrefaceAndSettings(conn);
 
   RawBytes headers;
-  std::array<std::byte, 1> hb = {std::byte{0x82}};
-  WriteFrame(headers, FrameType::Headers, ComputeHeaderFrameFlags(false, true), 0, static_cast<uint32_t>(hb.size()));
+  std::byte hb[]{std::byte{0x82}};
+  WriteFrame(headers, FrameType::Headers, ComputeHeaderFrameFlags(false, true), 0,
+             static_cast<uint32_t>(std::size(hb)));
   headers.append(hb);
 
   auto res = conn.processInput(AsSpan(headers));
@@ -1407,8 +1408,9 @@ TEST(Http2Core, UnexpectedContinuationIsProtocolError) {
   FeedPrefaceAndSettings(conn);
 
   RawBytes cont;
-  std::array<std::byte, 1> hb = {std::byte{0x82}};
-  WriteFrame(cont, FrameType::Continuation, FrameFlags::ContinuationEndHeaders, 1, static_cast<uint32_t>(hb.size()));
+  std::byte hb[]{std::byte{0x82}};
+  WriteFrame(cont, FrameType::Continuation, FrameFlags::ContinuationEndHeaders, 1,
+             static_cast<uint32_t>(std::size(hb)));
   cont.unchecked_append(hb);
 
   auto res = conn.processInput(AsSpan(cont));
@@ -1444,7 +1446,7 @@ TEST(Http2Core, PriorityInfoFromHeadersIsStoredOnStream) {
   // Build a HEADERS frame with PRIORITY flag.
   // Wire weight 55 => logical weight 56 (RFC 9113 §5.3.1: add one to wire value)
   RawBytes buf;
-  std::array<std::byte, 1> hb = {std::byte{0x82}};
+  std::byte hb[]{std::byte{0x82}};
   WriteHeadersFrameWithPriority(buf, 1, hb, 0, 55, true, false, true);
 
   auto res = h2.server.processInput(AsSpan(buf));
@@ -1560,8 +1562,9 @@ TEST(Http2Core, GoAwaySentIgnoresNewStreamsBeyondLastStreamId) {
 
   // Stream 3 is above the last stream id of the GOAWAY (0): ignored, its field block being decoded.
   RawBytes headers;
-  std::array<std::byte, 3> hb = {std::byte{0x82}, std::byte{0x86}, std::byte{0x84}};
-  WriteFrame(headers, FrameType::Headers, ComputeHeaderFrameFlags(false, true), 3, static_cast<uint32_t>(hb.size()));
+  std::byte hb[]{std::byte{0x82}, std::byte{0x86}, std::byte{0x84}};
+  WriteFrame(headers, FrameType::Headers, ComputeHeaderFrameFlags(false, true), 3,
+             static_cast<uint32_t>(std::size(hb)));
   headers.append(hb);
 
   auto resHeaders = h2.server.processInput(AsSpan(headers));
@@ -1586,8 +1589,9 @@ TEST(Http2Core, GoAwayReceivedDoesNotApplyToTheStreamsOfItsSender) {
   EXPECT_EQ(h2.server.state(), ConnectionState::GoAwayReceived);
 
   RawBytes headers;
-  std::array<std::byte, 3> hb = {std::byte{0x82}, std::byte{0x86}, std::byte{0x84}};
-  WriteFrame(headers, FrameType::Headers, ComputeHeaderFrameFlags(false, true), 3, static_cast<uint32_t>(hb.size()));
+  std::byte hb[]{std::byte{0x82}, std::byte{0x86}, std::byte{0x84}};
+  WriteFrame(headers, FrameType::Headers, ComputeHeaderFrameFlags(false, true), 3,
+             static_cast<uint32_t>(std::size(hb)));
   headers.append(hb);
 
   auto resHeaders = h2.server.processInput(AsSpan(headers));
@@ -1732,7 +1736,7 @@ TEST(Http2Core, ReceiverRejectsFrameLargerThanLocalMaxFrameSize) {
 
   // Create a frame header that advertises a too-large payload.
   // We do not need to provide the full payload: connection checks the size first.
-  std::array<std::byte, FrameHeader::kSize> raw{};
+  std::byte raw[FrameHeader::kSize]{};
   // length = 20000
   raw[0] = std::byte{0x00};
   raw[1] = std::byte{0x4E};
@@ -1935,8 +1939,8 @@ TEST(Http2Core, StreamClosedRejectsDataAfterEndStream) {
   // (stream exists but peer has already ended). The implementation may simply ignore
   // late DATA on half-closed streams without raising an error.
   RawBytes data;
-  std::array<std::byte, 1> payload{std::byte{'x'}};
-  PrepareDataFrameGetStartPtr(data, streamId, static_cast<uint32_t>(payload.size()), false);
+  std::byte payload[]{std::byte{'x'}};
+  PrepareDataFrameGetStartPtr(data, streamId, static_cast<uint32_t>(std::size(payload)), false);
 
   auto res = h2.server.processInput(AsSpan(data));
   // Per implementation: DATA on half-closed-remote stream is silently ignored (no error).
@@ -1961,7 +1965,7 @@ TEST(Http2Core, FrameParserHandlesBackToBackFramesInSingleBuffer) {
 
   ASSERT_EQ(h2.client.sendHeaders(streamId, http::StatusCode{}, HeadersView(headers), false), ErrorCode::NoError);
 
-  std::array<std::byte, 3> payload = {std::byte{'a'}, std::byte{'b'}, std::byte{'c'}};
+  std::byte payload[]{std::byte{'a'}, std::byte{'b'}, std::byte{'c'}};
   ASSERT_EQ(h2.client.sendData(streamId, payload, true), ErrorCode::NoError);
 
   // All frames are queued in client output; pump to server.
@@ -1992,7 +1996,7 @@ TEST(Http2Core, ManyTinyFramesDontBreakStateMachine) {
   Http2Loopback::pump(h2.client, h2.server);
 
   for (int ii = 0; ii < 100; ++ii) {
-    std::array<std::byte, 1> bytes = {static_cast<std::byte>('a' + (ii % 26))};
+    std::byte bytes[]{static_cast<std::byte>('a' + (ii % 26))};
     const bool endStream = (ii == 99);
     ASSERT_EQ(h2.client.sendData(streamId, bytes, endStream), ErrorCode::NoError);
     // Pump after each to avoid flow control blocking.

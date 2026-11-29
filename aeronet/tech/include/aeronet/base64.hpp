@@ -1,12 +1,13 @@
 #pragma once
 
-#include <array>
 #include <cstddef>
 #include <string_view>
 
 namespace aeronet {
 
-using B64Table = std::array<char, 64>;
+struct B64Table {
+  char data[64];
+};
 
 // Build one of the two 64-symbol base64 alphabets from the 62 characters shared between
 // standard base64 (RFC 4648 §4) and base64url (§5), plus the two symbols where they diverge.
@@ -14,16 +15,16 @@ consteval B64Table MakeB64Table(char sym62, char sym63) noexcept {
   B64Table table;
   std::size_t idx = 0;
   for (char ch = 'A'; ch <= 'Z'; ++ch) {
-    table[idx++] = ch;
+    table.data[idx++] = ch;
   }
   for (char ch = 'a'; ch <= 'z'; ++ch) {
-    table[idx++] = ch;
+    table.data[idx++] = ch;
   }
   for (char ch = '0'; ch <= '9'; ++ch) {
-    table[idx++] = ch;
+    table.data[idx++] = ch;
   }
-  table[62] = sym62;
-  table[63] = sym63;
+  table.data[62] = sym62;
+  table.data[63] = sym63;
   return table;
 }
 

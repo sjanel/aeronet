@@ -25,7 +25,6 @@
 #include <benchmark/benchmark.h>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -62,7 +61,7 @@ struct alignas(64) ThreadAllocations {
 constexpr std::size_t kMaxCountedThreads = 256;
 
 // NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables): state of the malloc interposers
-std::array<ThreadAllocations, kMaxCountedThreads> gThreadAllocations;
+ThreadAllocations gThreadAllocations[kMaxCountedThreads];
 // Threads beyond kMaxCountedThreads share this one, with atomic increments.
 ThreadAllocations gSharedThreadAllocations;
 std::atomic<std::size_t> gNbCountedThreads;

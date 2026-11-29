@@ -2,7 +2,6 @@
 
 #include <gtest/gtest.h>
 
-#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -1558,7 +1557,7 @@ TEST_F(RouterTestTrailingPolicy, RedirectRequestsRedirect3) {
 // Run the large stress registration+match scenario for each trailing-slash policy to
 // ensure the router behaves correctly under different normalization/redirect semantics.
 TEST_F(RouterTest, LargeNumberOfPatternsAndSegments_WithTrailingPolicies) {
-  const std::array<RouterConfig::TrailingSlashPolicy, 3> policies = {
+  static constexpr RouterConfig::TrailingSlashPolicy policies[]{
       RouterConfig::TrailingSlashPolicy::Normalize,
       RouterConfig::TrailingSlashPolicy::Strict,
       RouterConfig::TrailingSlashPolicy::Redirect,

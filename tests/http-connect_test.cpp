@@ -7,7 +7,6 @@
 #include <sys/socket.h>
 #endif
 
-#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
@@ -135,10 +134,7 @@ std::string RecvConnectResponseHead(NativeHandle fd, std::chrono::milliseconds t
 }
 
 void AllowConnectHost(test::TestServer& server, std::string_view host) {
-  server.postConfigUpdate([host](HttpServerConfig& cfg) {
-    const std::array allowlist{host};
-    cfg.withConnectAllowlist(allowlist.begin(), allowlist.end());
-  });
+  server.postConfigUpdate([host](HttpServerConfig& cfg) { cfg.withConnectAllowlist({host}); });
 }
 
 class HttpConnectDefaultConfig : public ::testing::Test {
@@ -961,10 +957,7 @@ TEST_F(HttpConnectDefaultConfig, WildcardAllowlistAllowsTarget) {
 
 TEST_F(HttpConnectDefaultConfig, ExplicitAllowlistRejectsTarget) {
   // only allow example.com
-  ts.postConfigUpdate([](HttpServerConfig& cfg) {
-    static constexpr std::string_view list[]{"example.com"};
-    cfg.withConnectAllowlist(std::begin(list), std::end(list));
-  });
+  ts.postConfigUpdate([](HttpServerConfig& cfg) { cfg.withConnectAllowlist({"example.com"}); });
 
   test::sendAll(fd, "CONNECT 127.0.0.1:80 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
   auto resp = RecvConnectResponseHead(fd, std::chrono::milliseconds{500});

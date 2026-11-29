@@ -1,6 +1,5 @@
 #include "aeronet/websocket-client-handshake.hpp"
 
-#include <array>
 #include <cstddef>
 #include <span>
 #include <string_view>
@@ -38,13 +37,15 @@ bool IsOfferedProtocol(std::string_view protocol, std::string_view offeredProtoc
 
 WebSocketKey GenerateWebSocketKey() {
   static constexpr std::size_t kNbKeyBytes = 16;
-  static_assert(B64EncodedLen(kNbKeyBytes) == WebSocketKey{}.size());
+  static_assert(B64EncodedLen(kNbKeyBytes) == sizeof(WebSocketKey{}.data));
 
-  std::array<std::byte, kNbKeyBytes> nonce;
-  FillSecureRandomBytes(std::span<std::byte>(nonce));
+  std::byte nonce[kNbKeyBytes];
+
+  FillSecureRandomBytes(nonce);
+
   WebSocketKey key;
-  B64Encode(std::string_view(reinterpret_cast<const char*>(nonce.data()), nonce.size()), key.data(),
-            key.data() + key.size());
+  B64Encode(std::string_view(reinterpret_cast<const char*>(nonce), sizeof(nonce)), key.data,
+            key.data + sizeof(key.data));
   return key;
 }
 
@@ -62,7 +63,7 @@ UpgradeResponseValidation ValidateUpgradeResponse(const UpgradeResponseHeaders& 
     return result;
   }
   const B64EncodedSha1 expectedAccept = ComputeWebSocketAccept(key);
-  if (TrimOws(headers.accept) != std::string_view(expectedAccept.data(), expectedAccept.size())) {
+  if (TrimOws(headers.accept) != expectedAccept.view()) {
     result.pErrorMessage = "Sec-WebSocket-Accept of the response does not match the key of the request";
     return result;
   }

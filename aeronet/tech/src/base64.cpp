@@ -11,21 +11,23 @@ namespace {
 constexpr B64Table kB64UrlTable = MakeB64Table('-', '_');
 
 constexpr char* EncodeCore(std::string_view binData, char* pOut, const B64Table& table) noexcept {
-  uint32_t bitsCollected{};
-  uint32_t accumulator{};
   static constexpr uint32_t kNbBits = 6U;
   static constexpr uint32_t kMask6 = (1U << kNbBits) - 1U;
+
+  uint32_t bitsCollected = 0;
+  uint32_t accumulator = 0;
+
   for (char ch : binData) {
     accumulator = (accumulator << 8U) | static_cast<uint8_t>(ch);
     bitsCollected += 8U;
     while (bitsCollected >= kNbBits) {
       bitsCollected -= kNbBits;
-      *pOut++ = table[(accumulator >> bitsCollected) & kMask6];
+      *pOut++ = table.data[(accumulator >> bitsCollected) & kMask6];
     }
   }
   if (bitsCollected > 0) {
     accumulator <<= (kNbBits - bitsCollected);
-    *pOut++ = table[accumulator & kMask6];
+    *pOut++ = table.data[accumulator & kMask6];
   }
   return pOut;
 }

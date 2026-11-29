@@ -38,6 +38,7 @@ The most important changes. Upgrade especially if one of these applies to you:
 - **Other validation**: no `location` or `content-encoding` in `globalHeaders`, no `"h2c"` in ALPN (list `"h2"`), no negative `WebSocketConfig::closeTimeout`, no NaN `TelemetryConfig::sampleRate`. See [Configuration](protocols/websocket.md#configuration).
 - **Feature-dependent API**: server TLS configuration only exists with `AERONET_ENABLE_OPENSSL` (builds without it served TLS listeners in clear text), and WebSocket compression with `AERONET_ENABLE_ZLIB`. `TLSConfig` and `TLSInfo` moved to `aeronet_tls`, include paths unchanged. See [TLS](protocols/tls.md).
 - `WebSocketConfig` moved to `aeronet/websocket-config.hpp` (still included by `websocket-handler.hpp`), and `upgrade::IsSameOriginRequest()` takes whether the connection uses TLS.
+- **`B64EncodedSha1` is no longer a `std::array<char, 28>`** (returned by `ComputeWebSocketAccept()`, and the type of `UpgradeValidationResult::secWebSocketAccept`): read its characters with `sv()`.
 - **32-bit targets are rejected** (they never worked). See [64-bit targets only](getting-started/install.md#64-bit-targets-only).
 
 ### 1.8.0 New features

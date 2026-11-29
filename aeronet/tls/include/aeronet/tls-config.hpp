@@ -4,6 +4,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <ranges>
 #include <span>
@@ -261,7 +262,7 @@ class TLSConfig {
   }
 
   // Set (overwrite) ALPN protocol preference list. Order matters; first matching protocol is selected.
-  template <std::ranges::input_range R>
+  template <std::ranges::input_range R = std::initializer_list<std::string_view>>
     requires std::convertible_to<std::ranges::range_reference_t<R>, std::string_view>
   TLSConfig& withTlsAlpnProtocols(R&& protos) {
     _alpnProtocols.clear();

@@ -25,6 +25,7 @@
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/internal/web-session.hpp"
+#include "aeronet/lower-ascii-key.hpp"
 #include "aeronet/sys-test-support.hpp"
 #include "aeronet/test_server_fixture.hpp"
 #ifdef AERONET_ENABLE_OPENSSL
@@ -284,6 +285,57 @@ TEST(WebNetworkTest, FetchHeaders) {
   EXPECT_EQ(Out(client, "fetch('" + SameSiteUrl("/api?acao=*") + R"(').then(r => r.json())
     .then(e => { out = e.headers.referer; }))"),
             "\"" + Url("/") + "\"");
+}
+
+// Every forbidden request-header name of the Fetch Standard: out is the headers of the script that the server receives
+// with their value (first, when aeronet adds the same header).
+TEST(WebNetworkTest, ForbiddenRequestHeaders) {
+  WebClient client(Config());
+  EXPECT_EQ(Out(client, R"(const headers = {};
+    for (const name of ['accept-charset', 'accept-encoding', 'access-control-request-headers',
+        'access-control-request-method', 'connection', 'content-length', 'cookie', 'cookie2', 'date', 'dnt', 'expect',
+        'host', 'keep-alive', 'origin', 'referer', 'set-cookie', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'via',
+        'proxy-a', 'sec-ch-ua', 'accept', 'x-proxy-a', 'x-sec-a']) {
+      headers[name] = 'forged';
+    }
+    // The method override headers are only forbidden with some methods.
+    headers['x-http-method'] = 'GET, track';
+    headers['x-method-override'] = 'Connect';
+    headers['x-http-method-override'] = 'PUT';
+    fetch('/api', { headers }).then(r => r.json()).then(e => {
+      out = Object.keys(headers).filter(name => e.headers[name]?.startsWith(headers[name]));
+    }))"),
+            R"(["accept","x-proxy-a","x-sec-a","x-http-method-override"])");
+}
+
+// The CORS-safelisted request headers of the Fetch Standard, through the no-cors mode that refuses the other ones: out
+// lists the headers with another outcome than the expected one.
+TEST(WebNetworkTest, CorsSafelistedRequestHeaders) {
+  WebClient client(Config());
+  EXPECT_EQ(Out(client, R"(const safelisted = [
+      ['accept', 'text/html, */*;q=0.8'], ['accept', 'a\tb'], ['accept', 'a'.repeat(128)],
+      ['accept-language', 'en-US,fr;q=0.9 *'], ['content-language', 'fr'],
+      ['content-type', 'Text/Plain; charset=utf-8'], ['content-type', 'multipart/form-data; boundary=x'],
+      ['content-type', 'application/x-www-form-urlencoded'],
+      ['range', 'bytes=0-'], ['range', 'bytes=5-10'], ['range', 'bytes=007-7'], ['range', 'bytes=0-0'],
+    ];
+    const unsafe = [
+      ['accept', 'a(b'], ['accept', 'a'.repeat(129)], ['content-language', 'fr_FR'], ['accept-language', 'fr~'],
+      ['content-type', 'application/json'], ['content-type', 'text/plain; a="b"'],
+      ['range', 'bytes=10-5'], ['range', 'bytes=21-12'], ['range', 'bytes=-5'], ['range', 'bytes=a-b'],
+      ['range', 'bytes=5'], ['range', 'items=0-'], ['range', 'bytes=1-2,3-4'], ['range', 'bytes=99-100x'],
+      ['x-custom', 'x'],
+    ];
+    const check = (header, expected) => fetch('/api', { mode: 'no-cors', headers: [header] }).then(
+      () => 'safelisted',
+      e => e.message === `aeronet: a no-cors request only takes CORS-safelisted headers, not '${header[0]}'`
+        ? 'unsafe' : e.message,
+    ).then(result => result === expected ? [] : [[...header, result]]);
+    Promise.all([
+      ...safelisted.map(header => check(header, 'safelisted')),
+      ...unsafe.map(header => check(header, 'unsafe')),
+    ]).then(results => { out = results.flat(); }))"),
+            "[]");
 }
 
 TEST(WebNetworkTest, FetchErrors) {
@@ -1487,75 +1539,6 @@ TEST(WebNetworkTest, ChangedStringConversions) {
 }
 
 // --- The rules of the Fetch Standard ---
-
-TEST(WebNetworkTest, ForbiddenRequestHeaders) {
-  using internal::IsForbiddenRequestHeader;
-  for (const std::string_view name : {
-           "accept-charset",
-           "accept-encoding",
-           "access-control-request-headers",
-           "access-control-request-method",
-           "connection",
-           "content-length",
-           "cookie",
-           "cookie2",
-           "date",
-           "dnt",
-           "expect",
-           "host",
-           "keep-alive",
-           "origin",
-           "referer",
-           "set-cookie",
-           "te",
-           "trailer",
-           "transfer-encoding",
-           "upgrade",
-           "via",
-           "proxy-a",
-           "sec-ch-ua",
-       }) {
-    EXPECT_TRUE(IsForbiddenRequestHeader(name, "x")) << name;
-  }
-  EXPECT_FALSE(IsForbiddenRequestHeader("accept", "x"));
-  EXPECT_FALSE(IsForbiddenRequestHeader("x-proxy-a", "x"));
-  EXPECT_TRUE(IsForbiddenRequestHeader("x-http-method", "GET, track"));
-  EXPECT_TRUE(IsForbiddenRequestHeader("x-method-override", "Connect"));
-  EXPECT_FALSE(IsForbiddenRequestHeader("x-http-method-override", "PUT"));
-}
-
-TEST(WebNetworkTest, CorsSafelistedRequestHeaders) {
-  using internal::IsCorsSafelistedRequestHeader;
-  EXPECT_TRUE(IsCorsSafelistedRequestHeader("accept", "text/html, */*;q=0.8"));
-  EXPECT_FALSE(IsCorsSafelistedRequestHeader("accept", "a(b"));
-  EXPECT_FALSE(IsCorsSafelistedRequestHeader("accept", "a\x01"));
-  EXPECT_TRUE(IsCorsSafelistedRequestHeader("accept", "a\tb"));
-  EXPECT_FALSE(IsCorsSafelistedRequestHeader("accept", std::string(129, 'a')));
-  EXPECT_TRUE(IsCorsSafelistedRequestHeader("accept-language", "en-US,fr;q=0.9 *"));
-  EXPECT_FALSE(IsCorsSafelistedRequestHeader("content-language", "fr_FR"));
-  EXPECT_FALSE(IsCorsSafelistedRequestHeader("accept-language", "fr~"));
-  EXPECT_TRUE(IsCorsSafelistedRequestHeader("content-type", "Text/Plain; charset=utf-8"));
-  EXPECT_TRUE(IsCorsSafelistedRequestHeader("content-type", "multipart/form-data; boundary=x"));
-  EXPECT_TRUE(IsCorsSafelistedRequestHeader("content-type", "application/x-www-form-urlencoded"));
-  EXPECT_FALSE(IsCorsSafelistedRequestHeader("content-type", "application/json"));
-  EXPECT_FALSE(IsCorsSafelistedRequestHeader("content-type", "text/plain; a=\"b\""));
-  for (const std::string_view range : {"bytes=0-", "bytes=5-10", "bytes=007-7", "bytes=0-0"}) {
-    EXPECT_TRUE(IsCorsSafelistedRequestHeader("range", range)) << range;
-  }
-  for (const std::string_view range : {
-           "bytes=10-5",
-           "bytes=21-12",
-           "bytes=-5",
-           "bytes=a-b",
-           "bytes=5",
-           "items=0-",
-           "bytes=1-2,3-4",
-           "bytes=99-100x",
-       }) {
-    EXPECT_FALSE(IsCorsSafelistedRequestHeader("range", range)) << range;
-  }
-  EXPECT_FALSE(IsCorsSafelistedRequestHeader("x-custom", "x"));
-}
 
 TEST(WebNetworkTest, CorsChecks) {
   using internal::CorsCheck;

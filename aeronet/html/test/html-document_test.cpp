@@ -3,7 +3,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <memory>
 #include <new>
@@ -238,10 +237,10 @@ TEST(HtmlDocumentLimits, FormattingElementsLimitIsPerTableCell) {
 }
 
 TEST(HtmlDocumentLimits, ElementKeepsItsFirstAttributesUpToTheLimit) {
-  for (const std::size_t count : {kMaxAttributes - 1, kMaxAttributes, kMaxAttributes + 1, kMaxAttributes + 100}) {
+  for (const uint32_t count : {kMaxAttributes - 1, kMaxAttributes, kMaxAttributes + 1, kMaxAttributes + 100}) {
     const HtmlDocument doc("<p" + Attributes("a", count) + ">x</p><span id=after class=c>y</span>");
     const HtmlElement para = doc.querySelector("p");
-    const std::size_t kept = std::min(count, kMaxAttributes);
+    const uint32_t kept = std::min(count, kMaxAttributes);
     ASSERT_EQ(AttributeCount(para), kept) << count;
     EXPECT_EQ((*para.attributes().begin()).name, "a0");
     EXPECT_EQ(para.attribute(Format("a{}", kept - 1)), Format("{}", kept - 1));
@@ -338,7 +337,8 @@ TEST(HtmlDocumentLimits, ManyAttributesParseInLinearTime) {
 TEST(HtmlDocumentLimits, NamesInternedBeforeTheGrowthOfTheirTableAreFoundAfterIt) {
   // A document small enough to start with the smallest tables, which grow while it is parsed: the names of a fragment
   // parsed later are the same names, not new ones.
-  static constexpr std::size_t kCount = 2 * kMaxNamesPerBucket * 128;
+  static constexpr uint32_t kCount = (2U * kMaxNamesPerBucket * 128U);
+
   std::string html;
   for (std::size_t idx = 0; idx < kCount; ++idx) {
     FormatTo(html, "<x-{} a{}></x-{}>", idx, idx, idx);
@@ -362,7 +362,7 @@ TEST(HtmlDocumentLimits, TextAppendedBetweenMarkupTakesLinearMemory) {
     std::string_view repeated;
     std::string_view text;  // the text of the document for each repetition
   };
-  static constexpr std::array kCases{
+  static constexpr Case kCases[]{
       Case{"", R"(<tr><td class="c">12.5</td><td>BTC</td></tr>)", "12.5BTC"},  // start tags ignored outside of tables
       Case{"", "x</span class=c>", "x"},                                       // ignored end tags with attributes
       Case{"<body></body>", " <!--c-->", " "},   // the comments go to <html>, the spaces to <body>

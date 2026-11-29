@@ -14,7 +14,6 @@
 #include <quickjs.h>
 
 #include <algorithm>
-#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -1742,19 +1741,21 @@ static_assert(std::size(kHtmlInterfaces) == kNbHtmlInterfaces);
 static_assert(std::string_view(kHtmlInterfaces[static_cast<std::size_t>(HtmlInterfaceId::Video)].name) ==
               "HTMLVideoElement");
 
+struct ClassNames {
+  const char* data[kNbNodeClasses];
+};
+
 // The name of the class of each NodeClass: that of its interface, but for the document.
-consteval std::array<const char*, kNbNodeClasses> ClassNames() {
-  std::array<const char*, kNbNodeClasses> names{};
+constexpr ClassNames kClassNames = [] {
+  ClassNames names{};
   for (const Interface& domInterface : kInterfaces) {
     if (domInterface.nodeClass >= 0) {
-      names[static_cast<std::size_t>(domInterface.nodeClass)] = domInterface.name;
+      names.data[static_cast<std::size_t>(domInterface.nodeClass)] = domInterface.name;
     }
   }
-  names[static_cast<std::size_t>(NodeClass::Document)] = "HTMLDocument";
+  names.data[static_cast<std::size_t>(NodeClass::Document)] = "HTMLDocument";
   return names;
-}
-
-constexpr std::array<const char*, kNbNodeClasses> kClassNames = ClassNames();
+}();
 
 // A constructor 'name' that throws, whose prototype is 'prototype'. Returns it, owned, or JS_EXCEPTION on memory
 // exhaustion.
@@ -1880,7 +1881,7 @@ bool InstallDom(Page& page) {
   JSContext* pCtx = page.context();
 
   for (unsigned index = 0; index < kNbNodeClasses; ++index) {
-    const JSClassID classId = NewClass(pCtx, kClassNames[index]);
+    const JSClassID classId = NewClass(pCtx, kClassNames.data[index]);
     if (classId == 0) {
       return false;
     }

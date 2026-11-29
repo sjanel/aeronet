@@ -3,7 +3,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -290,7 +289,7 @@ TEST(flat_hash_map, empty_key_support) {
 
 TEST(flat_hash_map, preserves_value_alignment) {
   struct alignas(64) CacheLineAlignedValue {
-    std::array<std::uint8_t, 64> data{};
+    std::uint8_t data[64]{};
   };
 
   flat_hash_map<int, CacheLineAlignedValue> map;

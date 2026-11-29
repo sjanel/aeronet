@@ -1,7 +1,6 @@
 #include "aeronet/hpack.hpp"
 
 #include <algorithm>
-#include <array>
 #include <bit>
 #include <cassert>
 #include <cstddef>
@@ -104,20 +103,24 @@ struct StaticTableEntry {
 static_assert(std::size(kStaticTable) <= std::numeric_limits<decltype(StaticTableEntry{}.index)>::max(),
               "Static table header names must be representable in uint8_t for efficient indexing");
 
+struct SortedEntries {
+  StaticTableEntry entries[std::size(kStaticTable)];
+};
+
 // Sorted by name, then by index (to get lowest index first for name-only matches)
-constexpr auto kStaticTableByName =
+constexpr SortedEntries kStaticTableByName =
     [] {
-      std::array<StaticTableEntry, std::size(kStaticTable)> entries{};
+      SortedEntries ret;
       for (std::uint8_t idx = 0; idx < static_cast<std::uint8_t>(std::size(kStaticTable)); ++idx) {
-        entries[idx] = {kStaticTable[idx].name, idx};
+        ret.entries[idx] = {kStaticTable[idx].name, idx};
       }
-      std::ranges::sort(entries, [](const StaticTableEntry& lhs, const StaticTableEntry& rhs) {
+      std::ranges::sort(ret.entries, [](const StaticTableEntry& lhs, const StaticTableEntry& rhs) {
         if (lhs.name != rhs.name) {
           return lhs.name < rhs.name;
         }
         return lhs.index < rhs.index;  // stable: lowest index first
       });
-      return entries;
+      return ret;
     }  // namespace
 ();
 
@@ -177,10 +180,10 @@ constexpr auto kStaticNameHashTable = [] {
 
   // Walk kStaticTableByName (sorted by name) and collect unique name ranges
   uint32_t idx = 0;
-  while (idx < kStaticTableByName.size()) {
-    const auto name = kStaticTableByName[idx].name;
-    const auto start = idx;
-    while (idx < kStaticTableByName.size() && kStaticTableByName[idx].name == name) {
+  while (idx < std::size(kStaticTableByName.entries)) {
+    const std::string_view name = kStaticTableByName.entries[idx].name;
+    const uint32_t start = idx;
+    while (idx < std::size(kStaticTableByName.entries) && kStaticTableByName.entries[idx].name == name) {
       ++idx;
     }
     const auto slot = StaticNameSlot(name);
@@ -559,15 +562,19 @@ struct HuffmanLevel {
   uint8_t bitLength;
 };
 
+struct HuffmanSymbols {
+  uint16_t data[std::size(kHuffmanCodes)];
+};
+
 // Symbols ordered by (bitLength, code). Symbols sharing a bit length have consecutive codes but *not* consecutive
 // symbol values, so tier 2 needs this indirection rather than a base-plus-offset arithmetic.
-constexpr auto kHuffmanSymbols = [] {
-  std::array<uint16_t, std::size(kHuffmanCodes)> symbols{};
+constexpr HuffmanSymbols kHuffmanSymbols = [] {
+  HuffmanSymbols symbols;
   std::size_t pos = 0;
   for (uint32_t bitLen = 1; bitLen <= 30; ++bitLen) {
     for (std::size_t sym = 0; sym < std::size(kHuffmanCodes); ++sym) {
       if (kHuffmanCodes[sym].bitLength == bitLen) {
-        symbols[pos++] = static_cast<uint16_t>(sym);
+        symbols.data[pos++] = static_cast<uint16_t>(sym);
       }
     }
   }
@@ -623,7 +630,7 @@ constexpr HuffmanCanonicalResult DecodeHuffmanCanonical(uint64_t window) noexcep
     const auto& level = kHuffmanLevels.levels[idx];
     if (window <= level.maxWindow) {
       const auto code = static_cast<uint32_t>(window >> (64U - level.bitLength));
-      return {kHuffmanSymbols[level.symbolIndex + (code - level.firstCode)], level.bitLength};
+      return {kHuffmanSymbols.data[level.symbolIndex + (code - level.firstCode)], level.bitLength};
     }
     ++idx;
   }
@@ -1788,8 +1795,8 @@ HpackEncoder::FieldLookup HpackEncoder::lookUpField(std::string_view name, std::
     const auto& hashEntry = kStaticNameHashTable.slots[StaticNameSlot(name)];
     if (hashEntry.name == name) {
       for (uint8_t hashIdx = 0; hashIdx < hashEntry.count; ++hashIdx) {
-        const auto entryIdx = kStaticTableByName[hashEntry.sortedStart + hashIdx].index;
-        const auto& entry = kStaticTable[entryIdx];
+        const uint8_t entryIdx = kStaticTableByName.entries[hashEntry.sortedStart + hashIdx].index;
+        const http::HeaderView& entry = kStaticTable[entryIdx];
         if (result.match == HpackLookupResult::Match::None) {
           result.index = 1U + entryIdx;  // RFC 7541 is 1-based
           result.match = HpackLookupResult::Match::NameOnly;

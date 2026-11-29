@@ -8,7 +8,6 @@
 #include <lexbor/html/encoding.h>
 
 #include <algorithm>
-#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -34,7 +33,9 @@ constexpr std::size_t kPrescanSize = 1024;
 constexpr std::size_t kDecodeInputChunkSize = 1024;
 constexpr std::size_t kDecodeBufferSize = kDecodeInputChunkSize + 8;
 
-using DecodeBuffer = std::array<lxb_codepoint_t, kDecodeBufferSize>;
+struct DecodeBuffer {
+  lxb_codepoint_t buf[kDecodeBufferSize];
+};
 
 std::string_view CharsetParameter(std::string_view contentType) noexcept {
   http::HeaderParametersIterator parameters(contentType);
@@ -50,16 +51,20 @@ std::string_view CharsetParameter(std::string_view contentType) noexcept {
 // The encoding declared by a <meta> element at the start of 'html' (the prescan of the HTML standard), or nullptr.
 const lxb_encoding_data_t* PrescanEncoding(std::string_view html) {
   lxb_html_encoding_t prescan{};
+
   const lxb_status_t status = lxb_html_encoding_init(&prescan);
   const lxb_char_t* pName = nullptr;
+
   std::size_t nameSize = 0;
   if (status == LXB_STATUS_OK) {
     pName =
         lxb_html_encoding_prescan(&prescan, Chars(html), Chars(html) + std::min(html.size(), kPrescanSize), &nameSize);
   }
+
   // Also after a failed init, which can leave its first array allocated. The name points into 'html' or into static
   // data of lexbor, not into the prescan state.
   lxb_html_encoding_destroy(&prescan, false);
+
   CheckStatus(status);
   return pName == nullptr ? nullptr : lxb_encoding_data_prescan_validate(pName, nameSize);
 }
@@ -70,6 +75,7 @@ template <class Sink>
 lxb_status_t Decode(lxb_encoding_decode_t& decode, std::string_view text, Sink sink) {
   const lxb_char_t* pData = Chars(text);
   const lxb_char_t* const pEnd = pData + text.size();
+
   lxb_status_t status = LXB_STATUS_OK;
   while (pData != pEnd && status != LXB_STATUS_ERROR) {
     const lxb_char_t* pChunkEnd = pData + std::min(static_cast<std::size_t>(pEnd - pData), kDecodeInputChunkSize);
@@ -78,12 +84,14 @@ lxb_status_t Decode(lxb_encoding_decode_t& decode, std::string_view text, Sink s
     sink(std::span<const lxb_codepoint_t>(decode.buffer_out, decode.buffer_used));
     decode.buffer_used = 0;
   }
+
   return status;
 }
 
 // The size of the ASCII start of 'text', read 8 bytes at a time.
 std::size_t AsciiPrefixSize(std::string_view text) noexcept {
   static constexpr uint64_t kHighBits = 0x8080808080808080ULL;
+
   std::size_t pos = 0;
   for (; pos + sizeof(uint64_t) <= text.size(); pos += sizeof(uint64_t)) {
     uint64_t word;
@@ -102,9 +110,12 @@ std::size_t AsciiPrefixSize(std::string_view text) noexcept {
 // are mostly ASCII: only the rest is validated by the decoder.
 bool IsValidUtf8(std::string_view text) {
   DecodeBuffer codepoints;
+
   lxb_encoding_decode_t decode{};
-  static_cast<void>(
-      lxb_encoding_decode_init(&decode, lxb_encoding_data(LXB_ENCODING_UTF_8), codepoints.data(), codepoints.size()));
+
+  static_cast<void>(lxb_encoding_decode_init(&decode, lxb_encoding_data(LXB_ENCODING_UTF_8), codepoints.buf,
+                                             std::size(codepoints.buf)));
+
   const lxb_status_t status =
       Decode(decode, text.substr(AsciiPrefixSize(text)), [](std::span<const lxb_codepoint_t>) {});
   // finish() reports a sequence truncated by the end of the text.
@@ -142,15 +153,19 @@ void DecodeToUtf8(std::string_view html, const lxb_encoding_data_t* pEncoding, R
   static constexpr lxb_codepoint_t kReplacement = LXB_ENCODING_REPLACEMENT_CODEPOINT;
   DecodeBuffer codepoints;
   lxb_encoding_decode_t decode{};
-  static_cast<void>(lxb_encoding_decode_init(&decode, pEncoding, codepoints.data(), codepoints.size()));
+
+  static_cast<void>(lxb_encoding_decode_init(&decode, pEncoding, codepoints.buf, std::size(codepoints.buf)));
   static_cast<void>(lxb_encoding_decode_replace_set(&decode, &kReplacement, 1));
+
   out.clear();
+
   // Documents in a legacy encoding are mostly ASCII: about one UTF-8 byte per input byte.
   out.reserve(html.size());
   static_cast<void>(Decode(decode, html, [&out](std::span<const lxb_codepoint_t> chunk) { AppendUtf8(chunk, out); }));
   // A sequence truncated by the end of the input becomes one more replacement character.
   static_cast<void>(lxb_encoding_decode_finish(&decode));
-  AppendUtf8({codepoints.data(), lxb_encoding_decode_buf_used(&decode)}, out);
+
+  AppendUtf8({codepoints.buf, lxb_encoding_decode_buf_used(&decode)}, out);
 }
 
 // The encoding of the label 'label' (WHATWG Encoding "get an encoding"), or nullptr.

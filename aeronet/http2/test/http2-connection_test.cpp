@@ -3,7 +3,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -240,11 +239,11 @@ void AdvanceToOpenAndDrainSettingsAck(Http2Connection& conn) {
 }
 
 // A GET request made of static table fields only, which leave the HPACK decoding state unchanged.
-constexpr std::array kStaticGetRequest{std::byte{0x82}, std::byte{0x84}, std::byte{0x87}};  // GET / https
+constexpr std::byte kStaticGetRequest[]{std::byte{0x82}, std::byte{0x84}, std::byte{0x87}};  // GET / https
 
 // HEADERS frame of kStaticGetRequest on a stream, without END_STREAM.
 [[nodiscard]] vector<std::byte> StaticGetRequestFrame(uint32_t streamId) {
-  return SerializeFrame(FrameHeader(static_cast<uint32_t>(kStaticGetRequest.size()), FrameType::Headers,
+  return SerializeFrame(FrameHeader(static_cast<uint32_t>(sizeof(kStaticGetRequest)), FrameType::Headers,
                                     FrameFlags::HeadersEndHeaders, streamId),
                         kStaticGetRequest);
 }
@@ -303,12 +302,12 @@ GoAwayFrame ParseSingleGoAway(vector<std::byte>&& output) = delete;
 
 // SETTINGS frame with a single SETTINGS_ENABLE_PUSH entry.
 [[nodiscard]] vector<std::byte> MakeEnablePushSettingsFrame(std::byte value) {
-  const std::array entry{
+  const std::byte entry[]{
       std::byte{0x00}, std::byte{0x02},                          // SETTINGS_ENABLE_PUSH
       std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, value,  // value
   };
 
-  const FrameHeader header(static_cast<uint32_t>(entry.size()), FrameType::Settings, FrameFlags::None, 0);
+  const FrameHeader header(static_cast<uint32_t>(sizeof(entry)), FrameType::Settings, FrameFlags::None, 0);
   return SerializeFrame(header, entry);
 }
 
@@ -367,7 +366,7 @@ TEST(Http2Connection, ProcessInvalidPreface) {
   Http2Connection conn(config, true);
   RecordingEventSink connSink(conn);
 
-  std::array<std::byte, 24> invalidPreface{};  // All zeros
+  std::byte invalidPreface[24]{};  // All zeros
   auto result = conn.processInput(invalidPreface);
 
   EXPECT_EQ(result.action, Http2Connection::ProcessResult::Action::Error);
@@ -462,7 +461,7 @@ TEST(Http2Connection, SequentialExchangesReleaseActiveStreamsOnBothSides) {
     EXPECT_FALSE(server.finalizeSendClosedStream(streamId + 1000U));
 
     ASSERT_EQ(server.sendHeaders(streamId, http::StatusCodeOK, HeadersView{}, false), ErrorCode::NoError);
-    const std::array<std::byte, 4> body{std::byte{'b'}, std::byte{'o'}, std::byte{'d'}, std::byte{'y'}};
+    static constexpr std::byte body[]{std::byte{'b'}, std::byte{'o'}, std::byte{'d'}, std::byte{'y'}};
     ASSERT_EQ(server.sendData(streamId, body, true), ErrorCode::NoError);
     // The server stream reached Closed through the send path, outside frame processing: its lifecycle
     // must be finalized explicitly (the server's protocol handler does this for deferred completions).
@@ -662,12 +661,12 @@ TEST(Http2Connection, SmallResponsesShareOneOutputFragment) {
   Http2Connection connection(config, true);
   AdvanceToOpenAndDrainSettingsAck(connection);
 
-  static constexpr std::array<std::byte, 4> kBody{std::byte{'p'}, std::byte{'o'}, std::byte{'n'}, std::byte{'g'}};
+  static constexpr std::byte kBody[]{std::byte{'p'}, std::byte{'o'}, std::byte{'n'}, std::byte{'g'}};
   for (const uint32_t streamId : {1U, 3U}) {
     ASSERT_EQ(connection.sendHeaders(streamId, http::StatusCodeOK, HeadersView{}, false), ErrorCode::NoError);
-    RawBytes owner(kBody.size());
+    RawBytes owner(sizeof(kBody));
     owner.unchecked_append(kBody);
-    ASSERT_EQ(connection.sendData(streamId, std::move(owner), 0, kBody.size(), true), ErrorCode::NoError);
+    ASSERT_EQ(connection.sendData(streamId, std::move(owner), 0, sizeof(kBody), true), ErrorCode::NoError);
   }
 
   vector<std::string_view> fragments;
@@ -686,7 +685,7 @@ TEST(Http2Connection, SmallResponsesShareOneOutputFragment) {
     EXPECT_EQ(data.type(), FrameType::Data);
     EXPECT_EQ(data.streamId(), streamId);
     EXPECT_EQ(data.flags(), FrameFlags::DataEndStream);
-    ASSERT_EQ(data.length(), kBody.size());
+    ASSERT_EQ(data.length(), sizeof(kBody));
     EXPECT_TRUE(std::ranges::equal(wire.subspan(pos + FrameHeader::kSize, data.length()), kBody));
     pos += FrameHeader::kSize + data.length();
   }
@@ -734,6 +733,7 @@ TEST(Http2Connection, OutputQueueStaysBoundedWhenNeverFullyDrained) {
   constexpr std::size_t kInlineSize = 100;  // copied in the output buffer, beside its frame header
   // Above the inline copy size: each such DATA payload is its own output block.
   constexpr std::size_t kBlockSize = 2048;
+
   RawBytes windowUpdates;
   WriteWindowUpdateFrame(windowUpdates, 0, static_cast<uint32_t>(kNbSteps * (kInlineSize + kBlockSize)));
   WriteWindowUpdateFrame(windowUpdates, 1, static_cast<uint32_t>(kNbSteps * (kInlineSize + kBlockSize)));
@@ -746,7 +746,7 @@ TEST(Http2Connection, OutputQueueStaysBoundedWhenNeverFullyDrained) {
   std::size_t maxNbOutputBlocks = 0;
   std::size_t maxOutputBufferSize = 0;
   for (std::size_t step = 0; step < kNbSteps; ++step) {
-    std::array<std::byte, kInlineSize> inlineData{};
+    std::byte inlineData[kInlineSize]{};
     std::ranges::fill(inlineData, static_cast<std::byte>(step));
     expectedPayload.append(kInlineSize, static_cast<char>(step));
     ASSERT_EQ(connection.sendData(1, inlineData, false), ErrorCode::NoError);
@@ -915,8 +915,9 @@ TEST(Http2Connection, WrittenOutputBufferBytesAreErasedOnceHalfOfIt) {
   constexpr std::size_t kInlineSize = 100;  // copied in the output buffer, beside its frame header
   constexpr std::size_t kFrameSize = FrameHeader::kSize + kInlineSize;
   constexpr std::size_t kBufferSize = kNbFrames * kFrameSize;
+
   for (std::size_t frameIndex = 0; frameIndex < kNbFrames; ++frameIndex) {
-    std::array<std::byte, kInlineSize> inlineData{};
+    std::byte inlineData[kInlineSize]{};
     std::ranges::fill(inlineData, static_cast<std::byte>(frameIndex));
     ASSERT_EQ(connection.sendData(1, inlineData, false), ErrorCode::NoError);
   }
@@ -975,7 +976,7 @@ TEST(Http2Connection, BufferedFramesAndBlocksAreSentInQueuingOrderThroughSmallWr
   std::ranges::fill(smallOwner, std::byte{'A'});
   ASSERT_EQ(connection.sendData(1, std::move(smallOwner), 0, kSmallBlockSize, false), ErrorCode::NoError);
   connection.sendPing(PingFrame{{std::byte{'p'}}, false});
-  std::array<std::byte, kInlineSize> inlineData{};
+  std::byte inlineData[kInlineSize]{};
   std::ranges::fill(inlineData, std::byte{'b'});
   ASSERT_EQ(connection.sendData(1, inlineData, false), ErrorCode::NoError);
   RawBytes largeOwner(kLargeBlockSize);
@@ -1328,10 +1329,14 @@ TEST(Http2Connection, ResponseHeadersIncludeDateWhenBodyFollows) {
   }
   ASSERT_FALSE(server.hasPendingOutput());
 
+  struct RFC7231DateBuf {
+    char data[RFC7231DateStrLen];
+  };
+
   // Send response HEADERS (no END_STREAM) + DATA (END_STREAM).
-  const std::array<char, RFC7231DateStrLen> dateBuf = [] {
-    std::array<char, RFC7231DateStrLen> buf{};
-    (void)TimeToStringRFC7231(SysClock::now(), buf.data());
+  const RFC7231DateBuf dateBuf = [] {
+    RFC7231DateBuf buf{};
+    (void)TimeToStringRFC7231(SysClock::now(), buf.data);
     return buf;
   }();
 
@@ -1341,7 +1346,7 @@ TEST(Http2Connection, ResponseHeadersIncludeDateWhenBodyFollows) {
   headers.append(MakeHttp1HeaderLine("x-custom", "original"));
   headers.append(MakeHttp1HeaderLine("x-another", "anothervalue"));
   headers.append(MakeHttp1HeaderLine("x-global", "gvalue"));
-  headers.append(MakeHttp1HeaderLine(http::Date, std::string_view{dateBuf.data(), RFC7231DateStrLen}));
+  headers.append(MakeHttp1HeaderLine(http::Date, std::string_view{dateBuf.data, RFC7231DateStrLen}));
   headers.append(MakeHttp1HeaderLine(http::ContentLength, "1"));
 
   ASSERT_EQ(server.sendHeaders(streamId, http::StatusCode{}, HeadersView(headers), false), ErrorCode::NoError);
@@ -1362,7 +1367,7 @@ TEST(Http2Connection, ResponseHeadersIncludeDateWhenBodyFollows) {
     expectedEncoder.encode(expectedBlock, "x-custom", "original");
     expectedEncoder.encode(expectedBlock, "x-another", "anothervalue");
     expectedEncoder.encode(expectedBlock, "x-global", "gvalue");
-    expectedEncoder.encode(expectedBlock, http::Date, std::string_view{dateBuf.data(), RFC7231DateStrLen});
+    expectedEncoder.encode(expectedBlock, http::Date, std::string_view{dateBuf.data, RFC7231DateStrLen});
     // Its value differs in most responses: not added to the dynamic table.
     expectedEncoder.encode(expectedBlock, http::ContentLength, "1", HpackEncoder::IndexingMode::WithoutIndexing);
 
@@ -1378,7 +1383,7 @@ TEST(Http2Connection, ResponseHeadersIncludeDateWhenBodyFollows) {
     }
   }
 
-  const std::array<std::byte, 1> body = {std::byte{'R'}};
+  static constexpr std::byte body[]{std::byte{'R'}};
   ASSERT_EQ(server.sendData(streamId, body, true), ErrorCode::NoError);
 
   // Deliver all server output to client.
@@ -1456,13 +1461,13 @@ TEST(Http2Connection, RecvRstStreamClosesAndDecrementsActiveStreamCount) {
   EXPECT_EQ(conn.activeStreamCount(), 1U);
 
   const uint32_t code = static_cast<uint32_t>(ErrorCode::Cancel);
-  const std::array payload{
+  const std::byte payload[]{
       std::byte{static_cast<uint8_t>((code >> 24U) & 0xFFU)},
       std::byte{static_cast<uint8_t>((code >> 16U) & 0xFFU)},
       std::byte{static_cast<uint8_t>((code >> 8U) & 0xFFU)},
       std::byte{static_cast<uint8_t>(code & 0xFFU)},
   };
-  const FrameHeader header(static_cast<uint32_t>(payload.size()), FrameType::RstStream, FrameFlags::None, 1);
+  const FrameHeader header(static_cast<uint32_t>(std::size(payload)), FrameType::RstStream, FrameFlags::None, 1);
 
   auto bytes = SerializeFrame(header, payload);
   auto res = conn.processInput(bytes);
@@ -1489,13 +1494,13 @@ TEST(Http2Connection, DuplicateRstStreamDoesNotDoubleCloseAccounting) {
   EXPECT_EQ(conn.activeStreamCount(), 1U);
 
   const uint32_t code = static_cast<uint32_t>(ErrorCode::Cancel);
-  const std::array payload{
+  const std::byte payload[]{
       std::byte{static_cast<uint8_t>((code >> 24U) & 0xFFU)},
       std::byte{static_cast<uint8_t>((code >> 16U) & 0xFFU)},
       std::byte{static_cast<uint8_t>((code >> 8U) & 0xFFU)},
       std::byte{static_cast<uint8_t>(code & 0xFFU)},
   };
-  const FrameHeader header(static_cast<uint32_t>(payload.size()), FrameType::RstStream, FrameFlags::None, 1);
+  const FrameHeader header(static_cast<uint32_t>(std::size(payload)), FrameType::RstStream, FrameFlags::None, 1);
 
   // First RST_STREAM closes the stream.
   {
@@ -1537,7 +1542,7 @@ TEST(Http2Connection, ClosedStreamsArePrunedFromMapAfterRetentionLimit) {
   }
 
   // Oldest stream should have been pruned.
-  const std::array<std::byte, 1> dummy = {std::byte{0}};
+  const std::byte dummy[]{std::byte{0}};
   EXPECT_EQ(conn.sendData(1U, dummy, false), ErrorCode::ProtocolError);
 
   // Most recent stream should still be retained (but closed).
@@ -1608,7 +1613,7 @@ TEST(Http2Connection, ConnectionErrorAfterAGracefulGoAwaySendsItsErrorCode) {
   const auto gracefulOutput = DrainPendingOutput(conn);
   EXPECT_EQ(ParseSingleGoAway(gracefulOutput).errorCode, ErrorCode::NoError);
 
-  constexpr std::array<std::byte, 8> pingPayload{};
+  constexpr std::byte pingPayload[8]{};
   const auto pingOnStream = SerializeFrame(FrameHeader(8U, FrameType::Ping, FrameFlags::None, 1), pingPayload);
   const auto res = conn.processInput(pingOnStream);
   EXPECT_EQ(res.action, Http2Connection::ProcessResult::Action::Error);
@@ -1627,8 +1632,8 @@ TEST(Http2Connection, ConnectionErrorAfterAGracefulGoAwaySendsItsErrorCode) {
 
 // The connection preface of a client goes on with a SETTINGS frame (RFC 9113 §3.4): no other frame can come first.
 TEST(Http2Connection, FirstFrameAfterThePrefaceMustBeSettings) {
-  constexpr std::array<std::byte, 8> pingPayload{};
-  const std::array firstFrames{
+  constexpr std::byte pingPayload[8]{};
+  const vector<std::byte> firstFrames[]{
       StaticGetRequestFrame(1),
       SerializeFrame(FrameHeader(8U, FrameType::Ping, FrameFlags::None, 0), pingPayload),
       SerializeFrame(FrameHeader(0, FrameType::Settings, FrameFlags::SettingsAck, 0), {}),
@@ -1661,7 +1666,7 @@ TEST(Http2Connection, FirstSettingsFrameMayBeSplitAndFollowedByARequest) {
   AdvanceToAwaitingSettingsAndDrainSettings(conn);
 
   RawBytes input;
-  const std::array settingsEntries{
+  const SettingsEntry settingsEntries[]{
       SettingsEntry{SettingsParameter::MaxConcurrentStreams, 10U},
   };
   WriteSettingsFrame(input, settingsEntries);
@@ -1709,7 +1714,7 @@ TEST(Http2Connection, ClientRejectsAFirstFrameOtherThanSettings) {
   const auto settingsAck = SerializeFrame(FrameHeader(0, FrameType::Settings, FrameFlags::SettingsAck, 0), {});
   RawBytes goAway;
   WriteGoAwayFrame(goAway, 0, ErrorCode::EnhanceYourCalm, ErrorMsg::NoError);
-  const std::array<std::span<const std::byte>, 2> firstFrames{
+  const std::span<const std::byte> firstFrames[2]{
       std::span<const std::byte>(settingsAck),
       std::span<const std::byte>(goAway.data(), goAway.size()),
   };
@@ -1939,9 +1944,9 @@ TEST(Http2Connection, SettingsFrameInvalidLengthIsFrameSizeError) {
   RecordingEventSink connSink(conn);
   AdvanceToAwaitingSettingsAndDrainSettings(conn);
 
-  std::array payload{std::byte{0x00}, std::byte{0x01}, std::byte{0x00}, std::byte{0x00}, std::byte{0x10}};
+  std::byte payload[]{std::byte{0x00}, std::byte{0x01}, std::byte{0x00}, std::byte{0x00}, std::byte{0x10}};
 
-  const FrameHeader header(static_cast<uint32_t>(payload.size()), FrameType::Settings, FrameFlags::None, 0);
+  const FrameHeader header(static_cast<uint32_t>(std::size(payload)), FrameType::Settings, FrameFlags::None, 0);
 
   auto bytes = SerializeFrame(header, payload);
   auto res = conn.processInput(bytes);
@@ -2033,7 +2038,7 @@ TEST(Http2Connection, SettingsAlwaysAdvertiseEnablePushZero) {
     const auto payload = frames.subspan(FrameHeader::kSize, header.length());
 
     bool foundEnablePush = false;
-    for (std::size_t pos = 0; pos + 6 <= payload.size(); pos += 6) {
+    for (std::size_t pos = 0; pos + 6 <= std::size(payload); pos += 6) {
       if (payload[pos] == std::byte{0x00} && payload[pos + 1] == std::byte{0x02}) {
         foundEnablePush = true;
         EXPECT_TRUE(std::ranges::all_of(payload.subspan(pos + 2, 4), [](std::byte bt) { return bt == std::byte{0}; }))
@@ -2053,9 +2058,9 @@ TEST(Http2Connection, ClientRejectsPushPromise) {
   AdvanceClientToOpen(client);
 
   // Promised stream id 2 on stream 1, with an empty header block.
-  const std::array payload{std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x02}};
-  const FrameHeader header(static_cast<uint32_t>(payload.size()), FrameType::PushPromise, FrameFlags::HeadersEndHeaders,
-                           1);
+  const std::byte payload[]{std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x02}};
+  const FrameHeader header(static_cast<uint32_t>(std::size(payload)), FrameType::PushPromise,
+                           FrameFlags::HeadersEndHeaders, 1);
 
   auto bytes = SerializeFrame(header, payload);
   auto res = client.processInput(bytes);
@@ -2071,12 +2076,12 @@ TEST(Http2Connection, SettingsFrameInvalidMaxFrameSizeIsProtocolError) {
   AdvanceToAwaitingSettingsAndDrainSettings(conn);
 
   // MAX_FRAME_SIZE must be in [16384, 16777215]. Provide 16383.
-  std::array entry{
+  std::byte entry[]{
       std::byte{0x00}, std::byte{0x05},                                    // SETTINGS_MAX_FRAME_SIZE
       std::byte{0x00}, std::byte{0x00}, std::byte{0x3F}, std::byte{0xFF},  // 16383
   };
 
-  const FrameHeader header(static_cast<uint32_t>(entry.size()), FrameType::Settings, FrameFlags::None, 0);
+  const FrameHeader header(static_cast<uint32_t>(std::size(entry)), FrameType::Settings, FrameFlags::None, 0);
 
   auto bytes = SerializeFrame(header, entry);
   auto res = conn.processInput(bytes);
@@ -2091,12 +2096,12 @@ TEST(Http2Connection, SettingsInitialWindowSizeTooLargeIsFlowControlError) {
   AdvanceToAwaitingSettingsAndDrainSettings(conn);
 
   // SETTINGS_INITIAL_WINDOW_SIZE (0x04) with value 0x80000000 (> 0x7FFFFFFF)
-  std::array entry{
+  std::byte entry[]{
       std::byte{0x00}, std::byte{0x04},  // SETTINGS_INITIAL_WINDOW_SIZE
       std::byte{0x80}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
   };
 
-  const FrameHeader header(static_cast<uint32_t>(entry.size()), FrameType::Settings, FrameFlags::None, 0);
+  const FrameHeader header(static_cast<uint32_t>(std::size(entry)), FrameType::Settings, FrameFlags::None, 0);
 
   auto bytes = SerializeFrame(header, entry);
   auto res = conn.processInput(bytes);
@@ -2125,12 +2130,12 @@ TEST(Http2Connection, UnknownSettingsParameterIsIgnored) {
   AdvanceToAwaitingSettingsAndDrainSettings(conn);
 
   // Use an unknown SETTINGS parameter ID (0xFFFF) with an arbitrary value=1
-  std::array entry{
+  std::byte entry[]{
       std::byte{0xFF}, std::byte{0xFF},  // unknown ID 0xFFFF
       std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x01},
   };
 
-  const FrameHeader header(static_cast<uint32_t>(entry.size()), FrameType::Settings, FrameFlags::None, 0);
+  const FrameHeader header(static_cast<uint32_t>(std::size(entry)), FrameType::Settings, FrameFlags::None, 0);
 
   auto bytes = SerializeFrame(header, entry);
   auto res = conn.processInput(bytes);
@@ -2180,11 +2185,11 @@ TEST(Http2Connection, SettingsAckFrameWithPayloadIsFrameSizeError) {
   RecordingEventSink connSink(conn);
   AdvanceToOpenAndDrainSettingsAck(conn);
 
-  std::array payload{
+  std::byte payload[]{
       std::byte{0x00}, std::byte{0x01}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x01},
   };
 
-  const FrameHeader header(static_cast<uint32_t>(payload.size()), FrameType::Settings, FrameFlags::SettingsAck, 0);
+  const FrameHeader header(static_cast<uint32_t>(std::size(payload)), FrameType::Settings, FrameFlags::SettingsAck, 0);
 
   auto bytes = SerializeFrame(header, payload);
   auto res = conn.processInput(bytes);
@@ -2201,7 +2206,7 @@ TEST(Http2Connection, SettingsFrameWithEntriesAppliesSettingsAndSendsAck) {
   RecordingEventSink connSink(conn);
   AdvanceToAwaitingSettingsAndDrainSettings(conn);
 
-  std::array<std::byte, 18> payload = {
+  std::byte payload[]{
       std::byte{0x00}, std::byte{0x01}, std::byte{0x00},
       std::byte{0x00}, std::byte{0x20}, std::byte{0x00},  // HEADER_TABLE_SIZE=8192
       std::byte{0x00}, std::byte{0x03}, std::byte{0x00},
@@ -2210,7 +2215,7 @@ TEST(Http2Connection, SettingsFrameWithEntriesAppliesSettingsAndSendsAck) {
       std::byte{0x00}, std::byte{0x80}, std::byte{0x00},  // MAX_FRAME_SIZE=32768
   };
 
-  const FrameHeader header(static_cast<uint32_t>(payload.size()), FrameType::Settings, FrameFlags::None, 0);
+  const FrameHeader header(static_cast<uint32_t>(std::size(payload)), FrameType::Settings, FrameFlags::None, 0);
 
   auto bytes = SerializeFrame(header, payload);
   auto res = conn.processInput(bytes);
@@ -2234,11 +2239,11 @@ TEST(Http2Connection, SettingsFrameInitialWindowSizeTooLargeIsFlowControlError) 
   AdvanceToAwaitingSettingsAndDrainSettings(conn);
 
   // 0x80000000 > 0x7FFFFFFF
-  std::array payload{
+  std::byte payload[]{
       std::byte{0x00}, std::byte{0x04}, std::byte{0x80}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
   };
 
-  const FrameHeader header(static_cast<uint32_t>(payload.size()), FrameType::Settings, FrameFlags::None, 0);
+  const FrameHeader header(static_cast<uint32_t>(std::size(payload)), FrameType::Settings, FrameFlags::None, 0);
 
   auto bytes = SerializeFrame(header, payload);
   auto res = conn.processInput(bytes);
@@ -2253,10 +2258,10 @@ TEST(Http2Connection, PingFrameOnNonZeroStreamIsProtocolError) {
   RecordingEventSink connSink(conn);
   AdvanceToOpenAndDrainSettingsAck(conn);
 
-  constexpr std::array payload{
+  constexpr std::byte payload[]{
       std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}, std::byte{5}, std::byte{6}, std::byte{7}, std::byte{8},
   };
-  const FrameHeader header(static_cast<uint32_t>(payload.size()), FrameType::Ping, FrameFlags::None, 1);
+  const FrameHeader header(static_cast<uint32_t>(std::size(payload)), FrameType::Ping, FrameFlags::None, 1);
 
   auto bytes = SerializeFrame(header, payload);
   auto res = conn.processInput(bytes);
@@ -2270,10 +2275,10 @@ TEST(Http2Connection, PingFrameInvalidLengthIsFrameSizeError) {
   RecordingEventSink connSink(conn);
   AdvanceToOpenAndDrainSettingsAck(conn);
 
-  constexpr std::array payload{
+  constexpr std::byte payload[]{
       std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}, std::byte{5}, std::byte{6}, std::byte{7},
   };
-  const FrameHeader header(static_cast<uint32_t>(payload.size()), FrameType::Ping, FrameFlags::None, 0);
+  const FrameHeader header(static_cast<uint32_t>(std::size(payload)), FrameType::Ping, FrameFlags::None, 0);
 
   auto bytes = SerializeFrame(header, payload);
   auto res = conn.processInput(bytes);
@@ -2287,11 +2292,11 @@ TEST(Http2Connection, PingAckFrameIsAcceptedAndNoResponseSent) {
   RecordingEventSink connSink(conn);
   AdvanceToOpenAndDrainSettingsAck(conn);
 
-  std::array payload{
+  std::byte payload[]{
       std::byte{0xAA}, std::byte{0xBB}, std::byte{0xCC}, std::byte{0xDD},
       std::byte{0x11}, std::byte{0x22}, std::byte{0x33}, std::byte{0x44},
   };
-  const FrameHeader header(static_cast<uint32_t>(payload.size()), FrameType::Ping, FrameFlags::PingAck, 0);
+  const FrameHeader header(static_cast<uint32_t>(std::size(payload)), FrameType::Ping, FrameFlags::PingAck, 0);
 
   auto bytes = SerializeFrame(header, payload);
   auto res = conn.processInput(bytes);
@@ -2326,11 +2331,11 @@ TEST(Http2Connection, GoAwayFrameOnNonZeroStreamIsProtocolError) {
   AdvanceToOpenAndDrainSettingsAck(conn);
 
   // Minimal valid GOAWAY payload is 8 bytes (last-stream-id + error-code) optionally with debug data
-  std::array payload{
+  std::byte payload[]{
       std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0},
   };
   // Non-zero stream id should be protocol error
-  const FrameHeader header(static_cast<uint32_t>(payload.size()), FrameType::GoAway, FrameFlags::None, 1);
+  const FrameHeader header(static_cast<uint32_t>(std::size(payload)), FrameType::GoAway, FrameFlags::None, 1);
 
   auto bytes = SerializeFrame(header, payload);
   auto res = conn.processInput(bytes);
@@ -2344,8 +2349,8 @@ TEST(Http2Connection, WindowUpdateInvalidLengthIsFrameSizeError) {
   RecordingEventSink connSink(conn);
   AdvanceToOpenAndDrainSettingsAck(conn);
 
-  std::array<std::byte, 3> payload = {std::byte{0}, std::byte{0}, std::byte{1}};
-  const FrameHeader header(static_cast<uint32_t>(payload.size()), FrameType::WindowUpdate, FrameFlags::None, 0);
+  std::byte payload[]{std::byte{0}, std::byte{0}, std::byte{1}};
+  const FrameHeader header(static_cast<uint32_t>(std::size(payload)), FrameType::WindowUpdate, FrameFlags::None, 0);
 
   auto bytes = SerializeFrame(header, payload);
   auto res = conn.processInput(bytes);
@@ -2361,7 +2366,7 @@ TEST(Http2Connection, WindowUpdateConnectionOverflowIsFlowControlError) {
 
   // WINDOW_UPDATE payload is 4 bytes. Use increment 0x7FFFFFFF to cause newWindow > 0x7FFFFFFF
   const uint32_t increment = 0x7FFFFFFFU;
-  std::array payload{
+  std::byte payload[]{
       std::byte{static_cast<uint8_t>((increment >> 24U) & 0xFFU)},
       std::byte{static_cast<uint8_t>((increment >> 16U) & 0xFFU)},
       std::byte{static_cast<uint8_t>((increment >> 8U) & 0xFFU)},
@@ -2369,7 +2374,7 @@ TEST(Http2Connection, WindowUpdateConnectionOverflowIsFlowControlError) {
   };
 
   // Connection-level
-  const FrameHeader header(static_cast<uint32_t>(payload.size()), FrameType::WindowUpdate, FrameFlags::None, 0);
+  const FrameHeader header(static_cast<uint32_t>(std::size(payload)), FrameType::WindowUpdate, FrameFlags::None, 0);
 
   auto bytes = SerializeFrame(header, payload);
   auto res = conn.processInput(bytes);
@@ -2415,7 +2420,7 @@ TEST(Http2Connection, SettingsInitialWindowSizeDecreaseCanMakeStreamWindowNegati
   (void)DrainPendingOutput(conn);
 
   RawBytes settings;
-  const std::array settingsEntries{SettingsEntry{SettingsParameter::InitialWindowSize, 0U}};
+  const SettingsEntry settingsEntries[]{SettingsEntry{SettingsParameter::InitialWindowSize, 0U}};
   WriteSettingsFrame(settings, settingsEntries);
   const auto res = conn.processInput(settings);
   EXPECT_NE(res.action, Http2Connection::ProcessResult::Action::Error);
@@ -2452,7 +2457,7 @@ TEST(Http2Connection, SettingsInitialWindowSizeDecreaseCanMakeStreamWindowNegati
 
   // A larger SETTINGS_INITIAL_WINDOW_SIZE gives the difference back to every stream.
   settings.clear();
-  const std::array largerSettingsEntries{SettingsEntry{SettingsParameter::InitialWindowSize, 1000U}};
+  const SettingsEntry largerSettingsEntries[]{SettingsEntry{SettingsParameter::InitialWindowSize, 1000U}};
   WriteSettingsFrame(settings, largerSettingsEntries);
   FeedConnection(conn, settings);
   EXPECT_EQ(pStream1->sendWindow(), 1000);
@@ -2493,7 +2498,7 @@ TEST(Http2Connection, SettingsInitialWindowSizeStreamWindowOverflow) {
   // Now apply SETTINGS_INITIAL_WINDOW_SIZE = initialWindow + 1 which will
   // cause newWindow = kMaxWindow + 1 -> overflow and should return FlowControlError
   const uint32_t newInitial = initialWindow + 1U;
-  std::array entry{
+  std::byte entry[]{
       std::byte{0x00},
       std::byte{0x04},  // SETTINGS_INITIAL_WINDOW_SIZE
       std::byte{static_cast<uint8_t>((newInitial >> 24U) & 0xFFU)},
@@ -2502,7 +2507,7 @@ TEST(Http2Connection, SettingsInitialWindowSizeStreamWindowOverflow) {
       std::byte{static_cast<uint8_t>(newInitial & 0xFFU)},
   };
 
-  const FrameHeader header(static_cast<uint32_t>(entry.size()), FrameType::Settings, FrameFlags::None, 0);
+  const FrameHeader header(static_cast<uint32_t>(std::size(entry)), FrameType::Settings, FrameFlags::None, 0);
 
   auto bytes = SerializeFrame(header, entry);
   auto res = conn.processInput(bytes);
@@ -2535,8 +2540,8 @@ TEST(Http2Connection, WindowUpdateZeroIncrementOnStreamSendsRstStream) {
   AdvanceToOpenAndDrainSettingsAck(conn);
   OpenClientStream(conn, 1);
 
-  std::array<std::byte, 4> payload = {std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00}};
-  const FrameHeader header(static_cast<uint32_t>(payload.size()), FrameType::WindowUpdate, FrameFlags::None, 1);
+  std::byte payload[]{std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00}};
+  const FrameHeader header(static_cast<uint32_t>(std::size(payload)), FrameType::WindowUpdate, FrameFlags::None, 1);
 
   auto bytes = SerializeFrame(header, payload);
   auto res = conn.processInput(bytes);
@@ -2611,14 +2616,14 @@ TEST(Http2Connection, WindowUpdateStreamOverflowSendsRstStream) {
 
   // Now send a WINDOW_UPDATE for the stream with increment 1 which will overflow
   const uint32_t winInc = 1U;
-  std::array payload{
+  std::byte payload[]{
       std::byte{static_cast<uint8_t>((winInc >> 24U) & 0xFFU)},
       std::byte{static_cast<uint8_t>((winInc >> 16U) & 0xFFU)},
       std::byte{static_cast<uint8_t>((winInc >> 8U) & 0xFFU)},
       std::byte{static_cast<uint8_t>(winInc & 0xFFU)},
   };
 
-  const FrameHeader header(static_cast<uint32_t>(payload.size()), FrameType::WindowUpdate, FrameFlags::None, 1);
+  const FrameHeader header(static_cast<uint32_t>(std::size(payload)), FrameType::WindowUpdate, FrameFlags::None, 1);
 
   auto bytes = SerializeFrame(header, payload);
   auto res = conn.processInput(bytes);
@@ -2653,8 +2658,8 @@ TEST(Http2Connection, UnexpectedContinuationFrameIsProtocolError) {
   RecordingEventSink connSink(conn);
   AdvanceToOpenAndDrainSettingsAck(conn);
 
-  std::array<std::byte, 1> payload = {std::byte{0x00}};
-  const FrameHeader header(static_cast<uint32_t>(payload.size()), FrameType::Continuation, FrameFlags::None, 1);
+  std::byte payload[]{std::byte{0x00}};
+  const FrameHeader header(static_cast<uint32_t>(std::size(payload)), FrameType::Continuation, FrameFlags::None, 1);
 
   auto bytes = SerializeFrame(header, payload);
   auto res = conn.processInput(bytes);
@@ -2678,8 +2683,8 @@ TEST(Http2Connection, UnexpectedPushPromiseIsProtocolError) {
   RecordingEventSink connSink(conn);
   AdvanceToOpenAndDrainSettingsAck(conn);
 
-  std::array<std::byte, 4> payload = {std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x01}};
-  const FrameHeader header(static_cast<uint32_t>(payload.size()), FrameType::PushPromise, FrameFlags::None, 1);
+  std::byte payload[]{std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x01}};
+  const FrameHeader header(static_cast<uint32_t>(std::size(payload)), FrameType::PushPromise, FrameFlags::None, 1);
 
   auto bytes = SerializeFrame(header, payload);
   auto res = conn.processInput(bytes);
@@ -2727,8 +2732,8 @@ TEST(Http2Connection, DataFrameWithInvalidPaddingIsProtocolError) {
 
   // Build a DATA frame with PADDED flag (0x08) where pad length exceeds payload.
   // Frame: [pad_length=0xFF] [data...] — pad_length of 255 but total payload is only 2 bytes.
-  std::array<std::byte, 2> payload = {std::byte{0xFF}, std::byte{0x00}};
-  const FrameHeader header(static_cast<uint32_t>(payload.size()), FrameType::Data, FrameFlags::DataPadded, 1);
+  std::byte payload[]{std::byte{0xFF}, std::byte{0x00}};
+  const FrameHeader header(static_cast<uint32_t>(std::size(payload)), FrameType::Data, FrameFlags::DataPadded, 1);
 
   auto bytes = SerializeFrame(header, payload);
   auto res = conn.processInput(bytes);
@@ -2757,7 +2762,7 @@ TEST(Http2Connection, DataFrameExceedsConnectionRecvWindow) {
   // Send a DATA frame larger than the connection recv window.
   // We need to construct a raw frame because the peer doesn't know our window.
   vector<std::byte> payload(kDefaultInitialWindowSize + 1U, std::byte{0x42});
-  const FrameHeader header(static_cast<uint32_t>(payload.size()), FrameType::Data, FrameFlags::None, 1);
+  const FrameHeader header(static_cast<uint32_t>(std::size(payload)), FrameType::Data, FrameFlags::None, 1);
 
   auto bytes = SerializeFrame(header, payload);
   auto res = conn.processInput(bytes);
@@ -3083,7 +3088,7 @@ TEST(Http2Connection, PeerInitialWindowOnlyControlsNewStreamSendWindow) {
 
   static constexpr uint32_t kPeerInitialWindow = 1U << 30U;
   RawBytes settings;
-  const std::array settingsEntries{
+  const SettingsEntry settingsEntries[]{
       SettingsEntry{SettingsParameter::InitialWindowSize, kPeerInitialWindow},
   };
   WriteSettingsFrame(settings, settingsEntries);
@@ -3109,8 +3114,8 @@ TEST(Http2Connection, PeerInitialWindowOnlyControlsNewStreamSendWindow) {
   EXPECT_EQ(stream->sendWindow(), static_cast<int32_t>(kPeerInitialWindow));
   EXPECT_EQ(stream->recvWindow(), static_cast<int32_t>(config.initialWindowSize));
 
-  const std::array<std::byte, 16384> data{};
-  const FrameHeader dataHeader{static_cast<uint32_t>(data.size()), FrameType::Data, FrameFlags::None, 1};
+  const std::byte data[16384]{};
+  const FrameHeader dataHeader{static_cast<uint32_t>(std::size(data)), FrameType::Data, FrameFlags::None, 1};
   FeedConnection(conn, SerializeFrame(dataHeader, data));
   EXPECT_FALSE(conn.hasPendingOutput());
 
@@ -3147,8 +3152,8 @@ TEST(Http2Connection, DataFrameOnResetStreamIsIgnored) {
   ASSERT_EQ(conn.getStream(1), nullptr);
 
   // Now send a DATA frame for pruned stream 1 — should be silently ignored
-  std::array payload{std::byte{0x01}, std::byte{0x02}, std::byte{0x03}, std::byte{0x04}};
-  const FrameHeader header(static_cast<uint32_t>(payload.size()), FrameType::Data, FrameFlags::None, 1);
+  std::byte payload[]{std::byte{0x01}, std::byte{0x02}, std::byte{0x03}, std::byte{0x04}};
+  const FrameHeader header(static_cast<uint32_t>(std::size(payload)), FrameType::Data, FrameFlags::None, 1);
 
   auto bytes = SerializeFrame(header, payload);
   auto res = conn.processInput(bytes);
@@ -3173,7 +3178,7 @@ vector<std::byte> HeadersFrame(uint32_t streamId, std::span<const std::byte> blo
 
 // The CONTINUATION frame ending a field block.
 vector<std::byte> LastContinuationFrame(uint32_t streamId, std::span<const std::byte> fragment) {
-  return SerializeFrame(FrameHeader(static_cast<uint32_t>(fragment.size()), FrameType::Continuation,
+  return SerializeFrame(FrameHeader(static_cast<uint32_t>(std::size(fragment)), FrameType::Continuation,
                                     FrameFlags::ContinuationEndHeaders, streamId),
                         fragment);
 }
@@ -3236,8 +3241,8 @@ TEST(Http2Connection, FramesOnAStreamThisEndpointResetAreIgnored) {
 
   // Sent by the peer before it received the RST_STREAM: the body, informational headers, trailers split into a HEADERS
   // and a CONTINUATION frame, and its own RST_STREAM. Their fields go into the HPACK dynamic table.
-  const std::array<std::byte, 16384> data{};
-  const FrameHeader dataHeader(static_cast<uint32_t>(data.size()), FrameType::Data, FrameFlags::None, 1);
+  const std::byte data[16384]{};
+  const FrameHeader dataHeader(static_cast<uint32_t>(std::size(data)), FrameType::Data, FrameFlags::None, 1);
   for (int idx = 0; idx < 3; ++idx) {
     FeedConnection(conn, SerializeFrame(dataHeader, data));
   }
@@ -3311,7 +3316,7 @@ TEST(Http2Connection, FramesOnAStreamClosedByBothEndpointsAreIgnored) {
   ASSERT_EQ(closes, 1);
 
   // DATA, trailers and a RST_STREAM on the closed stream.
-  static constexpr std::array kBody{std::byte{'b'}, std::byte{'o'}, std::byte{'d'}, std::byte{'y'}};
+  static constexpr std::byte kBody[]{std::byte{'b'}, std::byte{'o'}, std::byte{'d'}, std::byte{'y'}};
   FeedConnection(conn, SerializeFrame(FrameHeader(4, FrameType::Data, FrameFlags::DataEndStream, 1), kBody));
   const RawBytes trailers = EncodeFieldBlock(encoder, {{"x-late", "late-value"}});
   FeedConnection(conn, HeadersFrame(1, trailers, FrameFlags::HeadersEndHeaders | FrameFlags::HeadersEndStream));
@@ -3384,7 +3389,7 @@ TEST(Http2Connection, UndecodableFieldBlockOnAResetStreamIsAConnectionError) {
   conn.sendRstStream(1, ErrorCode::Cancel);
   (void)DrainPendingOutput(conn);
 
-  const std::array invalidIndex{std::byte{0x80}};  // indexed field of index 0
+  const std::byte invalidIndex[]{std::byte{0x80}};  // indexed field of index 0
   const auto frame = HeadersFrame(1, invalidIndex, FrameFlags::HeadersEndHeaders | FrameFlags::HeadersEndStream);
   const auto res = conn.processInput(frame);
   EXPECT_EQ(res.action, Http2Connection::ProcessResult::Action::Error);
@@ -3471,7 +3476,7 @@ TEST(Http2Connection, UndecodableFieldBlockOnAHalfClosedRemoteStreamIsAConnectio
       encoder, {{":method", "GET"}, {":scheme", "https"}, {":authority", "example.com"}, {":path", "/"}});
   FeedConnection(conn, HeadersFrame(1, request, FrameFlags::HeadersEndHeaders | FrameFlags::HeadersEndStream));
 
-  const std::array invalidIndex{std::byte{0x80}};  // indexed field of index 0
+  const std::byte invalidIndex[]{std::byte{0x80}};  // indexed field of index 0
   const auto res = conn.processInput(HeadersFrame(1, invalidIndex, FrameFlags::HeadersEndHeaders));
   EXPECT_EQ(res.action, Http2Connection::ProcessResult::Action::Error);
   EXPECT_EQ(res.errorCode, ErrorCode::CompressionError);
@@ -3718,7 +3723,7 @@ TEST(Http2Connection, FramesOnIdleStreamsAreConnectionErrors) {
     RawBytes (*make)(uint32_t streamId);
     ErrorMsg errorMsg;
   };
-  const std::array frameCases{
+  const FrameCase frameCases[]{
       FrameCase{
           [](uint32_t streamId) {
             RawBytes frame;
@@ -3729,9 +3734,9 @@ TEST(Http2Connection, FramesOnIdleStreamsAreConnectionErrors) {
       },
       FrameCase{
           [](uint32_t streamId) {
-            static constexpr std::array kPayload{std::byte{'d'}, std::byte{'a'}, std::byte{'t'}, std::byte{'a'}};
+            static constexpr std::byte kPayload[]{std::byte{'d'}, std::byte{'a'}, std::byte{'t'}, std::byte{'a'}};
             const auto frame = SerializeFrame(
-                FrameHeader(static_cast<uint32_t>(kPayload.size()), FrameType::Data, FrameFlags::None, streamId),
+                FrameHeader(static_cast<uint32_t>(std::size(kPayload)), FrameType::Data, FrameFlags::None, streamId),
                 kPayload);
             return RawBytes(std::span<const std::byte>(frame));
           },
@@ -4107,7 +4112,7 @@ TEST(Http2Connection, LargerPeerHeaderTableSizeSendsNoSizeUpdate) {
   Http2Connection conn(config, true);
   AdvanceToAwaitingSettingsAndDrainSettings(conn);
   RawBytes settings;
-  const std::array settingsEntries{SettingsEntry{SettingsParameter::HeaderTableSize, 65536U}};
+  const SettingsEntry settingsEntries[]{SettingsEntry{SettingsParameter::HeaderTableSize, 65536U}};
   WriteSettingsFrame(settings, settingsEntries);
   FeedConnection(conn, std::span<const std::byte>(settings.data(), settings.size()));
   (void)DrainPendingOutput(conn);
@@ -4162,14 +4167,14 @@ TEST(Http2Connection, HeaderTableSizeChangedTwiceSignalsTheSmallestThenTheLast) 
   EXPECT_EQ(peerDecoder.dynamicTable().entryCount(), 1U);
 
   // In two SETTINGS frames.
-  const std::array cleared{SettingsEntry{SettingsParameter::HeaderTableSize, 0U}};
-  const std::array restored{SettingsEntry{SettingsParameter::HeaderTableSize, kDefaultHeaderTableSize}};
+  const SettingsEntry cleared[]{SettingsEntry{SettingsParameter::HeaderTableSize, 0U}};
+  const SettingsEntry restored[]{SettingsEntry{SettingsParameter::HeaderTableSize, kDefaultHeaderTableSize}};
   feedSettings(cleared);
   feedSettings(restored);
   expectTableRestored();
 
   // In a single one.
-  const std::array clearedAndRestored{
+  const SettingsEntry clearedAndRestored[]{
       SettingsEntry{SettingsParameter::HeaderTableSize, 0U},
       SettingsEntry{SettingsParameter::HeaderTableSize, kDefaultHeaderTableSize},
   };
@@ -4197,7 +4202,7 @@ TEST(Http2Connection, DataFrameExceedsStreamRecvWindow) {
 
   // Send a DATA frame exceeding the stream recv window (65535 bytes)
   vector<std::byte> payload(66000, std::byte{0x42});
-  const FrameHeader header(static_cast<uint32_t>(payload.size()), FrameType::Data, FrameFlags::None, 1);
+  const FrameHeader header(static_cast<uint32_t>(std::size(payload)), FrameType::Data, FrameFlags::None, 1);
 
   auto bytes = SerializeFrame(header, payload);
   auto res = conn.processInput(bytes);
@@ -4259,8 +4264,8 @@ TEST(Http2Connection, DataFrameOnHalfClosedRemoteIsStreamError) {
   }
 
   // Now send DATA on stream 1 → canReceive() false (HalfClosedRemote) → stream error
-  std::array<std::byte, 4> payload = {std::byte{0x01}, std::byte{0x02}, std::byte{0x03}, std::byte{0x04}};
-  const FrameHeader header(static_cast<uint32_t>(payload.size()), FrameType::Data, FrameFlags::None, 1);
+  std::byte payload[]{std::byte{0x01}, std::byte{0x02}, std::byte{0x03}, std::byte{0x04}};
+  const FrameHeader header(static_cast<uint32_t>(std::size(payload)), FrameType::Data, FrameFlags::None, 1);
 
   auto bytes = SerializeFrame(header, payload);
   auto res = conn.processInput(bytes);
@@ -4284,8 +4289,8 @@ TEST(Http2Connection, HeadersFrameWithInvalidPaddingIsProtocolError) {
 
   // Build a HEADERS frame with PADDED flag where pad length exceeds payload.
   // flags: PADDED (0x08) | END_HEADERS (0x04)
-  std::array<std::byte, 2> payload = {std::byte{0xFF}, std::byte{0x82}};  // pad_length=255, minimal HPACK
-  const FrameHeader header(static_cast<uint32_t>(payload.size()), FrameType::Headers,
+  std::byte payload[]{std::byte{0xFF}, std::byte{0x82}};  // pad_length=255, minimal HPACK
+  const FrameHeader header(static_cast<uint32_t>(std::size(payload)), FrameType::Headers,
                            FrameFlags::HeadersEndHeaders | FrameFlags::HeadersPadded, 1);
 
   auto bytes = SerializeFrame(header, payload);
@@ -4459,7 +4464,7 @@ TEST(Http2Connection, HeadersStreamDependsOnItselfIsStreamError) {
 
   // Build a HEADERS frame with PRIORITY flag where streamDependency == streamId
   RawBytes buf;
-  std::array<std::byte, 1> hb = {std::byte{0x82}};
+  std::byte hb[]{std::byte{0x82}};
   // Stream 1 depends on stream 1 (itself)
   WriteHeadersFrameWithPriority(buf, 1, hb, 1, 16, false, false, true);
 
@@ -4625,14 +4630,14 @@ TEST(Http2Connection, HeadersDependingOnItselfWithInvalidPaddingIsAConnectionErr
   RecordingEventSink connSink(conn);
   AdvanceToOpenAndDrainSettingsAck(conn);
 
-  constexpr std::array kPayload{
+  constexpr std::byte kPayload[]{
       std::byte{0xC8},                                                     // pad length 200, longer than the payload
       std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x01},  // stream dependency 1
       std::byte{0x0F},                                                     // weight
       std::byte{0x82},                                                     // header block
   };
   const auto frame = SerializeFrame(
-      FrameHeader(static_cast<uint32_t>(kPayload.size()), FrameType::Headers,
+      FrameHeader(static_cast<uint32_t>(std::size(kPayload)), FrameType::Headers,
                   // NOLINTNEXTLINE(bugprone-signed-bitwise) uint8_t flags, promoted to int by the first '|'
                   FrameFlags::HeadersPadded | FrameFlags::HeadersPriority | FrameFlags::HeadersEndHeaders, 1),
       kPayload);
@@ -4706,12 +4711,12 @@ TEST(Http2Connection, HeadersHpackDecodingFailedIsCompressionError) {
 
   // Create invalid HPACK data — a dynamic table reference with index beyond what exists
   // Index 255 doesn't exist in the empty dynamic table
-  std::array<std::byte, 2> invalidHpack = {std::byte{0x7F}, std::byte{0x80}};
+  std::byte invalidHpack[]{std::byte{0x7F}, std::byte{0x80}};
 
   RawBytes buf;
   WriteFrame(buf, FrameType::Headers, ComputeHeaderFrameFlags(false, true), 1,
-             static_cast<uint32_t>(invalidHpack.size()));
-  buf.unchecked_append(std::span<const std::byte>(invalidHpack.data(), invalidHpack.size()));
+             static_cast<uint32_t>(std::size(invalidHpack)));
+  buf.unchecked_append(std::span<const std::byte>(invalidHpack, std::size(invalidHpack)));
 
   auto span = std::span<const std::byte>(reinterpret_cast<const std::byte*>(buf.data()), buf.size());
   auto res = conn.processInput(span);
@@ -4898,8 +4903,8 @@ TEST(Http2Connection, PriorityFrameInvalidSizeIsFrameSizeError) {
   AdvanceToOpenAndDrainSettingsAck(conn);
 
   // PRIORITY frame must be exactly 5 bytes. Send 3 bytes.
-  std::array<std::byte, 3> payload = {std::byte{0x00}, std::byte{0x00}, std::byte{0x01}};
-  const FrameHeader header(static_cast<uint32_t>(payload.size()), FrameType::Priority, FrameFlags::None, 1);
+  std::byte payload[]{std::byte{0x00}, std::byte{0x00}, std::byte{0x01}};
+  const FrameHeader header(static_cast<uint32_t>(std::size(payload)), FrameType::Priority, FrameFlags::None, 1);
 
   auto bytes = SerializeFrame(header, payload);
   auto res = conn.processInput(bytes);
@@ -5167,7 +5172,7 @@ TEST(Http2Connection, PriorityViaHeadersFrameExceedingDepthLimitIsClampedToRoot)
   // stream 3, would sit two ancestors deep (5 -> 3 -> 1) -- one past the
   // configured limit of 1.
   RawBytes hb;
-  std::array<std::byte, 1> fragment = {std::byte{0x82}};
+  std::byte fragment[]{std::byte{0x82}};
   WriteHeadersFrameWithPriority(hb, 5, fragment, 3, 16, false, false, true);
   auto span = std::span<const std::byte>(hb.data(), hb.size());
   EXPECT_NE(conn.processInput(span).action, Http2Connection::ProcessResult::Action::Error);
@@ -5239,8 +5244,8 @@ TEST(Http2Connection, RstStreamFrameInvalidSizeIsFrameSizeError) {
   AdvanceToOpenAndDrainSettingsAck(conn);
 
   // RST_STREAM payload must be exactly 4 bytes. Send 3 bytes.
-  std::array<std::byte, 3> payload = {std::byte{0x00}, std::byte{0x00}, std::byte{0x01}};
-  const FrameHeader header(static_cast<uint32_t>(payload.size()), FrameType::RstStream, FrameFlags::None, 1);
+  std::byte payload[]{std::byte{0x00}, std::byte{0x00}, std::byte{0x01}};
+  const FrameHeader header(static_cast<uint32_t>(std::size(payload)), FrameType::RstStream, FrameFlags::None, 1);
 
   auto bytes = SerializeFrame(header, payload);
   auto res = conn.processInput(bytes);
@@ -5259,12 +5264,12 @@ TEST(Http2Connection, SettingsMaxFrameSizeTooLargeIsProtocolError) {
   AdvanceToAwaitingSettingsAndDrainSettings(conn);
 
   // MAX_FRAME_SIZE must be <= 16777215. Provide 16777216 (0x01000000).
-  std::array entry = {
+  std::byte entry[]{
       std::byte{0x00}, std::byte{0x05},                                    // SETTINGS_MAX_FRAME_SIZE
       std::byte{0x01}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},  // 16777216
   };
 
-  const FrameHeader header(static_cast<uint32_t>(entry.size()), FrameType::Settings, FrameFlags::None, 0);
+  const FrameHeader header(static_cast<uint32_t>(std::size(entry)), FrameType::Settings, FrameFlags::None, 0);
 
   auto bytes = SerializeFrame(header, entry);
   auto res = conn.processInput(bytes);
@@ -5284,10 +5289,10 @@ TEST(Http2Connection, ContinuationHeaderBlockTooLargeIsEnhanceYourCalm) {
   AdvanceToOpenAndDrainSettingsAck(conn);
 
   // Send HEADERS without END_HEADERS with a small fragment
-  std::array<std::byte, 1> smallFragment = {std::byte{0x82}};
+  std::byte smallFragment[]{std::byte{0x82}};
   RawBytes headersBuf;
   WriteFrame(headersBuf, FrameType::Headers, ComputeHeaderFrameFlags(false, false), 1,
-             static_cast<uint32_t>(smallFragment.size()));
+             static_cast<uint32_t>(std::size(smallFragment)));
   headersBuf.unchecked_append(smallFragment);
 
   auto hdrSpan = std::span<const std::byte>(reinterpret_cast<const std::byte*>(headersBuf.data()), headersBuf.size());
@@ -5362,10 +5367,10 @@ TEST(Http2Connection, ContinuationHpackDecodeFailedIsCompressionError) {
   AdvanceToOpenAndDrainSettingsAck(conn);
 
   // Send HEADERS without END_HEADERS with a small valid-looking fragment
-  std::array<std::byte, 1> fragment = {std::byte{0x82}};
+  std::byte fragment[]{std::byte{0x82}};
   RawBytes headersBuf;
   WriteFrame(headersBuf, FrameType::Headers, ComputeHeaderFrameFlags(false, false), 1,
-             static_cast<uint32_t>(fragment.size()));
+             static_cast<uint32_t>(std::size(fragment)));
   headersBuf.unchecked_append(fragment);
 
   auto hdrSpan = std::span<const std::byte>(reinterpret_cast<const std::byte*>(headersBuf.data()), headersBuf.size());
@@ -5378,7 +5383,7 @@ TEST(Http2Connection, ContinuationHpackDecodeFailedIsCompressionError) {
   // Send CONTINUATION with END_HEADERS but invalid HPACK data.
   // The accumulated block will be [0x82] + invalid bytes.
   // 0x82 is ":method GET" indexed field. Appending invalid HPACK after it.
-  std::array<std::byte, 2> invalidHpack = {std::byte{0x7F}, std::byte{0x80}};
+  std::byte invalidHpack[]{std::byte{0x7F}, std::byte{0x80}};
   RawBytes contBuf;
   WriteContinuationFrame(contBuf, 1, invalidHpack);
 
@@ -5416,7 +5421,7 @@ TEST(Http2Connection, SendDataConnectionWindowRestoresStreamWindowOnOverflow) {
 
   // Now try to send more data — stream has window but connection doesn't.
   // This should restore the stream window and return FlowControlError.
-  std::array<std::byte, 1> extra = {std::byte{0x01}};
+  std::byte extra[]{std::byte{0x01}};
   EXPECT_EQ(conn.sendData(1, extra, false), ErrorCode::FlowControlError);
 
   // The stream window should have been restored
@@ -5512,8 +5517,8 @@ TEST(Http2Connection, ProcessInputInClosedStateReturnsClosed) {
   AdvanceToOpenAndDrainSettingsAck(conn);
 
   // Force connection to closed state via a connection error
-  std::array<std::byte, 4> payload = {std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x01}};
-  const FrameHeader header(static_cast<uint32_t>(payload.size()), FrameType::PushPromise, FrameFlags::None, 1);
+  std::byte payload[]{std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x01}};
+  const FrameHeader header(static_cast<uint32_t>(std::size(payload)), FrameType::PushPromise, FrameFlags::None, 1);
 
   auto bytes = SerializeFrame(header, payload);
   (void)conn.processInput(bytes);
@@ -5523,7 +5528,7 @@ TEST(Http2Connection, ProcessInputInClosedStateReturnsClosed) {
   }
 
   // Now processInput should return Closed
-  std::array<std::byte, 1> moreBuf = {std::byte{0x00}};
+  std::byte moreBuf[]{std::byte{0x00}};
   auto res = conn.processInput(moreBuf);
   EXPECT_EQ(res.action, Http2Connection::ProcessResult::Action::Closed);
 }
@@ -5684,8 +5689,8 @@ TEST(Http2Connection, ContinuationCompletionWithEndStreamClosesStream) {
 // RFC 9113 audit (sections 3.4, 4, 5, 6 and 7)
 // ============================
 
-constexpr std::array kAuditFourBytes{std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0}};
-constexpr std::array kAuditEightBytes{
+constexpr std::byte kAuditFourBytes[]{std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0}};
+constexpr std::byte kAuditEightBytes[]{
     std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}, std::byte{5}, std::byte{6}, std::byte{7}, std::byte{8},
 };
 
@@ -5701,7 +5706,7 @@ TEST(Http2ConnectionRfc9113Audit, FramesBreakingAFrameRuleAreConnectionErrors) {
     ErrorCode errorCode;
     ErrorMsg errorMsg;
   };
-  const std::array ruleCases{
+  const RuleCase ruleCases[]{
       RuleCase{
           "6.1 DATA on stream 0",
           [] { return SerializeFrame(FrameHeader(4, FrameType::Data, FrameFlags::None, 0), kAuditFourBytes); },
@@ -5783,7 +5788,7 @@ TEST(Http2ConnectionRfc9113Audit, OnlyContinuationOfItsStreamFollowsAnUnfinished
     vector<std::byte> (*make)();
     ErrorMsg errorMsg;
   };
-  const std::array nextFrames{
+  const NextFrame nextFrames[]{
       NextFrame{
           "DATA of another stream",
           [] { return SerializeFrame(FrameHeader(4, FrameType::Data, FrameFlags::None, 1), kAuditFourBytes); },
@@ -5862,7 +5867,7 @@ TEST(Http2ConnectionRfc9113Audit, ReservedBitsAndUndefinedFlagsAreIgnored) {
     received.append(reinterpret_cast<const char*>(data.data()), data.size());
     ended = ended || endStream;
   };
-  static constexpr std::array kData{std::byte{'d'}, std::byte{'a'}, std::byte{'t'}, std::byte{'a'}};
+  static constexpr std::byte kData[]{std::byte{'d'}, std::byte{'a'}, std::byte{'t'}, std::byte{'a'}};
   FeedConnection(conn, SerializeFrame(FrameHeader(4, FrameType::Data, uint8_t{0xF6}, 1), kData));
   EXPECT_EQ(received, "data");
   EXPECT_FALSE(ended);
@@ -5870,7 +5875,7 @@ TEST(Http2ConnectionRfc9113Audit, ReservedBitsAndUndefinedFlagsAreIgnored) {
   // WINDOW_UPDATE with every flag, and the reserved bit of its increment (5).
   ASSERT_NE(conn.getStream(1), nullptr);
   const int32_t sendWindow = conn.getStream(1)->sendWindow();
-  static constexpr std::array kIncrement{std::byte{0x80}, std::byte{0}, std::byte{0}, std::byte{5}};
+  static constexpr std::byte kIncrement[]{std::byte{0x80}, std::byte{0}, std::byte{0}, std::byte{5}};
   FeedConnection(conn, SerializeFrame(FrameHeader(4, FrameType::WindowUpdate, uint8_t{0xFF}, 1), kIncrement));
   EXPECT_EQ(conn.getStream(1)->sendWindow(), sendWindow + 5);
   EXPECT_FALSE(conn.hasPendingOutput());
@@ -5904,7 +5909,7 @@ TEST(Http2ConnectionRfc9113Audit, ReservedBitsAndUndefinedFlagsAreIgnored) {
   EXPECT_EQ(conn.getStream(3)->state(), StreamState::Open);
 
   // RST_STREAM with every flag: closes the stream, and is not answered (§5.4.2).
-  static constexpr std::array kCancel{std::byte{0}, std::byte{0}, std::byte{0}, std::byte{8}};
+  static constexpr std::byte kCancel[]{std::byte{0}, std::byte{0}, std::byte{0}, std::byte{8}};
   FeedConnection(conn, SerializeFrame(FrameHeader(4, FrameType::RstStream, uint8_t{0xFF}, 3), kCancel));
   ASSERT_NE(conn.getStream(3), nullptr);
   EXPECT_TRUE(conn.getStream(3)->isClosed());
@@ -5988,7 +5993,7 @@ struct AuditStreamFrame {
 // ignored, its DATA, RST_STREAM (the request is cancelled) and WINDOW_UPDATE frames must not fail the connection, which
 // still has to answer the streams up to the last one (here stream 1).
 TEST(Http2ConnectionRfc9113Audit, FramesOfAStreamIgnoredAfterGoAwayAreNotConnectionErrors) {
-  const std::array frames{
+  const AuditStreamFrame frames[]{
       AuditStreamFrame{
           "DATA",
           [](uint32_t streamId) {
@@ -6085,7 +6090,7 @@ TEST(Http2ConnectionRfc9113Audit, InitialWindowSizeIncreaseIgnoresTheStreamsTheP
   OpenClientStream(conn, 3);
 
   // SETTINGS_INITIAL_WINDOW_SIZE (0x04) = 65536, one more than the default.
-  static constexpr std::array kEntry{
+  static constexpr std::byte kEntry[]{
       std::byte{0}, std::byte{4}, std::byte{0}, std::byte{1}, std::byte{0}, std::byte{0},
   };
   const auto res = conn.processInput(SerializeFrame(FrameHeader(6, FrameType::Settings, FrameFlags::None, 0), kEntry));
@@ -6190,7 +6195,7 @@ TEST(Http2Connection, StreamsResetForTheErrorsOfThePeerAreBounded) {
 // closed by both endpoints.
 void OpenAndAnswerClientStream(Http2Connection& conn, uint32_t streamId) {
   FeedConnection(conn,
-                 SerializeFrame(FrameHeader(static_cast<uint32_t>(kStaticGetRequest.size()), FrameType::Headers,
+                 SerializeFrame(FrameHeader(static_cast<uint32_t>(sizeof(kStaticGetRequest)), FrameType::Headers,
                                             FrameFlags::HeadersEndHeaders | FrameFlags::HeadersEndStream, streamId),
                                 kStaticGetRequest));
   ASSERT_EQ(conn.sendHeaders(streamId, http::StatusCodeOK, HeadersView{}, true), ErrorCode::NoError);
@@ -6383,7 +6388,7 @@ constexpr uint32_t kManyFrames = 100000U;
 // block open as long as they come. A HEADERS frame without payload nor END flag counts as well.
 TEST(Http2Connection, EmptyContinuationFramesAreBounded) {
   const auto staticGetRequestStart = SerializeFrame(
-      FrameHeader(static_cast<uint32_t>(kStaticGetRequest.size()), FrameType::Headers, FrameFlags::None, 1),
+      FrameHeader(static_cast<uint32_t>(sizeof(kStaticGetRequest)), FrameType::Headers, FrameFlags::None, 1),
       kStaticGetRequest);
   const auto emptyHeaders = SerializeFrame(FrameHeader(0, FrameType::Headers, FrameFlags::None, 1), {});
   for (const bool emptyFirstFrame : {false, true}) {
@@ -6406,10 +6411,10 @@ TEST(Http2Connection, EmptyContinuationFramesAreBounded) {
 // So may a request body, with DATA frames carrying neither data nor END_STREAM: they consume no flow-control credit, or
 // only that of their padding, which is given back.
 TEST(Http2Connection, EmptyDataFramesAreBounded) {
-  const std::array padding{std::byte{4}, std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0}};
+  const std::byte padding[]{std::byte{4}, std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0}};
   const auto emptyData = SerializeFrame(FrameHeader(0, FrameType::Data, FrameFlags::None, 1), {});
   const auto paddingOnlyData = SerializeFrame(
-      FrameHeader(static_cast<uint32_t>(padding.size()), FrameType::Data, FrameFlags::DataPadded, 1), padding);
+      FrameHeader(static_cast<uint32_t>(std::size(padding)), FrameType::Data, FrameFlags::DataPadded, 1), padding);
   for (const auto& frame : {emptyData, paddingOnlyData}) {
     SCOPED_TRACE(frame.size() == FrameHeader::kSize ? "empty" : "padding only");
     Http2Connection conn(Http2Config(), true);
@@ -6446,12 +6451,12 @@ TEST(Http2Connection, FramesMakingProgressRestartTheCountOfEmptyFrames) {
   };
 
   feedEmptyFramesUpToTheBound(emptyData);
-  const std::array oneByte{std::byte{'a'}};
+  const std::byte oneByte[]{std::byte{'a'}};
   feedProgress(SerializeFrame(FrameHeader(1, FrameType::Data, FrameFlags::None, 1), oneByte));
 
   feedEmptyFramesUpToTheBound(emptyData);
   feedProgress(SerializeFrame(
-      FrameHeader(static_cast<uint32_t>(kStaticGetRequest.size()), FrameType::Headers, FrameFlags::None, 3),
+      FrameHeader(static_cast<uint32_t>(sizeof(kStaticGetRequest)), FrameType::Headers, FrameFlags::None, 3),
       kStaticGetRequest));
 
   feedEmptyFramesUpToTheBound(SerializeFrame(FrameHeader(0, FrameType::Continuation, FrameFlags::None, 3), {}));
@@ -6463,7 +6468,7 @@ TEST(Http2Connection, FramesMakingProgressRestartTheCountOfEmptyFrames) {
   feedProgress(SerializeFrame(FrameHeader(0, FrameType::Data, FrameFlags::DataEndStream, 1), {}));
 
   feedEmptyFramesUpToTheBound(emptyDataOnStream3);
-  const std::array<std::byte, 8> pingData{};
+  const std::byte pingData[8]{};
   feedProgress(SerializeFrame(FrameHeader(8, FrameType::Ping, FrameFlags::None, 0), pingData));
   EXPECT_EQ(nbStreamResets, 0U);
   EXPECT_EQ(FeedUntilConnectionError(conn, emptyDataOnStream3), ErrorCode::EnhanceYourCalm);

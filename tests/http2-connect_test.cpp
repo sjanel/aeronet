@@ -1,7 +1,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -34,10 +33,7 @@ using namespace aeronet;
 namespace {
 
 void AllowConnectHost(test::TlsHttp2TestServer& testServer, std::string_view host) {
-  testServer.server.postConfigUpdate([host](HttpServerConfig& cfg) {
-    const std::array allowlist{host};
-    cfg.withConnectAllowlist(allowlist.begin(), allowlist.end());
-  });
+  testServer.server.postConfigUpdate([host](HttpServerConfig& cfg) { cfg.withConnectAllowlist({host}); });
 }
 
 // A tunnel endpoint that does not read makes the server stop taking the bytes of the other endpoint, which then wait in
@@ -167,10 +163,7 @@ TEST(Http2ConnectTest, RefusingTargetIsAnswered502) {
 TEST(Http2ConnectTest, AllowlistRejectsTarget) {
   test::TlsHttp2TestServer ts;
 
-  ts.server.postConfigUpdate([](HttpServerConfig& cfg) {
-    std::array allowlist{"example.com"};
-    cfg.withConnectAllowlist(allowlist.begin(), allowlist.end());
-  });
+  ts.server.postConfigUpdate([](HttpServerConfig& cfg) { cfg.withConnectAllowlist({"example.com"}); });
 
   test::TlsHttp2Client client(ts.port());
   ASSERT_TRUE(client.isConnected());
@@ -297,8 +290,7 @@ namespace {
 // Allows CONNECT to 127.0.0.1, with a small output limit, and a stream window of 1 MiB (fewer round trips).
 void SetupTunnelBackpressureServer(test::TlsHttp2TestServer& testServer) {
   testServer.server.postConfigUpdate([](HttpServerConfig& cfg) {
-    static constexpr std::array<std::string_view, 1> kAllowlist{"127.0.0.1"};
-    cfg.withConnectAllowlist(kAllowlist.begin(), kAllowlist.end());
+    cfg.withConnectAllowlist({"127.0.0.1"});
     cfg.maxOutboundBufferBytes = 256UL << 10U;
     cfg.http2.initialWindowSize = 1U << 20U;
     cfg.http2.connectionWindowSize = 4U << 20U;
@@ -415,8 +407,7 @@ TEST(Http2ConnectTest, TooManyUnresolvedTargetsAreAnswered503) {
   static constexpr uint32_t kMaxPendingTunnels = 256;
   test::TlsHttp2TestServer ts;
   ts.server.postConfigUpdate([](HttpServerConfig& cfg) {
-    static constexpr std::array<std::string_view, 1> kAllowlist{"localhost"};
-    cfg.withConnectAllowlist(kAllowlist.begin(), kAllowlist.end());
+    cfg.withConnectAllowlist({"localhost"});
     cfg.http2.maxConcurrentStreams = 2 * kMaxPendingTunnels;
   });
   test::TlsHttp2Client client(ts.port());

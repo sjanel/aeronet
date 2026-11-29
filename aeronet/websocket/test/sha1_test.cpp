@@ -16,13 +16,18 @@
 #endif
 
 namespace aeronet {
-namespace {
 
+// NOLINTNEXTLINE(misc-use-internal-linkage)
+bool operator==(const Sha1Digest& lhs, const Sha1Digest& rhs) {
+  return std::memcmp(lhs.data, rhs.data, sizeof(lhs.data)) == 0;
+}
+
+namespace {
 // Helper: convert raw digest to hex string for display/comparison
 std::string ToHex(const Sha1Digest& digest) {
   std::ostringstream oss;
   oss << std::hex << std::setfill('0');
-  for (char ch : digest) {
+  for (char ch : digest.data) {
     oss << std::setw(2) << static_cast<int>(static_cast<unsigned char>(ch));
   }
   return oss.str();
@@ -33,7 +38,7 @@ std::string ToHex(const Sha1Digest& digest) {
 Sha1Digest OpenSSLSha1(std::string_view data) {
   Sha1Digest result;
   ::SHA1(reinterpret_cast<const unsigned char*>(data.data()), data.size(),
-         reinterpret_cast<unsigned char*>(result.data()));
+         reinterpret_cast<unsigned char*>(result.data));
   return result;
 }
 
@@ -41,8 +46,8 @@ Sha1Digest OpenSSLSha1(std::string_view data) {
 void ValidateAgainstOpenSSL(std::string_view data) {
   SHA1 hasher;
   hasher.update(data.data(), data.size());
-  Sha1Digest ours = hasher.final();
-  Sha1Digest ref = OpenSSLSha1(data);
+  const Sha1Digest ours = hasher.final();
+  const Sha1Digest ref = OpenSSLSha1(data);
   EXPECT_EQ(ours, ref) << "Mismatch for data: \"" << std::string(data.substr(0, 64)) << (data.size() > 64 ? "..." : "")
                        << "\" (size=" << data.size() << ")\n"
                        << "  ours:    " << ToHex(ours) << "\n"

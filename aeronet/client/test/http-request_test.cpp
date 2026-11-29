@@ -1262,7 +1262,7 @@ TEST_F(HttpRequestTest, ResolveRedirectAbsoluteUrlRewritesTheWholeHead) {
     std::string_view from;
     std::string_view location;
   };
-  static constexpr Redirect kRedirects[] = {
+  static constexpr Redirect kRedirects[]{
       {"http://example.com/x", "http://other.com/y"},
       {"http://example.com/x", "http://a-much-longer-host-name.example.org:8080/a/much/longer/path?with=query"},
       {"http://a-much-longer-host-name.example.org:8080/a/much/longer/path?with=query", "http://b.io/z"},

@@ -13,13 +13,12 @@
         -- Eugene Hopkinson <slowriot at voxelstorm dot com>
     Header-only library
         -- Zlatko Michailov <zlatko@michailov.org>
-    Modernized (no allocations, std::string_view input, std::array output)
+    Modernized (no allocations, std::string_view input, Sha1Digest output)
         -- aeronet contributors
 */
 
 #pragma once
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -27,7 +26,9 @@
 namespace aeronet {
 
 /// Raw 20-byte SHA-1 digest
-using Sha1Digest = std::array<char, 20>;
+struct Sha1Digest {
+  char data[20];
+};
 
 /// Incremental SHA-1 hasher. Call update() one or more times, then final() to get the digest.
 class SHA1 {
@@ -91,7 +92,7 @@ class SHA1 {
   void bufferToBlock(uint32_t block[kBlockInts]) const noexcept;
 
   uint32_t _digest[5];
-  std::array<char, kBlockBytes> _buffer;
+  char _buffer[kBlockBytes];
   std::size_t _bufferSize;
   uint64_t _transforms;
 };
@@ -223,7 +224,7 @@ inline void SHA1::update(const char* data, std::size_t sz) noexcept {
     if (toCopy > sz) {
       toCopy = sz;
     }
-    std::memcpy(_buffer.data() + _bufferSize, data, toCopy);
+    std::memcpy(_buffer + _bufferSize, data, toCopy);
     _bufferSize += toCopy;
     data += toCopy;
     sz -= toCopy;
@@ -268,10 +269,10 @@ inline Sha1Digest SHA1::final() noexcept {
   // Convert digest to bytes (big-endian)
   Sha1Digest result;
   for (std::size_t idx = 0; idx < 5; ++idx) {
-    result[(idx * 4) + 0] = static_cast<char>((_digest[idx] >> 24U) & 0xFFU);
-    result[(idx * 4) + 1] = static_cast<char>((_digest[idx] >> 16U) & 0xFFU);
-    result[(idx * 4) + 2] = static_cast<char>((_digest[idx] >> 8U) & 0xFFU);
-    result[(idx * 4) + 3] = static_cast<char>(_digest[idx] & 0xFFU);
+    result.data[(idx * 4) + 0] = static_cast<char>((_digest[idx] >> 24U) & 0xFFU);
+    result.data[(idx * 4) + 1] = static_cast<char>((_digest[idx] >> 16U) & 0xFFU);
+    result.data[(idx * 4) + 2] = static_cast<char>((_digest[idx] >> 8U) & 0xFFU);
+    result.data[(idx * 4) + 3] = static_cast<char>(_digest[idx] & 0xFFU);
   }
 
   reset();

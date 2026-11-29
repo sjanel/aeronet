@@ -14,19 +14,18 @@
 
 #include <benchmark/benchmark.h>
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <thread>
 #include <utility>
-#include <vector>
 
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/vector.hpp"
 
 namespace aeronet {
 namespace {
 
-constexpr std::array<char, 4096> kChunk{};
+constexpr char kChunk[4096]{};
 
 void BM_PushBack(benchmark::State& state) {
   const auto finalSize = static_cast<std::size_t>(state.range(0));
@@ -46,7 +45,7 @@ void BM_Append(benchmark::State& state) {
   for ([[maybe_unused]] auto iter : state) {
     RawChars buf;
     for (std::size_t size = 0; size < finalSize; size += chunkSize) {
-      buf.append(kChunk.data(), chunkSize);
+      buf.append(kChunk, chunkSize);
     }
     benchmark::DoNotOptimize(buf.data());
   }
@@ -65,16 +64,16 @@ void BM_ResponseLike(benchmark::State& state) {
   static constexpr std::size_t kFinalizationSize = 40;  // content-length, server, connection...
 
   const auto bodySize = static_cast<std::size_t>(state.range(0));
-  std::vector<RawChars> inFlight(kInFlight);
+  vector<RawChars> inFlight(kInFlight);
   std::size_t slot = 0;
   for ([[maybe_unused]] auto iter : state) {
     RawChars buf(71);  // HttpResponse::kHttpResponseMinInitialCapacity
     buf.setSize(67);
     for (std::size_t headerSize : kHeaderSizes) {
-      buf.append(kChunk.data(), headerSize);
+      buf.append(kChunk, headerSize);
     }
-    buf.append(kChunk.data(), bodySize);
-    buf.append(kChunk.data(), kFinalizationSize);
+    buf.append(kChunk, bodySize);
+    buf.append(kChunk, kFinalizationSize);
     benchmark::DoNotOptimize(buf.data());
     inFlight[slot] = std::move(buf);
     slot = (slot + 1) % kInFlight;
@@ -88,10 +87,10 @@ void BM_ManyLive(benchmark::State& state) {
   const auto nbBuffers = static_cast<std::size_t>(state.range(0));
   const auto finalSize = static_cast<std::size_t>(state.range(1));
   for ([[maybe_unused]] auto iter : state) {
-    std::vector<RawChars> bufs(nbBuffers);
+    vector<RawChars> bufs(nbBuffers);
     for (std::size_t size = 0; size < finalSize; size += kChunkSize) {
       for (auto& buf : bufs) {
-        buf.append(kChunk.data(), kChunkSize);
+        buf.append(kChunk, kChunkSize);
       }
     }
     benchmark::DoNotOptimize(bufs.data());
@@ -103,10 +102,10 @@ BENCHMARK(BM_ManyLive)->Args({256, 512})->Args({64, 2048})->ThreadRange(1, 8);
 void BM_MoveRotate(benchmark::State& state) {
   static constexpr std::size_t kNbBuffers = 64;
 
-  std::vector<RawChars> bufs;
+  vector<RawChars> bufs;
   bufs.reserve(kNbBuffers);
   for (std::size_t idx = 0; idx < kNbBuffers; ++idx) {
-    bufs.emplace_back(kChunk.data(), 100);
+    bufs.emplace_back(kChunk, 100);
   }
   std::size_t pos = 0;
   for ([[maybe_unused]] auto iter : state) {
@@ -134,7 +133,7 @@ void BM_Swap(benchmark::State& state) {
   benchmark::DoNotOptimize(pLentBuf);
   for ([[maybe_unused]] auto iter : state) {
     pConnectionBuf->swap(*pLentBuf);  // lent to the connection for its read
-    pConnectionBuf->append(kChunk.data(), kRequestSize);
+    pConnectionBuf->append(kChunk, kRequestSize);
     benchmark::DoNotOptimize(pConnectionBuf->data());
     pConnectionBuf->erase_front(pConnectionBuf->size());
     pConnectionBuf->swap(*pLentBuf);  // given back once served
@@ -147,7 +146,7 @@ void BM_ConsumeWhole(benchmark::State& state) {
 
   RawChars buf(4096);
   for ([[maybe_unused]] auto iter : state) {
-    buf.append(kChunk.data(), kRequestSize);
+    buf.append(kChunk, kRequestSize);
     benchmark::DoNotOptimize(buf.data());
     buf.erase_front(buf.size());
   }

@@ -198,11 +198,10 @@ bool IsSameOriginRequest(std::string_view origin, std::string_view host, bool se
 }
 
 std::size_t ComputeWebSocketUpgradeResponseSize(const UpgradeValidationResult& validationResult) {
-  std::size_t responseSz =
-      kSwitchingProtocolsHttp11HeaderLine.size() +
-      http::HeaderSize(http::Upgrade.size(), websocket::UpgradeValue.size()) +
-      http::HeaderSize(http::Connection.size(), http::Upgrade.size()) +
-      http::HeaderSize(websocket::SecWebSocketAccept.size(), validationResult.secWebSocketAccept.size());
+  std::size_t responseSz = kSwitchingProtocolsHttp11HeaderLine.size() +
+                           http::HeaderSize(http::Upgrade.size(), websocket::UpgradeValue.size()) +
+                           http::HeaderSize(http::Connection.size(), http::Upgrade.size()) +
+                           http::HeaderSize(websocket::SecWebSocketAccept.size(), aeronet::B64EncodedSha1::size());
 
   if (!validationResult.selectedProtocol.empty()) {
     responseSz += http::HeaderSize(websocket::SecWebSocketProtocol.size(), validationResult.selectedProtocol.size());
@@ -227,9 +226,7 @@ void BuildWebSocketUpgradeResponse(const UpgradeValidationResult& validationResu
   // Headers
   pData = WriteHeaderCRLF(http::Upgrade, websocket::UpgradeValue, pData);
   pData = WriteHeaderCRLF(http::Connection, http::Upgrade, pData);
-  pData = WriteHeaderCRLF(
-      websocket::SecWebSocketAccept,
-      std::string_view(validationResult.secWebSocketAccept.data(), validationResult.secWebSocketAccept.size()), pData);
+  pData = WriteHeaderCRLF(websocket::SecWebSocketAccept, validationResult.secWebSocketAccept.view(), pData);
 
   if (!validationResult.selectedProtocol.empty()) {
     pData = WriteHeaderCRLF(websocket::SecWebSocketProtocol, validationResult.selectedProtocol, pData);

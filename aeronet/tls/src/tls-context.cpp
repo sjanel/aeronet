@@ -27,7 +27,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <tuple>
 #include <utility>
 
 #ifdef AERONET_POSIX
@@ -488,7 +487,7 @@ TlsContext::TlsContext(const TLSConfig& cfg, std::shared_ptr<TlsTicketKeyStore> 
       _ticketKeyStore->loadStaticKeys(cfg.sessionTicketKeys());
     }
   }
-  ConfigureSessionResumption(ctx, cfg, _ticketKeyStore, sessionIdContext);
+  ConfigureSessionResumption(ctx, cfg, _ticketKeyStore, sessionIdContext.data);
 
   const auto& sniCerts = cfg.sniCertificates();
   if (!sniCerts.empty()) {
@@ -514,7 +513,7 @@ TlsContext::TlsContext(const TLSConfig& cfg, std::shared_ptr<TlsTicketKeyStore> 
       if (wireLen != 0) {
         ::SSL_CTX_set_alpn_select_cb(routeRaw, &TlsContext::SelectAlpn, &_alpnData);
       }
-      ConfigureSessionResumption(routeRaw, cfg, _ticketKeyStore, sessionIdContext);
+      ConfigureSessionResumption(routeRaw, cfg, _ticketKeyStore, sessionIdContext.data);
 
       char* pPattern = _sniRoutes.charStorage.allocateAndDefaultConstruct(entry.pattern().size());
       Copy(entry.pattern(), pPattern);
@@ -594,7 +593,7 @@ TlsContext::FileStamp TlsContext::StampFile(const char* path) noexcept {
 }
 
 TlsContext::SessionIdContext TlsContext::ComputeSessionIdContext(const TLSConfig& cfg) {
-  static_assert(std::tuple_size_v<SessionIdContext> == SSL_MAX_SID_CTX_LENGTH);
+  static_assert(sizeof(SessionIdContext) == SSL_MAX_SID_CTX_LENGTH);
   // A resumed session skips the client certificate verification: digest everything deciding whether a certificate is
   // accepted (verify mode, trust anchors, CRL file and its version, revocation hook), so that a session established
   // under other verification settings never resumes. The server certificates, ciphers and other settings do not matter.
@@ -640,10 +639,10 @@ TlsContext::SessionIdContext TlsContext::ComputeSessionIdContext(const TLSConfig
 
   SessionIdContext sessionIdContext;
   unsigned int digestSize = 0;
-  if (::EVP_Digest(input.data(), input.size(), sessionIdContext.data(), &digestSize, ::EVP_sha256(), nullptr) != 1) {
+  if (::EVP_Digest(input.data(), input.size(), sessionIdContext.data, &digestSize, ::EVP_sha256(), nullptr) != 1) {
     ThrowOpenSslError("Failed to compute the TLS session id context");
   }
-  assert(digestSize == sessionIdContext.size());
+  assert(digestSize == std::size(sessionIdContext.data));
   return sessionIdContext;
 }
 

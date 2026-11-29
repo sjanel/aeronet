@@ -2,11 +2,9 @@
 
 #include <gtest/gtest.h>
 
-#include <array>
 #include <cstddef>
 #include <memory>
 #include <span>
-#include <string>
 #include <string_view>
 #include <utility>
 
@@ -19,7 +17,6 @@
 #include "aeronet/websocket-handler.hpp"
 
 namespace aeronet {
-namespace {
 
 // ============================================================================
 // WebSocketEndpoint construction tests
@@ -37,7 +34,7 @@ TEST(WebSocketEndpointTest, DefaultConstruction) {
 // ============================================================================
 
 TEST(WebSocketEndpointTest, WithFactory_CreatesEndpointWithFactory) {
-  auto endpoint = WebSocketEndpoint::WithFactory([](const HttpRequestView& /*request*/) {
+  WebSocketEndpoint endpoint = WebSocketEndpoint::WithFactory([](const HttpRequestView& /*request*/) {
     return std::make_unique<websocket::WebSocketHandler>(websocket::WebSocketConfig(), websocket::WebSocketCallbacks());
   });
 
@@ -52,7 +49,7 @@ TEST(WebSocketEndpointTest, WithCallbacks_CreatesEndpointWithFactory) {
   websocket::WebSocketCallbacks callbacks;
   callbacks.onMessage = [](std::span<const std::byte> /*payload*/, bool /*isBinary*/) {};
 
-  auto endpoint = WebSocketEndpoint::WithCallbacks(std::move(callbacks));
+  WebSocketEndpoint endpoint = WebSocketEndpoint::WithCallbacks(std::move(callbacks));
 
   EXPECT_TRUE(static_cast<bool>(endpoint.factory));
 }
@@ -61,7 +58,7 @@ TEST(WebSocketEndpointTest, WithCallbacks_FactoryCreatesHandler) {
   websocket::WebSocketCallbacks callbacks;
   callbacks.onMessage = [](std::span<const std::byte> /*payload*/, bool /*isBinary*/) {};
 
-  auto endpoint = WebSocketEndpoint::WithCallbacks(std::move(callbacks));
+  WebSocketEndpoint endpoint = WebSocketEndpoint::WithCallbacks(std::move(callbacks));
   const HttpRequestView request = test::HttpRequestViewTestAccess::Make();
   auto handler = endpoint.factory(request);
   ASSERT_NE(handler, nullptr);
@@ -80,7 +77,7 @@ TEST(WebSocketEndpointTest, WithConfigAndCallbacks_SetsConfig) {
   websocket::WebSocketCallbacks callbacks;
   callbacks.onMessage = [](std::span<const std::byte> /*payload*/, bool /*isBinary*/) {};
 
-  auto endpoint = WebSocketEndpoint::WithConfigAndCallbacks(config, std::move(callbacks));
+  WebSocketEndpoint endpoint = WebSocketEndpoint::WithConfigAndCallbacks(config, std::move(callbacks));
 
   EXPECT_TRUE(static_cast<bool>(endpoint.factory));
   EXPECT_TRUE(endpoint.config.isServerSide);
@@ -92,10 +89,10 @@ TEST(WebSocketEndpointTest, WithConfigAndCallbacks_SetsConfig) {
 // ============================================================================
 
 TEST(WebSocketEndpointTest, WithProtocolsAndCallbacks_SetsProtocols) {
-  std::array<std::string, 2> protocols = {"graphql-ws", "chat"};
   websocket::WebSocketCallbacks callbacks;
 
-  auto endpoint = WebSocketEndpoint::WithProtocolsAndCallbacks(protocols, std::move(callbacks));
+  WebSocketEndpoint endpoint =
+      WebSocketEndpoint::WithProtocolsAndCallbacks({"graphql-ws", "chat"}, std::move(callbacks));
 
   EXPECT_TRUE(static_cast<bool>(endpoint.factory));
   EXPECT_EQ(endpoint.supportedProtocols.nbConcatenatedStrings(), 2);
@@ -104,10 +101,10 @@ TEST(WebSocketEndpointTest, WithProtocolsAndCallbacks_SetsProtocols) {
 }
 
 TEST(WebSocketEndpointTest, WithProtocolsAndCallbacks_FactoryCreatesHandler) {
-  std::array<std::string, 2> protocols = {"graphql-ws", "chat"};
   websocket::WebSocketCallbacks callbacks;
 
-  auto endpoint = WebSocketEndpoint::WithProtocolsAndCallbacks(protocols, std::move(callbacks));
+  WebSocketEndpoint endpoint =
+      WebSocketEndpoint::WithProtocolsAndCallbacks({"graphql-ws", "chat"}, std::move(callbacks));
   const HttpRequestView request = test::HttpRequestViewTestAccess::Make();
   auto handler = endpoint.factory(request);
   ASSERT_NE(handler, nullptr);
@@ -115,10 +112,9 @@ TEST(WebSocketEndpointTest, WithProtocolsAndCallbacks_FactoryCreatesHandler) {
 }
 
 TEST(WebSocketEndpointTest, WithProtocolsAndCallbacks_EmptyProtocols) {
-  std::span<const std::string> emptyProtocols;
   websocket::WebSocketCallbacks callbacks;
 
-  auto endpoint = WebSocketEndpoint::WithProtocolsAndCallbacks(emptyProtocols, std::move(callbacks));
+  WebSocketEndpoint endpoint = WebSocketEndpoint::WithProtocolsAndCallbacks({}, std::move(callbacks));
 
   EXPECT_TRUE(static_cast<bool>(endpoint.factory));
   EXPECT_TRUE(endpoint.supportedProtocols.empty());
@@ -134,12 +130,11 @@ TEST(WebSocketEndpointTest, WithFullConfig_SetsAllFields) {
   config.maxMessageSize = 5000;
   config.maxFrameSize = 1000;
 
-  std::array<std::string, 3> protocols = {"proto1", "proto2", "proto3"};
-
   websocket::WebSocketCallbacks callbacks;
   callbacks.onPing = [](std::span<const std::byte> /*payload*/) {};
 
-  auto endpoint = WebSocketEndpoint::WithFullConfig(config, protocols, std::move(callbacks));
+  WebSocketEndpoint endpoint =
+      WebSocketEndpoint::WithFullConfig(config, {"proto1", "proto2", "proto3"}, std::move(callbacks));
 
   // Verify config
   EXPECT_TRUE(endpoint.config.isServerSide);
@@ -161,10 +156,9 @@ TEST(WebSocketEndpointTest, WithFullConfig_FactoryCreatesHandler) {
   config.isServerSide = false;  // test non-default
   config.maxMessageSize = 7777;
 
-  std::array<std::string, 2> protocols = {"protoA", "protoB"};
   websocket::WebSocketCallbacks callbacks;
 
-  auto endpoint = WebSocketEndpoint::WithFullConfig(config, protocols, std::move(callbacks));
+  WebSocketEndpoint endpoint = WebSocketEndpoint::WithFullConfig(config, {"protoA", "protoB"}, std::move(callbacks));
   const HttpRequestView request = test::HttpRequestViewTestAccess::Make();
   auto handler = endpoint.factory(request);
   ASSERT_NE(handler, nullptr);
@@ -174,10 +168,9 @@ TEST(WebSocketEndpointTest, WithFullConfig_FactoryCreatesHandler) {
 
 TEST(WebSocketEndpointTest, WithFullConfig_EmptyProtocols) {
   websocket::WebSocketConfig config;
-  std::span<const std::string> emptyProtocols;
   websocket::WebSocketCallbacks callbacks;
 
-  auto endpoint = WebSocketEndpoint::WithFullConfig(config, emptyProtocols, std::move(callbacks));
+  WebSocketEndpoint endpoint = WebSocketEndpoint::WithFullConfig(config, {}, std::move(callbacks));
 
   EXPECT_TRUE(static_cast<bool>(endpoint.factory));
   EXPECT_TRUE(endpoint.supportedProtocols.empty());
@@ -187,6 +180,7 @@ TEST(WebSocketEndpointTest, WithFullConfig_EmptyProtocols) {
 // Callbacks shared by all the connections
 // ============================================================================
 
+namespace {
 // Creates three handlers with the factory of 'endpoint' (three connections), each receiving a message: all of them must
 // deliver it to the callbacks of the endpoint, not only the first one.
 void ReceiveOneMessagePerConnection(const WebSocketEndpoint& endpoint) {
@@ -202,12 +196,13 @@ void ReceiveOneMessagePerConnection(const WebSocketEndpoint& endpoint) {
               frame.size());
   }
 }
+}  // namespace
 
 TEST(WebSocketEndpointTest, EveryConnectionGetsTheCallbacks) {
   int nbMessages = 0;
   websocket::WebSocketCallbacks callbacks;
   callbacks.onMessage = [&nbMessages](std::span<const std::byte> /*payload*/, bool /*isBinary*/) { ++nbMessages; };
-  const std::array<std::string, 1> protocols = {"chat"};
+  static constexpr std::string_view protocols[]{"chat"};
 
   ReceiveOneMessagePerConnection(WebSocketEndpoint::WithCallbacks(callbacks));
   EXPECT_EQ(nbMessages, 3);
@@ -230,9 +225,7 @@ TEST(WebSocketEndpointTest, CombinedUsage_WithCompressionEnabled) {
   config.deflateConfig.enabled = true;
   config.isServerSide = true;
 
-  std::array<std::string, 1> protocols = {"graphql-ws"};
-
-  auto endpoint = WebSocketEndpoint::WithFullConfig(config, protocols, {});
+  WebSocketEndpoint endpoint = WebSocketEndpoint::WithFullConfig(config, {"graphql-ws"}, {});
 
   EXPECT_TRUE(endpoint.config.deflateConfig.enabled);
   EXPECT_EQ(endpoint.supportedProtocols.nbConcatenatedStrings(), 1);
@@ -240,5 +233,4 @@ TEST(WebSocketEndpointTest, CombinedUsage_WithCompressionEnabled) {
 }
 #endif
 
-}  // namespace
 }  // namespace aeronet

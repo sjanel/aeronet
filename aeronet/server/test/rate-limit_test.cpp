@@ -2,7 +2,6 @@
 
 #include <gtest/gtest.h>
 
-#include <array>
 #include <atomic>
 #include <barrier>
 #include <cstddef>
@@ -22,11 +21,11 @@ namespace aeronet {
 namespace {
 
 std::vector<std::string> FindKeysInSameRateLimitShard(std::size_t count) {
-  std::array<std::vector<std::string>, 64> keysByShard;
+  std::vector<std::string> keysByShard[64];
 
   for (std::size_t candidateIndex = 0;; ++candidateIndex) {
     std::string candidate = "same-shard-" + std::to_string(candidateIndex);
-    auto& shardKeys = keysByShard[CityHash{}(candidate) % keysByShard.size()];
+    auto& shardKeys = keysByShard[CityHash{}(candidate) % std::size(keysByShard)];
     shardKeys.emplace_back(std::move(candidate));
     if (shardKeys.size() == count) {
       return shardKeys;

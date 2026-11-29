@@ -3,7 +3,6 @@
 // encoding, as done for each stream of a connection.
 #include <benchmark/benchmark.h>
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -34,14 +33,14 @@ namespace aeronet::http2 {
 namespace {
 
 // Fields of a browser-like GET request: the pseudo-header fields, then the regular ones (the first N of them are sent).
-constexpr std::array<http::HeaderView, 4> kPseudoHeaderFields{{
+constexpr http::HeaderView kPseudoHeaderFields[]{
     {":method", "GET"},
     {":scheme", "https"},
     {":authority", "bench.example.com"},
     {":path", "/api/v1/items?page=2&sort=name"},
-}};
+};
 
-constexpr std::array<http::HeaderView, 24> kRegularFields{{
+constexpr http::HeaderView kRegularFields[]{
     {"user-agent", "Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0"},
     {"accept", "application/json, text/plain, */*"},
     {"accept-language", "en-US,en;q=0.5"},
@@ -66,7 +65,7 @@ constexpr std::array<http::HeaderView, 24> kRegularFields{{
     {"x-tenant", "acme"},
     {"x-feature-flags", "new-ui,fast-path"},
     {"if-none-match", "W/\"5e8b-1a2b3c4d\""},
-}};
+};
 
 // The server side of an HTTP/2 connection, fed with HEADERS frames as a client would send them.
 class Http2RequestBench {

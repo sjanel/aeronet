@@ -10,7 +10,6 @@
 #endif
 
 #include <algorithm>
-#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -251,7 +250,7 @@ bool TlsHttp2Client::processFrames(std::chrono::milliseconds timeout) {
     firstIteration = false;
 
     // Try to read data from TLS connection
-    std::array<char, 16384> buffer{};
+    char buffer[16384]{};
     int fd = _tlsClient.fd();
 
     // Skip the poll when SSL or our own buffer already has data to process;
@@ -366,7 +365,7 @@ bool TlsHttp2Client::waitForResponse(uint32_t streamId, std::chrono::millisecond
     }
 
     // Read and process more frames
-    std::array<char, 16384> buffer{};
+    char buffer[16384]{};
     int fd = _tlsClient.fd();
 
     // Process any data already queued (e.g. drained during a prior writeAll
@@ -640,7 +639,7 @@ bool TlsHttp2Client::sendTunnelData(uint32_t streamId, std::span<const std::byte
 void TlsHttp2Client::receiveTunnelData(RawChars& out, uint32_t streamId, std::chrono::milliseconds timeout) {
   auto deadline = std::chrono::steady_clock::now() + timeout;
 
-  std::array<char, 32UL << 10U> buffer{};
+  char buffer[32UL << 10U]{};
   bool firstIteration = true;
 
   while (true) {
