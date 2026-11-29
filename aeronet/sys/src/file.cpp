@@ -241,6 +241,12 @@ std::size_t File::readAt(std::span<std::byte> dst, std::size_t offset) const {
 #ifdef AERONET_POSIX
     const auto readResult = ::pread(_fd.fd(), remaining.data(), remaining.size(), static_cast<off_t>(curOffset));
 #elifdef AERONET_WINDOWS
+    // Unlike pread(), which fails with EBADF, the CRT terminates the process (invalid parameter handler) on a closed
+    // fd.
+    if (!_fd) [[unlikely]] {
+      log::error("Unable to read a closed file (offset {}, len {})", curOffset, remaining.size());
+      return kError;
+    }
     // Windows has no pread(); emulate by seeking + reading (each File, copies included, has its own file position).
     if (_lseeki64(static_cast<int>(_fd.fd()), static_cast<__int64>(curOffset), SEEK_SET) == -1) {
       log::error("Unable to seek file (fd {}, offset {}): error {}: {}", static_cast<int>(_fd.fd()), curOffset, errno,

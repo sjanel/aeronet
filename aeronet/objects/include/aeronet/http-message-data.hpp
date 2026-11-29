@@ -83,6 +83,11 @@ class HttpMessageData {
 
   [[nodiscard]] bool hasFilePayload() const noexcept { return hasPayload() && payload()->isFilePayload(); }
 
+  // Replaces the file payload by its bytes, read after the message bytes, so that the message is written at once. The
+  // file is closed. Returns false if it could not be read whole (a read error, or the file shrank since its length was
+  // taken): the message then ends with the bytes read, incomplete.
+  [[nodiscard]] bool inlineFilePayload();
+
   void addOffset(std::size_t sz) noexcept {
     assert(offset() + sz <= kOffsetMask);
     _offsetBitmap += sz;

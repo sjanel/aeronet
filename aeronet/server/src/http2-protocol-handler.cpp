@@ -743,6 +743,17 @@ std::size_t Http2ProtocolHandler::fileReadBudget(std::size_t nbFileSends) const 
   return std::max(room / nbFileSends, kMinFileRead);
 }
 
+ErrorCode Http2ProtocolHandler::sendFileBody(uint32_t streamId, FilePayload filePayload) {
+  // A file body has no trailers (HttpResponse::trailerAddLine() requires an in-memory body, and the writer refuses them
+  // after file()): its last DATA frame ends the stream.
+  static constexpr bool kEndStreamAfterBody = true;
+  const ErrorCode err = sendPendingFileBody(streamId, filePayload, kEndStreamAfterBody, fileReadBudget(1));
+  if (err == ErrorCode::NoError && filePayload.length != 0) {
+    deferSend(_streams[streamId], PendingFileSend{std::move(filePayload)});
+  }
+  return err;
+}
+
 ErrorCode Http2ProtocolHandler::sendPendingFileBody(uint32_t streamId, FilePayload& pending, bool endStreamAfterBody,
                                                     std::size_t maxBytes) {
   // Largest read of the file: its bytes are sent in as many DATA frames as needed, sharing its allocation. Reading
@@ -1015,9 +1026,13 @@ void Http2ProtocolHandler::handleStreamingRequest(StreamsMap::iterator it, const
 
   // Transfer any pending data from the transport to the stream's deferred-send state.
   if (transport.hasPendingFile()) {
-    PendingFileSend pendingFile;
-    pendingFile.filePayload = transport.extractPendingFile();
-    deferSend(state, std::move(pendingFile));
+    const ErrorCode err = sendFileBody(streamId, transport.extractPendingFile());
+    if (err != ErrorCode::NoError) [[unlikely]] {
+      // The file failed at its start: reset the stream, as for a buffered response.
+      _streams.erase(it);
+      _connection.sendRstStream(streamId, err);
+      return;
+    }
   } else if (transport.hasPendingData()) {
     RawChars pendingBuffer = transport.extractPendingBuffer();
     // Moving the buffer below does not move its bytes.
@@ -1417,57 +1432,39 @@ Http2ProtocolHandler::SendResult Http2ProtocolHandler::sendResponse(HttpRequestV
   // For file payloads, stream the file content in chunks and respect flow control.
   if (hasBody) {
     if (hasFile) {
-      PendingFileSend pending;
-      pending.filePayload = std::move(*pFilePayload);
-
-      // Pass 1 - try to send as much as possible now
-      err = sendPendingFileBody(streamId, pending.filePayload, endStreamOnData, fileReadBudget(1));
-      if (err != ErrorCode::NoError) {
-        return {err, status};
-      }
-
-      if (pending.filePayload.length != 0) {
-        assert(!hasTrailers && "file + trailers is not supported by the current HttpResponse API");
-        deferSend(_streams[streamId], std::move(pending));
-      } else {
-        // File payload fully sent inline. Send trailers if present.
-        // Note: hasFile && hasTrailers is currently unreachable via the public HttpResponse API (trailerAddLine
-        // requires an in-memory body, which file() clears), but kept for forward-compatibility if the API is relaxed in
-        // the future.
-        assert(!hasTrailers && "file + trailers is not supported by the current HttpResponse API");
-      }
-    } else {
-      // The body is sent from the storage of the response (its buffer, or its captured body), handed over to the
-      // connection output or to a pending send without copying it: moving the storage does not move the body bytes.
-      HttpMessageData storage = response.releaseMessageData();
-      Http2Stream* pStream = _connection.getStream(streamId);
-      assert(pStream != nullptr && "stream vanished between sendHeaders and the body send");
-      const auto windowLimit =
-          static_cast<std::size_t>(std::max(std::min(pStream->sendWindow(), _connection.connectionSendWindow()), 0));
-      if (bodyView.size() <= windowLimit) {
-        // Note: sendData() already handles splitting into multiple frames based on peer's maxFrameSize.
-        err = _connection.sendData(streamId, std::move(storage), std::as_bytes(std::span<const char>(bodyView)),
-                                   endStreamOnData);
-        if (err == ErrorCode::NoError && hasTrailers) {
-          // sendData() copies a small body into the batched output buffer, leaving the storage here, and otherwise
-          // hands it over to the output: either way, the trailers stay alive while encoded.
-          err = _connection.sendHeaders(streamId, http::StatusCode{}, trailersView, true);
-        }
-        return {err, status};
-      }
-      // A body exceeding the flow-control windows (e.g. any response larger than the peer's
-      // SETTINGS_INITIAL_WINDOW_SIZE, 65535 by default) cannot be sent in one go: send what they allow now and keep the
-      // remainder (plus any trailers) as a pending streaming send, flushed as WINDOW_UPDATEs arrive.
-      PendingStreamingSend pendingSend{.storage = std::move(storage), .body = bodyView, .trailersData = {}};
-      if (hasTrailers) {
-        pendingSend.trailersData.assign(trailersFlatView);
-      }
-      _deferredOutputBytes += bodyView.size() + pendingSend.trailersData.size();
-      [[maybe_unused]] const bool sent = sendPendingStreamingBody(streamId, pendingSend);
-      assert(!sent && "a body exceeding the flow-control windows cannot be sent at once");
-      deferSend(_streams[streamId], std::move(pendingSend));
-      return {ErrorCode::NoError, status};  // trailers (if any) ride with the pending send
+      assert(endStreamOnData && "file + trailers is not supported by the HttpResponse API");
+      return {sendFileBody(streamId, std::move(*pFilePayload)), status};
     }
+    // The body is sent from the storage of the response (its buffer, or its captured body), handed over to the
+    // connection output or to a pending send without copying it: moving the storage does not move the body bytes.
+    HttpMessageData storage = response.releaseMessageData();
+    Http2Stream* pStream = _connection.getStream(streamId);
+    assert(pStream != nullptr && "stream vanished between sendHeaders and the body send");
+    const auto windowLimit =
+        static_cast<std::size_t>(std::max(std::min(pStream->sendWindow(), _connection.connectionSendWindow()), 0));
+    if (bodyView.size() <= windowLimit) {
+      // Note: sendData() already handles splitting into multiple frames based on peer's maxFrameSize.
+      err = _connection.sendData(streamId, std::move(storage), std::as_bytes(std::span<const char>(bodyView)),
+                                 endStreamOnData);
+      if (err == ErrorCode::NoError && hasTrailers) {
+        // sendData() copies a small body into the batched output buffer, leaving the storage here, and otherwise
+        // hands it over to the output: either way, the trailers stay alive while encoded.
+        err = _connection.sendHeaders(streamId, http::StatusCode{}, trailersView, true);
+      }
+      return {err, status};
+    }
+    // A body exceeding the flow-control windows (e.g. any response larger than the peer's
+    // SETTINGS_INITIAL_WINDOW_SIZE, 65535 by default) cannot be sent in one go: send what they allow now and keep the
+    // remainder (plus any trailers) as a pending streaming send, flushed as WINDOW_UPDATEs arrive.
+    PendingStreamingSend pendingSend{.storage = std::move(storage), .body = bodyView, .trailersData = {}};
+    if (hasTrailers) {
+      pendingSend.trailersData.assign(trailersFlatView);
+    }
+    _deferredOutputBytes += bodyView.size() + pendingSend.trailersData.size();
+    [[maybe_unused]] const bool sent = sendPendingStreamingBody(streamId, pendingSend);
+    assert(!sent && "a body exceeding the flow-control windows cannot be sent at once");
+    deferSend(_streams[streamId], std::move(pendingSend));
+    return {ErrorCode::NoError, status};  // trailers (if any) ride with the pending send
   }
 
   // Send trailers as a HEADERS frame with END_STREAM (RFC 9113 §8.1)

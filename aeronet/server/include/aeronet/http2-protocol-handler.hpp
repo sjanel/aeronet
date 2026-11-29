@@ -386,6 +386,10 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// The most bytes of their file that each of 'nbFileSends' file sends may read now (see the definition).
   [[nodiscard]] std::size_t fileReadBudget(std::size_t nbFileSends) const noexcept;
 
+  /// Send the file body of a response whose HEADERS were just sent on 'streamId', as far as the flow-control windows
+  /// and the read-ahead budget allow: its first DATA frames are written with the HEADERS. The rest is deferred.
+  [[nodiscard]] ErrorCode sendFileBody(uint32_t streamId, FilePayload filePayload);
+
   /// Read and send up to 'maxBytes' of the file of a response, as far as the flow-control windows allow.
   [[nodiscard]] ErrorCode sendPendingFileBody(uint32_t streamId, FilePayload& pending, bool endStreamAfterBody,
                                               std::size_t maxBytes);

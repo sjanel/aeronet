@@ -96,7 +96,7 @@ Choose the body setter by who owns the data:
 | `bodyAppend(data)` | Successive pieces | Appended, with exponential buffer growth. |
 | `bodyInlineSet(maxLen, writer)`, `bodyInlineAppend(maxLen, writer)` | Data written by a callback into the response buffer | Written in place: the callback receives a pointer to at least `maxLen` bytes and returns the number written. |
 | `bodyJson(obj)`, `bodyYaml(obj)` | A C++ object | Serialized in place, see [JSON and configuration files](../modules/json-and-config-files.md#json-and-yaml-bodies). |
-| `file(File, type)`, `file(File, offset, length, type)` | An open file | Sent from the file, with `sendfile()` on plaintext connections. See [Static files](static-files.md). |
+| `file(File, type)`, `file(File, offset, length, type)` | An open file | Sent from the file, with `sendfile()` on plaintext connections. Over HTTP/1.x, a file of at most `HttpServerConfig::inlineFileThresholdBytes` (64 KiB) is read and written with the head of its response (see [Settings](../operations/performance.md#settings)). See [Static files](static-files.md). |
 
 ```cpp
 #include <cstddef>

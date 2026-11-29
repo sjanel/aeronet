@@ -198,6 +198,15 @@ struct HttpServerConfig {
   // locality. Only used in HTTP/1.1. Larger bodies will be kept separate. Default: 1 KiB.
   std::size_t minCapturedBodySize{1024};  // 1 KiB
 
+  // HTTP/1.x responses with a file (HttpResponse::file(), HttpResponseWriter::file()) of at most this size read it into
+  // the buffer of their head, written with it at once. A larger file is sent after its head with sendfile() (read in
+  // chunks over TLS without kTLS): a second write, which, unless TCP_NODELAY is set, Nagle's algorithm holds until the
+  // client acknowledges the head when the file fits in a TCP segment, up to 40 ms with delayed acknowledgments (see
+  // TcpNoDelayMode). The default covers the segments of a loopback interface (64 KiB), as between a reverse proxy and
+  // the server on the same host. 0 never reads a file. The bytes read count in the output of the connection, like an
+  // in-memory body (see maxOutboundBufferBytes). HTTP/2 always reads files to frame them. Default: 64 KiB.
+  std::size_t inlineFileThresholdBytes{64UL << 10U};  // 64 KiB
+
   // =============================================
   // Outbound buffering & backpressure management
   // =============================================
@@ -453,6 +462,9 @@ struct HttpServerConfig {
 
   // Adjust threshold (bytes) under which captured body contents are appended inline with the head.
   HttpServerConfig& withMinCapturedBodySize(std::size_t bytes);
+
+  // Adjust the size (bytes) up to which the file of an HTTP/1.x response is read into the buffer of its head.
+  HttpServerConfig& withInlineFileThresholdBytes(std::size_t bytes);
 
   // Adjust per-connection outbound queue cap
   HttpServerConfig& withMaxOutboundBufferBytes(uint32_t maxOutbound);

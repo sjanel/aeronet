@@ -92,6 +92,13 @@ using test::SimpleGetRequest;
 test::TestServer ts;
 auto port = ts.port();
 
+// The files of the sendfile() tests are under inlineFileThresholdBytes: it is lowered to 0 while they run, so that the
+// files are sent with sendfile() instead of being read into the buffer of their response head.
+[[nodiscard]] test::ScopedConfigUpdate<std::size_t> SendFilesWithSendfile() {
+  return {ts, [](const HttpServerConfig& cfg) { return cfg.inlineFileThresholdBytes; },
+          [](HttpServerConfig& cfg, std::size_t bytes) { cfg.withInlineFileThresholdBytes(bytes); }, 0};
+}
+
 struct RequestDataAndExpectedStatusCode {
   [[nodiscard]] std::string_view expectedReqStart() {
     char* pLast = writeStatusCode(statusStrBuf + std::size(http::kHttpPrefix) + 1U + 1U + 1U, statusCode);
@@ -732,6 +739,7 @@ TEST(HttpResponseDispatchErrors, FlushOutboundTransportError) {
 // still waits for the socket is queued behind it: its head after the buffered output, its file once that output is
 // written.
 TEST(HttpResponseDispatchErrors, FileResponseQueuedBehindPendingInterimResponse) {
+  const auto sendfileGuard = SendFilesWithSendfile();
   test::QueueResetGuard<decltype(test::g_writev_actions)> guardWritev(test::g_writev_actions);
 
   constexpr std::string_view kPayload = "file response behind a pending interim response";
@@ -771,8 +779,28 @@ TEST(HttpResponseDispatchErrors, FileResponseQueuedBehindPendingInterimResponse)
   EXPECT_TRUE(resp.ends_with(kPayload)) << resp;
 }
 
+// A small file failing to be read into the buffer of its response head: the head is sent, then the connection is
+// closed, the client knowing the response is incomplete.
+TEST(HttpResponseDispatchErrors, InlineFileReadError) {
+  test::QueueResetGuard<decltype(test::g_pread_path_actions)> guard(test::g_pread_path_actions);
+  constexpr std::string_view kPayload = "inline read error test payload";
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, kPayload);
+  const std::string path = tmp.filePath().string();
+  ts.router().setDefault([path](const HttpRequestView&) { return HttpResponse(http::StatusCodeOK).file(File(path)); });
+  test::SetPreadPathActions(path, {{-1, EIO}});
+
+  test::ClientConnection client(ts.port());
+  test::sendAll(client.fd(), SimpleGetRequest("/inline-error", http::keepalive));
+  const std::string resp = test::recvUntilClosed(client.fd());
+  EXPECT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
+  EXPECT_TRUE(resp.contains(MakeHttp1HeaderLine(http::ContentLength, std::to_string(kPayload.size())))) << resp;
+  EXPECT_TRUE(resp.ends_with(http::DoubleCRLF)) << resp;
+}
+
 // Test sendfile error path in flushFilePayload (line 532)
 TEST(HttpResponseDispatchErrors, SendfileError) {
+  const auto sendfileGuard = SendFilesWithSendfile();
   test::QueueResetGuard<decltype(test::g_sendfile_actions)> guard(test::g_sendfile_actions);
   test::QueueResetGuard<decltype(test::g_on_accept_install_actions)> guardOnAccept(test::g_on_accept_install_actions);
 
@@ -808,6 +836,7 @@ TEST(HttpResponseDispatchErrors, SendfileError) {
 
 // Test sendfile WouldBlock path with retry
 TEST(HttpResponseDispatchErrors, SendfileWouldBlockWithRetry) {
+  const auto sendfileGuard = SendFilesWithSendfile();
   test::QueueResetGuard<decltype(test::g_sendfile_actions)> guard(test::g_sendfile_actions);
   test::QueueResetGuard<decltype(test::g_on_accept_install_actions)> guardOnAccept(test::g_on_accept_install_actions);
 
@@ -842,6 +871,7 @@ TEST(HttpResponseDispatchErrors, SendfileWouldBlockWithRetry) {
 // An interrupted sendfile is retried at once (ConnectionState::transportFile()): the connection does not wait for its
 // socket to be writable, no event coming for the file left alone in its output.
 TEST(HttpResponseDispatchErrors, SendfileInterruptedIsRetried) {
+  const auto sendfileGuard = SendFilesWithSendfile();
   test::QueueResetGuard<decltype(test::g_sendfile_actions)> guard(test::g_sendfile_actions);
   test::QueueResetGuard<decltype(test::g_on_accept_install_actions)> guardOnAccept(test::g_on_accept_install_actions);
 
@@ -879,8 +909,10 @@ TEST(HttpResponseDispatchErrors, SendfileInterruptedIsRetried) {
 namespace {
 // Use kTLS Disabled to force user-space TLS path
 // NOLINTNEXTLINE(bugprone-throwing-static-initialization)
-test::TlsTestServer tlsTs({"http/1.1"},
-                          [](HttpServerConfig& cfg) { cfg.withTlsKtlsMode(TLSConfig::KtlsMode::Disabled); });
+// Its files are read in chunks by the TLS file send, not into the buffer of their response head.
+test::TlsTestServer tlsTs({"http/1.1"}, [](HttpServerConfig& cfg) {
+  cfg.withTlsKtlsMode(TLSConfig::KtlsMode::Disabled).withInlineFileThresholdBytes(0);
+});
 }  // namespace
 
 // Test user-space TLS file serving error path (flushUserSpaceTlsBuffer error)
@@ -1311,6 +1343,7 @@ TEST(ConnectionManagerErrors, SweepRetriesPendingFilePayload) {
 // The file of a response whose head is written in part is sent once the rest of its head is (ConnectionIo::queueData(),
 // then ConnectionIo::flushOutbound()).
 TEST(HttpResponseDispatchErrors, FileIsSentOncePartiallyWrittenHeadIsFlushed) {
+  const auto sendfileGuard = SendFilesWithSendfile();
   test::QueueResetGuard<decltype(test::g_sendfile_actions)> guard(test::g_sendfile_actions);
   test::QueueResetGuard<decltype(test::g_on_accept_install_actions)> guardOnAccept(test::g_on_accept_install_actions);
   test::QueueResetGuard<decltype(test::g_writev_actions)> guardWritev(test::g_writev_actions);
