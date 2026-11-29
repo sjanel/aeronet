@@ -49,11 +49,12 @@ class Http2WriterTransport final : public IWriterTransport {
         _streamId(streamId) {}
 
   bool emitHeaders(HttpResponse& response, const HttpRequestView& req, [[maybe_unused]] std::size_t declaredLength,
-                   bool isHead) override {
+                   bool isHead, http::StatusCode& sentStatus) override {
     _isHead = isHead;
 
     _pPipeline->prepareStreamingHead(req, response, _pRoutingResult->postMiddlewareRange(),
                                      _pRoutingResult->corsPolicy());
+    sentStatus = response.status();
 
     response.finalizeHeadersAndBody();
 
@@ -74,8 +75,8 @@ class Http2WriterTransport final : public IWriterTransport {
     const bool hasFileBody = pFilePayload != nullptr && !isHead && pFilePayload->length != 0;
     const bool endStream = pFilePayload != nullptr && !hasFileBody;
 
-    const ErrorCode err = _pConnection->sendHeaders(_streamId, response.status(),
-                                                    HeadersView(response.headersFlatViewWithDate()), endStream);
+    const ErrorCode err =
+        _pConnection->sendHeaders(_streamId, sentStatus, HeadersView(response.headersFlatViewWithDate()), endStream);
     if (err != ErrorCode::NoError) {
       log::error("HTTP/2 streaming: failed to send headers on stream {}: {}", _streamId, ErrorCodeName(err));
       return false;

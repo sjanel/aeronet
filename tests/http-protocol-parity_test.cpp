@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 #include "aeronet/chrono-lite.hpp"
@@ -35,6 +36,7 @@
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/router-config.hpp"
 #include "aeronet/router.hpp"
+#include "aeronet/single-http-server.hpp"
 #include "aeronet/static-file-config.hpp"
 #include "aeronet/static-file-handler.hpp"
 #include "aeronet/supported-accept-encoding.hpp"
@@ -481,6 +483,75 @@ TEST_P(ProtocolParity, StreamedBodyNotMatchingItsDeclaredLengthFails) {
   ASSERT_TRUE(empty);
   EXPECT_EQ(empty->status(), http::StatusCodeOK);
   EXPECT_TRUE(empty->bodyInMemory().empty()) << empty->bodyInMemory();
+}
+
+// The metrics of a streamed response record the status sent: set by the handler, or changed by the response
+// middleware. A response that the server could not send whole (a body shorter than its declared length, a handler
+// throwing after the head) is recorded as a 500, whatever its head.
+TEST_P(ProtocolParity, StreamedResponseMetricsRecordTheStatusSent) {
+  std::mutex mutex;
+  std::string recorded;  // a line per completed request: its path and status
+  ts.server.setMetricsCallback([&mutex, &recorded](const SingleHttpServer::RequestMetrics& metrics) {
+    const std::scoped_lock lock(mutex);
+    recorded.append(Format("{} {}\n", metrics.path, metrics.status));
+  });
+  // The metrics are emitted once the response is queued: the client may read it before.
+  const auto takeRecorded = [&mutex, &recorded](std::string_view expected) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+    while (true) {
+      {
+        const std::scoped_lock lock(mutex);
+        if (recorded.contains(expected) || std::chrono::steady_clock::now() >= deadline) {
+          return std::exchange(recorded, {});
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+  };
+
+  ts.router().setPath(http::Method::GET, "/not-found", [](const HttpRequestView&, HttpResponseWriter& writer) {
+    writer.status(http::StatusCodeNotFound);
+    writer.writeBody("missing");
+    writer.end();
+  });
+  ts.router()
+      .setPath(http::Method::GET, "/gone",
+               [](const HttpRequestView&, HttpResponseWriter& writer) {
+                 writer.status(http::StatusCodeNotFound);
+                 writer.writeBody("removed");
+                 writer.end();
+               })
+      .after([](const HttpRequestView&, HttpResponse& response) { response.status(http::StatusCodeGone); });
+  ts.router().setPath(http::Method::GET, "/short", [](const HttpRequestView&, HttpResponseWriter& writer) {
+    writer.status(http::StatusCodeNotFound);
+    writer.contentLength(5);
+    writer.writeBody("hel");
+    writer.end();
+  });
+  ts.router().setPath(http::Method::GET, "/throws", [](const HttpRequestView&, HttpResponseWriter& writer) {
+    writer.status(http::StatusCodeNotFound);
+    // Large enough to send the head, whatever the compression decision.
+    writer.writeBody(std::string(64UL * 1024UL, 'x'));
+    throw std::runtime_error("handler failure after the head");
+  });
+
+  const auto notFound = MakeClient().get(url("/not-found"));
+  ASSERT_TRUE(notFound);
+  EXPECT_EQ(notFound->status(), http::StatusCodeNotFound);
+  EXPECT_EQ(takeRecorded("/not-found 404\n"), "/not-found 404\n");
+
+  const auto gone = MakeClient().get(url("/gone"));
+  ASSERT_TRUE(gone);
+  EXPECT_EQ(gone->status(), http::StatusCodeGone);
+  EXPECT_EQ(takeRecorded("/gone 410\n"), "/gone 410\n");
+
+  // A client per failed request, as in StreamedBodyNotMatchingItsDeclaredLengthFails.
+  EXPECT_FALSE(MakeClient().get(url("/short")));
+  EXPECT_EQ(takeRecorded("/short 500\n"), "/short 500\n");
+
+  EXPECT_FALSE(MakeClient().get(url("/throws")));
+  EXPECT_EQ(takeRecorded("/throws 500\n"), "/throws 500\n");
+  ts.server.setMetricsCallback({});
 }
 
 // RFC 9110 §6.6.1: the Date of a response is the second of its generation, also after a slow handler, for a buffered

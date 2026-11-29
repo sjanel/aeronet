@@ -54,6 +54,8 @@ server.setMetricsCallback([](const RequestMetrics& metrics) {
 
 `reusedConnection` tells whether the connection served another request before this one. The views of the record are valid during the call only. Keep the callback short: it runs for every request.
 
+`status` is the status sent, here as in the access log, the `http.request` span and the HTTP/2 stream metrics: for a streamed response, the one of its head, set by the handler or changed by the response middleware. A response cut by the time its handler returns, the client being told that it is incomplete (see [Streaming responses](../guides/streaming-responses.md#errors)), is recorded as a `500` whatever its head: a handler throwing after the head, a body not matching its declared length, a failing compression, a write error, or an HTTP/2 stream reset over the pending-output limit.
+
 ### Server statistics
 
 `server.stats()` returns a snapshot of per-server counters, serializable with `ServerStats::json_str()`: output backpressure and `MSG_ZEROCOPY` (see [Performance](performance.md#measuring)), TLS handshakes and kTLS usage (see [TLS observability](../protocols/tls.md#observability)), and event loop errors. `MultiHttpServer::stats()` returns the counters of each worker and their sum.
@@ -263,3 +265,4 @@ Read [Health probes](health-probes.md), then use the [Kubernetes deployment guid
 - Counter batching: [counter-accumulator_test.cpp](../../aeronet/objects/test/counter-accumulator_test.cpp), the `DogStatsDCounters*` tests of [opentelemetry-integration_test.cpp](../../aeronet/objects/test/opentelemetry-integration_test.cpp), `HttpServerTelemetry.DogStatsDMetricsSentAtMaintenanceTick` in [tests/http-core_test.cpp](../../tests/http-core_test.cpp) and `HttpClientE2ETest.TelemetryCountersSentAfterEachRequest` in [http-client-core_test.cpp](../../aeronet/client/test/http-client-core_test.cpp).
 - Access log: [access-log-writer_test.cpp](../../aeronet/server/test/access-log-writer_test.cpp).
 - `reusedConnection` of the request metrics (`HttpKeepAlive.MetricsReportReusedConnection`): [tests/http-core_test.cpp](../../tests/http-core_test.cpp).
+- The status of the request metrics of a streamed response, over HTTP/1.1 and HTTP/2 (`ProtocolParity.StreamedResponseMetricsRecordTheStatusSent`): [tests/http-protocol-parity_test.cpp](../../tests/http-protocol-parity_test.cpp); for an HTTP/2 stream reset (`Http2ProtocolHandler.StreamingResponseStopsRetainingAtPendingLimit`, `Http2ProtocolHandler.StreamingHandlerFileTruncatedAfterItsSizeWasReadResetsTheStream`): [http2-protocol-handler_test.cpp](../../aeronet/server/test/http2-protocol-handler_test.cpp).
