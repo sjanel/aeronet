@@ -48,7 +48,8 @@ class RecordingEventSink final : public EventSink {
       onDataFn(sid, data, es);
     }
   }
-  void onStreamReset(uint32_t sid, http2::ErrorCode ec) override {
+  void onStreamReset(uint32_t sid, http2::ErrorCode ec, bool byPeer) override {
+    lastResetByPeer = byPeer;
     if (onStreamResetFn) {
       onStreamResetFn(sid, ec);
     }
@@ -75,6 +76,7 @@ class RecordingEventSink final : public EventSink {
   std::function<void(uint32_t)> onStreamClosedFn;
   std::function<void(uint32_t, http2::ErrorCode, std::string_view)> onGoAwayFn;
   std::function<void(uint32_t, uint32_t)> onWindowUpdateFn;
+  bool lastResetByPeer{false};  // byPeer of the last onStreamReset
 
  private:
   http2::Http2Connection& _conn;

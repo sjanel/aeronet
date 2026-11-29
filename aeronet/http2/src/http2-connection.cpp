@@ -876,7 +876,7 @@ void Http2Connection::sendRstStream(uint32_t streamId, ErrorCode errorCode) {
   it->second.setErrorCode(errorCode);
   closeStream(it, errorCode);
   if (_pSink != nullptr) {
-    _pSink->onStreamReset(streamId, errorCode);
+    _pSink->onStreamReset(streamId, errorCode, /*byPeer=*/false);
   }
 }
 
@@ -1381,7 +1381,7 @@ Http2Connection::ProcessResult Http2Connection::handleRstStreamFrame(FrameHeader
   it->second.setErrorCode(frame.errorCode);
   closeStream(it, frame.errorCode);
   if (_pSink != nullptr) {
-    _pSink->onStreamReset(streamId, frame.errorCode);
+    _pSink->onStreamReset(streamId, frame.errorCode, /*byPeer=*/true);
   }
 
   return ProcessResult{ProcessResult::Action::Continue};
@@ -1711,7 +1711,7 @@ Http2Connection::ProcessResult Http2Connection::processFieldBlock(StreamsMap::it
       // the message failed, as if it was reset. The reset below then sends nothing.
       closeStream(it, decodeErr);
       if (_pSink != nullptr) {
-        _pSink->onStreamReset(streamId, decodeErr);
+        _pSink->onStreamReset(streamId, decodeErr, /*byPeer=*/false);
       }
     }
     if (decodeErr == ErrorCode::EnhanceYourCalm) {

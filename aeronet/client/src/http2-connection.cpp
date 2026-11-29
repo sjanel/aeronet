@@ -78,9 +78,9 @@ class Http2ClientEngine : private EventSink {
   // First failure observed on the current exchange (first error wins; None when the exchange is healthy).
   enum class Failure : uint8_t {
     None,
-    TooBig,         // response exceeded HttpClientConfig::maxResponseBytes
+    TooBig,         // response exceeded HttpClientConfig::maxResponseBytes, or a field section maxHeaderListSize
     Malformed,      // invalid :status, pseudo-header or content-length, body not matching it, connection-specific
-                    // field, trailers not ending the stream
+                    // field, trailers not ending the stream, other stream error of the server
     StreamReset,    // peer sent RST_STREAM for our stream
     StreamRefused,  // peer sent GOAWAY with lastStreamId below our stream (request not processed)
     Sink,           // delivery to the ResponseBodySink failed (see ResponseStreamer::error())
@@ -480,10 +480,18 @@ class Http2ClientEngine : private EventSink {
     _bodyBuf->append(data);
   }
 
-  void onStreamReset(uint32_t streamId, ErrorCode errorCode) override {
-    // A server answering before the whole request was sent may stop its upload without error once the response is
-    // complete: the response must not be discarded (RFC 9113 §8.1).
-    if (streamId == _streamId && _resp != nullptr && (errorCode != ErrorCode::NoError || !_responseComplete)) {
+  void onStreamReset(uint32_t streamId, ErrorCode errorCode, bool byPeer) override {
+    if (streamId != _streamId || _resp == nullptr) {
+      return;  // the reset of a failed exchange, sent once it is detached
+    }
+    if (!byPeer) {
+      // A stream error of the server: a field section above maxHeaderListSize (ENHANCE_YOUR_CALM, the only local reset
+      // with this code), or a malformed one, a flow-control violation, a frame that the state of the stream forbids.
+      log::error("HTTP/2 client: response on stream {} rejected ({})", streamId, ErrorCodeName(errorCode));
+      setFailure(errorCode == ErrorCode::EnhanceYourCalm ? Failure::TooBig : Failure::Malformed);
+    } else if (errorCode != ErrorCode::NoError || !_responseComplete) {
+      // A server answering before the whole request was sent may stop its upload without error once the response is
+      // complete: the response must not be discarded (RFC 9113 §8.1).
       log::error("HTTP/2 client: stream {} reset by peer ({})", streamId, ErrorCodeName(errorCode));
       setFailure(Failure::StreamReset);
     }

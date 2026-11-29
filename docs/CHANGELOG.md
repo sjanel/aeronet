@@ -95,6 +95,7 @@ The most important changes. Upgrade especially if one of these applies to you:
 - **Early responses** stop the upload, and `Expect: 100-continue` is supported (`expectContinueTimeout`). See [Early responses and `Expect: 100-continue`](modules/http-client.md#early-responses-and-expect-100-continue).
 - **URLs and redirects**: hosts are checked (CR LF injected headers; now invalid URLs), query-only and `?q=1` URLs are resolved correctly, redirects through a cleartext proxy no longer corrupt the request head, and redirected cached requests are now served from the cache, without reading freed memory. See [Requests](modules/http-client.md#requests) and [Redirects](modules/http-client.md#redirects).
 - **Timeouts**: `max()` for `requestTimeout` or `inactivityTimeout` no longer fails the request at once. See [Timeouts](modules/http-client.md#timeouts).
+- **HTTP/2: a response the client rejects** (an invalid field name, a head or trailers above `http2.maxHeaderListSize`, a flow-control violation) fails with `malformedResponse` or `responseTooLarge`: it failed with `connectionClosed`, logged as a reset by the server. See [Error model](modules/http-client.md#error-model).
 - **Request headers**: `headerAppendValue()` throws `std::invalid_argument` for `host` (it appended a second host to the header), and a `server` header no longer asserts in debug builds. See [Requests](modules/http-client.md#requests).
 
 #### TLS, server and build

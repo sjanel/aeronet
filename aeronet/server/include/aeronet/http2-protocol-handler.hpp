@@ -317,7 +317,8 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
 
   void onData(uint32_t streamId, std::span<const std::byte> data, bool endStream) override;
 
-  void onStreamReset([[maybe_unused]] uint32_t streamId, [[maybe_unused]] ErrorCode errorCode) override {}
+  void onStreamReset([[maybe_unused]] uint32_t streamId, [[maybe_unused]] ErrorCode errorCode,
+                     [[maybe_unused]] bool byPeer) override {}
 
   void onStreamClosed(uint32_t streamId) override;
 
