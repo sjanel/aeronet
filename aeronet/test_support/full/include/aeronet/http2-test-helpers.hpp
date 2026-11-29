@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <span>
 #include <string_view>
 
@@ -10,6 +11,7 @@
 #include "aeronet/http2-connection.hpp"
 #include "aeronet/http2-event-sink.hpp"
 #include "aeronet/http2-frame-types.hpp"
+#include "aeronet/raw-bytes.hpp"
 #include "aeronet/sv-to-sv-map.hpp"
 
 namespace aeronet::http2 {
@@ -77,5 +79,26 @@ class RecordingEventSink final : public EventSink {
  private:
   http2::Http2Connection& _conn;
 };
+
+/// Append a field to an HPACK block as a "Literal Header Field without Indexing - New Name" (RFC 7541 §6.2.2), without
+/// Huffman coding. Unlike HpackEncoder, it encodes any name, an invalid one (with upper-case letters) included. The
+/// dynamic table of the decoder is left untouched.
+inline void AppendLiteralField(RawBytes& block, std::string_view name, std::string_view value) {
+  block.push_back(std::byte{0});
+  for (const std::string_view str : {name, value}) {
+    // H = 0, then the length as an integer on a 7-bit prefix (RFC 7541 §5.1).
+    std::size_t length = str.size();
+    if (length < 0x7FU) {
+      block.push_back(static_cast<std::byte>(length));
+    } else {
+      block.push_back(std::byte{0x7F});
+      for (length -= 0x7FU; length >= 0x80U; length >>= 7U) {
+        block.push_back(static_cast<std::byte>((length & 0x7FU) | 0x80U));
+      }
+      block.push_back(static_cast<std::byte>(length));
+    }
+    block.append(reinterpret_cast<const std::byte*>(str.data()), str.size());
+  }
+}
 
 }  // namespace aeronet::http2

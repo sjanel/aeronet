@@ -256,19 +256,18 @@ class ScriptedHttp2Transport final : public TransportBackend<ScriptedHttp2Transp
   }
 
   // A response holding a hand-encoded field in its head, or else in its trailers (ending the stream or not), as
-  // Http2Connection drops the connection-specific ones and never sends invalid pseudo-header fields. Literals without
-  // indexing leave the HPACK dynamic table of the client untouched.
+  // Http2Connection drops the connection-specific ones and never sends invalid pseudo-header fields or field names.
+  // Literals without indexing leave the HPACK dynamic table of the client untouched.
   ScriptedHttp2Transport(std::string_view fieldName, std::string_view fieldValue, bool inTrailers,
                          bool trailersEndStream = true)
       : _action(Action::RespondWithField) {
     addSettings();
 
     http2::HpackEncoder encoder(4096);
-    static constexpr auto kLiteral = http2::HpackEncoder::IndexingMode::WithoutIndexing;
     RawBytes head;
-    encoder.encode(head, http::PseudoHeaderStatus, "200", kLiteral);
+    encoder.encode(head, http::PseudoHeaderStatus, "200", http2::HpackEncoder::IndexingMode::WithoutIndexing);
     RawBytes trailers;
-    encoder.encode(inTrailers ? trailers : head, fieldName, fieldValue, kLiteral);
+    http2::AppendLiteralField(inTrailers ? trailers : head, fieldName, fieldValue);
     addHeadersFrame(head, !inTrailers);
     if (inTrailers) {
       addHeadersFrame(trailers, trailersEndStream);
@@ -740,6 +739,30 @@ TEST(HttpClientHttp2TransportTest, PseudoHeaderFieldsAndOpenTrailersAreMalformed
     EXPECT_TRUE(connection.keepAlive()) << testCase.field.name;  // the malformed response only concerns its stream
     EXPECT_EQ(transport.written().ends_with(protocolErrorResetView), !testCase.trailersEndStream)
         << testCase.field.name;
+  }
+}
+
+// A response head or trailers ending the stream that the HPACK decoder rejects (an upper-case field name, a header list
+// above maxHeaderListSize) fail the exchange, although no RST_STREAM can be sent on the closed stream (RFC 9113 §5.1).
+TEST(HttpClientHttp2TransportTest, RejectedFieldBlockEndingTheStreamFailsTheExchange) {
+  HttpClientConfig config;
+  config.withHttpVersion(HttpVersionMode::Http2);
+  config.http2.maxHeaderListSize = 1024;
+  HttpClient client(config);
+  HttpRequest req = MakeFinalizedHttp2Request(client);
+  const std::string largeValue(config.http2.maxHeaderListSize, 'v');
+
+  for (const bool inTrailers : {false, true}) {
+    for (const http::HeaderView& field : {http::HeaderView{"X-Upper", "v"}, http::HeaderView{"x-large", largeValue}}) {
+      ScriptedHttp2Transport transport(field.name, field.value, inTrailers);
+      internal::ClientConnection connection(config);
+      bool requestSent = false;
+
+      auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+
+      ASSERT_FALSE(result) << field.name << (inTrailers ? " in trailers" : " in head");
+      EXPECT_TRUE(connection.keepAlive()) << field.name;  // the rejected response only concerns its stream
+    }
   }
 }
 
