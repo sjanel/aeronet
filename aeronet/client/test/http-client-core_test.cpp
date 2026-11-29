@@ -4367,7 +4367,6 @@ TEST(HttpClientSinkE2ETest, DecompressionLimitsApplyToStreamedBodies) {
       EXPECT_EQ(result.error(), HttpClientErrc::responseTooLarge) << GetEncodingStr(enc) << ' ' << scenario;
       EXPECT_LE(sink.body.size(), cfg.decompression.maxDecompressedBytes) << GetEncodingStr(enc);
     }
-    break;
   }
 }
 

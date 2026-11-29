@@ -3,7 +3,7 @@
 #include "aeronet/errno-throw.hpp"
 #include "aeronet/system-error-message.hpp"
 
-#ifdef _WIN32
+#ifdef AERONET_WINDOWS
 #include <fcntl.h>
 #include <io.h>
 #include <sys/stat.h>
@@ -112,7 +112,7 @@ ScopedTempFile::ScopedTempFile(const ScopedTempDir& dir, std::string_view conten
 
   for (int attempt = 0; attempt < 100; ++attempt) {
     tmpl = _dir.string() + "/aeronet_temp_" + toHex(dist(threadRng()));
-#ifdef _WIN32
+#ifdef AERONET_WINDOWS
     const int crtFd = _open(tmpl.c_str(), _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY, _S_IREAD | _S_IWRITE);
     fd = static_cast<NativeHandle>(crtFd);
 #else
@@ -123,7 +123,7 @@ ScopedTempFile::ScopedTempFile(const ScopedTempDir& dir, std::string_view conten
     }
   }
 
-#ifdef _WIN32
+#ifdef AERONET_WINDOWS
   BaseFd raii(fd, BaseFd::HandleKind::CrtFd);
 #else
   BaseFd raii(fd);

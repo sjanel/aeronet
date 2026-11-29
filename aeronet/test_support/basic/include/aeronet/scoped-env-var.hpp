@@ -12,7 +12,7 @@ class ScopedEnvVar {
       _hadOld = true;
       _old = prev;
     }
-#ifdef _WIN32
+#ifdef AERONET_WINDOWS
     if (value != nullptr) {
       _putenv_s(name, value);
     } else {
@@ -28,7 +28,7 @@ class ScopedEnvVar {
   }
 
   ~ScopedEnvVar() {
-#ifdef _WIN32
+#ifdef AERONET_WINDOWS
     if (_hadOld) {
       _putenv_s(_name.c_str(), _old.c_str());
     } else {

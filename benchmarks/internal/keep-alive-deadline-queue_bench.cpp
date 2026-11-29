@@ -39,7 +39,7 @@ auto MakeDeadlineQueueSimulation(std::int64_t nbConnections, Clock::time_point l
   DeadlineQueueSimulation simulation{.states = MakeConnectionStates(nbConnections, lastActivity), .queue = {}};
   for (std::int64_t connectionIndex = 0; connectionIndex < nbConnections; ++connectionIndex) {
     ConnectionState& connectionState = simulation.states[static_cast<ConnectionIndex>(connectionIndex)];
-    simulation.queue.upsert(connectionState, NativeHandle{static_cast<int>(connectionIndex + 1)},
+    simulation.queue.upsert(connectionState, static_cast<NativeHandle>(connectionIndex + 1),
                             lastActivity + kKeepAliveTimeout);
   }
   return simulation;
@@ -70,7 +70,7 @@ void RefreshConnections(DeadlineQueueSimulation& simulation, Clock::time_point n
     const auto connectionIndex = nextConnectionIndex;
     ConnectionState& connectionState = simulation.states[static_cast<ConnectionIndex>(connectionIndex)];
     connectionState.lastActivity = now;
-    simulation.queue.upsert(connectionState, NativeHandle{static_cast<int>(connectionIndex + 1)},
+    simulation.queue.upsert(connectionState, static_cast<NativeHandle>(connectionIndex + 1),
                             now + kKeepAliveTimeout);
     nextConnectionIndex = (nextConnectionIndex + 1) % statesSize;
   }
@@ -177,7 +177,7 @@ void BM_DeadlineQueuePopExpired(benchmark::State& state) {
     for (std::int64_t connectionIndex = 0; connectionIndex < nbExpired; ++connectionIndex) {
       ConnectionState& connectionState = simulation.states[static_cast<ConnectionIndex>(connectionIndex)];
       connectionState.lastActivity = base - kKeepAliveTimeout;
-      simulation.queue.upsert(connectionState, NativeHandle{static_cast<int>(connectionIndex + 1)}, base);
+      simulation.queue.upsert(connectionState, static_cast<NativeHandle>(connectionIndex + 1), base);
     }
     const auto now = base;
     state.ResumeTiming();

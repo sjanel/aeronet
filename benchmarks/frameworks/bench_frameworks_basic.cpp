@@ -51,6 +51,9 @@ using namespace aeronet;
 
 namespace {
 
+inline const std::string kBodyPath = "/body";
+inline const std::string kHeaderPath = "/headers";
+
 inline constexpr std::string_view kHeadersBody = "OK";
 inline constexpr int kMaxConnectionRetries = 5;
 
@@ -71,13 +74,13 @@ struct AeronetServerRunner {
           return cfg;
         }()) {
     log::set_level(log::level::err);
-    server.router().setPath(http::Method::GET, benchutil::kBodyPath, [](const HttpRequestView&) {
+    server.router().setPath(http::Method::GET, kBodyPath, [](const HttpRequestView&) {
       HttpResponse resp(200);
       resp.body(g_stringPool.next());
       return resp;
     });
 
-    server.router().setPath(http::Method::GET, benchutil::kHeaderPath, [](const HttpRequestView& req) {
+    server.router().setPath(http::Method::GET, kHeaderPath, [](const HttpRequestView& req) {
       HttpResponse resp = req.makeResponse(http::StatusCodeOK);
       // Read requested header count from query param 'size'
       const std::size_t headerCount = req.queryParamInt<std::size_t>("size").value();
@@ -111,7 +114,7 @@ struct DrogonServerWrapper {
     drogon::app().setIdleConnectionTimeout(0);
 
     // Body handler
-    app.registerHandler(benchutil::kBodyPath,
+    app.registerHandler(kBodyPath,
                         [](const drogon::HttpRequestPtr&, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
                           auto resp = drogon::HttpResponse::newHttpResponse();
                           resp->setStatusCode(drogon::k200OK);
@@ -124,7 +127,7 @@ struct DrogonServerWrapper {
 
     // Header handler
     app.registerHandler(
-        benchutil::kHeaderPath,
+        kHeaderPath,
         [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
           auto resp = drogon::HttpResponse::newHttpResponse();
           resp->setStatusCode(drogon::k200OK);
@@ -243,8 +246,8 @@ struct OatppServerWrapper {
     auto bodyHandler = std::make_shared<OatppBodyHandler>();
     auto headersHandler = std::make_shared<OatppHeadersHandler>();
 
-    router->route("GET", benchutil::kBodyPath, bodyHandler);
-    router->route("GET", benchutil::kHeaderPath, headersHandler);
+    router->route("GET", kBodyPath, bodyHandler);
+    router->route("GET", kHeaderPath, headersHandler);
 
     // Fully async with a single processor thread, like aeronet and drogon (the synchronous
     // HttpConnectionHandler spawns a thread per connection). oatpp also needs one I/O and one timer worker.
@@ -296,13 +299,13 @@ struct HttplibServerWrapper {
 
   HttplibServerWrapper() {
     svr.set_keep_alive_max_count(1000000);  // large keep-alive reuse allowance
-    svr.Get(benchutil::kBodyPath, [](const httplib::Request& /*req*/, httplib::Response& res) {
+    svr.Get(kBodyPath, [](const httplib::Request& /*req*/, httplib::Response& res) {
       auto bodyStr = g_stringPool.next();
       auto bodySz = bodyStr.size();
       res.set_content(std::move(bodyStr), "text/plain");
       res.set_header("Content-Length", std::to_string(bodySz));
     });
-    svr.Get(benchutil::kHeaderPath, [](const httplib::Request& req, httplib::Response& res) {
+    svr.Get(kHeaderPath, [](const httplib::Request& req, httplib::Response& res) {
       const auto nbHeaders = req.get_header_value_u64("size");
       for (size_t headerCount = 0; headerCount < nbHeaders; ++headerCount) {
         res.set_header(g_stringPool.next(), g_stringPool.next());
@@ -330,11 +333,11 @@ class PersistentClient {
  public:
   explicit PersistentClient(uint16_t port) : port_(port), conn(port) {}
 
-  bool checkBodySz(std::size_t size) { return issueWithRetry(benchutil::kBodyPath, size, true, size); }
+  bool checkBodySz(std::size_t size) { return issueWithRetry(kBodyPath, size, true, size); }
 
   bool checkHeaders(std::size_t size) {
     // Expect body of size kHeadersBody.size(), but allow >0 for flexibility (some frameworks may append CRLF nuances)
-    return issueWithRetry(benchutil::kHeaderPath, size, false, kHeadersBody.size());
+    return issueWithRetry(kHeaderPath, size, false, kHeadersBody.size());
   }
 
   [[nodiscard]] int retryAttempts() const { return _retryAttempts; }
@@ -507,7 +510,7 @@ void BodyMinMaxNoReuse(benchmark::State& state, std::string_view name, Server& s
       const auto expectedNextBodySize = g_stringPool.nextSize();
 
       test::ClientConnection ep(server.port());
-      auto len = benchutil::requestBodySize("GET", benchutil::kBodyPath, ep.fd(), expectedNextBodySize, false);
+      auto len = benchutil::requestBodySize("GET", kBodyPath, ep.fd(), expectedNextBodySize, false);
       if (len && *len == expectedNextBodySize) {
         if (attempt > 0) {
           ++retryCount;

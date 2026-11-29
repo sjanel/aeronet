@@ -576,7 +576,11 @@ TEST(HttpTlsBackpressure, SmallChunksStreamedToSlowReaderAreIntact) {
       std::this_thread::sleep_for(1ms);
       continue;
     }
-    std::this_thread::sleep_for(100us);  // a slow reader: the server writes are blocked again and again
+    // A slow reader: the server writes are blocked again and again. Spinning rather than sleeping, as a sleep this short
+    // lasts a whole timer tick (~15 ms) on Windows, which makes the transfer crawl.
+    for (const auto pause = std::chrono::steady_clock::now() + 100us; std::chrono::steady_clock::now() < pause;) {
+      std::this_thread::yield();
+    }
   }
   ASSERT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp.substr(0, 64);
   EXPECT_EQ(static_cast<std::size_t>(std::ranges::count(resp, 'Y')), kBodySize);

@@ -279,7 +279,7 @@ class BenchHandler : public Pistache::Http::Handler {
       if (std::filesystem::exists(fullPath) && std::filesystem::is_regular_file(fullPath)) {
         response.headers().addRaw(Pistache::Http::Header::Raw("Content-Type", GetContentType(filePath)));
         Pistache::Http::serveFile(response, fullPath.string(),
-                                  Pistache::Http::Mime::MediaType::fromFile(fullPath.filename().c_str()));
+                                  Pistache::Http::Mime::MediaType::fromFile(filePath.c_str()));
       } else {
         response.send(Pistache::Http::Code::Not_Found, "File not found");
       }

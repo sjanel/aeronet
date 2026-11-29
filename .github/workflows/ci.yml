@@ -681,6 +681,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # The benchmarks (Release only) need jsoncpp (drogon), libevent (pistache), libuv and zlib (uWebSockets).
+      # CMake reads the toolchain file from the environment (CMAKE_TOOLCHAIN_FILE) at the next configure.
+      - name: Install benchmark dependencies (vcpkg)
+        if: matrix.build == 'Release'
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install jsoncpp libevent libuv zlib --triplet x64-windows --clean-after-build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "CMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT\scripts\buildsystems\vcpkg.cmake" >> $env:GITHUB_ENV
+        shell: pwsh
+
       - name: Configure (CMake)
         run: |
           cmake -S . -B build -A x64 `
@@ -688,7 +698,7 @@ jobs:
             -D AERONET_BUILD_TESTS=ON `
             -D AERONET_ENABLE_TEST_HOOKS=ON `
             -D AERONET_BUILD_EXAMPLES=ON `
-            -D AERONET_BUILD_BENCHMARKS=OFF `
+            -D AERONET_BUILD_BENCHMARKS=${{ matrix.build == 'Release' && '1' || '0' }} `
             -D AERONET_ENABLE_ASAN=OFF `
             -D AERONET_ENABLE_ADDITIONAL_MEMORY_CHECKS=ON `
             -D AERONET_ENABLE_CLANG_TIDY=OFF `
