@@ -42,8 +42,8 @@ class Http1WriterTransport final : public IWriterTransport {
                        std::span<const ResponseMiddleware> routeResponseMiddleware)
       : _ctx(ctx), _fd(fd), _pCorsPolicy(pCorsPolicy), _routeResponseMiddleware(routeResponseMiddleware) {}
 
-  bool emitHeaders(HttpResponse& response, const HttpRequestView& request, std::size_t declaredLength,
-                   bool isHead) override {
+  bool emitHeaders(HttpResponse& response, const HttpRequestView& request, std::size_t declaredLength, bool isHead,
+                   http::StatusCode& sentStatus) override {
     // 1xx, 204 and 304 responses end at the empty line after their headers: neither Transfer-Encoding nor
     // Content-Length may frame a body (RFC 9112 §6.1 and §6.3, RFC 9110 §8.6). A 205 has no content either, framed by a
     // Content-Length of 0 below.
@@ -88,6 +88,8 @@ class Http1WriterTransport final : public IWriterTransport {
     }
 
     _ctx.requestPipeline().prepareStreamingHead(request, response, _routeResponseMiddleware, _pCorsPolicy);
+    // Read before finalizeForHttp1() moves the bytes of the response out.
+    sentStatus = response.status();
 
     // The body is streamed separately (chunked framing, a fixed Content-Length declared above, or the close of the
     // connection), so the buffer finalized here is header-only: tell finalizeForHttp1 not to synthesize a

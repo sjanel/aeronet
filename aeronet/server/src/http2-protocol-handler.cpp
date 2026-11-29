@@ -996,31 +996,23 @@ void Http2ProtocolHandler::handleStreamingRequest(StreamsMap::iterator it, const
       finalizeAndSendResponse(it, std::move(response), routingResult.corsPolicy());
       return;
     }
-    onRequestCompleted(request, http::StatusCodeInternalServerError);
-    // Part of the response was sent: reset the stream, so that the client knows that it is incomplete.
-    _streams.erase(it);
-    _connection.sendRstStream(streamId, ErrorCode::InternalError);
+    // Part of the response was sent.
+    resetIncompleteStreamingResponse(it, ErrorCode::InternalError);
     return;
   }
   if (!writer.finished()) {
     writer.end();
   }
 
-  // Emit metrics for the streaming request (matching HTTP/1 behavior with StatusCodeOK)
-  onRequestCompleted(request, http::StatusCodeOK);
-
   if (transport.overflowed()) {
     log::warn("HTTP/2 streaming response exceeded pending-output limit on stream {}", streamId);
     _pCtx->telemetry.counterAdd("aeronet.http2.responses.rejected_outbound_limit");
-    _streams.erase(it);
-    _connection.sendRstStream(streamId, ErrorCode::EnhanceYourCalm);
+    resetIncompleteStreamingResponse(it, ErrorCode::EnhanceYourCalm);
     return;
   }
   if (writer.failed()) {
-    // The response is incomplete (a compression or send error): reset the stream, as when the handler throws after the
-    // head.
-    _streams.erase(it);
-    _connection.sendRstStream(streamId, ErrorCode::InternalError);
+    // A compression or send error, a body not matching its declared length: as when the handler throws after the head.
+    resetIncompleteStreamingResponse(it, ErrorCode::InternalError);
     return;
   }
 
@@ -1028,9 +1020,8 @@ void Http2ProtocolHandler::handleStreamingRequest(StreamsMap::iterator it, const
   if (transport.hasPendingFile()) {
     const ErrorCode err = sendFileBody(streamId, transport.extractPendingFile());
     if (err != ErrorCode::NoError) [[unlikely]] {
-      // The file failed at its start: reset the stream, as for a buffered response.
-      _streams.erase(it);
-      _connection.sendRstStream(streamId, err);
+      // The file failed at its start, as for a buffered response.
+      resetIncompleteStreamingResponse(it, err);
       return;
     }
   } else if (transport.hasPendingData()) {
@@ -1046,7 +1037,17 @@ void Http2ProtocolHandler::handleStreamingRequest(StreamsMap::iterator it, const
                      });
   }
 
+  // The status sent, set by the handler or changed by the response middleware.
+  onRequestCompleted(request, writer.status());
   releaseStreamAfterResponse(it);
+}
+
+void Http2ProtocolHandler::resetIncompleteStreamingResponse(StreamsMap::iterator it, ErrorCode errorCode) {
+  const uint32_t streamId = it->first;
+  // Recorded as a server error whatever its head, like a buffered response failing to be sent.
+  onRequestCompleted(it->second.request->request, http::StatusCodeInternalServerError);
+  _streams.erase(it);
+  _connection.sendRstStream(streamId, errorCode);
 }
 
 void Http2ProtocolHandler::dispatchRequest(StreamsMap::iterator it) {

@@ -160,7 +160,7 @@ void HttpResponseWriter::ensureHeadersSent(bool bodyWritten) {
     _fixedResponse.headerAppendValueIfAbsent(http::Vary, http::AcceptEncoding);
   }
 
-  if (!_transport->emitHeaders(_fixedResponse, *_request, _declaredLength, _noContent)) {
+  if (!_transport->emitHeaders(_fixedResponse, *_request, _declaredLength, _noContent, _statusCode)) {
     _state = State::Failed;
     log::error("Streaming: failed to emit headers {}", _transport->logId());
   } else {

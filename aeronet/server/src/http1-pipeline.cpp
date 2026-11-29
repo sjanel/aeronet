@@ -665,7 +665,10 @@ Http1Pipeline::LoopAction Http1Pipeline::serveStreamingRequest(ConnectionIt cnxI
 
   // The timers of the next request start with its first bytes, or right away for a request pipelined behind this one.
   ctx.maintenance.endRequestTimers(state);
-  endRequest(state, writer.status());
+  // A failed writer leaves the response incomplete (or not as declared): a server error, as for a handler throwing
+  // after the head and as over HTTP/2, whatever the status sent (set by the handler or changed by the response
+  // middleware).
+  endRequest(state, writer.failed() ? http::StatusCodeInternalServerError : writer.status());
 
   // A close-delimited body (HTTP/1.0 without Content-Length) ends with the connection, announced by its head.
   // A drain or a stop that began after the head was sent, announcing a persistent connection, closes it too. So does a

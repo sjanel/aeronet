@@ -7,6 +7,7 @@
 
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/http-response.hpp"
+#include "aeronet/http-status-code.hpp"
 #include "aeronet/raw-chars.hpp"
 
 namespace aeronet {
@@ -37,9 +38,10 @@ class IWriterTransport {
   /// @param request   The originating request (needed for middleware / CORS).
   /// @param declaredLength  The declared Content-Length, kNoDeclaredLength if none (chunked/unknown).
   /// @param isHead    Whether no content will be sent: HEAD request, or a status code without content (1xx, 204, 304).
+  /// @param sentStatus  Set to the status of the headers, which the response middleware may have changed.
   /// @return true on success, false if the connection/stream is dead.
   virtual bool emitHeaders(HttpResponse& response, const HttpRequestView& request, std::size_t declaredLength,
-                           bool isHead) = 0;
+                           bool isHead, http::StatusCode& sentStatus) = 0;
 
   /// Emit a body data chunk.
   /// The transport applies the appropriate framing (HTTP/1.1 chunked encoding, HTTP/2 DATA frames).
