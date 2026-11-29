@@ -6101,6 +6101,98 @@ TEST(HttpRangeStatic, FileTruncatedAfterItsSizeWasReadClosesTheConnection) {
       << " ms after the response head";
 }
 
+// The file of a response of at most inlineFileThresholdBytes is read into the buffer of its head and written with it at
+// once: with Nagle's algorithm, a file written after its head would wait for the acknowledgment of the head. A larger
+// file is sent after its head, by the file send (counted as flushed bytes), buffered or streamed.
+TEST(HttpSmallFile, IsWrittenWithItsHead) {
+  static constexpr std::size_t kThreshold = 4096;
+  test::TestServer localTs(HttpServerConfig{}.withInlineFileThresholdBytes(kThreshold));
+  test::ScopedTempDir tmpDir;
+  const std::string smallContent(kThreshold, 's');
+  const std::string largeContent(kThreshold + 1, 'l');
+  test::ScopedTempFile smallFile(tmpDir, smallContent);
+  test::ScopedTempFile largeFile(tmpDir, largeContent);
+  for (const auto& [name, path] :
+       {std::pair{"small", smallFile.filePath().string()}, std::pair{"large", largeFile.filePath().string()}}) {
+    localTs.router().setPath(http::Method::GET, Format("/buffered/{}", name),
+                             [path](const HttpRequestView&) { return HttpResponse(200).file(File(path)); });
+    localTs.router().setPath(http::Method::GET, Format("/streamed/{}", name),
+                             [path](const HttpRequestView&, HttpResponseWriter& writer) {
+                               writer.file(File(path));
+                               writer.end();
+                             });
+  }
+
+  for (const std::string_view target : {"/buffered/small", "/streamed/small", "/buffered/large", "/streamed/large"}) {
+    SCOPED_TRACE(target);
+    const bool isSmall = target.ends_with("small");
+    const auto before = localTs.server.stats();
+    // Read until the server closes the connection, after its writes (and their statistics).
+    const std::string resp = test::simpleGet(localTs.port(), target);
+    const auto after = localTs.server.stats();
+    EXPECT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp.substr(0, 64);
+    EXPECT_TRUE(resp.ends_with(isSmall ? smallContent : largeContent));
+    EXPECT_EQ(after.totalBytesWrittenFlush - before.totalBytesWrittenFlush, isSmall ? 0U : largeContent.size());
+    EXPECT_EQ(after.totalBytesWrittenImmediate - before.totalBytesWrittenImmediate,
+              resp.size() - (isSmall ? 0U : largeContent.size()));
+  }
+}
+
+// The responses with a small file to pipelined requests received together are written together, as the in-memory ones:
+// by a single flush.
+TEST(HttpSmallFile, ResponsesToPipelinedRequestsAreWrittenTogether) {
+  static constexpr int kNbRequests = 8;
+  static constexpr std::string_view kContent = "small file";
+  test::TestServer localTs(HttpServerConfig{});
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile file(tmpDir, kContent);
+  localTs.router().setDefault(
+      [path = file.filePath().string()](const HttpRequestView&) { return HttpResponse(200).file(File(path)); });
+
+  std::string requests;
+  for (int requestPos = 0; requestPos < kNbRequests; ++requestPos) {
+    requests += Format("GET /r{} HTTP/1.1\r\nhost: x\r\n{}\r\n", requestPos,
+                       requestPos + 1 == kNbRequests ? "connection: close\r\n" : "");
+  }
+  test::ClientConnection clientConnection(localTs.port());
+  const auto before = localTs.server.stats();
+  test::sendAll(clientConnection.fd(), requests);  // a single segment on loopback: a single read
+  const std::string resp = test::recvUntilClosed(clientConnection.fd());
+  const auto after = localTs.server.stats();
+
+  std::size_t nbResponses = 0;
+  for (std::size_t pos = resp.find(kContent); pos != std::string::npos; pos = resp.find(kContent, pos + 1)) {
+    ++nbResponses;
+  }
+  EXPECT_EQ(nbResponses, static_cast<std::size_t>(kNbRequests)) << resp;
+  EXPECT_EQ(after.totalBytesWrittenImmediate, before.totalBytesWrittenImmediate);
+  EXPECT_EQ(after.totalBytesWrittenFlush - before.totalBytesWrittenFlush, resp.size());
+  EXPECT_EQ(after.flushCycles - before.flushCycles, 1U);
+}
+
+// A small file that shrinks after the size of its response was announced cannot complete it: the connection is closed
+// after the bytes read (RFC 9112 §8), the client then knowing the response is incomplete. The handler truncates it
+// after file() read its size.
+TEST(HttpSmallFile, TruncatedAfterItsSizeWasReadClosesTheConnection) {
+  test::TestServer localTs(HttpServerConfig{}.withKeepAliveTimeout(std::chrono::seconds{20}));
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, std::string(1024, 't'));
+  localTs.router().setDefault([filePath = tmp.filePath()](const HttpRequestView&) {
+    HttpResponse resp(200);
+    resp.file(File(filePath.string()));
+    std::filesystem::resize_file(filePath, 10);
+    return resp;
+  });
+
+  test::ClientConnection cnx(localTs.port());
+  test::sendAll(cnx.fd(), "GET /file HTTP/1.1\r\nHost: x\r\n\r\n");
+  const test::ReceivedUntilEnd received = test::RecvUntilEnd(cnx.fd(), std::chrono::seconds{3});
+  EXPECT_TRUE(received.data.starts_with("HTTP/1.1 200")) << received.data;
+  EXPECT_TRUE(received.data.contains(MakeHttp1HeaderLine(http::ContentLength, "1024"))) << received.data;
+  EXPECT_TRUE(received.data.ends_with("\r\n\r\n" + std::string(10, 't'))) << received.data;
+  EXPECT_NE(received.end, test::ReceivedUntilEnd::End::TimedOut) << "connection still open after the response head";
+}
+
 // A range above 4 GiB of a sparse file, sent with sendfile() at an offset that does not fit 32 bits.
 TEST(HttpRangeStatic, RangeBeyond4GiBIsSentFromTheRightOffset) {
   static constexpr std::uint64_t kFileSize = (5ULL << 30U) + 7U;

@@ -615,7 +615,7 @@ HttpClientResult ClientConnection::exchangeForHttp2(HttpClient& client, Transpor
   // Ship the request head (plus preface / housekeeping frames), then the body under send flow control.
   // An early response (RFC 9113 §8.1: the server answers before the whole request was uploaded) stops
   // the upload; the leftover half-open stream is aborted below.
-  auto ioRes = engine.flushOutput(client, transport, fd, ioDeadline, requestSent);
+  HttpClientErrc ioRes = engine.flushOutput(client, transport, fd, ioDeadline, requestSent);
   std::size_t bodyOff = 0;
   while (ioRes == HttpClientErrc::noError && bodyOff < bodyLen &&
          engine.failure() == http2::internal::Http2ClientEngine::Failure::None && !engine.responseComplete()) {
