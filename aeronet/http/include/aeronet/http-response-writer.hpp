@@ -36,7 +36,8 @@ struct CompressionState;
 //  - Protocol-agnostic: delegates transport operations (framing, sending) to an IWriterTransport.
 class HttpResponseWriter {
  public:
-  // Get the current status code stored in this HttpResponseWriter.
+  // Get the current status code stored in this HttpResponseWriter. Once the headers are sent, it is the status sent,
+  // which the response middleware may have changed.
   [[nodiscard]] http::StatusCode status() const { return _statusCode; }
 
   // Replaces the status code. Must be a 3 digits integer.

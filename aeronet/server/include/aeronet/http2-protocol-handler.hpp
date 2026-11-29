@@ -410,6 +410,10 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// Call the streaming handler of the route of the request of a stream.
   void handleStreamingRequest(StreamsMap::iterator it, const Router::RoutingResult& routingResult);
 
+  /// Complete the request of a streaming response that cannot be sent whole as a 500, erase the state of its stream and
+  /// reset it, so that the client knows that the response is incomplete.
+  void resetIncompleteStreamingResponse(StreamsMap::iterator it, ErrorCode errorCode);
+
   /// Route a completed request and answer it through the request pipeline (see RequestPipeline).
   void dispatchRequest(StreamsMap::iterator it);
 

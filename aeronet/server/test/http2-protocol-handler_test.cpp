@@ -606,10 +606,12 @@ TEST(Http2ProtocolHandler, StreamingHeadersOverConnectionLimitResetStream) {
   EXPECT_EQ(loop.streamResets.back(), std::make_pair(1U, ErrorCode::EnhanceYourCalm));
 }
 
+// The reset response is recorded as a 500, not as the status of its head.
 TEST(Http2ProtocolHandler, StreamingResponseStopsRetainingAtPendingLimit) {
   Router router;
   router.setPath(http::Method::GET, "/stream-limit",
                  StreamingHandler{[](const HttpRequestView&, HttpResponseWriter& writer) {
+                   writer.status(http::StatusCodeNotFound);
                    const std::string chunk(800, 's');
                    EXPECT_TRUE(writer.writeBody(chunk));
                    EXPECT_FALSE(writer.writeBody(chunk));
@@ -617,6 +619,8 @@ TEST(Http2ProtocolHandler, StreamingResponseStopsRetainingAtPendingLimit) {
 
   static constexpr std::size_t kConnectionLimit = 2048;
   Http2ProtocolLoopback loop(router, kConnectionLimit, 1024U, 1U);
+  http::StatusCode recordedStatus{};
+  loop.ctx.callbacks.metrics = [&recordedStatus](const RequestMetrics& metrics) { recordedStatus = metrics.status; };
   loop.connect();
 
   RawChars headers = MakeGetHeaders("/stream-limit");
@@ -627,6 +631,7 @@ TEST(Http2ProtocolHandler, StreamingResponseStopsRetainingAtPendingLimit) {
   loop.pumpServerToClient();
   ASSERT_FALSE(loop.streamResets.empty());
   EXPECT_EQ(loop.streamResets.back(), std::make_pair(1U, ErrorCode::EnhanceYourCalm));
+  EXPECT_EQ(recordedStatus, http::StatusCodeInternalServerError);
 }
 
 TEST(Http2ProtocolHandler, SlowReaderOutputPlateausAndLeavesInputUnconsumed) {
@@ -4302,7 +4307,7 @@ TEST(Http2ProtocolHandler, StreamingHandlerFileIsSentWithItsHeaders) {
 }
 
 // A file that shrinks after the size of its response was announced cannot complete it: its stream is reset (a response
-// shorter than its content-length is malformed, RFC 9113 §8.1.1), and the connection keeps serving.
+// shorter than its content-length is malformed, RFC 9113 §8.1.1), recorded as a 500, and the connection keeps serving.
 TEST(Http2ProtocolHandler, StreamingHandlerFileTruncatedAfterItsSizeWasReadResetsTheStream) {
   test::ScopedTempDir tmpDir;
   test::ScopedTempFile tmpFile(tmpDir, std::string(4096, 'T'));
@@ -4318,6 +4323,8 @@ TEST(Http2ProtocolHandler, StreamingHandlerFileTruncatedAfterItsSizeWasReadReset
   router.setPath(http::Method::GET, "/ping", [](const HttpRequestView&) { return HttpResponse("pong"); });
 
   Http2ProtocolLoopback loop(router);
+  http::StatusCode recordedStatus{};
+  loop.ctx.callbacks.metrics = [&recordedStatus](const RequestMetrics& metrics) { recordedStatus = metrics.status; };
   loop.connect();
 
   ASSERT_EQ(loop.client.sendHeaders(1, http::StatusCode{}, HeadersView(MakeGetHeaders("/truncated")), true),
@@ -4327,12 +4334,14 @@ TEST(Http2ProtocolHandler, StreamingHandlerFileTruncatedAfterItsSizeWasReadReset
   ASSERT_EQ(loop.streamResets.size(), 1U);
   EXPECT_EQ(loop.streamResets[0], std::make_pair(1U, ErrorCode::InternalError));
   EXPECT_TRUE(loop.receivedData(1).empty());
+  EXPECT_EQ(recordedStatus, http::StatusCodeInternalServerError);
 
   ASSERT_EQ(loop.client.sendHeaders(3, http::StatusCode{}, HeadersView(MakeGetHeaders("/ping")), true),
             ErrorCode::NoError);
   loop.pumpClientToServer();
   loop.pumpServerToClient();
   EXPECT_EQ(loop.receivedData(3), "pong");
+  EXPECT_EQ(recordedStatus, http::StatusCodeOK);
   EXPECT_EQ(loop.handler.connection().activeStreamCount(), 0U);
 }
 
