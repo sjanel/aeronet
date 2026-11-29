@@ -255,11 +255,11 @@ class ScriptedHttp2Transport final : public TransportBackend<ScriptedHttp2Transp
     addRead(fault);
   }
 
-  // A response holding a hand-encoded field in its head, or else in its trailers (ending the stream or not), as
-  // Http2Connection drops the connection-specific ones and never sends invalid pseudo-header fields or field names.
-  // Literals without indexing leave the HPACK dynamic table of the client untouched.
+  // A response holding a hand-encoded field in its head, or else in its trailers, the block of the field ending the
+  // stream or not, as Http2Connection drops the connection-specific ones and never sends invalid pseudo-header fields
+  // or field names. Literals without indexing leave the HPACK dynamic table of the client untouched.
   ScriptedHttp2Transport(std::string_view fieldName, std::string_view fieldValue, bool inTrailers,
-                         bool trailersEndStream = true)
+                         bool endStream = true)
       : _action(Action::RespondWithField) {
     addSettings();
 
@@ -268,9 +268,9 @@ class ScriptedHttp2Transport final : public TransportBackend<ScriptedHttp2Transp
     encoder.encode(head, http::PseudoHeaderStatus, "200", http2::HpackEncoder::IndexingMode::WithoutIndexing);
     RawBytes trailers;
     http2::AppendLiteralField(inTrailers ? trailers : head, fieldName, fieldValue);
-    addHeadersFrame(head, !inTrailers);
+    addHeadersFrame(head, !inTrailers && endStream);
     if (inTrailers) {
-      addHeadersFrame(trailers, trailersEndStream);
+      addHeadersFrame(trailers, endStream);
     }
   }
 
@@ -742,9 +742,11 @@ TEST(HttpClientHttp2TransportTest, PseudoHeaderFieldsAndOpenTrailersAreMalformed
   }
 }
 
-// A response head or trailers ending the stream that the HPACK decoder rejects (an upper-case field name, a header list
-// above maxHeaderListSize) fail the exchange, although no RST_STREAM can be sent on the closed stream (RFC 9113 §5.1).
-TEST(HttpClientHttp2TransportTest, RejectedFieldBlockEndingTheStreamFailsTheExchange) {
+// A response head or trailers that the HPACK decoder rejects fail the exchange as a malformed response (an upper-case
+// field name) or a too large one (a header list above maxHeaderListSize), not as a reset by the server. A stream still
+// open, its END_STREAM to come with a later frame, is reset (RST_STREAM with PROTOCOL_ERROR or ENHANCE_YOUR_CALM);
+// a closed one cannot be anymore (RFC 9113 §5.1).
+TEST(HttpClientHttp2TransportTest, RejectedFieldBlockIsAMalformedOrTooLargeResponse) {
   HttpClientConfig config;
   config.withHttpVersion(HttpVersionMode::Http2);
   config.http2.maxHeaderListSize = 1024;
@@ -752,16 +754,37 @@ TEST(HttpClientHttp2TransportTest, RejectedFieldBlockEndingTheStreamFailsTheExch
   HttpRequest req = MakeFinalizedHttp2Request(client);
   const std::string largeValue(config.http2.maxHeaderListSize, 'v');
 
+  struct Case {
+    http::HeaderView field;
+    HttpClientErrc error;
+    http2::ErrorCode resetCode;
+  };
   for (const bool inTrailers : {false, true}) {
-    for (const http::HeaderView& field : {http::HeaderView{"X-Upper", "v"}, http::HeaderView{"x-large", largeValue}}) {
-      ScriptedHttp2Transport transport(field.name, field.value, inTrailers);
-      internal::ClientConnection connection(config);
-      bool requestSent = false;
+    for (const bool endStream : {false, true}) {
+      for (const Case& testCase : {
+               Case{{"X-Upper", "v"}, HttpClientErrc::malformedResponse, http2::ErrorCode::ProtocolError},
+               Case{{"x-large", largeValue}, HttpClientErrc::responseTooLarge, http2::ErrorCode::EnhanceYourCalm},
+           }) {
+        SCOPED_TRACE(testing::Message() << testCase.field.name << (inTrailers ? " in trailers" : " in head")
+                                        << (endStream ? " ending the stream" : ""));
+        ScriptedHttp2Transport transport(testCase.field.name, testCase.field.value, inTrailers, endStream);
+        internal::ClientConnection connection(config);
+        bool requestSent = false;
 
-      auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+        test::LogCapture capture;
+        auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+        const std::string logs = capture.take();
 
-      ASSERT_FALSE(result) << field.name << (inTrailers ? " in trailers" : " in head");
-      EXPECT_TRUE(connection.keepAlive()) << field.name;  // the rejected response only concerns its stream
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), testCase.error);
+        EXPECT_FALSE(logs.contains("reset by peer")) << logs;
+        EXPECT_EQ(logs.contains("rejected"), test::LogCapture::kCapturesLogs) << logs;
+        EXPECT_TRUE(connection.keepAlive());  // the rejected response only concerns its stream
+        RawBytes reset;
+        http2::WriteRstStreamFrame(reset, 1, testCase.resetCode);
+        const std::string_view resetView(reinterpret_cast<const char*>(reset.data()), reset.size());
+        EXPECT_EQ(transport.written().ends_with(resetView), !endStream);
+      }
     }
   }
 }

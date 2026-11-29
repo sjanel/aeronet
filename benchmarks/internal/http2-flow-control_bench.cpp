@@ -488,7 +488,8 @@ class AnsweringSink final : public EventSink {
               [[maybe_unused]] bool endStream) override {
     benchmark::DoNotOptimize(data.data());
   }
-  void onStreamReset([[maybe_unused]] uint32_t streamId, [[maybe_unused]] ErrorCode errorCode) override {}
+  void onStreamReset([[maybe_unused]] uint32_t streamId, [[maybe_unused]] ErrorCode errorCode,
+                     [[maybe_unused]] bool byPeer) override {}
   void onStreamClosed([[maybe_unused]] uint32_t streamId) override {}
   void onGoAway([[maybe_unused]] uint32_t lastStreamId, [[maybe_unused]] ErrorCode errorCode,
                 [[maybe_unused]] std::string_view debugData) override {}

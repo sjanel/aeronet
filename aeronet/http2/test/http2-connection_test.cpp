@@ -1432,11 +1432,13 @@ TEST(Http2Connection, SendRstStreamClosesAndDecrementsActiveStreamCount) {
   }
   EXPECT_EQ(conn.activeStreamCount(), 1U);
 
+  connSink.lastResetByPeer = true;
   conn.sendRstStream(1, ErrorCode::Cancel);
 
   EXPECT_EQ(conn.activeStreamCount(), 0U);
   EXPECT_EQ(closedCount, 1U);
   EXPECT_EQ(resetCount, 1U);
+  EXPECT_FALSE(connSink.lastResetByPeer);  // reset by this endpoint
 }
 
 TEST(Http2Connection, RecvRstStreamClosesAndDecrementsActiveStreamCount) {
@@ -1469,6 +1471,7 @@ TEST(Http2Connection, RecvRstStreamClosesAndDecrementsActiveStreamCount) {
   EXPECT_EQ(conn.activeStreamCount(), 0U);
   EXPECT_EQ(closedCount, 1U);
   EXPECT_EQ(resetCount, 1U);
+  EXPECT_TRUE(connSink.lastResetByPeer);
 }
 
 TEST(Http2Connection, DuplicateRstStreamDoesNotDoubleCloseAccounting) {
@@ -4822,6 +4825,7 @@ TEST(Http2Connection, RejectedFieldBlockEndingTheStreamResetsItWithoutAFrame) {
     int headerBlocks = 0;
     vector<ErrorCode> resets;
     vector<uint32_t> closedStreams;
+    clientSink.lastResetByPeer = true;
     clientSink.onHeadersDecodedFn = [&](uint32_t, const SvToSvMap&, bool) { ++headerBlocks; };
     clientSink.onStreamResetFn = [&](uint32_t streamId, ErrorCode errorCode) {
       EXPECT_EQ(streamId, 1U);
@@ -4859,6 +4863,7 @@ TEST(Http2Connection, RejectedFieldBlockEndingTheStreamResetsItWithoutAFrame) {
     EXPECT_FALSE(client.hasPendingOutput()) << testCase.name;
     EXPECT_EQ(headerBlocks, testCase.inTrailers ? 1 : 0) << testCase.name;
     EXPECT_EQ(resets, vector<ErrorCode>{testCase.errorCode}) << testCase.name;
+    EXPECT_FALSE(clientSink.lastResetByPeer) << testCase.name;  // rejected by this endpoint
     EXPECT_EQ(closedStreams, vector<uint32_t>{1U}) << testCase.name;
     EXPECT_EQ(client.activeStreamCount(), 0U) << testCase.name;
     ASSERT_NE(client.getStream(1), nullptr) << testCase.name;

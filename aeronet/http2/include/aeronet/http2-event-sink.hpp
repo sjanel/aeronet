@@ -25,7 +25,9 @@ class EventSink {
 
   virtual void onData(uint32_t streamId, std::span<const std::byte> data, bool endStream) = 0;
 
-  virtual void onStreamReset(uint32_t streamId, ErrorCode errorCode) = 0;
+  /// A stream was reset, after its onStreamClosed: by the peer (`byPeer`, RST_STREAM received), or by this endpoint
+  /// (sendRstStream(), a stream error of the peer such as a malformed field section or one above maxHeaderListSize).
+  virtual void onStreamReset(uint32_t streamId, ErrorCode errorCode, bool byPeer) = 0;
 
   virtual void onStreamClosed(uint32_t streamId) = 0;
 
