@@ -115,6 +115,7 @@ set(AERONET_BENCH_INTERNAL_KEEP_ALIVE_DEADLINE_QUEUE ${AERONET_BENCH_ROOT}/inter
 if(AERONET_ENABLE_HTTP_SERVER)
   set(AERONET_BENCH_INTERNAL_REQUEST_PARSE ${AERONET_BENCH_ROOT}/internal/request-parse_bench.cpp)
   set(AERONET_BENCH_INTERNAL_HTTP1_PIPELINE ${AERONET_BENCH_ROOT}/internal/http1-pipeline_bench.cpp)
+  set(AERONET_BENCH_INTERNAL_FILE_RESPONSE ${AERONET_BENCH_ROOT}/internal/file-response_bench.cpp)
   set(AERONET_BENCH_INTERNAL_RATE_LIMIT ${AERONET_BENCH_ROOT}/internal/rate-limit_bench.cpp)
 endif()
 set(AERONET_BENCH_INTERNAL_ROUTER ${AERONET_BENCH_ROOT}/internal/router_bench.cpp)
@@ -229,6 +230,9 @@ if(AERONET_ENABLE_HTTP_SERVER)
 
   AeronetAddProjectBenchmark(aeronet-bench-internal-http1-pipeline ${AERONET_BENCH_INTERNAL_HTTP1_PIPELINE})
   set_target_properties(aeronet-bench-internal-http1-pipeline PROPERTIES FOLDER "benchmarks/internal")
+
+  AeronetAddProjectBenchmark(aeronet-bench-internal-file-response ${AERONET_BENCH_INTERNAL_FILE_RESPONSE})
+  set_target_properties(aeronet-bench-internal-file-response PROPERTIES FOLDER "benchmarks/internal")
 
   AeronetAddProjectBenchmark(aeronet-bench-internal-rate-limit ${AERONET_BENCH_INTERNAL_RATE_LIMIT} LIBRARIES aeronet_server)
   set_target_properties(aeronet-bench-internal-rate-limit PROPERTIES FOLDER "benchmarks/internal")

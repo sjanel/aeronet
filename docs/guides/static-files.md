@@ -42,7 +42,7 @@ The handler resolves the **whole request path** under its root directory: with r
 
 ## Transfers
 
-Files larger than `inlineFileThresholdBytes` (128 KiB by default, at most `StaticFileConfig::kMaxInMemoryBodyBytes`, 2 MiB) are sent from the file: with `sendfile()` on plaintext connections, through kernel TLS when [kTLS](../protocols/tls.md#kernel-tls-ktls) is enabled (off by default), and otherwise by reading bounded chunks that are encrypted, or framed as HTTP/2 DATA frames. The file is never loaded entirely in memory, whatever its size. Smaller files are read into the response, which is faster for them.
+Files larger than `inlineFileThresholdBytes` (128 KiB by default, at most `StaticFileConfig::kMaxInMemoryBodyBytes`, 2 MiB) are sent from the file: with `sendfile()` on plaintext connections, through kernel TLS when [kTLS](../protocols/tls.md#kernel-tls-ktls) is enabled (off by default), and otherwise by reading bounded chunks that are encrypted, or framed as HTTP/2 DATA frames. The file is never loaded entirely in memory, whatever its size. Smaller files are read into the response, which is faster for them. With a lower `inlineFileThresholdBytes`, the HTTP/1.x responses with a file of at most `HttpServerConfig::inlineFileThresholdBytes` (64 KiB by default) still read it, into the buffer of their head (see [Settings](../operations/performance.md#settings)).
 
 The size of a file is read when it is opened, and announced in the `Content-Length` of its response. A file that shrinks while it is sent (truncated in place, by a log rotation with `copytruncate` for instance) cannot complete it: the server closes the HTTP/1.1 connection after the bytes sent, or resets the HTTP/2 stream, so that the client knows the response is incomplete.
 
@@ -74,7 +74,7 @@ curl -i http://localhost:8080/static
 curl -i http://localhost:8080/stream
 ```
 
-The example demonstrates both the fixed-response path (the server synthesizes a `content-length` header) and the streaming writer path. For plaintext sockets, the server uses the kernel `sendfile(2)` system call for zero-copy transmission. When TLS is enabled, the example exercises the TLS fallback that `pread()`s into the connection buffer and writes through the TLS transport.
+The example demonstrates both the fixed-response path (the server synthesizes a `content-length` header) and the streaming writer path. For plaintext sockets, the server uses the kernel `sendfile(2)` system call for zero-copy transmission, except over HTTP/1.x for a file of at most `HttpServerConfig::inlineFileThresholdBytes` (64 KiB by default), read and written with the response head. When TLS is enabled, the example exercises the TLS fallback that `pread()`s into the connection buffer and writes through the TLS transport.
 
 ## Caching and conditional requests
 

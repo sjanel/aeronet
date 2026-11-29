@@ -162,6 +162,17 @@ void ConnectionIo::queueData(ConnectionIt cnxIt, HttpMessageData httpResponseDat
   }
 
   FilePayload* pFilePayload = httpResponseData.getIfFilePayload();
+  if (pFilePayload != nullptr && pFilePayload->length <= ctx.config.inlineFileThresholdBytes) {
+    // A small file is read after the head of its response, written with it at once (see
+    // HttpServerConfig::inlineFileThresholdBytes). The file of a HEAD response has no bytes: it is only closed.
+    if (!httpResponseData.inlineFilePayload()) [[unlikely]] {
+      // As for a file failing while sent: the connection is closed after the bytes read, which the client reads as an
+      // incomplete body (RFC 9112 §8).
+      log::warn("File shorter than its response, closing connection fd # {}", cnxIt->fd());
+      state.requestDrainAndClose();
+    }
+    pFilePayload = nullptr;
+  }
   const std::uint64_t extraQueuedBytes = pFilePayload != nullptr ? pFilePayload->length : 0;
 
   const auto bufferedSz = httpResponseData.remainingSize();

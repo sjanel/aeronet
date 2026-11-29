@@ -18,6 +18,7 @@
 #include "aeronet/file.hpp"
 #include "aeronet/http-payload.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/temp-file.hpp"
 #include "aeronet/vector.hpp"
 
 using namespace aeronet;
@@ -690,4 +691,60 @@ TEST(HttpResponseDataTest, VectorGrowthKeepsPayloads) {
     EXPECT_EQ(data.secondBuffer(), std::to_string(idx));
     ++idx;
   }
+}
+
+TEST(HttpResponseDataTest, InlineFilePayloadReadsItsSliceAfterTheMessage) {
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, "0123456789");
+  HttpMessageData data(RawChars("Head"), HttpPayload(FilePayload{File(tmp.filePath().string()), 3, 5}));
+
+  EXPECT_TRUE(data.inlineFilePayload());
+  EXPECT_FALSE(data.hasFilePayload());
+  EXPECT_EQ(data.firstBuffer(), "Head34567");
+  EXPECT_EQ(data.secondBuffer(), "");
+  EXPECT_EQ(data.remainingSize(), 9U);
+}
+
+TEST(HttpResponseDataTest, InlineFilePayloadGrowsTheBufferOfTheMessage) {
+  // Larger than the room left by the payload object: the buffer grows, the message bytes kept.
+  std::string content(64UL << 10U, 'f');
+  content.back() = 'l';
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, content);
+  HttpMessageData data(RawChars("Head"), HttpPayload(FilePayload{File(tmp.filePath().string()), 0, content.size()}));
+
+  EXPECT_TRUE(data.inlineFilePayload());
+  EXPECT_EQ(data.firstBuffer(), "Head" + content);
+  EXPECT_EQ(data.secondBuffer(), "");
+}
+
+TEST(HttpResponseDataTest, InlineFilePayloadWithoutBytesOnlyDropsIt) {
+  // The file of a HEAD response, or an empty file: it is not read.
+  HttpMessageData data(RawChars("Head"), HttpPayload(FilePayload{File{}, 2, 0}));
+
+  EXPECT_TRUE(data.inlineFilePayload());
+  EXPECT_FALSE(data.hasFilePayload());
+  EXPECT_EQ(data.firstBuffer(), "Head");
+  EXPECT_EQ(data.retainedSize(), 4U);
+}
+
+TEST(HttpResponseDataTest, InlineFilePayloadOfAShorterFileKeepsTheBytesRead) {
+  // The file shrank since its length was taken.
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, "abc");
+  HttpMessageData data(RawChars("Head"), HttpPayload(FilePayload{File(tmp.filePath().string()), 1, 10}));
+
+  EXPECT_FALSE(data.inlineFilePayload());
+  EXPECT_FALSE(data.hasFilePayload());
+  EXPECT_EQ(data.firstBuffer(), "Headbc");
+}
+
+TEST(HttpResponseDataTest, InlineFilePayloadFailingToReadKeepsTheMessage) {
+  // A file that is not open: its read fails.
+  HttpMessageData data(RawChars("Head"), HttpPayload(FilePayload{File{}, 0, 8}));
+
+  EXPECT_FALSE(data.inlineFilePayload());
+  EXPECT_FALSE(data.hasFilePayload());
+  EXPECT_EQ(data.firstBuffer(), "Head");
+  EXPECT_EQ(data.retainedSize(), 4U);
 }

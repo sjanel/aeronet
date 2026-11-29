@@ -4242,49 +4242,98 @@ TEST(Http2ProtocolHandler, StreamingHandlerHttp2DisableReturns404) {
   EXPECT_EQ(GetHeaderValue(loop.clientHeaders.back(), ":status"), "404");
 }
 
-TEST(Http2ProtocolHandler, StreamingHandlerFilePayloadDeferred) {
+// The file of a streamed response is sent with its HEADERS (as for a buffered response), as far as the flow-control
+// windows allow: a write of the server output delivers the whole response. The rest of a larger file follows the
+// WINDOW_UPDATE frames of the client.
+TEST(Http2ProtocolHandler, StreamingHandlerFileIsSentWithItsHeaders) {
   test::ScopedTempDir tmpDir;
-  const std::string fileContent(2048, 'D');
-  test::ScopedTempFile tmpFile(tmpDir, fileContent);
+  const std::string smallContent(2048, 'D');
+  test::ScopedTempFile smallFile(tmpDir, smallContent);
+  std::string largeContent(200UL << 10U, 'L');
+  largeContent.back() = 'E';
+  test::ScopedTempFile largeFile(tmpDir, largeContent);
 
   Router router;
-  const auto filePath = tmpFile.filePath().string();
-  router.setPath(http::Method::GET, "/stream-file",
-                 StreamingHandler{[&filePath](const HttpRequestView&, HttpResponseWriter& writer) {
-                   File fd(filePath);
+  const auto smallPath = smallFile.filePath().string();
+  const auto largePath = largeFile.filePath().string();
+  router.setPath(http::Method::GET, "/small",
+                 StreamingHandler{[&smallPath](const HttpRequestView&, HttpResponseWriter& writer) {
                    writer.status(http::StatusCode{200});
-                   writer.file(std::move(fd), "text/plain");
+                   writer.file(File(smallPath), "text/plain");
                    writer.end();
+                 }});
+  router.setPath(http::Method::GET, "/large",
+                 StreamingHandler{[&largePath](const HttpRequestView&, HttpResponseWriter& writer) {
+                   writer.file(File(largePath), "text/plain");
                  }});
 
   Http2ProtocolLoopback loop(router);
   loop.connect();
 
-  RawChars hdrs;
-  hdrs.append(MakeHttp1HeaderLine(":method", "GET"));
-  hdrs.append(MakeHttp1HeaderLine(":scheme", "https"));
-  hdrs.append(MakeHttp1HeaderLine(":authority", "example.com"));
-  hdrs.append(MakeHttp1HeaderLine(":path", "/stream-file"));
-  ASSERT_EQ(loop.client.sendHeaders(1, http::StatusCode{}, HeadersView(hdrs), true), ErrorCode::NoError);
-
+  ASSERT_EQ(loop.client.sendHeaders(1, http::StatusCode{}, HeadersView(MakeGetHeaders("/small")), true),
+            ErrorCode::NoError);
   loop.pumpClientToServer();
-  loop.pumpServerToClient();
-  // Extra round-trip for flow control / deferred flushing
-  loop.pumpClientToServer();
-  loop.pumpServerToClient();
+  loop.writeServerOutputOnce();
 
-  ASSERT_FALSE(loop.clientHeaders.empty());
+  ASSERT_EQ(loop.clientHeaders.size(), 1U);
   EXPECT_EQ(GetHeaderValue(loop.clientHeaders[0], ":status"), "200");
   // Only the file Content-Type, not the writer placeholder.
   EXPECT_EQ(GetHeaderValue(loop.clientHeaders[0], "content-type"), "text/plain");
+  EXPECT_FALSE(loop.clientHeaders[0].endStream);
+  EXPECT_EQ(loop.receivedData(1), smallContent);
+  ASSERT_FALSE(loop.clientData.empty());
+  EXPECT_TRUE(loop.clientData.back().endStream);
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), 0U);
 
-  std::string receivedData;
-  for (const auto& ev : loop.clientData) {
-    if (ev.streamId == 1) {
-      receivedData += ev.data;
-    }
+  ASSERT_EQ(loop.client.sendHeaders(3, http::StatusCode{}, HeadersView(MakeGetHeaders("/large")), true),
+            ErrorCode::NoError);
+  loop.pumpClientToServer();
+  loop.writeServerOutputOnce();
+  // The stream window of the client (65,535 bytes) is used up with the HEADERS.
+  EXPECT_EQ(loop.receivedData(3).size(), kDefaultInitialWindowSize);
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), 1U);
+  for (int round = 0; round < 16 && loop.receivedData(3).size() < largeContent.size(); ++round) {
+    loop.pumpClientToServer();
+    loop.pumpServerToClient();
   }
-  EXPECT_EQ(receivedData, fileContent);
+  EXPECT_EQ(loop.receivedData(3), largeContent);
+  EXPECT_TRUE(loop.clientData.back().endStream);
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), 0U);
+}
+
+// A file that shrinks after the size of its response was announced cannot complete it: its stream is reset (a response
+// shorter than its content-length is malformed, RFC 9113 §8.1.1), and the connection keeps serving.
+TEST(Http2ProtocolHandler, StreamingHandlerFileTruncatedAfterItsSizeWasReadResetsTheStream) {
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmpFile(tmpDir, std::string(4096, 'T'));
+
+  Router router;
+  const std::filesystem::path& filePath = tmpFile.filePath();
+  router.setPath(http::Method::GET, "/truncated",
+                 StreamingHandler{[&filePath](const HttpRequestView&, HttpResponseWriter& writer) {
+                   writer.file(File(filePath.string()), "text/plain");
+                   std::filesystem::resize_file(filePath, 0);
+                   writer.end();
+                 }});
+  router.setPath(http::Method::GET, "/ping", [](const HttpRequestView&) { return HttpResponse("pong"); });
+
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+
+  ASSERT_EQ(loop.client.sendHeaders(1, http::StatusCode{}, HeadersView(MakeGetHeaders("/truncated")), true),
+            ErrorCode::NoError);
+  loop.pumpClientToServer();
+  loop.pumpServerToClient();
+  ASSERT_EQ(loop.streamResets.size(), 1U);
+  EXPECT_EQ(loop.streamResets[0], std::make_pair(1U, ErrorCode::InternalError));
+  EXPECT_TRUE(loop.receivedData(1).empty());
+
+  ASSERT_EQ(loop.client.sendHeaders(3, http::StatusCode{}, HeadersView(MakeGetHeaders("/ping")), true),
+            ErrorCode::NoError);
+  loop.pumpClientToServer();
+  loop.pumpServerToClient();
+  EXPECT_EQ(loop.receivedData(3), "pong");
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), 0U);
 }
 
 TEST(Http2ProtocolHandler, StreamingHandlerFileWithoutBodyEndsTheStreamOnItsHeaders) {

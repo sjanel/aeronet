@@ -336,6 +336,11 @@ HttpServerConfig& HttpServerConfig::withMinCapturedBodySize(std::size_t bytes) {
   return *this;
 }
 
+HttpServerConfig& HttpServerConfig::withInlineFileThresholdBytes(std::size_t bytes) {
+  inlineFileThresholdBytes = bytes;
+  return *this;
+}
+
 HttpServerConfig& HttpServerConfig::withGlobalHeaders(std::span<const http::Header> headers) {
   if (headers.size() > kMaxGlobalHeaders) {
     throw std::invalid_argument("too many global headers");
