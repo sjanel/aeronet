@@ -26,7 +26,8 @@ enum class HttpClientErrc : uint8_t {
   protocolUnsupported,  // peer negotiated an application protocol we have no engine for (e.g. ALPN h2)
   proxyError,           // the forward proxy refused or failed to establish the CONNECT tunnel
   ioError,              // event-loop registration or other internal I/O failure
-  responseTooLarge,     // response exceeded maxResponseBytes, or its decoding exceeded the decompression limits
+  responseTooLarge,     // response exceeded maxResponseBytes (or http2.maxHeaderListSize), or its decoding exceeded
+                        // the decompression limits
   aborted,              // the ResponseBodySink of the request stopped the transfer
   addressBlocked,       // every address of the server is less public than the request may reach (see
                         // PageRequestContext::addressSpace): none was connected to
