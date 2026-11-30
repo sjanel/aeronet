@@ -133,6 +133,8 @@ class HttpCodec {
   /// Decompress chunked body directly from source chunks (avoids intermediate copy).
   /// The chunks span points to non-contiguous compressed data (from chunked transfer).
   /// Decompressed output goes to bodyAndTrailersBuffer.
+  /// For a body for which WillDecompress was true when it started to be received: decompressionConfig may have been
+  /// updated since, only its limits are used.
   /// Returns error result on failure, or empty result on success.
   static RequestDecompressionResult DecompressChunkedBody(DecompressionState& decompressionState,
                                                           const DecompressionConfig& decompressionConfig,

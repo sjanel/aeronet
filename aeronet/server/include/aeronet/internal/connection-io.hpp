@@ -52,7 +52,7 @@ class ConnectionIo {
   // (nullptr otherwise): queueData() does not write their responses right away, but keeps them to write them
   // together, in a single write, once they are served. Responding to each pipelined request with its own write would
   // cost a syscall per request and, with Nagle's algorithm, delay the responses after the first one until the client
-  // acknowledges it.
+  // acknowledges it. A streamed response is not batched: its writes would wait for the end of its handler.
   void batchOutputOf(ConnectionState* pState) noexcept { _pOutputBatch = pState; }
 
   // Enable / disable the writable interest (EPOLLOUT) of a connection, updating ConnectionState::waitingWritable.

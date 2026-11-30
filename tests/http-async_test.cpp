@@ -1448,6 +1448,35 @@ TEST(HttpAsyncHandlers, StalledUploadIsClosedByTheKeepAliveTimeout) {
   EXPECT_TRUE(WaitFor(frameDestroyed, 2000ms));
 }
 
+// bodyReadTimeout bounds a stalled upload as on a synchronous route, also when the handler starts waiting for its body
+// with output batched while the input is served (its 100 Continue, or the response to a request pipelined before it).
+// Its read timer was suspended as if that output waited for the socket, and only body bytes restarted it: the
+// connection closed silently once keepAliveTimeout elapsed, never with keep-alive disabled.
+TEST(HttpAsyncHandlers, StalledUploadBehindBatchedOutputIsAnsweredByTheBodyReadTimeout) {
+  for (const bool keepAlive : {true, false}) {
+    HttpServerConfig cfg = ShortBodyReadConfig();
+    cfg.withKeepAliveMode(keepAlive).withKeepAliveTimeout(std::chrono::seconds{30});
+    test::TestServer server(std::move(cfg));
+    server.router().setPath(http::Method::GET, "/ping", [](const HttpRequestView&) { return HttpResponse("pong"); });
+    server.router().setPath(http::Method::POST, "/upload", [](HttpRequestView& req) -> RequestTask<HttpResponse> {
+      co_return HttpResponse(co_await req.bodyAwaitable());
+    });
+
+    for (const bool behindPing : {false, true}) {
+      if (behindPing && !keepAlive) {
+        continue;  // the connection closes after the response to the ping
+      }
+      const std::string requests = behindPing ? "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n" + PostHead("/upload", 10)
+                                              : PostHead("/upload", 10, "Expect: 100-continue\r\n");
+      test::ClientConnection client(server.port());
+      test::sendAll(client.fd(), requests);
+      const test::ReceivedUntilEnd received = test::RecvUntilEnd(client.fd(), std::chrono::seconds{5});
+      EXPECT_EQ(received.end, test::ReceivedUntilEnd::End::Closed) << keepAlive << ' ' << requests;
+      EXPECT_TRUE(received.data.contains("HTTP/1.1 408")) << keepAlive << ' ' << received.data;
+    }
+  }
+}
+
 // Only a client that stops sending is idle.
 TEST(HttpAsyncHandlers, UploadMakingProgressIsNotClosedByTheKeepAliveTimeout) {
   ExpectUploadMakingProgressIsServed(ShortKeepAliveConfig());

@@ -204,7 +204,8 @@ struct HttpServerConfig {
   // client acknowledges the head when the file fits in a TCP segment, up to 40 ms with delayed acknowledgments (see
   // TcpNoDelayMode). The default covers the segments of a loopback interface (64 KiB), as between a reverse proxy and
   // the server on the same host. 0 never reads a file. The bytes read count in the output of the connection, like an
-  // in-memory body (see maxOutboundBufferBytes). HTTP/2 always reads files to frame them. Default: 64 KiB.
+  // in-memory body: a file that would take it over maxOutboundBufferBytes is sent as a larger one, a connection being
+  // closed when output over that limit waits for its socket. HTTP/2 always reads files to frame them. Default: 64 KiB.
   std::size_t inlineFileThresholdBytes{64UL << 10U};  // 64 KiB
 
   // =============================================

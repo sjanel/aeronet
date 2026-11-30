@@ -649,8 +649,9 @@ TEST(HttpBackpressure, BodyBehindBlockedOutputIsNotTimedOut) {
 }
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
-// The same for an async handler waiting for its body. Its body read timer also runs again once the output is written:
-// the rest of the body never coming is answered 408. It did not, the connection staying open (until keepAliveTimeout).
+// The same for an async handler waiting for its body, at once or after deferred work (its timers then suspended when it
+// starts waiting). Its body read timer also runs again once the output is written: the rest of the body never coming is
+// answered 408. It did not, the connection staying open (until keepAliveTimeout).
 TEST(HttpBackpressure, AsyncBodyBehindBlockedOutputTimesOutOnceTheOutputIsWritten) {
   static constexpr std::chrono::milliseconds kBodyReadTimeout{100};
   test::EventLoopBlocker blocker;
@@ -663,18 +664,25 @@ TEST(HttpBackpressure, AsyncBodyBehindBlockedOutputTimesOutOnceTheOutputIsWritte
   server.router().setPath(http::Method::POST, "/up", [](HttpRequestView& req) -> RequestTask<HttpResponse> {
     co_return HttpResponse(co_await req.bodyAwaitable());
   });
+  server.router().setPath(http::Method::POST, "/up-after-work", [](HttpRequestView& req) -> RequestTask<HttpResponse> {
+    co_await req.deferWork([] {});
+    co_return HttpResponse(co_await req.bodyAwaitable());
+  });
 
-  const test::ClientConnection cnx = ConnectSlowReader(server.port(), 4096);
-  const NativeHandle fd = cnx.fd();
-  test::sendAll(fd,
-                "GET /body HTTP/1.1\r\nHost: x\r\n\r\n"
-                "POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nhello");
-  std::this_thread::sleep_for(5 * kBodyReadTimeout);  // the output waits for the client meanwhile: not timed out
-  test::SetReceiveBufferSize(fd, kLargeReceiveBufferSize);
-  const test::ReceivedUntilEnd received = test::RecvUntilEnd(fd, 5s);
-  EXPECT_EQ(received.end, test::ReceivedUntilEnd::End::Closed);
-  EXPECT_TRUE(received.data.contains(body)) << "received " << received.data.size() << " bytes";
-  EXPECT_TRUE(received.data.contains("HTTP/1.1 408")) << "received " << received.data.size() << " bytes";
+  for (const std::string_view target : {"/up", "/up-after-work"}) {
+    const test::ClientConnection cnx = ConnectSlowReader(server.port(), 4096);
+    const NativeHandle fd = cnx.fd();
+    test::sendAll(
+        fd,
+        Format("GET /body HTTP/1.1\r\nHost: x\r\n\r\nPOST {} HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nhello",
+               target));
+    std::this_thread::sleep_for(5 * kBodyReadTimeout);  // the output waits for the client meanwhile: not timed out
+    test::SetReceiveBufferSize(fd, kLargeReceiveBufferSize);
+    const test::ReceivedUntilEnd received = test::RecvUntilEnd(fd, 5s);
+    EXPECT_EQ(received.end, test::ReceivedUntilEnd::End::Closed) << target;
+    EXPECT_TRUE(received.data.contains(body)) << target << " received " << received.data.size() << " bytes";
+    EXPECT_TRUE(received.data.contains("HTTP/1.1 408")) << target << " received " << received.data.size() << " bytes";
+  }
 }
 
 // An async handler starting to wait for its body once its deferred work completed, while the output before it waits

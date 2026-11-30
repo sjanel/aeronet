@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -618,6 +619,55 @@ TEST(HttpPipeline, BatchedResponsesAreWrittenInOrderWithTheOthers) {
   const std::string resp = test::recvUntilClosed(fd);
   EXPECT_EQ(test::countOccurrences(resp, "HTTP/1.1 200"), static_cast<int>(std::size(targets)) + 2);
   EXPECT_TRUE(BracketedFragments(resp) == expected) << "received " << resp.size() << " bytes";
+}
+
+// A streamed response is written as its handler writes it, even when input follows its request (an empty line after the
+// body of a POST request, sent by some clients, or a pipelined request): its first event is received while the handler
+// waits for the next one, along with the responses batched before it.
+TEST(HttpPipeline, StreamedResponseIsNotHeldByTheInputBehindIt) {
+  ts.postConfigUpdate([](HttpServerConfig& cfg) { cfg = TestServerConfig(); });
+  // Set by the client once it received the first event: the handler then writes the second one.
+  const auto firstEventReceived = std::make_shared<std::atomic<bool>>(false);
+  auto router = ts.resetRouterAndGet();
+  router.setPath(http::Method::GET, "/a", [](const HttpRequestView&) { return HttpResponse("[a]"); });
+  router.setPath(http::Method::POST, "/events",
+                 [firstEventReceived](const HttpRequestView& req, HttpResponseWriter& writer) {
+                   writer.writeBody(Format("[event-1-{}]", req.body()));
+                   // A held event is not received meanwhile: the wait ends anyway.
+                   const auto deadline = std::chrono::steady_clock::now() + 5s;
+                   while (!firstEventReceived->load() && std::chrono::steady_clock::now() < deadline) {
+                     std::this_thread::sleep_for(1ms);
+                   }
+                   writer.writeBody(firstEventReceived->load() ? "[event-2]" : "[event-1-held]");
+                   writer.end();
+                 });
+
+  struct Variant {
+    std::string_view requests;
+    std::string_view expected;
+  };
+  static constexpr Variant kVariants[]{
+      {"POST /events HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\nconnection: close\r\n\r\nhi\r\n",
+       "[event-1-hi][event-2]"},
+      {"GET /a HTTP/1.1\r\nhost: x\r\n\r\nPOST /events HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n\r\nhi"
+       "GET /a HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n",
+       "[a][event-1-hi][event-2][a]"},
+  };
+  for (const Variant& variant : kVariants) {
+    SCOPED_TRACE(variant.requests);
+    firstEventReceived->store(false);
+    test::ClientConnection clientConnection(ts.port());
+    const NativeHandle fd = clientConnection.fd();
+    test::sendAll(fd, variant.requests);  // a single segment on loopback: a single read
+    std::string resp;
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    while (!resp.contains("[event-1-hi]") && std::chrono::steady_clock::now() < deadline) {
+      resp += test::recvWithTimeout(fd, 10ms);
+    }
+    firstEventReceived->store(true);
+    resp += test::recvUntilClosed(fd);
+    EXPECT_EQ(BracketedFragments(resp), variant.expected);
+  }
 }
 
 // The head of a request is parsed once, even when it is received in several reads: its parsing modifies it in place

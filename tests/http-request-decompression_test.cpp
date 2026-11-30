@@ -26,12 +26,16 @@
 #include "aeronet/format-lite.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-helpers.hpp"
+#include "aeronet/http-method.hpp"
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/raw-chars.hpp"
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+#include "aeronet/request-task.hpp"
+#endif
 #include "aeronet/router.hpp"
 #include "aeronet/simple-charconv.hpp"
 #include "aeronet/socket-ops.hpp"
@@ -565,6 +569,80 @@ TEST(HttpRequestDecompression, ChunkedCompressedBodyReceivedInSeveralReads) {
       EXPECT_TRUE(resp.ends_with(Format("{}|{}", withTrailer ? "abc123" : "", plain)));
     }
   }
+}
+
+namespace {
+
+HttpResponse EchoContentEncodingAndBody(const HttpRequestView& req, std::string_view body) {
+  return HttpResponse(Format("[{}|{}]", req.headerValueOrEmpty(http::ContentEncoding), body));
+}
+
+}  // namespace
+
+// Whether the chunks of a compressed body are left in the input, to decompress the body from them, or copied, is
+// decided with its first chunk: decompression disabled while the body was received gave the handler only the chunks
+// received after, still compressed. The body sent with Expect: 100-continue is in two chunks, the first one sent with
+// the head: 100 Continue tells that it was decoded. Enabling decompression meanwhile never mixes the two either: the
+// body is decompressed (at its end, from its copy) or passed as received with its Content-Encoding.
+TEST(HttpRequestDecompression, ConfigUpdateWhileChunkedBodyIsReceived) {
+  ts.router().setDefault([](const HttpRequestView& req) { return EchoContentEncodingAndBody(req, req.body()); });
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  ts.router().setPath(http::Method::POST, "/async", [](HttpRequestView& req) -> RequestTask<HttpResponse> {
+    const std::string_view body = co_await req.bodyAwaitable();
+    co_return EchoContentEncodingAndBody(req, body);
+  });
+#endif
+
+  std::string plain;
+  std::uniform_int_distribution<int> letter('a', 'p');
+  while (plain.size() < 4000) {
+    plain.push_back(static_cast<char>(letter(rng)));
+  }
+
+  for (const Encoding enc : test::SupportedEncodings()) {
+    const RawChars comp = test::Compress(enc, plain);
+    const std::string_view compressed(comp);
+    const std::string_view firstHalf = compressed.substr(0, compressed.size() / 2);
+    const std::string_view secondHalf = compressed.substr(firstHalf.size());
+    SCOPED_TRACE(GetEncodingStr(enc));
+    for (const std::string_view target : {"/sync", "/async"}) {
+#ifndef AERONET_ENABLE_ASYNC_HANDLERS
+      if (target == "/async") {
+        continue;
+      }
+#endif
+      SCOPED_TRACE(target);
+      for (const bool enabledFirst : {true, false}) {
+        SCOPED_TRACE(enabledFirst);
+        ts.postConfigUpdate([enabledFirst](HttpServerConfig& cfg) {
+          cfg.decompression = {};
+          cfg.decompression.enable = enabledFirst;
+        });
+
+        test::ClientConnection client(ts.port());
+        test::sendAll(client.fd(), Format("POST {} HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n"
+                                          "Content-Encoding: {}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+                                          "{:x}\r\n{}\r\n",
+                                          target, GetEncodingStr(enc), firstHalf.size(), firstHalf));
+        const std::string interim = test::RecvHead(client.fd());
+        ASSERT_EQ(interim, "HTTP/1.1 100 Continue\r\n\r\n");
+        ts.postConfigUpdate([enabledFirst](HttpServerConfig& cfg) { cfg.decompression.enable = !enabledFirst; });
+        test::sendAll(client.fd(), Format("{:x}\r\n{}\r\n0\r\n\r\n", secondHalf.size(), secondHalf));
+
+        const std::string resp = test::recvUntilClosed(client.fd());
+        ASSERT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp.substr(0, 200);
+        const std::string decompressed = Format("\r\n\r\n[|{}]", plain);
+        if (enabledFirst) {
+          EXPECT_TRUE(resp.ends_with(decompressed)) << resp.substr(0, 200);
+        } else {
+          EXPECT_TRUE(resp.ends_with(decompressed) ||
+                      resp.ends_with(Format("\r\n\r\n[{}|{}]", GetEncodingStr(enc), compressed)))
+              << resp.substr(0, 200);
+        }
+      }
+    }
+  }
+  ts.postConfigUpdate([](HttpServerConfig& cfg) { cfg.decompression = {}; });
 }
 
 // A chunked body without any chunk has nothing to decompress, whatever its Content-Encoding (trailers are kept).

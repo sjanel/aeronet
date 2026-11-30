@@ -326,7 +326,8 @@ bool Http1Pipeline::serveRequests(ConnectionIt cnxIt) {
     }
 
     RequestFinalizationRAII requestFinalizationRAII(consumedInput, consumedBytes);
-    // The response to the last request of the input is written right away, with the batched ones.
+    // The response to the last request of the input is written right away, with the batched ones. So is a streamed
+    // response, wherever its request is (see serveStreamingRequest()).
     ctx.io.batchOutputOf(input.size() > consumedBytes ? &state : nullptr);
 
     // Handle OPTIONS and TRACE per RFC 7231 §4.3
@@ -621,6 +622,12 @@ Http1Pipeline::LoopAction Http1Pipeline::serveStreamingRequest(ConnectionIt cnxI
   ServerContext& ctx = *_pCtx;
   ConnectionState& state = ctx.connections.connectionState(cnxIt);
   HttpRequestView& request = state.request;
+
+  // Its writes are written as the handler makes them, even when input follows the request (a request pipelined behind
+  // it, or an empty line after its body): batched (see ConnectionIo::batchOutputOf()), they would wait for the end of
+  // the handler, or for the batch limit, holding back a stream of events. The responses batched before it are written
+  // with its first write.
+  ctx.io.batchOutputOf(nullptr);
 
   // Create the protocol-specific transport backend and the protocol-agnostic writer
   Http1WriterTransport transport(ctx, cnxIt->fd(), routingResult.corsPolicy(), routingResult.postMiddlewareRange());
