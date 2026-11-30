@@ -92,6 +92,7 @@ std::string RecvHead(NativeHandle fd);
 // For chunked responses, continues reading until the terminating chunk (0\r\n\r\n).
 // For responses with Content-Length, continues until body is complete.
 // For Connection: close responses, reads until peer closes or timeout.
+// Returns as soon as the peer closed (or reset) the connection, whatever the bytes received.
 std::string recvWithTimeout(NativeHandle fd, std::chrono::milliseconds totalTimeout = 500ms,
                             std::size_t expectedReceivedBytes = 0);
 
