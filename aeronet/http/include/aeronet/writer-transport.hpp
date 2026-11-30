@@ -7,7 +7,6 @@
 
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/http-response.hpp"
-#include "aeronet/http-status-code.hpp"
 #include "aeronet/raw-chars.hpp"
 
 namespace aeronet {
@@ -31,17 +30,23 @@ class IWriterTransport {
 
   virtual ~IWriterTransport() = default;
 
+  /// Run the response middleware of the route, then apply its CORS policy, on the head of the response.
+  /// Called once, when the head is about to be sent, before emitHeaders(): the status and the headers the middleware
+  /// leaves decide whether the response has content, whether it is compressed and how it is framed.
+  /// @param response  The HttpResponse containing accumulated headers/status.
+  /// @param request   The originating request.
+  virtual void prepareHead(HttpResponse& response, const HttpRequestView& request) = 0;
+
   /// Emit the response headers to the peer.
-  /// Called lazily on the first body write or on end().
+  /// Called lazily on the first body write or on end(), right after prepareHead().
   /// @param response  The HttpResponse containing accumulated headers/status.
   ///                  The transport may mutate it (e.g. add protocol-specific headers).
-  /// @param request   The originating request (needed for middleware / CORS).
+  /// @param request   The originating request.
   /// @param declaredLength  The declared Content-Length, kNoDeclaredLength if none (chunked/unknown).
   /// @param isHead    Whether no content will be sent: HEAD request, or a status code without content (1xx, 204, 304).
-  /// @param sentStatus  Set to the status of the headers, which the response middleware may have changed.
   /// @return true on success, false if the connection/stream is dead.
   virtual bool emitHeaders(HttpResponse& response, const HttpRequestView& request, std::size_t declaredLength,
-                           bool isHead, http::StatusCode& sentStatus) = 0;
+                           bool isHead) = 0;
 
   /// Emit a body data chunk.
   /// The transport applies the appropriate framing (HTTP/1.1 chunked encoding, HTTP/2 DATA frames).

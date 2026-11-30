@@ -1041,6 +1041,115 @@ TEST(HttpBodylessStatus, FileAndCompressedBodiesAreDroppedToo) {
   EXPECT_TRUE(std::string_view(resp).substr(afterPos).ends_with("after")) << resp;
 }
 
+// The response middleware may change the status of a streamed response: it runs before the writer decides from the
+// status whether the response has content. A 304 made from a 200 ends at its headers, without the chunks, compressed
+// bytes or file written by the handler (the client would read them as the next response).
+TEST(HttpBodylessStatus, StatusSetByResponseMiddlewareDropsTheStreamedContent) {
+  const auto notModified = [](const HttpRequestView&, HttpResponse& resp) { resp.status(http::StatusCodeNotModified); };
+  auto router = ts.router();
+  router
+      .setPath(http::Method::GET, "/chunked-to304",
+               [](const HttpRequestView&, HttpResponseWriter& writer) {
+                 writer.headerAddLine("x-custom", "kept");
+                 writer.writeBody("STREAM-BODY-1");
+                 writer.writeBody("STREAM-BODY-2");
+                 writer.trailerAddLine("x-trailer", "t");
+                 writer.end();
+               })
+      .after(notModified);
+  router
+      .setPath(http::Method::GET, "/compressed-to304",
+               [](const HttpRequestView&, HttpResponseWriter& writer) {
+                 writer.headerAddLine("x-custom", "kept");
+                 writer.contentType(http::ContentTypeTextPlain);
+                 writer.writeBody(std::string(64UL << 10U, 'z'));
+                 writer.writeBody(std::string(64UL << 10U, 'z'));
+                 writer.end();
+               })
+      .after(notModified);
+  router
+      .setPath(http::Method::GET, "/file-to304",
+               [](const HttpRequestView&, HttpResponseWriter& writer) {
+                 writer.headerAddLine("x-custom", "kept");
+                 EXPECT_TRUE(writer.file(File(__FILE__)));
+                 writer.end();
+               })
+      .after(notModified);
+  router.setPath(http::Method::GET, "/after", [](const HttpRequestView&) { return HttpResponse("after"); });
+
+  for (std::string_view target : {"/chunked-to304", "/compressed-to304", "/file-to304"}) {
+    SCOPED_TRACE(target);
+    const std::string request = Format("GET {} HTTP/1.1\r\nhost: x\r\naccept-encoding: gzip\r\n\r\n", target);
+    test::ClientConnection cnx(port);
+    test::sendAll(cnx.fd(), request + request + "GET /after HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n");
+    const std::string resp = test::recvUntilClosed(cnx.fd());
+
+    const std::size_t afterPos = resp.find("HTTP/1.1 200");
+    ASSERT_NE(afterPos, std::string::npos) << resp;
+    const std::string_view notModifiedResponses = std::string_view(resp).substr(0, afterPos);
+    EXPECT_EQ(test::countOccurrences(notModifiedResponses, "HTTP/1.1 304 "), 2) << resp;
+    EXPECT_EQ(test::countOccurrences(notModifiedResponses, MakeHttp1HeaderLine("x-custom", "kept")), 2) << resp;
+    EXPECT_FALSE(notModifiedResponses.contains(http::ContentLength)) << resp;
+    EXPECT_FALSE(notModifiedResponses.contains(http::TransferEncoding)) << resp;
+    EXPECT_FALSE(notModifiedResponses.contains(http::ContentType)) << resp;
+    EXPECT_FALSE(notModifiedResponses.contains(http::ContentEncoding)) << resp;
+    EXPECT_FALSE(notModifiedResponses.contains(http::Vary)) << resp;
+    EXPECT_FALSE(notModifiedResponses.contains("STREAM-BODY")) << resp;
+    EXPECT_FALSE(notModifiedResponses.contains("zzz")) << resp;
+    EXPECT_FALSE(notModifiedResponses.contains("x-trailer")) << resp;
+    EXPECT_TRUE(notModifiedResponses.ends_with(http::DoubleCRLF)) << resp;
+    EXPECT_TRUE(resp.ends_with("after")) << resp;
+  }
+}
+
+// The reverse: a 200 made from a 204 by the response middleware frames and sends the body written by the handler (its
+// head had neither Content-Length nor Transfer-Encoding, so the client waited for the close of the connection).
+TEST(HttpBodylessStatus, StatusSetByResponseMiddlewareSendsTheStreamedContent) {
+  const auto ok = [](const HttpRequestView&, HttpResponse& resp) { resp.status(http::StatusCodeOK); };
+  auto router = ts.router();
+  router
+      .setPath(http::Method::GET, "/chunked-to200",
+               [](const HttpRequestView&, HttpResponseWriter& writer) {
+                 writer.status(http::StatusCodeNoContent);
+                 writer.writeBody("streamed-body");
+                 writer.end();
+               })
+      .after(ok);
+  router
+      .setPath(http::Method::GET, "/fixed-to200",
+               [](const HttpRequestView&, HttpResponseWriter& writer) {
+                 writer.status(http::StatusCodeNoContent);
+                 writer.contentLength(13);
+                 writer.writeBody("streamed-body");
+                 writer.end();
+               })
+      .after(ok);
+  router.setPath(http::Method::GET, "/after", [](const HttpRequestView&) { return HttpResponse("after"); });
+
+  struct Expected {
+    std::string_view target;
+    std::string_view framingHeader;
+    std::string_view framedBody;
+  };
+  static constexpr Expected kCases[] = {
+      {"/chunked-to200", "transfer-encoding: chunked\r\n", "\r\n\r\nd\r\nstreamed-body\r\n0\r\n\r\n"},
+      {"/fixed-to200", "content-length: 13\r\n", "\r\n\r\nstreamed-body"},
+  };
+  for (const Expected& expected : kCases) {
+    SCOPED_TRACE(expected.target);
+    const std::string request = Format("GET {} HTTP/1.1\r\nhost: x\r\n\r\n", expected.target);
+    test::ClientConnection cnx(port);
+    test::sendAll(cnx.fd(), request + request + "GET /after HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n");
+    const std::string resp = test::recvUntilClosed(cnx.fd());
+
+    EXPECT_EQ(test::countOccurrences(resp, "HTTP/1.1 200 "), 3) << resp;
+    EXPECT_EQ(test::countOccurrences(resp, expected.framingHeader), 2) << resp;
+    // Each body is framed and directly followed by the next response.
+    EXPECT_EQ(test::countOccurrences(resp, std::string(expected.framedBody) + "HTTP/1.1 200 "), 2) << resp;
+    EXPECT_TRUE(resp.ends_with("after")) << resp;
+  }
+}
+
 namespace {
 
 // A server answering 413 right after the head of a request announcing a larger body than its maxBodyBytes: the client

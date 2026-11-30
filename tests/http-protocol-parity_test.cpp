@@ -395,6 +395,40 @@ TEST_P(ProtocolParity, ResetContentDropsTheBody) {
   }
 }
 
+// The response middleware may change the status of a streamed response: the writer decides from the status it leaves
+// whether the response has content. A 304 made from a 200 has none (over HTTP/1.1 its chunks were read as the next
+// response, over HTTP/2 its DATA frames made it malformed), a 200 made from a 204 has the body written by the handler.
+TEST_P(ProtocolParity, StatusSetByResponseMiddlewareDecidesTheStreamedContent) {
+  ts.router()
+      .setPath(http::Method::GET, "/to304",
+               [](const HttpRequestView&, HttpResponseWriter& writer) {
+                 writer.headerAddLine("x-custom", "kept");
+                 writer.writeBody("streamed-body");
+                 writer.trailerAddLine("x-trailer", "t");
+                 writer.end();
+               })
+      .after([](const HttpRequestView&, HttpResponse& resp) { resp.status(http::StatusCodeNotModified); });
+  ts.router()
+      .setPath(http::Method::GET, "/to200",
+               [](const HttpRequestView&, HttpResponseWriter& writer) {
+                 writer.status(http::StatusCodeNoContent);
+                 writer.writeBody("streamed-body");
+                 writer.end();
+               })
+      .after([](const HttpRequestView&, HttpResponse& resp) { resp.status(http::StatusCodeOK); });
+
+  const auto notModified = send(http::Method::GET, "/to304");
+  EXPECT_EQ(notModified.status(), http::StatusCodeNotModified);
+  EXPECT_TRUE(notModified.bodyInMemory().empty());
+  EXPECT_EQ(notModified.trailersSize(), 0U);
+  EXPECT_EQ(notModified.headerValueOrEmpty("x-custom"), "kept");
+  EXPECT_FALSE(notModified.headerValue(http::ContentType).has_value());
+
+  const auto ok = send(http::Method::GET, "/to200");
+  EXPECT_EQ(ok.status(), http::StatusCodeOK);
+  EXPECT_EQ(ok.bodyInMemory(), "streamed-body");
+}
+
 // keep-alive and proxy-connection are not reserved: a handler may set them for HTTP/1.1, whereas they would make an
 // HTTP/2 response malformed (RFC 9113 §8.2.2), which HttpClient rejects.
 TEST_P(ProtocolParity, ConnectionSpecificResponseFieldsAreOnlySentOverHttp1) {

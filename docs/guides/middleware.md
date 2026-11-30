@@ -47,7 +47,7 @@ Request middleware runs before the body is received for an [async handler](async
 
 A response middleware has the signature `void(const HttpRequestView&, HttpResponse&)`: it can change the status, headers, and body. An exception escaping it is logged, and the remaining response middleware still runs.
 
-For [streaming handlers](streaming-responses.md), response middleware runs just before the headers are sent, with the first body bytes: it can change the status and the headers, but not the body, which is written by the handler afterwards. Responses produced before the handler, such as a short-circuit, a CORS denial, or a `406` for an unacceptable content coding, go through the response middleware too.
+For [streaming handlers](streaming-responses.md), response middleware runs just before the headers are sent, with the first body bytes: it can change the status and the headers, but not the body, which is written by the handler afterwards. The server decides how to send the body from what the middleware leaves, as for a buffered response: a `304` it sets drops what the handler writes, a `200` replacing the `204` of the handler sends it, and its `Content-Type` decides the compression. Responses produced before the handler, such as a short-circuit, a CORS denial, or a `406` for an unacceptable content coding, go through the response middleware too.
 
 Middleware runs on the event-loop thread, like handlers: keep it fast and non-blocking.
 
@@ -99,4 +99,5 @@ By default, the middleware keeps token buckets in memory, sharded and locked: th
 ## Tests
 
 - Ordering, short-circuits, streaming responses, and metrics: [tests/http-routing_test.cpp](../../tests/http-routing_test.cpp), and the same over HTTP/1.1 and HTTP/2: [tests/http-protocol-parity_test.cpp](../../tests/http-protocol-parity_test.cpp).
+- A streamed status changed to or from one without content by the response middleware (`HttpBodylessStatus.StatusSetByResponseMiddleware*`, `ProtocolParity.StatusSetByResponseMiddlewareDecidesTheStreamedContent`): [tests/http-core_test.cpp](../../tests/http-core_test.cpp) and [tests/http-protocol-parity_test.cpp](../../tests/http-protocol-parity_test.cpp).
 - Rate limiting stores, refill, eviction, and concurrency: [rate-limit_test.cpp](../../aeronet/server/test/rate-limit_test.cpp) and [rate-limit-middleware_test.cpp](../../aeronet/server/test/rate-limit-middleware_test.cpp).

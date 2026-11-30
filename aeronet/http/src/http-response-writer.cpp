@@ -111,22 +111,30 @@ void HttpResponseWriter::contentLength(std::size_t len) {
   _declaredLength = len;
 }
 
-void HttpResponseWriter::ensureHeadersSent(bool bodyWritten) {
+void HttpResponseWriter::ensureHeadersSent(bool bodyWritten, bool compressionThresholdReached) {
   if (_state != State::Opened) {
     return;
   }
 
+  // As for a buffered response, the response middleware runs before anything is decided from the head: the status it
+  // leaves tells whether the response has content (a 304 made from a 200 must not be followed by the chunks of the
+  // body, a 200 made from a 204 must frame it), and the headers whether it is compressed.
+  _transport->prepareHead(_fixedResponse, *_request);
+  _statusCode = _fixedResponse.status();
+
+  assert(_activeEncoderCtx == nullptr);
   if (!http::StatusCodeAllowsBody(_statusCode)) {
     dropContent();
-  } else if (_declaredLength != IWriterTransport::kNoDeclaredLength && _encoding != Encoding::none &&
-             !_fixedResponse._opts.hasContentEncoding()) {
-    // The declared length is the one of the body written by the handler: the threshold is checked against it, without
-    // buffering, and the same decision is taken for a HEAD request, whatever the handler writes for it. An empty body
-    // (0) is never compressed, minBytes being at least 1.
-    assert(_activeEncoderCtx == nullptr && _preCompressBuffer.empty());
-    if (_declaredLength >= _pCompressionConfig->minBytes) {
+  } else if (_encoding != Encoding::none && !_fixedResponse._opts.hasContentEncoding()) {
+    // Either a write reached the compression threshold, or the declared length, the one of the body written by the
+    // handler, gives the size of the body at once: the threshold is checked against it, without buffering, and the same
+    // decision is taken for a HEAD request, whatever the handler writes for it. An empty body (0) is never compressed,
+    // minBytes being at least 1.
+    if (compressionThresholdReached ||
+        (_declaredLength != IWriterTransport::kNoDeclaredLength && _declaredLength >= _pCompressionConfig->minBytes)) {
+      assert(_preCompressBuffer.empty());
       startCompressionIfAllowed();
-    } else {
+    } else if (_declaredLength != IWriterTransport::kNoDeclaredLength) {
       _encoding = Encoding::none;
     }
   }
@@ -160,7 +168,7 @@ void HttpResponseWriter::ensureHeadersSent(bool bodyWritten) {
     _fixedResponse.headerAppendValueIfAbsent(http::Vary, http::AcceptEncoding);
   }
 
-  if (!_transport->emitHeaders(_fixedResponse, *_request, _declaredLength, _noContent, _statusCode)) {
+  if (!_transport->emitHeaders(_fixedResponse, *_request, _declaredLength, _noContent)) {
     _state = State::Failed;
     log::error("Streaming: failed to emit headers {}", _transport->logId());
   } else {
@@ -205,7 +213,6 @@ void HttpResponseWriter::dropContent() {
   // no trailers. Only the HTTP/1.1 head of a 205 has a Content-Length, of 0 (see the transport).
   _noContent = true;
   _encoding = Encoding::none;
-  _activeEncoderCtx = nullptr;
   _preCompressBuffer.clear();
   _trailers.clear();
   _declaredLength = IWriterTransport::kNoDeclaredLength;
@@ -237,6 +244,7 @@ bool HttpResponseWriter::writeBody(std::string_view data) {
   // The data buffered until the compression threshold, once handed over to the encoder or the transport: it is
   // released when this write returns, and end() has nothing left to emit, whatever the path taken below.
   RawChars bufferedData;
+  bool compressionThresholdReached = false;
 
   // Threshold-based lazy activation using generic Encoder abstraction.
   // We purposefully delay header emission until we either (a) activate compression and have compressed bytes
@@ -263,12 +271,12 @@ bool HttpResponseWriter::writeBody(std::string_view data) {
       data = bufferedData;
     }
 
-    // Threshold reached exactly or exceeded: activate the encoder, unless the content type is not eligible, the data
-    // being then sent as is, from this write on.
-    startCompressionIfAllowed();
+    // Threshold reached exactly or exceeded: the encoder starts with the head, unless the head left by the response
+    // middleware is not eligible, the data being then sent as is, from this write on.
+    compressionThresholdReached = true;
   }
 
-  ensureHeadersSent(true);
+  ensureHeadersSent(true, compressionThresholdReached);
   if (_state == State::Failed) {
     return false;
   }
@@ -443,8 +451,9 @@ bool HttpResponseWriter::file(File file, std::uint64_t offset, std::uint64_t len
   if (_declaredLength != IWriterTransport::kNoDeclaredLength) {
     log::warn("Streaming: file overriding previously declared Content-Length {}", _transport->logId());
   }
+  // The encoder starts with the head (see ensureHeadersSent()), not sent yet.
+  assert(_activeEncoderCtx == nullptr);
   _encoding = Encoding::none;
-  _activeEncoderCtx = nullptr;
   _preCompressBuffer.clear();
 
   // The file body comes with its own body headers: the Content-Type placeholder set at construction (or by

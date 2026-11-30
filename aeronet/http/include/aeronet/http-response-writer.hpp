@@ -217,8 +217,10 @@ class HttpResponseWriter {
                      const CompressionConfig& compressionConfig, CompressionState& compressionState,
                      std::string_view globalHeadersStr, HttpMessage::Options opts);
 
-  // Sends the head, when not sent yet. 'bodyWritten': called by a write of body bytes.
-  void ensureHeadersSent(bool bodyWritten);
+  // Sends the head, when not sent yet, once the response middleware ran on it. 'bodyWritten': called by a write of body
+  // bytes. 'compressionThresholdReached': by a write reaching the compression threshold, the encoder then starting with
+  // the head, if the head left by the middleware allows it.
+  void ensureHeadersSent(bool bodyWritten, bool compressionThresholdReached = false);
 
   // Whether the response, made for a client accepting no coding, would be compressed for a client accepting one (see
   // writeBody()): it is selected with Accept-Encoding too, and varies on it with addVaryAcceptEncodingToUncompressed
