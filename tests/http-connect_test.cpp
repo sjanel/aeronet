@@ -450,6 +450,29 @@ TEST_F(HttpConnectDefaultConfig, UpstreamNotReadingStopsReadingTheClient) {
   EXPECT_EQ(test::ReceiveAndDiscard(upstreamFd, written, 30s), written);
 }
 
+// A relay reads at most maxOutboundBufferBytes before forwarding them. Below the read budget of an event, it reads
+// again until its socket is drained: no event reports the bytes left in it, their sender waiting for them to be
+// relayed.
+TEST_F(HttpConnectDefaultConfig, BurstAboveTheOutboundLimitIsRelayedWhole) {
+  test::LoopbackPeer upstream(kTestEndBufferSize);
+  AllowConnectHost(ts, "127.0.0.1");
+  ts.postConfigUpdate([](HttpServerConfig& cfg) {
+    cfg.maxOutboundBufferBytes = 16UL << 10U;
+    cfg.maxPerEventReadBytes = 128UL << 10U;
+  });
+
+  test::sendAll(fd, "CONNECT 127.0.0.1:" + std::to_string(upstream.port()) + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+  ASSERT_TRUE(RecvConnectResponseHead(fd, 5000ms).starts_with("HTTP/1.1 200"));
+  const NativeHandle upstreamFd = upstream.accept();
+
+  // One loopback segment on Linux: the whole burst is in the socket when the relay reads it.
+  const std::string burst(48UL << 10U, 'b');
+  test::sendAll(fd, burst);
+  EXPECT_EQ(test::ReceiveAndDiscard(upstreamFd, burst.size(), 2s), burst.size());
+  test::sendAll(upstreamFd, burst);
+  EXPECT_EQ(test::ReceiveAndDiscard(fd, burst.size(), 2s), burst.size());
+}
+
 TEST_F(HttpConnectDefaultConfig, ConnectResponseHasNoContent) {
   auto echoSrv = test::startEchoServer();
   AllowConnectHost(ts, "127.0.0.1");
