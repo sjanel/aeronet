@@ -36,6 +36,7 @@
 #include "aeronet/http-version.hpp"
 #include "aeronet/multi-http-server.hpp"
 #include "aeronet/native-handle.hpp"
+#include "aeronet/request-metrics.hpp"
 #include "aeronet/simple-charconv.hpp"
 #include "aeronet/single-http-server.hpp"
 #include "aeronet/sys-test-support.hpp"
@@ -97,6 +98,20 @@ auto port = ts.port();
 [[nodiscard]] test::ScopedConfigUpdate<std::size_t> SendFilesWithSendfile() {
   return {ts, [](const HttpServerConfig& cfg) { return cfg.inlineFileThresholdBytes; },
           [](HttpServerConfig& cfg, std::size_t bytes) { cfg.withInlineFileThresholdBytes(bytes); }, 0};
+}
+
+// Receives from 'fd' until the received bytes end with 'suffix', the peer closed the connection or 5 s elapsed.
+std::string RecvUntilEndsWith(NativeHandle fd, std::string_view suffix) {
+  test::setRecvTimeout(fd, 50ms);
+  std::string out;
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (!out.ends_with(suffix) && std::chrono::steady_clock::now() < deadline) {
+    const int64_t nbReceived = test::RecvAppend(fd, out, 64UL << 10U);
+    if (nbReceived == 0 || (nbReceived < 0 && !test::IsTransientRecvError(LastSystemError()))) {
+      break;
+    }
+  }
+  return out;
 }
 
 struct RequestDataAndExpectedStatusCode {
@@ -796,6 +811,67 @@ TEST(HttpResponseDispatchErrors, InlineFileReadError) {
   EXPECT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
   EXPECT_TRUE(resp.contains(MakeHttp1HeaderLine(http::ContentLength, std::to_string(kPayload.size())))) << resp;
   EXPECT_TRUE(resp.ends_with(http::DoubleCRLF)) << resp;
+}
+
+// maxOutboundBufferBytes bounds the output of a connection waiting for its socket, which a file sent from the disk is
+// not part of. A file of at most inlineFileThresholdBytes is read into the buffer of its response head only if that
+// output, its bytes included, stays within the limit: read, a response finding the socket full would close the
+// connection after a head announcing a persistent one, and a streamed one would be recorded 500. Here the file is over
+// the limit alone (60,000 bytes), or with the response batched before it (10,000 bytes behind 8 KiB), and the first
+// write of each connection finds its socket full.
+TEST(HttpResponseDispatchErrors, SmallFileTakingTheOutputOverItsLimitIsNotRead) {
+  test::QueueResetGuard<decltype(test::g_writev_actions)> guardWritev(test::g_writev_actions);
+  test::QueueResetGuard<decltype(test::g_on_accept_install_actions)> guardOnAccept(test::g_on_accept_install_actions);
+  const std::string largeContent(60000, 'l');
+  const std::string smallContent(10000, 's');
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile largeFile(tmpDir, largeContent);
+  test::ScopedTempFile smallFile(tmpDir, smallContent);
+  std::atomic<http::StatusCode> fileStatus{0};
+  test::TestServer localTs(HttpServerConfig{}.withMaxOutboundBufferBytes(16U << 10U));
+  localTs.server.setMetricsCallback([&fileStatus](const RequestMetrics& metrics) {
+    if (metrics.path.starts_with("/file/")) {
+      fileStatus.store(metrics.status);
+    }
+  });
+  localTs.router().setPath(http::Method::GET, "/memory",
+                           [](const HttpRequestView&) { return HttpResponse(std::string(8UL << 10U, 'm')); });
+  localTs.router().setPath(http::Method::GET, "/ping", [](const HttpRequestView&) { return HttpResponse("pong"); });
+  for (const auto& [name, path] :
+       {std::pair{"large", largeFile.filePath().string()}, std::pair{"small", smallFile.filePath().string()}}) {
+    localTs.router().setPath(http::Method::GET, Format("/file/buffered/{}", name),
+                             [path](const HttpRequestView&) { return HttpResponse(200).file(File(path)); });
+    localTs.router().setPath(http::Method::GET, Format("/file/streamed/{}", name),
+                             [path](const HttpRequestView&, HttpResponseWriter& writer) {
+                               writer.file(File(path));
+                               writer.end();
+                             });
+  }
+
+  for (const std::string_view target :
+       {"/file/buffered/large", "/file/streamed/large", "/file/buffered/small", "/file/streamed/small"}) {
+    SCOPED_TRACE(target);
+    const bool isSmall = target.ends_with("small");
+    const std::string_view content = isSmall ? smallContent : largeContent;
+    test::g_on_accept_install_actions.push(test::AcceptInstallActions{
+        .writeActions = {},
+        .writevActions = {{-1, error::kWouldBlock}},
+        .sendfileActions = {},
+    });
+    test::ClientConnection cnx(localTs.port());
+    // The small file is requested behind another request received with it, whose response is batched until it.
+    const std::string_view pipelinedBefore = isSmall ? "GET /memory HTTP/1.1\r\nhost: x\r\n\r\n" : "";
+    test::sendAll(cnx.fd(), Format("{}GET {} HTTP/1.1\r\nhost: x\r\n\r\n", pipelinedBefore, target));
+    const std::string resp = RecvUntilEndsWith(cnx.fd(), content);
+    EXPECT_TRUE(resp.ends_with(content)) << resp.size();
+    EXPECT_EQ(test::countOccurrences(resp, http::HTTP11SPSv), isSmall ? 2 : 1);
+    EXPECT_FALSE(resp.contains(MakeHttp1HeaderLine(http::Connection, http::close)));
+
+    // The connection stays open.
+    test::sendAll(cnx.fd(), "GET /ping HTTP/1.1\r\nhost: x\r\n\r\n");
+    EXPECT_TRUE(RecvUntilEndsWith(cnx.fd(), "pong").ends_with("pong"));
+    EXPECT_EQ(fileStatus.exchange(0), http::StatusCodeOK);
+  }
 }
 
 // Test sendfile error path in flushFilePayload (line 532)

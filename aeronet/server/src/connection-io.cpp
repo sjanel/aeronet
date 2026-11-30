@@ -162,9 +162,13 @@ void ConnectionIo::queueData(ConnectionIt cnxIt, HttpMessageData httpResponseDat
   }
 
   FilePayload* pFilePayload = httpResponseData.getIfFilePayload();
-  if (pFilePayload != nullptr && pFilePayload->length <= ctx.config.inlineFileThresholdBytes) {
-    // A small file is read after the head of its response, written with it at once (see
-    // HttpServerConfig::inlineFileThresholdBytes). The file of a HEAD response has no bytes: it is only closed.
+  // A small file is read after the head of its response, written with it at once (see
+  // HttpServerConfig::inlineFileThresholdBytes). Its bytes then count in the output of the connection: it stays a file
+  // if they could take that output over maxOutboundBufferBytes, which would close the connection if the socket did not
+  // take them at once. The file of a HEAD response has no bytes: it is only closed.
+  if (pFilePayload != nullptr && pFilePayload->length <= ctx.config.inlineFileThresholdBytes &&
+      state.bufferedOutputBytes() + httpResponseData.remainingSize() + pFilePayload->length <=
+          ctx.config.maxOutboundBufferBytes) {
     if (!httpResponseData.inlineFilePayload()) [[unlikely]] {
       // As for a file failing while sent: the connection is closed after the bytes read, which the client reads as an
       // incomplete body (RFC 9112 §8).
