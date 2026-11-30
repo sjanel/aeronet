@@ -1,7 +1,6 @@
 #include "aeronet/websocket-client.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -12,7 +11,6 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
-#include <tuple>
 #include <utility>
 
 #include "aeronet/adaptive-poll-timeout.hpp"
@@ -137,12 +135,17 @@ constexpr const char* kNotSwitched = "the server did not switch to the WebSocket
 
 // The Sec-WebSocket-Key line of a handshake, only added on the wire.
 constexpr std::string_view kKeyLinePrefix = JoinStringView_v<http::CRLF, websocket::SecWebSocketKey, http::HeaderSep>;
-using KeyLine = std::array<char, kKeyLinePrefix.size() + std::tuple_size_v<websocket::WebSocketKey>>;
+
+struct KeyLine {
+  [[nodiscard]] std::string_view sv() const noexcept { return {data, sizeof(data)}; }
+
+  char data[kKeyLinePrefix.size() + sizeof(websocket::WebSocketKey)];
+};
 
 // The Sec-WebSocket-Key line of 'key'.
 KeyLine MakeKeyLine(const websocket::WebSocketKey& key) {
   KeyLine keyLine;
-  static_cast<void>(Append(std::string_view(key.data(), key.size()), AppendFixed<kKeyLinePrefix>(keyLine.data())));
+  static_cast<void>(Append(key.sv(), AppendFixed<kKeyLinePrefix>(keyLine.data)));
   return keyLine;
 }
 
@@ -220,7 +223,7 @@ websocket::UpgradeResponseValidation ValidateHandshake(internal::UpgradeHandshak
           .protocol = CombinedHeaderValue(response.headers(), websocket::SecWebSocketProtocol, protocolLines),
           .extensions = CombinedHeaderValue(response.headers(), websocket::SecWebSocketExtensions, extensionsLines),
       },
-      std::string_view(key.data(), key.size()),
+      key.sv(),
       // The offered subprotocols are those of the request, as sent.
       CombinedHeaderValue(handshake.request().headers(), websocket::SecWebSocketProtocol, offeredProtocolsLines),
       config);
@@ -749,7 +752,7 @@ WebSocketConnectResult WebSocketClient::connect(HttpRequest&& upgradeRequest, co
     ++cnx._attempt;
     cnx._state = State::Connecting;
     recordConnectAttempt(cnx);
-    handshake.run(_http, std::string_view(keyLine.data(), keyLine.size()));
+    handshake.run(_http, keyLine.sv());
 
     if (handshake.phase() == internal::UpgradeHandshake::Phase::Failed) {
       result.httpError = handshake.error();
@@ -834,7 +837,7 @@ void WebSocketClient::startHandshake(WebSocketConnection& cnx) {
   ++cnx._attempt;
   cnx._state = State::Connecting;
   recordConnectAttempt(cnx);
-  handshake.start(_http, std::string_view(keyLine.data(), keyLine.size()));
+  handshake.start(_http, keyLine.sv());
   const std::span<char> host = handshake.hostToResolve(_http);
   const std::string_view hostView(host.data(), host.size());
   const uint16_t port = handshake.portToResolve(_http);

@@ -1,7 +1,6 @@
 #include "aeronet/http2-protocol-handler.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cassert>
 #include <charconv>
 #include <cstddef>

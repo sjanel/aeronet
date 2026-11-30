@@ -144,8 +144,7 @@ TEST_F(UpgradeHandlerHarness, ValidateWebSocketUpgrade_ValidRequest) {
   EXPECT_TRUE(result.valid());
   EXPECT_EQ(result.targetProtocol, ProtocolType::WebSocket);
   EXPECT_EQ(result.pErrorMessage, nullptr);
-  EXPECT_EQ(std::string_view(result.secWebSocketAccept.data(), result.secWebSocketAccept.size()),
-            kExpectedWebSocketAccept);
+  EXPECT_EQ(result.secWebSocketAccept.view(), kExpectedWebSocketAccept);
 }
 
 TEST_F(UpgradeHandlerHarness, ValidateWebSocketUpgrade_MissingUpgradeHeader) {
@@ -594,6 +593,7 @@ RawChars BuildWebSocketUpgradeResponse(const UpgradeValidationResult& validation
 TEST(UpgradeHandlerTest, BuildWebSocketUpgradeResponse_Basic) {
   UpgradeValidationResult validationResult;
   validationResult.targetProtocol = ProtocolType::WebSocket;
+
   std::ranges::copy(kExpectedWebSocketAccept, validationResult.secWebSocketAccept.data());
 
   const auto response = BuildWebSocketUpgradeResponse(validationResult);
@@ -802,7 +802,7 @@ TEST_F(UpgradeHandlerHarness, ValidateWebSocketUpgrade_NoSupportedProtocols) {
 TEST(UpgradeHandlerTest, BuildWebSocketUpgradeResponse_NoProtocolNoDeflate) {
   UpgradeValidationResult validationResult;
   validationResult.targetProtocol = ProtocolType::WebSocket;
-  std::copy_n("testaccept", std::min<size_t>(std::strlen("testaccept"), validationResult.secWebSocketAccept.size()),
+  std::copy_n("testaccept", std::min<size_t>(std::strlen("testaccept"), B64EncodedSha1::size()),
               validationResult.secWebSocketAccept.data());
 
   const auto response = BuildWebSocketUpgradeResponse(validationResult);
@@ -818,7 +818,7 @@ TEST(UpgradeHandlerTest, BuildWebSocketUpgradeResponse_NoProtocolNoDeflate) {
 TEST(UpgradeHandlerTest, BuildWebSocketUpgradeResponse_WithDeflateNoContextTakeover) {
   UpgradeValidationResult validationResult;
   validationResult.targetProtocol = ProtocolType::WebSocket;
-  std::copy_n("testaccept", std::min<size_t>(std::strlen("testaccept"), validationResult.secWebSocketAccept.size()),
+  std::copy_n("testaccept", std::min<size_t>(std::strlen("testaccept"), B64EncodedSha1::size()),
               validationResult.secWebSocketAccept.data());
   validationResult.deflateParams = websocket::DeflateNegotiatedParams{
       .serverMaxWindowBits = 15,

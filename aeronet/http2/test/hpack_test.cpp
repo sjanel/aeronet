@@ -3,7 +3,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -644,13 +643,11 @@ TEST(HpackDecoder, FindInvalidHuffmanEncoding) {
   bool found = false;
   vector<uint8_t> encoded;
 
-  const std::array<std::pair<uint8_t, uint8_t>, 4> prefixes{
-      {
-          {0x12, 0x34},
-          {0xAA, 0x55},
-          {0xF0, 0x0F},
-          {0x99, 0x66},
-      },
+  static constexpr std::pair<uint8_t, uint8_t> prefixes[]{
+      {0x12, 0x34},
+      {0xAA, 0x55},
+      {0xF0, 0x0F},
+      {0x99, 0x66},
   };
 
   for (const auto& [b0, b1] : prefixes) {
@@ -1803,7 +1800,7 @@ TEST(HpackEncoder, SizesSetBetweenTwoBlocksSignalTheSmallestThenTheLast) {
     vector<uint32_t> sizes;
     vector<uint32_t> updates;
   };
-  const std::array cases{
+  static const Case cases[]{
       Case{{0U, 4096U}, {0U, 4096U}},               // Back to the size of the table
       Case{{1024U, 0U, 2048U}, {0U, 2048U}},        // The smallest one is in the middle
       Case{{1024U, 8192U, 2048U}, {1024U, 2048U}},  // Neither the first nor the last set size is lost
@@ -1832,7 +1829,7 @@ TEST(HpackEncoder, SizesSetBetweenTwoBlocksSignalTheSmallestThenTheLast) {
     return bytesOf(block);
   };
 
-  for (std::size_t idx = 0; idx < cases.size(); ++idx) {
+  for (std::size_t idx = 0; idx < std::size(cases); ++idx) {
     SCOPED_TRACE(idx);
     const auto& [sizes, updates] = cases[idx];
     HpackEncoder encoder;
@@ -2187,17 +2184,25 @@ TEST(HpackRoundTrip, DateHeaderValue) {
   EXPECT_EQ(dateIt->second, kDate);
 }
 
+namespace {
+
+struct RFC7231DateBuf {
+  char data[RFC7231DateStrLen];
+};
+
+}  // namespace
+
 TEST(HpackRoundTrip, CurrentDateHeaderValue) {
   HpackEncoder encoder(4096);
-  auto decoder = CreateHpackDecoder();
+  HpackDecoder decoder = CreateHpackDecoder();
 
-  const std::array<char, RFC7231DateStrLen> dateBuf = [] {
-    std::array<char, RFC7231DateStrLen> buf{};
-    (void)TimeToStringRFC7231(SysClock::now(), buf.data());
+  const RFC7231DateBuf dateBuf = [] {
+    RFC7231DateBuf buf{};
+    (void)TimeToStringRFC7231(SysClock::now(), buf.data);
     return buf;
   }();
 
-  const std::string_view dateSv{dateBuf.data(), RFC7231DateStrLen};
+  const std::string_view dateSv{dateBuf.data, RFC7231DateStrLen};
   ASSERT_EQ(dateSv.size(), RFC7231DateStrLen);
 
   RawBytes encoded;
@@ -2229,13 +2234,13 @@ TEST(HpackRoundTrip, ResponseHeaderSetIncludesDate) {
   HpackEncoder encoder(4096);
   auto decoder = CreateHpackDecoder();
 
-  const std::array<char, RFC7231DateStrLen> dateBuf = [] {
-    std::array<char, RFC7231DateStrLen> buf;
-    (void)TimeToStringRFC7231(SysClock::now(), buf.data());
+  const RFC7231DateBuf dateBuf = [] {
+    RFC7231DateBuf buf;
+    (void)TimeToStringRFC7231(SysClock::now(), buf.data);
     return buf;
   }();
 
-  const std::string_view dateSv{dateBuf.data(), RFC7231DateStrLen};
+  const std::string_view dateSv{dateBuf.data, RFC7231DateStrLen};
 
   RawBytes encoded;
   encoder.encode(encoded, ":status", "200");
@@ -2370,7 +2375,7 @@ TEST(HpackHuffman, RoundTripsCharactersNeedingLongCodes) {
 }
 
 TEST(HpackHuffman, RoundTripsMixedLengthStrings) {
-  static constexpr std::array<std::string_view, 8> kValues{
+  static constexpr std::string_view kValues[]{
       "a",
       "ab",
       "abc",  // encodes to exactly 2 bytes, leaving zero padding bits

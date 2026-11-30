@@ -3,7 +3,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -253,8 +252,7 @@ class Http2ProtocolLoopback {
         handler(ctx, state, kInvalidHandle, std::move(mockTunnelBridge)),
         client(clientCfg, false) {
     // Most tests exercise tunnel lifecycle, so explicitly authorize their common target.
-    static constexpr std::array<std::string_view, 1> kConnectAllowlist{"example.com"};
-    serverConfig.withConnectAllowlist(kConnectAllowlist.begin(), kConnectAllowlist.end());
+    serverConfig.withConnectAllowlist({"example.com"});
 
     clientSink.onHeadersDecodedFn = ([this](uint32_t streamId, const SvToSvMap& headers, bool endStream) {
       HeaderEvent ev;
@@ -749,13 +747,13 @@ TEST(Http2ProtocolHandler, ProcessInputInvalidPrefaceRequestsImmediateClose) {
   ::aeronet::ConnectionState st;
   Http2ProtocolHandler handler(ctx, st, kInvalidHandle);
 
-  std::array<std::byte, 24> invalidPreface{};
+  std::byte invalidPreface[24]{};
   auto res = handler.processInput(invalidPreface);
   EXPECT_EQ(res.action, ProtocolProcessResult::Action::CloseImmediate);
 
   // After a protocol error, the underlying connection transitions to Closed;
   // further input should map to Close.
-  std::array<std::byte, 1> more{};
+  std::byte more[1]{};
   res = handler.processInput(more);
   EXPECT_EQ(res.action, ProtocolProcessResult::Action::Close);
 }
@@ -880,7 +878,7 @@ namespace {
 
 [[nodiscard]] RawBytes InitialWindowSizeSettings(uint32_t initialWindowSize) {
   RawBytes settings;
-  const std::array entries{SettingsEntry{SettingsParameter::InitialWindowSize, initialWindowSize}};
+  const SettingsEntry entries[]{SettingsEntry{SettingsParameter::InitialWindowSize, initialWindowSize}};
   WriteSettingsFrame(settings, entries);
   return settings;
 }
@@ -1167,8 +1165,7 @@ TEST(Http2ProtocolHandler, ConnectEmptyAllowlistBlocksTarget) {
   router.setDefault([](const HttpRequestView&) { return HttpResponse(200); });
 
   Http2ProtocolLoopback loop(router, WithTunnelBridge{});
-  const std::array<std::string_view, 0> noAllowedHosts{};
-  loop.serverConfig.withConnectAllowlist(noAllowedHosts.begin(), noAllowedHosts.end());
+  loop.serverConfig.withConnectAllowlist({});
   loop.connect();
 
   bool setupCalled = false;
@@ -1197,8 +1194,7 @@ TEST(Http2ProtocolHandler, ConnectWildcardAllowlistAllowsTarget) {
   router.setDefault([](const HttpRequestView&) { return HttpResponse(200); });
 
   Http2ProtocolLoopback loop(router, WithTunnelBridge{});
-  static constexpr std::array<std::string_view, 1> kAllowedHosts = {"*"};
-  loop.serverConfig.withConnectAllowlist(kAllowedHosts.begin(), kAllowedHosts.end());
+  loop.serverConfig.withConnectAllowlist({"*"});
   loop.connect();
 
   std::string capturedHost;
@@ -1230,8 +1226,7 @@ TEST(Http2ProtocolHandler, ConnectAllowlistBlocksUnlistedTarget) {
   router.setDefault([](const HttpRequestView&) { return HttpResponse(200); });
 
   Http2ProtocolLoopback loop(router, WithTunnelBridge{});
-  std::array<std::string_view, 1> allowedHosts = {"allowed.example.com"};
-  loop.serverConfig.withConnectAllowlist(allowedHosts.begin(), allowedHosts.end());
+  loop.serverConfig.withConnectAllowlist({"allowed.example.com"});
   loop.connect();
 
   bool setupCalled = false;
@@ -2442,8 +2437,7 @@ TEST(Http2ProtocolHandler, ConnectTunnelOnTransportClosingCleansUp) {
   router.setDefault([](const HttpRequestView&) { return HttpResponse(200); });
 
   Http2ProtocolLoopback loop(router, WithTunnelBridge{});
-  static constexpr std::array<std::string_view, 2> kAllowedHosts = {"example.com", "other.com"};
-  loop.serverConfig.withConnectAllowlist(kAllowedHosts.begin(), kAllowedHosts.end());
+  loop.serverConfig.withConnectAllowlist({"example.com", "other.com"});
   loop.connect();
 
   vector<NativeHandle> closedFds;
@@ -2492,8 +2486,7 @@ TEST(Http2ProtocolHandler, ConnectTunnelDrainUpstreamFds) {
   router.setDefault([](const HttpRequestView&) { return HttpResponse(200); });
 
   Http2ProtocolLoopback loop(router, WithTunnelBridge{});
-  static constexpr std::array<std::string_view, 2> kAllowedHosts = {"a.com", "b.com"};
-  loop.serverConfig.withConnectAllowlist(kAllowedHosts.begin(), kAllowedHosts.end());
+  loop.serverConfig.withConnectAllowlist({"a.com", "b.com"});
   loop.connect();
 
   constexpr NativeHandle kFakeUpstreamFd1 = 42;
@@ -2704,7 +2697,7 @@ TEST(Http2ProtocolHandler, ParsesSupportedMethodsAndReturns501ForUnknown) {
   // TRACE in HTTP/2 returns 405 since there's no wire format to echo (per RFC 9113).
   // It gets handled by ProcessSpecialMethods and never reaches the default handler.
   // CONNECT also does not reach the handler; its target has no port and is answered 400.
-  const std::array cases{
+  const MethodCase cases[]{
       MethodCase{1, "PUT", http::Method::PUT, true},           MethodCase{3, "PAT", http::kMethodInvalid, false},
 
       MethodCase{5, "DELETE", http::Method::DELETE, true},     MethodCase{7, "DELATE", http::kMethodInvalid, false},
@@ -2752,7 +2745,7 @@ TEST(Http2ProtocolHandler, ParsesSupportedMethodsAndReturns501ForUnknown) {
   }
 
   const auto unknownMethodResponse =
-      std::ranges::find(loop.clientHeaders, cases.back().streamId, &HeaderEvent::streamId);
+      std::ranges::find(loop.clientHeaders, cases[std::size(cases) - 1].streamId, &HeaderEvent::streamId);
   ASSERT_NE(unknownMethodResponse, loop.clientHeaders.end());
   EXPECT_EQ(GetHeaderValue(*unknownMethodResponse, ":status"), "501");
 }
@@ -2845,7 +2838,7 @@ TEST(Http2ProtocolHandler, TransportClosingClearsPendingStreamRequests) {
   loop.pumpClientToServer();
   loop.handler.onTransportClosing();
 
-  const std::array<std::byte, 3> body = {std::byte{'a'}, std::byte{'b'}, std::byte{'c'}};
+  const std::byte body[]{std::byte{'a'}, std::byte{'b'}, std::byte{'c'}};
   ASSERT_EQ(loop.client.sendData(1, body, false), ErrorCode::NoError);
   loop.pumpClientToServer();
 
@@ -3151,7 +3144,7 @@ TEST(Http2ProtocolHandler, RejectsMalformedRequestPseudoHeaderSets) {
 
   EXPECT_FALSE(handlerCalled);
   ASSERT_EQ(loop.streamResets.size(), cases.size());
-  for (std::size_t i = 0; i < cases.size(); ++i) {
+  for (std::size_t i = 0; i < std::size(cases); ++i) {
     EXPECT_EQ(loop.streamResets[static_cast<uint32_t>(i)].first, cases[static_cast<uint32_t>(i)].streamId);
     EXPECT_EQ(loop.streamResets[static_cast<uint32_t>(i)].second, ErrorCode::ProtocolError);
   }
@@ -6780,7 +6773,7 @@ TEST(Http2ProtocolHandler, DrainSweepClosesTheConnectionOnceItsStreamsAreAnswere
   ASSERT_EQ(openLoop.client.sendHeaders(3, http::StatusCode{}, HeadersView(getHeaders), true), ErrorCode::NoError);
   openLoop.pumpServerToClient();
   EXPECT_EQ(goAwayLastStreamIds, vector<uint32_t>{1});
-  const std::array body{std::byte{'d'}, std::byte{'a'}, std::byte{'t'}, std::byte{'a'}};
+  const std::byte body[]{std::byte{'d'}, std::byte{'a'}, std::byte{'t'}, std::byte{'a'}};
   ASSERT_EQ(openLoop.client.sendData(1, body, true), ErrorCode::NoError);
   openLoop.pumpClientToServer();
   openLoop.pumpServerToClient();
@@ -7915,7 +7908,7 @@ TEST(Http2ProtocolHandlerRfc9113Audit, DrainGoAwayStillAnswersItsStreamsWhenAnUp
   loop.pumpClientToServer();
 
   // A second upload, whole, still in flight when the server sends its GOAWAY.
-  static constexpr std::array kBody{std::byte{'d'}, std::byte{'a'}, std::byte{'t'}, std::byte{'a'}};
+  static constexpr std::byte kBody[]{std::byte{'d'}, std::byte{'a'}, std::byte{'t'}, std::byte{'a'}};
   ASSERT_EQ(loop.client.sendHeaders(3, http::StatusCode{}, HeadersView(headers), false), ErrorCode::NoError);
   ASSERT_EQ(loop.client.sendData(3, kBody, true), ErrorCode::NoError);
   const auto inFlight = DrainPendingOutput(loop.client, 128);

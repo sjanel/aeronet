@@ -4,7 +4,6 @@
 #include <benchmark/benchmark.h>
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -300,7 +299,7 @@ void BM_ConnectionBatchSmallResponses(benchmark::State& state) {
                                   true);
   }
 
-  static constexpr std::array<std::byte, 4> kBody{std::byte{'p'}, std::byte{'o'}, std::byte{'n'}, std::byte{'g'}};
+  static constexpr std::byte kBody[]{std::byte{'p'}, std::byte{'o'}, std::byte{'n'}, std::byte{'g'}};
   vector<std::string_view> fragments;
   for ([[maybe_unused]] auto iteration : state) {
     state.PauseTiming();
@@ -316,7 +315,7 @@ void BM_ConnectionBatchSmallResponses(benchmark::State& state) {
     for (uint32_t streamIndex = 0; streamIndex < responseCount; ++streamIndex) {
       const uint32_t streamId = (streamIndex * 2U) + 1U;
       benchmark::DoNotOptimize(connection.sendHeaders(streamId, http::StatusCodeOK, HeadersView{}, false));
-      RawBytes owner(kBody.size());
+      RawBytes owner(sizeof(kBody));
       owner.unchecked_append(kBody);
       benchmark::DoNotOptimize(connection.sendData(streamId, std::move(owner), true));
     }

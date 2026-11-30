@@ -18,10 +18,10 @@
 #include <algorithm>
 #include <iterator>
 #include <utility>
+#include <functional>
 #include <tuple>
 #include <type_traits>
 #include "flat_hash_map.hpp"
-#include <array>
 
 #include "aeronet/vector.hpp"
 
@@ -116,14 +116,14 @@ struct sherwood_v8_block
 
     static sherwood_v8_block * empty_block()
     {
-        alignas(sherwood_v8_block) static std::array<std::byte, sizeof(sherwood_v8_block)> storage{};
+        alignas(sherwood_v8_block) static std::byte storage[sizeof(sherwood_v8_block)]{};
         static const bool initialized = [] {
-            auto *block = reinterpret_cast<sherwood_v8_block *>(storage.data());
+            auto *block = reinterpret_cast<sherwood_v8_block *>(storage);
             block->fill_control_bytes(sherwood_v8_constants<>::magic_for_empty);
             return true;
         }();
         (void)initialized;
-        return reinterpret_cast<sherwood_v8_block *>(storage.data());
+        return reinterpret_cast<sherwood_v8_block *>(storage);
     }
 
     int first_empty_index() const

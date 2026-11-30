@@ -84,20 +84,20 @@ TEST(UpgradeHandlerTest, IsValidWebSocketKey_PaddingBeforeTheEnd) {
 // Test for ComputeWebSocketAccept
 TEST(UpgradeHandlerTest, ComputeWebSocketAccept_RFC6455TestVector) {
   // RFC 6455 test vector
-  const auto accept = ComputeWebSocketAccept(kValidWebSocketKey);
+  const B64EncodedSha1 accept = ComputeWebSocketAccept(kValidWebSocketKey);
 
-  EXPECT_EQ(std::string_view(accept.data(), accept.size()), kExpectedWebSocketAccept);
+  EXPECT_EQ(accept.view(), kExpectedWebSocketAccept);
 }
 TEST(UpgradeHandlerTest, ComputeWebSocketAccept_EmptyKey) {
-  const auto accept = ComputeWebSocketAccept("");
+  const B64EncodedSha1 accept = ComputeWebSocketAccept("");
   // Should still work - concatenates empty string with GUID
-  EXPECT_NE(accept[0], '\0');
+  EXPECT_NE(accept.data()[0], '\0');
 }
 
 TEST(UpgradeHandlerTest, ComputeWebSocketAccept_LongKey) {
   std::string longKey(1000, 'X');
-  const auto accept = ComputeWebSocketAccept(longKey);
-  EXPECT_NE(accept[0], '\0');
+  const B64EncodedSha1 accept = ComputeWebSocketAccept(longKey);
+  EXPECT_NE(accept.data()[0], '\0');
 }
 
 }  // namespace aeronet

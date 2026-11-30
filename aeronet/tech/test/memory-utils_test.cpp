@@ -3,7 +3,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstring>
 #include <string>
@@ -15,10 +14,12 @@
 namespace aeronet {
 
 TEST(MemoryUtils, SecureZeroOverwritesEveryByte) {
-  std::array<unsigned char, 64> secret;
-  secret.fill(0xA5);
+  unsigned char secret[64];
+  for (unsigned char& value : secret) {
+    value = 0xA5;
+  }
 
-  SecureZero(secret.data(), secret.size());
+  SecureZero(secret, std::size(secret));
 
   EXPECT_TRUE(std::ranges::all_of(secret, [](unsigned char value) { return value == 0; }));
   SecureZero(nullptr, 0);
@@ -58,10 +59,10 @@ void CheckRawCopy(std::string_view sv) {
 }
 
 constexpr bool CheckConstexprRawCopy() {
-  constexpr std::array<char, 6> source{'a', 'e', 'r', 'o', 'n', 'e'};
-  std::array<char, source.size()> destination{};
-  Copy(source.data(), source.size(), destination.data());
-  return source == destination;
+  constexpr char source[]{'a', 'e', 'r', 'o', 'n', 'e'};
+  char destination[std::size(source)]{};
+  Copy(source, std::size(source), destination);
+  return std::ranges::equal(source, destination);
 }
 
 static_assert(CheckConstexprRawCopy());
@@ -122,21 +123,21 @@ TEST(MemoryUtilsRawCopy, SupportsBytePointers) {
   constexpr std::byte source[]{
       std::byte{0x00}, std::byte{0x11}, std::byte{0x7f}, std::byte{0x80}, std::byte{0xff},
   };
-  std::array<std::byte, std::size(source)> destination{};
+  std::byte destination[std::size(source)]{};
 
-  Copy(source, std::size(source), destination.data());
+  Copy(source, std::size(source), destination);
 
-  EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(destination.data()), std::size(destination)),
+  EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(destination), std::size(destination)),
             std::string_view(reinterpret_cast<const char*>(source), std::size(source)));
 }
 
 TEST(MemoryUtilsAppend, ReturnsAdvancedPointerAndCopies) {
-  std::array<char, 32> buf{};
-  char* end = Append(std::string_view("Host: "), buf.data());
-  EXPECT_EQ(end, buf.data() + 6);
+  char buf[32]{};
+  char* end = Append(std::string_view("Host: "), buf);
+  EXPECT_EQ(end, buf + 6);
   end = Append(std::string_view("x"), end);
-  EXPECT_EQ(end, buf.data() + 7);
-  EXPECT_EQ(std::string_view(buf.data(), 7), "Host: x");
+  EXPECT_EQ(end, buf + 7);
+  EXPECT_EQ(std::string_view(buf, 7), "Host: x");
 }
 
 }  // namespace aeronet

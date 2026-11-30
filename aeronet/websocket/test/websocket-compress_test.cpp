@@ -2,7 +2,6 @@
 
 #include <gtest/gtest.h>
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -146,10 +145,10 @@ TEST_F(WebSocketCompressorTest, CompressTrailerRemoved) {
   EXPECT_EQ(error, nullptr);
 
   // Check that output doesn't end with the trailer
-  constexpr std::array<std::byte, 4> trailer = {std::byte{0x00}, std::byte{0x00}, std::byte{0xff}, std::byte{0xff}};
-  if (output.size() >= trailer.size()) {
-    const auto* tail = output.data() + output.size() - trailer.size();
-    const bool hasTrailer = std::memcmp(tail, trailer.data(), trailer.size()) == 0;
+  constexpr std::byte trailer[]{std::byte{0x00}, std::byte{0x00}, std::byte{0xff}, std::byte{0xff}};
+  if (output.size() >= std::size(trailer)) {
+    const auto* tail = output.data() + output.size() - std::size(trailer);
+    const bool hasTrailer = std::memcmp(tail, trailer, std::size(trailer)) == 0;
     EXPECT_FALSE(hasTrailer) << "Trailer should have been removed";
   }
 }
@@ -666,8 +665,8 @@ TEST_F(WebSocketCompressEdgeCasesTest, CompressedDataWithoutTrailer) {
 
   // The trailer should have been removed by compress()
   // Now manually add some non-trailer bytes at the end to simulate data without trailer
-  std::array<std::byte, 2> extraBytes = {std::byte{0x01}, std::byte{0x02}};
-  output.append(extraBytes.data(), extraBytes.size());
+  static constexpr std::byte extraBytes[]{std::byte{0x01}, std::byte{0x02}};
+  output.append(extraBytes, std::size(extraBytes));
 
   // This tests that the code doesn't crash when trailer is not present
   // (The compress method should handle this gracefully)
@@ -679,8 +678,8 @@ TEST_F(WebSocketCompressEdgeCasesTest, VerySmallCompressedData) {
   RawBytes output;
 
   // Pre-populate output with some data to test the "compressedSize < trailer" branch
-  std::array<std::byte, 2> preData = {std::byte{0x00}, std::byte{0x00}};
-  output.append(preData.data(), preData.size());
+  static constexpr std::byte preData[]{std::byte{0x00}, std::byte{0x00}};
+  output.append(preData, std::size(preData));
 
   // Now compress with empty input (which typically produces small output)
   const char* error = compressor.compress(StringToBytes(""), output, true);

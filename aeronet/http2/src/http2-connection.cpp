@@ -138,7 +138,7 @@ Http2Connection::OutputBlock::OutputBlock(HttpMessageData&& owner, std::span<con
       flags = FrameFlags::DataEndStream;
     }
 
-    std::byte* pHeaderData = first ? _firstHeader.data()
+    std::byte* pHeaderData = first ? _firstHeader
                                    : _continuationHeaders.data() + (static_cast<std::ptrdiff_t>(frameIndex - 1U) *
                                                                     static_cast<std::ptrdiff_t>(FrameHeader::kSize));
     WriteFrameHeader(pHeaderData, {static_cast<uint32_t>(framePayloadSize(frameIndex)), frameType, flags, streamId});

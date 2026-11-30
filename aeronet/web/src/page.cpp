@@ -19,7 +19,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <tuple>
 #include <utility>
 
 #include "aeronet/address-space.hpp"
@@ -199,6 +198,7 @@ Page::Page(WebSession& session, std::string_view url, http::StatusCode status, s
       _addressSpace(addressSpace),
       _engine(JsLimits{session.config.maxScriptMemory, session.config.maxScriptStackSize}),
       _timers(_engine.context(), _memory, session.config.maxTimerDelay.count(), session.config.maxIntervalRuns) {
+  std::ranges::fill(_lazyParts, JS_UNDEFINED);
   if (const HtmlElement base = _document.querySelector("base[href]")) {
     _baseUrl.assign(resolveUrl(base.attribute("href")));
   }
@@ -255,8 +255,6 @@ bool Page::tryInstallBindings() {
   _shared = JsValue(pCtx, JS_GetPropertyStr(pCtx, internals.get(), "shared"));
   return !JS_IsException(_shared.get());
 }
-
-static_assert(std::tuple_size_v<decltype(WebSession::lazyPreludeBytecode)> == kNbLazyPreludes);
 
 JSValue Page::lazyPart(LazyPrelude part) {
   const auto index = static_cast<std::size_t>(part);

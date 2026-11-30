@@ -2,7 +2,6 @@
 
 #include <quickjs.h>
 
-#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -23,8 +22,6 @@ namespace aeronet::internal {
 // with plain JSValue (see JsValues, TimerQueue).
 class JsValue {
  public:
-  using trivially_relocatable = std::true_type;
-
   JsValue() noexcept = default;
 
   // Takes the ownership of 'value'.
@@ -36,7 +33,7 @@ class JsValue {
   JsValue(JsValue&& other) noexcept : _pCtx(other._pCtx), _value(std::exchange(other._value, JS_UNDEFINED)) {}
 
   JsValue& operator=(JsValue&& other) noexcept {
-    if (this != &other) {
+    if (this != &other) [[likely]] {
       reset();
       _pCtx = other._pCtx;
       _value = std::exchange(other._value, JS_UNDEFINED);
@@ -58,6 +55,8 @@ class JsValue {
       JS_FreeValue(_pCtx, std::exchange(_value, JS_UNDEFINED));
     }
   }
+
+  using trivially_relocatable = std::true_type;
 
  private:
   JSContext* _pCtx{};
@@ -203,14 +202,6 @@ inline constexpr int kWritableConfigurable = JS_PROP_WRITABLE + JS_PROP_CONFIGUR
 inline constexpr int kEnumerableWritable = JS_PROP_ENUMERABLE + JS_PROP_WRITABLE;
 // The flags of a property created by an assignment, and of the elements of an array.
 inline constexpr int kOrdinaryProperty = kWritableConfigurable + JS_PROP_ENUMERABLE;
-
-// 'N' values JS_UNDEFINED.
-template <std::size_t N>
-std::array<JSValue, N> UndefinedValues() noexcept {
-  std::array<JSValue, N> values;
-  values.fill(JS_UNDEFINED);
-  return values;
-}
 
 // Throws the uncatchable error of the deadline, as QuickJS-ng does when its interrupt handler stops a script. Returns
 // JS_EXCEPTION.

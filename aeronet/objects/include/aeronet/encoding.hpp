@@ -18,6 +18,7 @@ enum class Encoding : std::uint8_t {
   none,  // should be last
 };
 
+// Number of encodings, containing none (for identity).
 inline constexpr std::underlying_type_t<Encoding> kNbContentEncodings =
     static_cast<std::underlying_type_t<Encoding>>(Encoding::none) + 1;
 

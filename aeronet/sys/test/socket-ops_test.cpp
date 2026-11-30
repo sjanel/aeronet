@@ -2,7 +2,6 @@
 
 #include <gtest/gtest.h>
 
-#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -221,8 +220,8 @@ TEST_F(SocketOpsTest, ReceiveQueueBytesCountsTheBytesNotReadYet) {
   }
   EXPECT_EQ(ReceiveQueueBytes(accepted.fd()), static_cast<int64_t>(kData.size()));
 
-  std::array<char, kData.size()> received{};
-  ASSERT_EQ(::recv(accepted.fd(), received.data(), received.size(), 0), static_cast<ssize_t>(received.size()));
+  char received[kData.size()]{};
+  ASSERT_EQ(::recv(accepted.fd(), received, std::size(received), 0), static_cast<ssize_t>(std::size(received)));
   EXPECT_EQ(ReceiveQueueBytes(accepted.fd()), 0);
 }
 
@@ -337,10 +336,10 @@ TEST_F(SocketOpsTest, IsLoopbackRejectsUnsupportedAddressFamily) {
 
 TEST_F(SocketOpsTest, FormatAddressFormatsIPv4Address) {
   const auto addr = MakeIpv4Address(0x7F000001U);
-  std::array<char, kFormattedAddressCapacity> buffer{};
+  char buffer[kFormattedAddressCapacity]{};
 
-  const auto len = FormatAddress(addr, buffer.data(), buffer.size());
-  std::string_view addrStr{buffer.data(), len};
+  const auto len = FormatAddress(addr, buffer, std::size(buffer));
+  std::string_view addrStr{buffer, len};
 
   EXPECT_EQ(9U, len);
   EXPECT_EQ(std::string_view{"127.0.0.1"}, addrStr);
@@ -348,10 +347,10 @@ TEST_F(SocketOpsTest, FormatAddressFormatsIPv4Address) {
 
 TEST_F(SocketOpsTest, FormatAddressFormatsIPv6Address) {
   const auto addr = MakeIpv6LoopbackAddress();
-  std::array<char, kFormattedAddressCapacity> buffer{};
+  char buffer[kFormattedAddressCapacity]{};
 
-  const auto len = FormatAddress(addr, buffer.data(), buffer.size());
-  std::string_view addrStr{buffer.data(), len};
+  const auto len = FormatAddress(addr, buffer, std::size(buffer));
+  std::string_view addrStr{buffer, len};
 
   EXPECT_EQ(3U, len);
   EXPECT_EQ(std::string_view{"::1"}, addrStr);
@@ -360,10 +359,10 @@ TEST_F(SocketOpsTest, FormatAddressFormatsIPv6Address) {
 TEST_F(SocketOpsTest, FormatAddressReturnsDashForUnsupportedFamily) {
   sockaddr_storage addr{};
   addr.ss_family = AF_UNIX;
-  std::array<char, kFormattedAddressCapacity> buffer{};
+  char buffer[kFormattedAddressCapacity]{};
 
-  const auto len = FormatAddress(addr, buffer.data(), buffer.size());
-  std::string_view addrStr{buffer.data(), len};
+  const auto len = FormatAddress(addr, buffer, std::size(buffer));
+  std::string_view addrStr{buffer, len};
 
   EXPECT_EQ(1U, len);
   EXPECT_EQ(std::string_view{"-"}, addrStr);
@@ -371,10 +370,10 @@ TEST_F(SocketOpsTest, FormatAddressReturnsDashForUnsupportedFamily) {
 
 TEST_F(SocketOpsTest, FormatAddressReturnsDashWhenBufferTooSmall) {
   const auto addr = MakeIpv4Address(0x08080808U);
-  std::array<char, 2> buffer{};
+  char buffer[2]{};
 
-  const auto len = FormatAddress(addr, buffer.data(), buffer.size());
-  std::string_view addrStr{buffer.data(), len};
+  const auto len = FormatAddress(addr, buffer, std::size(buffer));
+  std::string_view addrStr{buffer, len};
 
   EXPECT_EQ(1U, len);
   EXPECT_EQ(std::string_view{"-"}, addrStr);
@@ -385,9 +384,9 @@ TEST_F(SocketOpsTest, ParseAddressRoundTripsWithFormatAddress) {
        {"127.0.0.1", "0.0.0.0", "255.255.255.255", "::1", "::", "2001:db8::7", "::ffff:192.0.2.1"}) {
     sockaddr_storage addr{};
     ASSERT_TRUE(ParseAddress(text, addr)) << text;
-    std::array<char, kFormattedAddressCapacity> buffer{};
-    const auto len = FormatAddress(addr, buffer.data(), buffer.size());
-    EXPECT_EQ(std::string_view(buffer.data(), len), text);
+    char buffer[kFormattedAddressCapacity]{};
+    const auto len = FormatAddress(addr, buffer, std::size(buffer));
+    EXPECT_EQ(std::string_view(buffer, len), text);
   }
   sockaddr_storage addr{};
   ASSERT_TRUE(ParseAddress("10.1.2.3", addr));

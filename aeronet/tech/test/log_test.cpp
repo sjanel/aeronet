@@ -2,7 +2,6 @@
 
 #include <gtest/gtest.h>
 
-#include <array>
 #include <cstddef>
 #include <string>
 #include <string_view>
@@ -112,7 +111,7 @@ TEST(LogTest, EveryCallWritesAtOrAboveTheCurrentLevel) {
   log::critical("still written {}", 6);
 
   const std::string logs = capture.take();
-  static constexpr std::array kExpected{
+  static constexpr std::string_view kExpected[]{
       "trace formatted 0\n",    "trace as is {}\n", "debug formatted 1\n",    "debug as is {}\n",
       "info formatted 2\n",     "info as is {}\n",  "warn formatted 3\n",     "warn as is {}\n",
       "error formatted 4\n",    "error as is {}\n", "critical formatted 5\n", "critical as is {}\n",

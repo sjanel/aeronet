@@ -1,7 +1,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -444,7 +443,7 @@ TEST_P(ZlibEncoderDecoderTest, InflateErrorOnInvalidData) {
 
 TEST_P(ZlibEncoderDecoderTest, StreamingRoundTripsAcrossChunkSplits) {
   const auto variant = GetParam();
-  static constexpr std::array kSplits{1ULL, 9ULL, 257ULL, 4096ULL, 10000ULL};
+  static constexpr uint64_t kSplits[]{1ULL, 9ULL, 257ULL, 4096ULL, 10000ULL};
   for (const auto& payload : SamplePayloads()) {
     for (const auto split : kSplits) {
       SCOPED_TRACE(testing::Message() << VariantName(variant) << " payload bytes=" << payload.size()
@@ -456,7 +455,7 @@ TEST_P(ZlibEncoderDecoderTest, StreamingRoundTripsAcrossChunkSplits) {
 
 TEST_P(ZlibEncoderDecoderTest, StreamingDecoderHandlesChunkSplits) {
   const auto variant = GetParam();
-  static constexpr std::array<std::size_t, 4> kDecodeSplits{1U, 7U, 257U, 4096U};
+  static constexpr std::size_t kDecodeSplits[]{1U, 7U, 257U, 4096U};
   for (const auto& payload : SamplePayloads()) {
     for (const auto split : kDecodeSplits) {
       SCOPED_TRACE(testing::Message() << VariantName(variant) << " payload bytes=" << payload.size()

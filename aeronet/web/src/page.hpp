@@ -2,7 +2,6 @@
 
 #include <quickjs.h>
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -24,6 +23,7 @@
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/timedef.hpp"
 #include "aeronet/web-client.hpp"
+#include "aeronet/web-constants.hpp"
 #include "aeronet/web-page.hpp"
 #include "document-url.hpp"
 #include "html-node-ops.hpp"
@@ -431,13 +431,13 @@ class Page {
 
   // Last: destroyed first, with every JavaScript value, before the document whose nodes the wrappers point to.
   JsEngine _engine;
-  JsValues _kept{_engine.context()};  // see keep()
-  JsValue _location;                  // window.location
-  JsValue _dispatch;                  // the dispatch function of the prelude
-  JsValue _natives;                   // the native helpers of the prelude, the first argument of its lazy parts
-  JsValue _shared;                    // the helpers of the prelude for its lazy parts, their second argument
-  JsValue _lazyGlobals;               // see lazyGlobals()
-  std::array<JSValue, kNbLazyPreludes> _lazyParts = UndefinedValues<kNbLazyPreludes>();  // kept in _kept once run
+  JsValues _kept{_engine.context()};    // see keep()
+  JsValue _location;                    // window.location
+  JsValue _dispatch;                    // the dispatch function of the prelude
+  JsValue _natives;                     // the native helpers of the prelude, the first argument of its lazy parts
+  JsValue _shared;                      // the helpers of the prelude for its lazy parts, their second argument
+  JsValue _lazyGlobals;                 // see lazyGlobals()
+  JSValue _lazyParts[kNbLazyPreludes];  // kept in _kept once run
   TimerQueue _timers;
   RequestQueue _requests{_engine.context(), _memory};
   RejectionTracker _rejections{_engine.context()};

@@ -1,7 +1,6 @@
 #include "aeronet/accept-encoding-negotiation.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -43,19 +42,24 @@ struct Sup {
   Encoding enc;
 };
 
-constexpr auto kSupportedEncodings = [] {
-  std::array<Sup, kNbSupportedEncodings> arr;
+struct SupportedEncodings {
+  Sup arr[kNbSupportedEncodings];
+};
+
+constexpr SupportedEncodings kSupportedEncodingsWithNone = [] {
+  SupportedEncodings ret;
   EncodingInt sz = 0;
   for (EncodingInt pos = 0; pos < kNbContentEncodings; ++pos) {
     Encoding enc = static_cast<Encoding>(pos);
     if (IsEncodingEnabled(enc)) {
-      arr[sz++] = Sup{GetEncodingStr(enc), enc};
+      ret.arr[sz] = Sup{GetEncodingStr(enc), enc};
+      ++sz;
     }
   }
-  return arr;
+  return ret;
 }();
 
-static_assert(kSupportedEncodings.back().enc == Encoding::none);
+static_assert(kSupportedEncodingsWithNone.arr[kNbSupportedEncodings - 1U].enc == Encoding::none);
 
 }  // namespace
 
@@ -71,8 +75,8 @@ EncodingSelector::EncodingSelector(const CompressionConfig& compressionConfig) n
   // The configured encodings come first, in their order, followed by the remaining supported encodings in default
   // order, so that every supported encoding has a defined server preference rank.
   auto nextRank = static_cast<uint8_t>(preferredFormats.size());
-  for (std::size_t pos = 0; pos < kSupportedEncodings.size(); ++pos) {
-    const auto it = std::ranges::find(preferredFormats, kSupportedEncodings[pos].enc);
+  for (std::size_t pos = 0; pos < kNbSupportedEncodings; ++pos) {
+    const auto it = std::ranges::find(preferredFormats, kSupportedEncodingsWithNone.arr[pos].enc);
     _serverPrefIndex[pos] =
         it == preferredFormats.end() ? nextRank++ : static_cast<uint8_t>(it - preferredFormats.begin());
   }
@@ -102,7 +106,7 @@ EncodingSelector::NegotiatedResult EncodingSelector::negotiate(std::string_view 
 
   static_assert(kNbSupportedEncodings <= 32U, "one bit of 'listedEncodings' per supported encoding");
   http::QualityValue knownEncodingsQuality[kNbSupportedEncodings]{};  // per listed supported encoding, highest q
-  std::uint32_t listedEncodings = 0;                                  // bit 'pos' for kSupportedEncodings[pos]
+  std::uint32_t listedEncodings = 0;  // bit 'pos' for kSupportedEncodingsWithNone.arr[pos]
   bool sawWildcard = false;
   http::QualityValue wildcardQ = 0;
 
@@ -129,9 +133,9 @@ EncodingSelector::NegotiatedResult EncodingSelector::negotiate(std::string_view 
       wildcardQ = std::max(wildcardQ, quality);
       continue;
     }
-    for (std::size_t pos = 0; pos < kSupportedEncodings.size(); ++pos) {
-      assert(IsEncodingEnabled(kSupportedEncodings[pos].enc));
-      if (CaseInsensitiveEqual(name, kSupportedEncodings[pos].name)) {
+    for (std::size_t pos = 0; pos < kNbSupportedEncodings; ++pos) {
+      assert(IsEncodingEnabled(kSupportedEncodingsWithNone.arr[pos].enc));
+      if (CaseInsensitiveEqual(name, kSupportedEncodingsWithNone.arr[pos].name)) {
         knownEncodingsQuality[pos] = std::max(quality, knownEncodingsQuality[pos]);
         listedEncodings |= 1U << pos;
         break;
@@ -149,7 +153,7 @@ EncodingSelector::NegotiatedResult EncodingSelector::negotiate(std::string_view 
   // Pick the highest q among the explicitly listed supported encodings and, with a wildcard, the unlisted ones. Ties
   // are resolved by the lower server preference rank instead of client header order. Ranks being distinct, the result
   // does not depend on the order in which encodings are evaluated.
-  for (std::size_t pos = 0; pos < kSupportedEncodings.size(); ++pos) {
+  for (std::size_t pos = 0; pos < kNbSupportedEncodings; ++pos) {
     http::QualityValue quality = knownEncodingsQuality[pos];
     if ((listedEncodings & (1U << pos)) == 0) {
       if (!sawWildcard) {
@@ -164,7 +168,7 @@ EncodingSelector::NegotiatedResult EncodingSelector::negotiate(std::string_view 
     if (quality > bestQ || (quality == bestQ && serverPreferenceIndex < bestServerPreferenceIndex)) {
       bestQ = quality;
       bestServerPreferenceIndex = serverPreferenceIndex;
-      chosen = kSupportedEncodings[pos].enc;
+      chosen = kSupportedEncodingsWithNone.arr[pos].enc;
     }
   }
 

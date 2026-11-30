@@ -1,9 +1,11 @@
 #pragma once
 
+#include <concepts>
 #include <functional>
+#include <initializer_list>
 #include <memory>
-#include <span>
-#include <string>
+#include <ranges>
+#include <string_view>
 #include <utility>
 
 #include "aeronet/concatenated-strings.hpp"
@@ -66,13 +68,14 @@ struct WebSocketEndpoint {
   /// Create an endpoint with subprotocols and callbacks.
   /// @param protocols  Subprotocols supported by this endpoint, in preference order
   /// @param callbacks  Callbacks for WebSocket events
-  static WebSocketEndpoint WithProtocolsAndCallbacks(std::span<const std::string> protocols,
-                                                     websocket::WebSocketCallbacks callbacks) {
+  template <std::ranges::input_range R = std::initializer_list<std::string_view>>
+    requires std::convertible_to<std::ranges::range_reference_t<R>, std::string_view>
+  static WebSocketEndpoint WithProtocolsAndCallbacks(R&& protocols, websocket::WebSocketCallbacks callbacks) {
     WebSocketEndpoint ep;
-    for (const auto& proto : protocols) {
-      ep.supportedProtocols.append(proto);
+    for (auto&& proto : protocols) {
+      ep.supportedProtocols.append(std::string_view(proto));
     }
-    ep.factory = [cb = std::move(callbacks)](const HttpRequestView& /*request*/) {
+    ep.factory = [cb = std::move(callbacks)]([[maybe_unused]] const HttpRequestView& req) {
       return std::make_unique<websocket::WebSocketHandler>(websocket::WebSocketConfig(), cb);
     };
     return ep;
@@ -82,14 +85,16 @@ struct WebSocketEndpoint {
   /// @param config     WebSocket configuration
   /// @param protocols  Subprotocols supported, in preference order
   /// @param callbacks  Callbacks for WebSocket events
-  static WebSocketEndpoint WithFullConfig(websocket::WebSocketConfig config, std::span<const std::string> protocols,
+  template <std::ranges::input_range R = std::initializer_list<std::string_view>>
+    requires std::convertible_to<std::ranges::range_reference_t<R>, std::string_view>
+  static WebSocketEndpoint WithFullConfig(websocket::WebSocketConfig config, R&& protocols,
                                           websocket::WebSocketCallbacks callbacks) {
     WebSocketEndpoint ep;
     ep.config = config;
-    for (const auto& proto : protocols) {
-      ep.supportedProtocols.append(proto);
+    for (auto&& proto : protocols) {
+      ep.supportedProtocols.append(std::string_view(proto));
     }
-    ep.factory = [cfg = config, cb = std::move(callbacks)](const HttpRequestView& /*request*/) {
+    ep.factory = [cfg = config, cb = std::move(callbacks)]([[maybe_unused]] const HttpRequestView& req) {
       return std::make_unique<websocket::WebSocketHandler>(cfg, cb);
     };
     return ep;

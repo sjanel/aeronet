@@ -3,7 +3,6 @@
 // PrepareDataFrameGetStartPtr, WriteHeadersFrame, and bulk processFrames throughput.
 #include <benchmark/benchmark.h>
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -77,13 +76,9 @@ BENCHMARK(BM_ParseDataFrame)->Arg(64)->Arg(1024)->Arg(16384)->Arg(65536);
 // ---------------------------------------------------------------------------
 
 void BM_ParseHeadersFrame(benchmark::State& state) {
-  constexpr std::array<http::HeaderView, 5> headers{{
-      {":method", "GET"},
-      {":path", "/"},
-      {":scheme", "https"},
-      {":authority", "example.com"},
-      {"accept", "text/html"},
-  }};
+  constexpr http::HeaderView headers[]{
+      {":method", "GET"}, {":path", "/"}, {":scheme", "https"}, {":authority", "example.com"}, {"accept", "text/html"},
+  };
 
   HpackEncoder encoder;
   RawBytes hpackBlock;
@@ -139,13 +134,13 @@ BENCHMARK(BM_WriteDataFrame)->Arg(64)->Arg(1024)->Arg(16384)->Arg(65536);
 // ---------------------------------------------------------------------------
 
 void BM_WriteHeadersFrame(benchmark::State& state) {
-  constexpr std::array<http::HeaderView, 5> headers{{
+  constexpr http::HeaderView headers[]{
       {":method", "GET"},
       {":path", "/api/v1/bench"},
       {":scheme", "https"},
       {":authority", "example.com"},
       {"content-type", "application/json"},
-  }};
+  };
 
   // Pre-encode the HPACK block
   HpackEncoder templateEncoder;
@@ -186,12 +181,12 @@ BENCHMARK(BM_WriteWindowUpdateFrame);
 // ---------------------------------------------------------------------------
 
 void BM_WriteSettingsFrame(benchmark::State& state) {
-  std::array<SettingsEntry, 4> entries{{
+  static constexpr SettingsEntry entries[]{
       {SettingsParameter::HeaderTableSize, 4096},
       {SettingsParameter::MaxConcurrentStreams, 100},
       {SettingsParameter::InitialWindowSize, 65535},
       {SettingsParameter::MaxFrameSize, 16384},
-  }};
+  };
 
   for ([[maybe_unused]] auto iter : state) {
     RawBytes buf;

@@ -4,7 +4,6 @@
 // All endpoints are designed to stress specific aspects of HTTP handling.
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -52,7 +51,7 @@ struct ClientBenchPayloads {
         jsonBody(bench::BuildJson(200)),
         compressBody(bench::BuildJson(800)),
         headerValue(kClientBenchHeaderValueSize, 'x') {
-    for (std::size_t idx = 0; idx < headerNames.size(); ++idx) {
+    for (std::size_t idx = 0; idx < std::size(headerNames); ++idx) {
       headerNames[idx] = std::format("x-bench-header-{}", idx);
     }
   }
@@ -63,7 +62,7 @@ struct ClientBenchPayloads {
   std::string compressBody;
   std::string compressedBody;
   std::string headerValue;
-  std::array<std::string, kClientBenchHeaderCount> headerNames;
+  std::string headerNames[kClientBenchHeaderCount];
 };
 
 /// Raise the soft file-descriptor limit to the hard limit so that benchmarks

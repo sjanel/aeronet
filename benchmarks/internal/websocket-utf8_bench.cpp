@@ -9,7 +9,6 @@
 #include <benchmark/benchmark.h>
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -118,7 +117,7 @@ AERONET_NOINLINE bool PreviousValidateUtf8(std::span<const std::byte> data) noex
 }
 
 // Text samples, repeated to the benchmarked size.
-constexpr std::array<std::string_view, 5> kSamples = {
+constexpr std::string_view kSamples[]{
     // JSON-like ASCII
     R"({"type":"chat","room":"general","user":"alice","text":"see you at the meeting tomorrow","ts":1714380000},)",
     // French: mostly ASCII, an accented letter every ~12 bytes
@@ -136,7 +135,9 @@ constexpr std::array<std::string_view, 5> kSamples = {
     "\xE3\x81\x93\xE3\x82\x93\xE3\x81\xAB\xE3\x81\xA1\xE3\x81\xAF \xF0\x9F\x8C\xB8"
     R"( hello","id":12345},)",
 };
-constexpr std::array<std::string_view, kSamples.size()> kSampleNames = {"ascii", "latin", "cjk", "emoji", "mixed"};
+constexpr std::string_view kSampleNames[]{"ascii", "latin", "cjk", "emoji", "mixed"};
+
+static_assert(std::size(kSamples) == std::size(kSampleNames));
 
 // Valid UTF-8 of exactly 'size' bytes: whole characters of the sample, padded with spaces.
 std::string MakeText(std::string_view sample, std::size_t size) {

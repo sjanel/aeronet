@@ -23,16 +23,6 @@ enum class RequestMode : uint8_t {
   SameOrigin,  // a request to another origin is a network error
 };
 
-// Whether the header 'name' (lower-case) is set by the browser, never by a script (Fetch "forbidden request-header"):
-// Host, Cookie, Origin, Referer, Content-Length... and the names starting with "proxy-" or "sec-". 'value' is that of
-// the header: the X-HTTP-Method(-Override) headers are only forbidden with the CONNECT, TRACE and TRACK methods.
-[[nodiscard]] bool IsForbiddenRequestHeader(std::string_view name, std::string_view value) noexcept;
-
-// Whether the header 'name' (lower-case) of 'value' can be sent to another origin without a preflight (Fetch
-// "CORS-safelisted request-header"): Accept, Accept-Language, Content-Language, a Content-Type of a form or of text,
-// a simple Range, within 128 bytes.
-[[nodiscard]] bool IsCorsSafelistedRequestHeader(std::string_view name, std::string_view value) noexcept;
-
 // Whether 'method' can be sent to another origin without a preflight (Fetch "CORS-safelisted method").
 [[nodiscard]] constexpr bool IsCorsSafelistedMethod(http::Method method) noexcept {
   return method == http::Method::GET || method == http::Method::HEAD || method == http::Method::POST;

@@ -12,9 +12,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#include <array>
 #include <atomic>
-#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -47,9 +45,9 @@ class DrainedSink {
     timeval recvTimeout{0, 10000};
     ::setsockopt(_fd, SOL_SOCKET, SO_RCVTIMEO, &recvTimeout, sizeof(recvTimeout));
     _drainer = std::thread([this] {
-      std::array<char, 1 << 16> buf;
+      char buf[1U << 16U];
       while (!_stop.load(std::memory_order_relaxed)) {
-        benchmark::DoNotOptimize(::recv(_fd, buf.data(), buf.size(), 0));
+        benchmark::DoNotOptimize(::recv(_fd, buf, sizeof(buf), 0));
       }
     });
   }

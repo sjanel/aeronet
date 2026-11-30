@@ -2,7 +2,6 @@
 
 #include <quickjs.h>
 
-#include <cstddef>
 #include <cstdint>
 #include <string_view>
 
@@ -34,8 +33,6 @@ enum class LazyPrelude : uint8_t {
   // Intl, which QuickJS-ng does not have: en-US formatting.
   Intl,
 };
-
-inline constexpr std::size_t kNbLazyPreludes = 3;
 
 // The source of the lazy part 'part', null-terminated at size().
 std::string_view LazyPreludeSource(LazyPrelude part) noexcept;

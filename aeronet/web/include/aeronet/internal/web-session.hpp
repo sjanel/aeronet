@@ -1,7 +1,6 @@
 #pragma once
 
 #include <amc/type_traits.hpp>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -14,6 +13,7 @@
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/vector.hpp"
 #include "aeronet/web-client-config.hpp"
+#include "aeronet/web-constants.hpp"
 
 namespace aeronet::internal {
 
@@ -159,7 +159,7 @@ struct WebSession {
   RawBytes preludeBytecode;
   // The lazy parts of the prelude (network, view, Intl), each compiled by the first page that uses one of its
   // globals (see LazyPreludeSource()).
-  std::array<RawBytes, 3> lazyPreludeBytecode;
+  RawBytes lazyPreludeBytecode[kNbLazyPreludes];
   ScriptCache scripts;
   StorageAreas localStorage;
   StorageAreas sessionStorage;

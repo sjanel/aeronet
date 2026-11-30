@@ -2,7 +2,6 @@
 
 #include <gtest/gtest.h>
 
-#include <array>
 #include <cstddef>
 #include <span>
 #include <stdexcept>
@@ -38,16 +37,15 @@ TEST(Base64, Encode9) { EXPECT_EQ(B64Encode(std::string_view("foobarzYg")), "Zm9
 
 // Test encoding binary data with various bytes
 TEST(Base64, EncodeBinaryData) {
-  std::array<char, 3> binary = {'\x00', '\xFF', '\x7F'};
-  std::string_view binaryView(binary.data(), binary.size());
+  static constexpr char binary[]{'\x00', '\xFF', '\x7F'};
+  std::string_view binaryView(binary, std::size(binary));
   auto encoded = B64Encode(binaryView);
   EXPECT_EQ(encoded, "AP9/");
 }
 
-// Test the std::array overload of B64Encode
-TEST(Base64, EncodeStdArray) {
-  std::array<char, 3> data = {'a', 'b', 'c'};
-  auto result = B64Encode(data);
+TEST(Base64, EncodeCArray) {
+  static constexpr char data[]{'a', 'b', 'c'};
+  auto result = B64Encode(std::string_view(data, std::size(data)));
   EXPECT_EQ(result.size(), 4);  // 3 bytes -> 4 base64 chars (no padding)
   EXPECT_EQ(std::string_view(result.data(), result.size()), "YWJj");
 }
@@ -55,8 +53,8 @@ TEST(Base64, EncodeStdArray) {
 // Test encoding special base64 characters + and /
 TEST(Base64, EncodeSpecialChars) {
   // Binary data that produces + and / in output
-  std::array<char, 3> data = {'\xFB', '\xEF', '\xBE'};
-  std::string_view input(data.data(), data.size());
+  static constexpr char data[]{'\xFB', '\xEF', '\xBE'};
+  std::string_view input(data, std::size(data));
   auto encoded = B64Encode(input);
   EXPECT_TRUE(encoded.contains('+') || encoded.contains('/'));
 }
@@ -99,8 +97,8 @@ TEST(Base64Url, EncodeRfcVectors) {
 TEST(Base64Url, UsesUrlSafeAlphabet) {
   // Bytes 0xFB 0xEF 0xBE encode to "++++" / "////" worth of bits in standard base64; base64url
   // must instead surface '-' and '_' and never '+' or '/'.
-  const std::array<char, 3> data{static_cast<char>(0xFB), static_cast<char>(0xEF), static_cast<char>(0xBE)};
-  auto encoded = Encode(std::string_view(data.data(), data.size()));
+  const char data[]{static_cast<char>(0xFB), static_cast<char>(0xEF), static_cast<char>(0xBE)};
+  auto encoded = Encode(std::string_view(data, std::size(data)));
   EXPECT_EQ(encoded, "----");  // standard base64 would yield "++++"
   EXPECT_FALSE(encoded.contains('+'));
   EXPECT_FALSE(encoded.contains('/'));

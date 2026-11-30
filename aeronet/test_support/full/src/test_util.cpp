@@ -780,7 +780,7 @@ NativeHandle StalledListener::release(std::chrono::milliseconds timeout) {
       ThrowSystemError("No connection accepted");
     }
   }
-  return _accepted.back().fd();
+  return _accepted[std::size(_accepted) - 1U].fd();
 }
 
 LoopbackPeer::LoopbackPeer(int bufferSize) {

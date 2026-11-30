@@ -2,7 +2,6 @@
 
 #include <gtest/gtest.h>
 
-#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -571,7 +570,7 @@ TEST(TimeStringRFC7231Test, ParsesObsoleteFormats) {
 
 // RFC 9110 §5.6.7: a two-digit year more than 50 years in the future is in the past century.
 TEST(TimeStringRFC7231Test, Rfc850TwoDigitYear) {
-  static constexpr std::array<std::string_view, 7> kDayNames{
+  static constexpr std::string_view kDayNames[]{
       "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
   };
   const int currentYear = static_cast<int>(year_month_day{floor<days>(SysClock::now())}.year());

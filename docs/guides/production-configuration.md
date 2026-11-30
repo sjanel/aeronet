@@ -9,7 +9,6 @@ This profile places explicit limits around untrusted input and output, enables h
 ```cpp
 #include <aeronet/aeronet-server.hpp>
 
-#include <array>
 #include <chrono>
 
 using namespace std::chrono_literals;
@@ -130,10 +129,8 @@ An enabled decompressor still enforces each codec's build availability.
 Never broadly trust `Forwarded`/`X-Forwarded-For` just because an application happens to be behind a proxy. Set `accessLog.useForwardedFor` only where the proxy strips user-supplied values and is the sole client of the listener. CONNECT is disabled by default; an exact host allowlist is safer than `"*"`.
 
 ```cpp
-const std::array<std::string_view, 2> allowedTargets{"updates.example.com", "api.example.net"};
-
 aeronet::HttpServerConfig config;
-config.withConnectAllowlist(allowedTargets.begin(), allowedTargets.end());
+config.withConnectAllowlist({"updates.example.com", "api.example.net"});
 config.accessLog.sink = aeronet::AccessLogConfig::Sink::Stdout;
 config.accessLog.format = aeronet::AccessLogConfig::Format::JSON;
 config.accessLog.useForwardedFor = true;  // Only behind a sanitizing trusted proxy.
@@ -144,7 +141,6 @@ config.accessLog.useForwardedFor = true;  // Only behind a sanitizing trusted pr
 The client keeps its own pool, limits, optional retry policy, and optional TTL cache. Retries are blocking and a post-send retry is a resubmission, so keep that policy disabled unless the endpoint contract guarantees idempotency.
 
 ```cpp
-#include <array>
 #include <chrono>
 
 using namespace std::chrono_literals;

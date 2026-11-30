@@ -665,21 +665,38 @@ TEST(HttpServerConfigTest, HttpsRedirectRejectsNonRedirectStatus) {
 TEST(HttpServerConfigTest, ConnectAllowListCannotContainStarWithOtherHosts) {
   HttpServerConfig config;
 
-  static constexpr std::string_view allowedHosts[]{"www.example.com", "www.example2.com"};
-  config.withConnectAllowlist(std::begin(allowedHosts), std::end(allowedHosts));
+  config.withConnectAllowlist({"www.example.com", "www.example2.com"});
 
   EXPECT_NO_THROW(config.validate());
 
-  static constexpr std::string_view allowedHostsUnrestricted[]{"*"};
-  config.withConnectAllowlist(std::begin(allowedHostsUnrestricted), std::end(allowedHostsUnrestricted));
+  config.withConnectAllowlist({"*"});
 
   EXPECT_NO_THROW(config.validate());
 
-  static constexpr std::string_view allowedHostsUnrestrictedWithOthers[]{"*", "www.example.com"};
-  config.withConnectAllowlist(std::begin(allowedHostsUnrestrictedWithOthers),
-                              std::end(allowedHostsUnrestrictedWithOthers));
+  config.withConnectAllowlist({"*", "www.example.com"});
 
   EXPECT_THROW(config.validate(), std::invalid_argument);
+}
+
+TEST(HttpServerConfigTest, ConnectAllowListFromRangeAndIteratorPair) {
+  const std::string hosts[]{"a.example.com", "b.example.com", "c.example.com"};
+  HttpServerConfig config;
+
+  config.withConnectAllowlist(hosts);
+
+  EXPECT_EQ(config.connectAllowlist.nbConcatenatedStrings(), 3U);
+
+  // Replaces the previous entries, the end iterator being excluded.
+  config.withConnectAllowlist(std::begin(hosts) + 1, std::end(hosts));
+
+  EXPECT_EQ(config.connectAllowlist.nbConcatenatedStrings(), 2U);
+  EXPECT_FALSE(config.connectAllowlist.containsCI("a.example.com"));
+  EXPECT_TRUE(config.connectAllowlist.containsCI("b.example.com"));
+  EXPECT_TRUE(config.connectAllowlist.containsCI("c.example.com"));
+
+  config.withConnectAllowlist(std::begin(hosts), std::begin(hosts));
+
+  EXPECT_TRUE(config.connectAllowlist.empty());
 }
 
 #ifdef AERONET_ENABLE_HTTP2

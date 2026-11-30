@@ -3,7 +3,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
@@ -276,12 +275,15 @@ TEST_F(WebSocketClientTest, EchoesBinaryMessagesSentOutOfTheCallbacks) {
   WebSocketClient client(PlainConfig());
   Events events;
   WebSocketConnectResult result = client.connect(url("/echo"), kRecording, &events);
+
   ASSERT_TRUE(result);
-  static constexpr std::array<std::byte, 4> kData{std::byte{0}, std::byte{1}, std::byte{0xFE}, std::byte{0xFF}};
+
+  static constexpr std::byte kData[]{std::byte{0}, std::byte{1}, std::byte{0xFE}, std::byte{0xFF}};
+
   EXPECT_TRUE(result.pConnection->sendBinary(kData));
   ASSERT_TRUE(PollUntil(client, [&events] { return events.messages.size() == 1; }));
   EXPECT_TRUE(events.binary[0]);
-  EXPECT_EQ(events.messages[0], std::string_view(reinterpret_cast<const char*>(kData.data()), kData.size()));
+  EXPECT_EQ(events.messages[0], std::string_view(reinterpret_cast<const char*>(kData), sizeof(kData)));
 }
 
 TEST_F(WebSocketClientTest, AcceptsTheWebSocketAndHttpSchemes) {
@@ -663,7 +665,7 @@ TEST(WebSocketClientTls, EchoesOverTlsWithAlpnOfferingHttp11Only) {
   serverConfig.tls.withCertPem(certPem).withKeyPem(keyPem);
 #ifdef AERONET_ENABLE_HTTP2
   // The server prefers h2: the upgrade connection only offers http/1.1. A server without HTTP/2 refuses to offer h2.
-  serverConfig.tls.withTlsAlpnProtocols(std::array<std::string_view, 2>{"h2", "http/1.1"});
+  serverConfig.tls.withTlsAlpnProtocols({"h2", "http/1.1"});
 #endif
   Router router;
   SetEchoRoutes(router);
@@ -709,10 +711,11 @@ void AnswerUpgradeOf(NativeHandle fd, std::string_view head, std::string_view ex
   const std::string lower = test::toLower(std::string(head));
   const std::size_t keyPos = lower.find(kKeyLine) + kKeyLine.size();
   const B64EncodedSha1 accept = ComputeWebSocketAccept(head.substr(keyPos, 24));
+
   std::string response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n";
   response += extraHeaders;
   response += "Connection: Upgrade\r\n";
-  response += "Sec-WebSocket-Accept: " + std::string(accept.data(), accept.size()) + "\r\n";
+  response += "Sec-WebSocket-Accept: " + std::string(accept.view()) + "\r\n";
   response += "\r\n";
   response += after;
   test::sendAll(fd, response);
@@ -1229,13 +1232,13 @@ class ScriptedReadTransport final : public TransportBackend<ScriptedReadTranspor
   TransportResult read(char* buf, std::size_t len) {
     if (_nextStep < _steps.size()) {
       const Step step = _steps[_nextStep++];
-      std::array<char, 256> record;
+      char record[256];
       for (std::size_t nbHeld = 0; nbHeld < step.holdBytes;) {
-        const TransportResult res = _plain.read(record.data(), std::min(record.size(), step.holdBytes - nbHeld));
+        const TransportResult res = _plain.read(record, std::min(sizeof(record), step.holdBytes - nbHeld));
         if (res.bytesProcessed == 0) {
           break;  // not received yet: the test fails on the missing message
         }
-        _held.append(record.data(), res.bytesProcessed);
+        _held.append(record, res.bytesProcessed);
         nbHeld += res.bytesProcessed;
       }
       return {0, step.hint};
@@ -1338,13 +1341,13 @@ class WriteAfterARecordTransport final : public TransportBackend<WriteAfterAReco
 
   TransportResult write(std::span<const std::string_view> buffers) {
     if (_nbRecordBytes < _recordSize) {
-      std::array<char, 256> record;
+      char record[256];
       while (_nbRecordBytes < _recordSize) {
-        const TransportResult res = _plain.read(record.data(), std::min(record.size(), _recordSize - _nbRecordBytes));
+        const TransportResult res = _plain.read(record, std::min(sizeof(record), _recordSize - _nbRecordBytes));
         if (res.bytesProcessed == 0) {
           return {0, TransportHint::ReadReady};
         }
-        _held.append(record.data(), res.bytesProcessed);
+        _held.append(record, res.bytesProcessed);
         _nbRecordBytes += res.bytesProcessed;
       }
     }

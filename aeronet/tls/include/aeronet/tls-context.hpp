@@ -1,6 +1,5 @@
 #pragma once
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -97,7 +96,9 @@ class TlsContext {
   };
 
   // SHA-256 digest of the client certificate verification settings (SSL_MAX_SID_CTX_LENGTH bytes).
-  using SessionIdContext = std::array<unsigned char, 32>;
+  struct SessionIdContext {
+    unsigned char data[32];
+  };
 
   static SessionIdContext ComputeSessionIdContext(const TLSConfig& cfg);
 

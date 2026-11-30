@@ -1,6 +1,5 @@
 #pragma once
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -45,9 +44,7 @@ class StaticConcatenatedStrings {
   using size_type = SizeType;
   using value_type = std::string;
 
-  using Offsets = std::array<size_type, N - 1>;
-
-  static constexpr Offsets::size_type kParts = N;
+  static constexpr size_type kParts = N;
 
   StaticConcatenatedStrings() noexcept : _offsets(), _buf() {}
 
@@ -67,7 +64,7 @@ class StaticConcatenatedStrings {
   StaticConcatenatedStrings& operator=(const StaticConcatenatedStrings& other)
     requires Secure
   {
-    if (this != &other) {
+    if (this != &other) [[likely]] {
       StaticConcatenatedStrings copy(other);
       swap(copy);
     }
@@ -77,9 +74,10 @@ class StaticConcatenatedStrings {
   StaticConcatenatedStrings& operator=(StaticConcatenatedStrings&& other) noexcept
     requires Secure
   {
-    if (this != &other) {
+    if (this != &other) [[likely]] {
       scrub();
-      _offsets = other._offsets;
+
+      std::memcpy(_offsets, other._offsets, sizeof(_offsets));
       _nextInsertIdx = std::exchange(other._nextInsertIdx, size_type{0});
       _buf = std::move(other._buf);
     }
@@ -125,9 +123,10 @@ class StaticConcatenatedStrings {
     for (std::string_view part : parts) {
       pData = Append(part, pData);
       *pData++ = '\0';
+
       pos += static_cast<size_type>(part.size() + 1UL);
-      if (std::cmp_less(index + size_type{1}, kParts)) {
-        _offsets[static_cast<Offsets::size_type>(index)] = pos;
+      if (index + 1U < kParts) {
+        _offsets[index] = pos;
         ++index;
       }
     }
@@ -140,12 +139,11 @@ class StaticConcatenatedStrings {
       std::memset(_buf.data(), 0, kParts);
       _buf.setSize(kParts);
       for (size_type i = 1U; i < kParts; ++i) {
-        _offsets[static_cast<Offsets::size_type>(i - size_type{1})] = i;
+        _offsets[i - 1U] = i;
       }
     }
-    const size_type oldBegPos = idx == 0 ? 0 : _offsets[static_cast<Offsets::size_type>(idx - size_type{1})];
-    const size_type oldEndPos =
-        (idx + 1 == kParts ? _buf.size() : _offsets[static_cast<Offsets::size_type>(idx)]) - size_type{1};
+    const size_type oldBegPos = idx == 0 ? 0 : _offsets[idx - 1U];
+    const size_type oldEndPos = (idx + 1 == kParts ? _buf.size() : _offsets[idx]) - 1U;
     const size_type oldSize = oldEndPos - oldBegPos;
 
     const std::size_t newSize = str.size();
@@ -163,7 +161,7 @@ class StaticConcatenatedStrings {
       Copy(str, data + oldBegPos);
       _buf.addSize(static_cast<size_type>(delta));
       // update offsets for subsequent parts
-      for (auto offsetIdx = static_cast<Offsets::size_type>(idx); offsetIdx + 1U < kParts; ++offsetIdx) {
+      for (size_type offsetIdx = idx; offsetIdx + 1U < kParts; ++offsetIdx) {
         _offsets[offsetIdx] += static_cast<size_type>(delta);
       }
     } else if (newSize < oldSize) {
@@ -177,8 +175,8 @@ class StaticConcatenatedStrings {
         SecureZero(data + _buf.size(), delta);
       }
       // update offsets for subsequent parts
-      for (auto offsetIdx = static_cast<Offsets::size_type>(idx); offsetIdx + 1U < kParts; ++offsetIdx) {
-        _offsets[offsetIdx] -= static_cast<size_type>(delta);
+      for (size_type offsetIdx = idx; offsetIdx + 1U < kParts; ++offsetIdx) {
+        _offsets[offsetIdx] -= delta;
       }
     } else {
       Copy(str, data + oldBegPos);
@@ -193,13 +191,13 @@ class StaticConcatenatedStrings {
   // or destruction.
   void secureClearPart(size_type idx) noexcept {
     if (!_buf.empty()) {
-      const size_type begPos = idx == 0 ? 0 : _offsets[static_cast<Offsets::size_type>(idx - size_type{1})];
+      const size_type begPos = idx == 0 ? 0 : _offsets[idx - 1U];
       SecureZero(_buf.data() + begPos, sizeAt(idx));
     }
   }
 
   // Number of static parts.
-  [[nodiscard]] static constexpr size_type size() noexcept { return static_cast<size_type>(kParts); }
+  [[nodiscard]] static constexpr size_type size() noexcept { return kParts; }
 
   // Reset all parts to empty strings.
   void clear() noexcept {
@@ -216,7 +214,7 @@ class StaticConcatenatedStrings {
 
   // JSON set-like path uses range value type (std::string_view) rather than value_type.
   void emplace(std::string_view str) {
-    if (_nextInsertIdx >= static_cast<size_type>(kParts)) {
+    if (_nextInsertIdx >= kParts) {
       ThrowStaticConcatenatedStringsTooManyParts(kParts);
     }
     set(_nextInsertIdx, str);
@@ -256,20 +254,22 @@ class StaticConcatenatedStrings {
   };
 
   [[nodiscard]] iterator begin() noexcept { return iterator(this, 0); }
-  [[nodiscard]] iterator end() noexcept { return iterator(this, static_cast<size_type>(kParts)); }
+
+  [[nodiscard]] iterator end() noexcept { return iterator(this, kParts); }
+
   [[nodiscard]] iterator begin() const noexcept { return iterator(this, 0); }
-  [[nodiscard]] iterator end() const noexcept { return iterator(this, static_cast<size_type>(kParts)); }
+
+  [[nodiscard]] iterator end() const noexcept { return iterator(this, kParts); }
 
   bool operator==(const StaticConcatenatedStrings& other) const noexcept {
-    return _offsets == other._offsets && _buf == other._buf;
+    return _buf == other._buf && std::memcmp(_offsets, other._offsets, sizeof(_offsets)) == 0;
   }
 
   using trivially_relocatable = std::true_type;
 
  private:
   const char* begPtr(size_type idx) const noexcept {
-    return _buf.data() +
-           static_cast<std::ptrdiff_t>(idx == 0 ? 0 : _offsets[static_cast<Offsets::size_type>(idx - size_type{1})]);
+    return _buf.data() + static_cast<std::ptrdiff_t>(idx == 0 ? 0 : _offsets[idx - 1U]);
   }
 
   // Ensures a capacity of at least newCapacity bytes. A Secure buffer is never reallocated in place (realloc would free
@@ -300,13 +300,12 @@ class StaticConcatenatedStrings {
     if (_buf.empty()) {
       return 0;
     }
-    const size_type begPos = idx == 0 ? 0 : _offsets[static_cast<Offsets::size_type>(idx - size_type{1})];
-    const size_type endPos =
-        (idx + 1 == kParts ? _buf.size() : _offsets[static_cast<Offsets::size_type>(idx)]) - size_type{1};
+    const size_type begPos = idx == 0 ? 0 : _offsets[idx - 1U];
+    const size_type endPos = (idx + 1 == kParts ? _buf.size() : _offsets[idx]) - 1U;
     return endPos - begPos;
   }
 
-  Offsets _offsets;
+  size_type _offsets[N - 1U];
   size_type _nextInsertIdx = 0;
   RawBytesBase<char, std::string_view, size_type> _buf;
 };

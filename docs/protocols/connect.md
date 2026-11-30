@@ -9,13 +9,8 @@ CONNECT is **disabled by default**. A server that relays connections to arbitrar
 `HttpServerConfig::withConnectAllowlist()` sets the hosts a client may connect to:
 
 ```cpp
-#include <array>
-#include <string_view>
-
-static constexpr std::array<std::string_view, 2> kAllowedTargets{"api.internal.example", "10.0.0.12"};
-
 HttpServerConfig config;
-config.withPort(3128).withConnectAllowlist(kAllowedTargets.begin(), kAllowedTargets.end());
+config.withPort(3128).withConnectAllowlist({"api.internal.example", "10.0.0.12"});
 ```
 
 | Allowlist | Effect |

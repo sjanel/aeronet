@@ -3,7 +3,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -47,7 +46,7 @@ std::span<const std::byte> buf_bytes(const RawBytes& buf) noexcept { return {buf
 
 template <typename Container>
 std::span<const std::byte> container_bytes(const Container& cont) noexcept {
-  return std::span<const std::byte>(reinterpret_cast<const std::byte*>(cont.data()), cont.size());
+  return std::as_bytes(std::span(cont));
 }
 
 class WebSocketHandlerTest : public ::testing::Test {
@@ -173,7 +172,7 @@ TEST_F(WebSocketHandlerTest, ReceiveTextMessage) {
 }
 
 TEST_F(WebSocketHandlerTest, ReceiveBinaryMessage) {
-  std::array<uint8_t, 4> binaryData = {0xDE, 0xAD, 0xBE, 0xEF};
+  static constexpr uint8_t binaryData[]{0xDE, 0xAD, 0xBE, 0xEF};
   RawBytes frame;
   BuildFrame(frame, Opcode::Binary, container_bytes(binaryData), true, false);
 
@@ -339,7 +338,7 @@ TEST_F(WebSocketHandlerTest, ValidUtf8Text) {
 
 TEST_F(WebSocketHandlerTest, InvalidUtf8Text) {
   // Invalid UTF-8 sequence
-  std::array<char, 4> invalidUtf8 = {'\xC0', '\x80', 'a', 'b'};  // Overlong encoding
+  static constexpr char invalidUtf8[]{'\xC0', '\x80', 'a', 'b'};  // Overlong encoding
   RawBytes frame;
   BuildFrame(frame, Opcode::Text, container_bytes(invalidUtf8), true, false);
 
@@ -352,7 +351,7 @@ TEST_F(WebSocketHandlerTest, InvalidUtf8Text) {
 
 TEST_F(WebSocketHandlerTest, Utf8SurrogatePairInvalid) {
   // UTF-16 surrogate pair encoded in UTF-8 (invalid)
-  std::array<char, 3> surrogate = {'\xED', '\xA0', '\x80'};  // U+D800 surrogate
+  static constexpr char surrogate[]{'\xED', '\xA0', '\x80'};  // U+D800 surrogate
   RawBytes frame;
   BuildFrame(frame, Opcode::Text, container_bytes(surrogate), true, false);
 
@@ -375,13 +374,13 @@ TEST_F(WebSocketHandlerTest, SendText) {
 }
 
 TEST_F(WebSocketHandlerTest, SendBinary) {
-  std::array<std::byte, 3> data = {std::byte{1}, std::byte{2}, std::byte{3}};
+  static constexpr std::byte data[]{std::byte{1}, std::byte{2}, std::byte{3}};
   EXPECT_TRUE(handler->sendBinary(data));
   EXPECT_TRUE(handler->hasPendingOutput());
 }
 
 TEST_F(WebSocketHandlerTest, SendPing) {
-  std::array<std::byte, 4> payload = {std::byte{'p'}, std::byte{'i'}, std::byte{'n'}, std::byte{'g'}};
+  static constexpr std::byte payload[]{std::byte{'p'}, std::byte{'i'}, std::byte{'n'}, std::byte{'g'}};
   EXPECT_TRUE(handler->sendPing(payload));
   EXPECT_TRUE(handler->hasPendingOutput());
 }
@@ -530,10 +529,6 @@ TEST_F(WebSocketHandlerTest, ServerClosesConnectionAfterAnsweringPeerClose) {
 
 namespace {
 
-std::array<std::byte, 2> CloseCodeBytes(uint16_t code) noexcept {
-  return {static_cast<std::byte>(code >> 8U), static_cast<std::byte>(code & 0xFFU)};
-}
-
 class WebSocketReceivedCloseTest : public ::testing::Test {
  protected:
   WebSocketReceivedCloseTest() {
@@ -562,10 +557,20 @@ class WebSocketReceivedCloseTest : public ::testing::Test {
   }
 
   ProtocolProcessResult receiveClose(uint16_t code, std::string_view reason) {
-    std::string payload(2, '\0');
-    std::memcpy(payload.data(), CloseCodeBytes(code).data(), 2);
-    payload.append(reason);
-    return receiveClose(sv_bytes(payload));
+    RawBytes payload(reason.size() + 2U);
+    std::byte* pData = payload.data();
+
+    *pData++ = static_cast<std::byte>(code >> 8U);
+    *pData++ = static_cast<std::byte>(code & 0xFFU);
+
+    if (!reason.empty()) {
+      std::memcpy(pData, reason.data(), reason.size());
+      pData += reason.size();
+    }
+
+    payload.setEnd(pData);
+
+    return receiveClose(payload);
   }
 
   // Code and reason of the Close frame sent by the handler, which must be its whole output.
@@ -642,7 +647,7 @@ TEST_F(WebSocketReceivedCloseTest, EmptyPayloadIsEchoedWithoutStatusCode) {
 }
 
 TEST_F(WebSocketReceivedCloseTest, OneBytePayloadFailsTheConnection) {
-  const std::array payload{std::byte{0x03}};
+  const std::byte payload[]{std::byte{0x03}};
   expectFailedWith(receiveClose(payload), CloseCode::ProtocolError);
 }
 
@@ -932,7 +937,7 @@ TEST_F(WebSocketHandlerTest, SendPongDuringCloseSent) {
   handler->onOutputWritten(output.size());
 
   // Should still be able to send pong during close handshake
-  std::array<std::byte, 4> payload = {std::byte{'p'}, std::byte{'o'}, std::byte{'n'}, std::byte{'g'}};
+  static constexpr std::byte payload[]{std::byte{'p'}, std::byte{'o'}, std::byte{'n'}, std::byte{'g'}};
   EXPECT_TRUE(handler->sendPong(payload));
   EXPECT_TRUE(handler->hasPendingOutput());
 }
@@ -943,7 +948,7 @@ TEST_F(WebSocketHandlerTest, SendPongAfterClosed) {
   EXPECT_TRUE(handler->isCloseComplete());
 
   // Should NOT be able to send pong after closed
-  std::array<std::byte, 4> payload = {std::byte{'p'}, std::byte{'o'}, std::byte{'n'}, std::byte{'g'}};
+  static constexpr std::byte payload[]{std::byte{'p'}, std::byte{'o'}, std::byte{'n'}, std::byte{'g'}};
   EXPECT_FALSE(handler->sendPong(payload));
 }
 
@@ -1033,7 +1038,7 @@ TEST_F(WebSocketHandlerTest, SendPongTruncatesLongPayload) {
   auto serverHandler = std::make_unique<WebSocketHandler>(config, WebSocketCallbacks());
 
   // Send pong with payload > 125 bytes
-  std::array<std::byte, 150> longPayload;
+  std::byte longPayload[150];
   std::ranges::fill(longPayload, std::byte{'X'});
 
   EXPECT_TRUE(serverHandler->sendPong(longPayload));
@@ -1078,8 +1083,7 @@ TEST_F(WebSocketHandlerTest, UnknownControlOpcode) {
 
 TEST_F(WebSocketHandlerTest, Utf8IncompleteAtEnd) {
   // UTF-8 sequence starting but incomplete at end of data
-  std::array<char, 3> incomplete = {'a', static_cast<char>(0xC2), 'b'};  // 0xC2 starts 2-byte seq
-  incomplete[2] = 'b';                                                   // Not a continuation byte
+  static constexpr char incomplete[]{'a', static_cast<char>(0xC2), 'b'};  // 0xC2 starts 2-byte seq
   RawBytes frame;
   BuildFrame(frame, Opcode::Text, container_bytes(incomplete), true, false);
 
@@ -1169,7 +1173,7 @@ TEST_F(WebSocketHandlerTest, ServerSideInvalidUtf8FailsWithItsMaskedFragment) {
 
 TEST_F(WebSocketHandlerTest, Utf8OutOfRange) {
   // Codepoint > U+10FFFF (4-byte sequence: F4 90 80 80 would be U+110000)
-  std::array<char, 4> outOfRange = {'\xF4', '\x90', '\x80', '\x80'};
+  static constexpr char outOfRange[]{'\xF4', '\x90', '\x80', '\x80'};
   RawBytes frame;
   BuildFrame(frame, Opcode::Text, container_bytes(outOfRange), true, false);
 
@@ -1181,7 +1185,7 @@ TEST_F(WebSocketHandlerTest, Utf8OutOfRange) {
 
 TEST_F(WebSocketHandlerTest, Utf8InvalidLeadingByte) {
   // Invalid leading byte (continuation byte without lead)
-  std::array<char, 2> invalidLead = {'\x80', 'a'};
+  static constexpr char invalidLead[]{'\x80', 'a'};
   RawBytes frame;
   BuildFrame(frame, Opcode::Text, container_bytes(invalidLead), true, false);
 
@@ -1262,7 +1266,7 @@ TEST_F(WebSocketHandlerTest, SendPingTruncatesLongPayload) {
   auto serverHandler = std::make_unique<WebSocketHandler>(config, WebSocketCallbacks());
 
   // Send ping with payload > 125 bytes
-  std::array<std::byte, 150> longPayload;
+  std::byte longPayload[150];
   std::ranges::fill(longPayload, std::byte{'P'});
 
   EXPECT_TRUE(serverHandler->sendPing(longPayload));
@@ -1851,14 +1855,14 @@ TEST_F(WebSocketHandlerTest, SendBinaryWithCompression) {
   auto compressHandler = std::make_unique<WebSocketHandler>(config, WebSocketCallbacks(), deflateParams);
 
   // Send compressible binary data
-  std::array<std::byte, 500> binaryData;
+  std::byte binaryData[500];
   std::ranges::fill(binaryData, std::byte{0xAA});
 
   EXPECT_TRUE(compressHandler->sendBinary(binaryData));
   auto output = compressHandler->getPendingOutput();
 
   // Compressed should be smaller
-  EXPECT_LT(output.size(), binaryData.size() + 2);
+  EXPECT_LT(output.size(), std::size(binaryData) + 2);
 }
 
 TEST_F(WebSocketHandlerTest, CompressionSkipsSmallPayloads) {
@@ -1999,7 +2003,7 @@ TEST_F(WebSocketHandlerTest, CompressedFragmentedMessageWithRsv1OnContinuation) 
 TEST_F(WebSocketHandlerTest, Utf8OverlongEncoding2Byte) {
   // 2-byte encoding for a character that fits in 1 byte (0x00 = NUL)
   // Valid encoding: 0x00, overlong: 0xC0 0x80
-  std::array<char, 2> overlong = {'\xC0', '\x80'};
+  static constexpr char overlong[]{'\xC0', '\x80'};
   RawBytes frame;
   BuildFrame(frame, Opcode::Text, container_bytes(overlong), true, false);
 
@@ -2011,7 +2015,7 @@ TEST_F(WebSocketHandlerTest, Utf8OverlongEncoding2Byte) {
 TEST_F(WebSocketHandlerTest, Utf8OverlongEncoding3Byte) {
   // 3-byte encoding for a character that fits in 2 bytes (0x80)
   // Valid encoding: 0xC2 0x80, overlong: 0xE0 0x82 0x80
-  std::array<char, 3> overlong = {'\xE0', '\x82', '\x80'};
+  static constexpr char overlong[]{'\xE0', '\x82', '\x80'};
   RawBytes frame;
   BuildFrame(frame, Opcode::Text, container_bytes(overlong), true, false);
 
@@ -2022,7 +2026,7 @@ TEST_F(WebSocketHandlerTest, Utf8OverlongEncoding3Byte) {
 
 TEST_F(WebSocketHandlerTest, Utf84ByteValid) {
   // Valid 4-byte sequence for U+1F600 (😀)
-  static constexpr std::array valid4byte{'\xF0', '\x9F', '\x98', '\x80'};
+  static constexpr char valid4byte[]{'\xF0', '\x9F', '\x98', '\x80'};
   RawBytes frame;
   BuildFrame(frame, Opcode::Text, container_bytes(valid4byte), true, false);
 
@@ -2398,7 +2402,7 @@ TEST_F(WebSocketHandlerTest, InvalidUtf8WithoutOnErrorCallback) {
   config.isServerSide = false;
   auto testHandler = std::make_unique<WebSocketHandler>(config, WebSocketCallbacks());
 
-  std::array<char, 2> invalidUtf8 = {'\xC0', '\x80'};
+  static constexpr char invalidUtf8[]{'\xC0', '\x80'};
   RawBytes frame;
   BuildFrame(frame, Opcode::Text, container_bytes(invalidUtf8), true, false);
 
@@ -2439,7 +2443,7 @@ TEST_F(WebSocketHandlerTest, PongWithoutOnPongCallback) {
 
 TEST_F(WebSocketHandlerTest, Utf8Invalid5ByteLeadByte) {
   // 0xF8 starts a 5-byte sequence which is invalid in RFC 3629 UTF-8
-  std::array<char, 5> invalid5byte = {'\xF8', '\x80', '\x80', '\x80', '\x80'};
+  static constexpr char invalid5byte[]{'\xF8', '\x80', '\x80', '\x80', '\x80'};
   RawBytes frame;
   BuildFrame(frame, Opcode::Text, container_bytes(invalid5byte), true, false);
 
@@ -3002,10 +3006,10 @@ struct RecordingServer {
 
 // Valid UTF-8 of exactly 'size' bytes, mixing 1, 2, 3 and 4-byte characters.
 std::string MakeMultibyteText(std::size_t size) {
-  static constexpr std::array<std::string_view, 4> kChars = {"a", "\xC3\xA9", "\xE4\xB8\xAD", "\xF0\x9F\x8C\x8D"};
+  static constexpr std::string_view kChars[]{"a", "\xC3\xA9", "\xE4\xB8\xAD", "\xF0\x9F\x8C\x8D"};
   std::string text;
   for (std::size_t charPos = 0; text.size() < size; ++charPos) {
-    const std::string_view ch = kChars[charPos % kChars.size()];
+    const std::string_view ch = kChars[charPos % std::size(kChars)];
     text += ch.size() <= size - text.size() ? ch : "b";
   }
   return text;
@@ -3049,15 +3053,15 @@ TEST(WebSocketMaskedPayloadTest, MaskedInvalidTextIsRejected) {
 
 TEST(WebSocketMaskedPayloadTest, MaskedFragmentsOfVariousSizes) {
   // Each fragment has its own masking key, starting over at its first byte.
-  static constexpr std::array<std::size_t, 9> kFragmentSizes = {1, 0, 3, 7, 16, 31, 33, 4099, 5};
+  static constexpr std::size_t kFragmentSizes[]{1, 0, 3, 7, 16, 31, 33, 4099, 5};
   for (const Opcode opcode : {Opcode::Binary, Opcode::Text}) {
     RecordingServer server;
     const std::string message =
-        MakeMultibyteText(std::accumulate(kFragmentSizes.begin(), kFragmentSizes.end(), std::size_t{0}));
+        MakeMultibyteText(std::accumulate(std::begin(kFragmentSizes), std::end(kFragmentSizes), std::size_t{0}));
     RawBytes input;
     std::size_t pos = 0;
-    for (std::size_t idx = 0; idx < kFragmentSizes.size(); ++idx) {
-      const bool fin = idx + 1 == kFragmentSizes.size();
+    for (std::size_t idx = 0; idx < std::size(kFragmentSizes); ++idx) {
+      const bool fin = idx + 1 == std::size(kFragmentSizes);
       BuildFrame(input, idx == 0 ? opcode : Opcode::Continuation, sv_bytes(message.substr(pos, kFragmentSizes[idx])),
                  fin, true, kClientMask + static_cast<MaskingKey>(idx * 0x01010101U));
       pos += kFragmentSizes[idx];

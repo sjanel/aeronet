@@ -1,6 +1,5 @@
 #pragma once
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -216,8 +215,8 @@ class StalledListener {
 
  private:
   BaseFd _listener;
-  std::array<BaseFd, 2> _queued;
-  std::array<BaseFd, 3> _accepted;
+  BaseFd _queued[2];
+  BaseFd _accepted[3];
   uint16_t _port{0};
 };
 

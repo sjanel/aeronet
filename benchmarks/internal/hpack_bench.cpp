@@ -2,7 +2,6 @@
 // Measures hot paths: decode, encode, findHeader, Huffman, dynamic table ops.
 #include <benchmark/benchmark.h>
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -38,16 +37,16 @@ RawBytes EncodeHeaderBlock(std::span<const http::HeaderView> headers) {
 }
 
 // Small: 5 typical request pseudo-headers + a few regular headers
-constexpr std::array<http::HeaderView, 5> kSmallHeaders{{
+constexpr http::HeaderView kSmallHeaders[]{
     {":method", "GET"},
     {":path", "/api/users/123"},
     {":scheme", "https"},
     {":authority", "example.com"},
     {"accept", "application/json"},
-}};
+};
 
 // Medium: 20 headers mixing indexed and literal
-constexpr std::array<http::HeaderView, 20> kMediumHeaders{{
+constexpr http::HeaderView kMediumHeaders[]{
     {":method", "POST"},
     {":path", "/api/v2/resources"},
     {":scheme", "https"},
@@ -68,14 +67,17 @@ constexpr std::array<http::HeaderView, 20> kMediumHeaders{{
     {"x-forwarded-for", "192.168.1.100"},
     {"x-real-ip", "10.0.0.42"},
     {"if-none-match", "W/\"abc123\""},
-}};
+};
 
 // Large: 50 headers — simulates header-heavy workloads (proxies, CDN)
 auto BuildLargeHeaders() {
   // We need storage that outlives the function — use static buffers.
-  static std::array<std::string, 50> names;
-  static std::array<std::string, 50> values;
-  std::array<http::HeaderView, 50> hdrs{};
+  static std::string names[50];
+  static std::string values[50];
+  struct LargeHeaders {
+    http::HeaderView hdrs[50];
+  };
+  LargeHeaders result;
 
   // First 4 are pseudo-headers
   names[0] = ":method";
@@ -92,9 +94,9 @@ auto BuildLargeHeaders() {
     values[ii] = std::string(128, static_cast<char>('a' + (ii % 26)));
   }
   for (std::size_t ii = 0; ii < 50; ++ii) {
-    hdrs[ii] = {names[ii], values[ii]};
+    result.hdrs[ii] = {names[ii], values[ii]};
   }
-  return hdrs;
+  return result;
 }
 
 const auto kLargeHeaders = BuildLargeHeaders();
@@ -104,8 +106,8 @@ constexpr std::size_t kDynamicTableWorkloadSize = 2048U;
 
 auto BuildDynamicTableWorkload() {
   struct Workload {
-    std::array<std::string, kDynamicTableWorkloadSize> names;
-    std::array<std::string, kDynamicTableWorkloadSize> values;
+    std::string names[kDynamicTableWorkloadSize];
+    std::string values[kDynamicTableWorkloadSize];
   };
 
   Workload workload;
@@ -349,7 +351,7 @@ class IndexedDynamicTable {
 // Pre-encoded blocks (built once, reused across iterations)
 const auto kSmallBlock = EncodeHeaderBlock(kSmallHeaders);
 const auto kMediumBlock = EncodeHeaderBlock(kMediumHeaders);
-const auto kLargeBlock = EncodeHeaderBlock(kLargeHeaders);
+const auto kLargeBlock = EncodeHeaderBlock(kLargeHeaders.hdrs);
 
 std::span<const std::byte> AsBytes(const RawBytes& rb) { return {rb.begin(), rb.size()}; }
 
@@ -456,7 +458,7 @@ void BM_HpackEncodeLarge(benchmark::State& state) {
   for ([[maybe_unused]] auto iter : state) {
     HpackEncoder encoder;
     RawBytes out;
-    for (const auto& hv : kLargeHeaders) {
+    for (const auto& hv : kLargeHeaders.hdrs) {
       encoder.encode(out, hv.name, hv.value);
     }
     benchmark::DoNotOptimize(out.data());
@@ -493,7 +495,7 @@ void BM_HpackEncodeLargeStateful(benchmark::State& state) {
   HpackEncoder encoder;
   for ([[maybe_unused]] auto iter : state) {
     RawBytes out;
-    for (const auto& hv : kLargeHeaders) {
+    for (const auto& hv : kLargeHeaders.hdrs) {
       encoder.encode(out, hv.name, hv.value);
     }
     benchmark::DoNotOptimize(out.data());
@@ -509,24 +511,22 @@ void BM_HpackEncodeResponsesWithVaryingFields(benchmark::State& state) {
   const bool perFieldIndexingMode = state.range(0) != 0;
   static constexpr std::size_t kNbResponses = 1024;
   std::deque<std::string> values;  // stable addresses
-  std::array<std::array<http::HeaderView, 9>, kNbResponses> responses;
+  http::HeaderView responses[kNbResponses][9];
   for (std::size_t responseIdx = 0; responseIdx < kNbResponses; ++responseIdx) {
     const std::string_view length = values.emplace_back(std::to_string(1000 + (responseIdx * 37U)));
     const std::string_view etag = values.emplace_back("\"" + std::to_string(responseIdx * 7919U) + "-5f3c9a2b\"");
     const std::string_view lastModified =
         values.emplace_back("Mon, 1" + std::to_string(responseIdx % 10U) + " Oct 2026 08:4" +
                             std::to_string(responseIdx % 6U) + ":" + std::to_string(10 + (responseIdx % 50U)) + " GMT");
-    responses[responseIdx] = {{
-        {":status", "200"},
-        {"content-type", "application/json"},
-        {"content-length", length},
-        {"etag", etag},
-        {"last-modified", lastModified},
-        {"cache-control", "public, max-age=3600"},
-        {"server", "aeronet"},
-        {"x-frame-options", "DENY"},
-        {"strict-transport-security", "max-age=31536000; includeSubDomains"},
-    }};
+    responses[responseIdx][0] = {":status", "200"};
+    responses[responseIdx][1] = {"content-type", "application/json"};
+    responses[responseIdx][2] = {"content-length", length};
+    responses[responseIdx][3] = {"etag", etag};
+    responses[responseIdx][4] = {"last-modified", lastModified};
+    responses[responseIdx][5] = {"cache-control", "public, max-age=3600"};
+    responses[responseIdx][6] = {"server", "aeronet"};
+    responses[responseIdx][7] = {"x-frame-options", "DENY"};
+    responses[responseIdx][8] = {"strict-transport-security", "max-age=31536000; includeSubDomains"};
   }
 
   HpackEncoder encoder;
@@ -569,22 +569,20 @@ void BM_HpackEncodeResponsesFullDynamicTable(benchmark::State& state) {
   const std::string currentDate = dateOf(kNbFillerDates + nbNewerDates - 1);
 
   std::deque<std::string> values;  // stable addresses
-  std::array<std::array<http::HeaderView, 10>, kNbResponses> responses;
+  http::HeaderView responses[kNbResponses][10];
   for (std::size_t responseIdx = 0; responseIdx < kNbResponses; ++responseIdx) {
     const std::string_view length = values.emplace_back(std::to_string(1000 + (responseIdx * 37U)));
     const std::string_view etag = values.emplace_back("\"" + std::to_string(responseIdx * 7919U) + "-5f3c9a2b\"");
-    responses[responseIdx] = {{
-        {":status", "200"},
-        {"date", currentDate},
-        {"content-type", "application/json"},
-        {"content-length", length},
-        {"etag", etag},
-        {"last-modified", "Mon, 12 Oct 2026 07:00:00 GMT"},
-        {"cache-control", "public, max-age=3600"},
-        {"server", "aeronet"},
-        {"x-frame-options", "DENY"},
-        {"strict-transport-security", "max-age=31536000; includeSubDomains"},
-    }};
+    responses[responseIdx][0] = {":status", "200"};
+    responses[responseIdx][1] = {"date", currentDate};
+    responses[responseIdx][2] = {"content-type", "application/json"};
+    responses[responseIdx][3] = {"content-length", length};
+    responses[responseIdx][4] = {"etag", etag};
+    responses[responseIdx][5] = {"last-modified", "Mon, 12 Oct 2026 07:00:00 GMT"};
+    responses[responseIdx][6] = {"cache-control", "public, max-age=3600"};
+    responses[responseIdx][7] = {"server", "aeronet"};
+    responses[responseIdx][8] = {"x-frame-options", "DENY"};
+    responses[responseIdx][9] = {"strict-transport-security", "max-age=31536000; includeSubDomains"};
   }
 
   HpackEncoder encoder;
@@ -678,13 +676,13 @@ BENCHMARK(BM_HpackEncodeResponsesOverflowingDynamicTable)
 // table makes all lookups of the encoder slower.
 void BM_HpackRequestsWithVaryingPaths(benchmark::State& state) {
   static constexpr std::size_t kNbPaths = 1UL << 16;
-  static constexpr std::array<http::HeaderView, 5> kRegularFields{{
+  static constexpr http::HeaderView kRegularFields[]{
       {"accept", "application/json"},
       {"accept-encoding", "zstd, br, gzip, deflate"},
       {"user-agent", "aeronet-client/1.8.0"},
       {"authorization", "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJiZW5jaCJ9.c2lnbmF0dXJl"},
       {"x-api-version", "2024-10-01"},
-  }};
+  };
   const auto nbDistinctPaths = static_cast<std::size_t>(state.range(0));
   const auto pathMode =
       state.range(1) == 0 ? HpackEncoder::IndexingMode::Indexed : HpackEncoder::IndexingMode::WithoutIndexing;
@@ -872,7 +870,7 @@ void BM_HpackDecodeLiteralMixedLengths(benchmark::State& state) {
   const std::deque<std::string>& values = MixedLengthValues();
   // The blocks one after the other, as the fields of header blocks are.
   RawBytes blocks;
-  std::array<uint32_t, kNbMixedLengthValues + 1U> offsets;
+  uint32_t offsets[kNbMixedLengthValues + 1U];
   for (std::size_t idx = 0; idx < kNbMixedLengthValues; ++idx) {
     offsets[idx] = static_cast<uint32_t>(blocks.size());
     const RawBytes block = EncodeLiteralField("x-bench", values[idx], state.range(0) != 0);
@@ -912,16 +910,16 @@ void BM_HpackFindHeader(benchmark::State& state) {
   }
 
   // Search for headers that are: in static table, in dynamic table, and not found
-  static constexpr std::array<http::HeaderView, 4> kQueries{{
+  static constexpr http::HeaderView kQueries[]{
       {":method", "GET"},                        // static full match
       {"content-type", "application/json"},      // static name-only
       {"x-dyn-0", "value-0"},                    // dynamic full match (if populated)
       {"x-not-found", "no-match-anywhere-val"},  // miss
-  }};
+  };
 
   std::size_t qi = 0;
   for ([[maybe_unused]] auto iter : state) {
-    const auto& qh = kQueries[qi % kQueries.size()];
+    const auto& qh = kQueries[qi % std::size(kQueries)];
     auto result = encoder.findHeader(qh.name, qh.value);
     benchmark::DoNotOptimize(result);
     ++qi;
@@ -942,18 +940,19 @@ void BM_HpackFindHeaderByTableSize(benchmark::State& state) {
   const auto& table = encoder.dynamicTable();
   const auto middleIdx = table.entryCount() / 2U;
   const auto oldestIdx = table.entryCount() - 1U;
-  const std::array<std::pair<std::string, std::string>, 4> queries{{
+
+  static const std::pair<std::string, std::string> queries[]{
       {std::string(table[0U].name()), std::string(table[0U].value())},
       {std::string(table[static_cast<uint32_t>(middleIdx)].name()),
        std::string(table[static_cast<uint32_t>(middleIdx)].value())},
       {std::string(table[static_cast<uint32_t>(oldestIdx)].name()),
        std::string(table[static_cast<uint32_t>(oldestIdx)].value())},
       {"x-hpack-not-present", "not-present"},
-  }};
+  };
 
   std::size_t idx = 0U;
   for ([[maybe_unused]] auto iter : state) {
-    const auto& [name, value] = queries[idx % queries.size()];
+    const auto& [name, value] = queries[idx % std::size(queries)];
     benchmark::DoNotOptimize(encoder.findHeader(name, value));
     ++idx;
   }
@@ -969,9 +968,9 @@ BENCHMARK(BM_HpackFindHeaderByTableSize)->Arg(4096)->Arg(16384)->Arg(65536);
 void BM_HpackRoundTrip(benchmark::State& state) {
   const auto headerCount = static_cast<std::size_t>(state.range(0));
   const auto headers =
-      headerCount <= kSmallHeaders.size()    ? std::span<const http::HeaderView>(kSmallHeaders.data(), headerCount)
-      : headerCount <= kMediumHeaders.size() ? std::span<const http::HeaderView>(kMediumHeaders.data(), headerCount)
-                                             : std::span<const http::HeaderView>(kLargeHeaders.data(), headerCount);
+      headerCount <= std::size(kSmallHeaders)    ? std::span<const http::HeaderView>(kSmallHeaders, headerCount)
+      : headerCount <= std::size(kMediumHeaders) ? std::span<const http::HeaderView>(kMediumHeaders, headerCount)
+                                                 : std::span<const http::HeaderView>(kLargeHeaders.hdrs, headerCount);
 
   for ([[maybe_unused]] auto iter : state) {
     HpackEncoder encoder;
@@ -1023,18 +1022,18 @@ void BM_HpackDynamicTableLinearLookup(benchmark::State& state) {
   PopulateDynamicTable(table);
   const auto middleIdx = table.entryCount() / 2U;
   const auto oldestIdx = table.entryCount() - 1U;
-  const std::array<std::pair<std::string, std::string>, 4> queries{{
+  std::pair<std::string, std::string> queries[4]{
       {std::string(table[0U].name()), std::string(table[0U].value())},
       {std::string(table[static_cast<uint32_t>(middleIdx)].name()),
        std::string(table[static_cast<uint32_t>(middleIdx)].value())},
       {std::string(table[static_cast<uint32_t>(oldestIdx)].name()),
        std::string(table[static_cast<uint32_t>(oldestIdx)].value())},
       {"x-hpack-not-present", "not-present"},
-  }};
+  };
 
   std::size_t idx = 0U;
   for ([[maybe_unused]] auto iter : state) {
-    const auto& [name, value] = queries[idx % queries.size()];
+    const auto& [name, value] = queries[idx % std::size(queries)];
     benchmark::DoNotOptimize(FindDynamicHeader(table, name, value));
     ++idx;
   }
@@ -1068,16 +1067,16 @@ void BM_HpackDynamicTableIndexedLookup(benchmark::State& state) {
   PopulateDynamicTable(table);
   const auto middleIdx = table.entryCount() / 2U;
   const auto oldestIdx = table.entryCount() - 1U;
-  const std::array<std::pair<std::string, std::string>, 4> queries{{
+  std::pair<std::string, std::string> queries[4]{
       {std::string(table[0U].name()), std::string(table[0U].value())},
       {std::string(table[middleIdx].name()), std::string(table[middleIdx].value())},
       {std::string(table[oldestIdx].name()), std::string(table[oldestIdx].value())},
       {"x-hpack-not-present", "not-present"},
-  }};
+  };
 
   std::size_t idx = 0U;
   for ([[maybe_unused]] auto iter : state) {
-    const auto& [name, value] = queries[idx % queries.size()];
+    const auto& [name, value] = queries[idx % std::size(queries)];
     benchmark::DoNotOptimize(table.find(name, value));
     ++idx;
   }

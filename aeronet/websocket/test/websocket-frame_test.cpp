@@ -3,7 +3,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -41,7 +40,7 @@ inline std::span<const std::byte> buf_bytes_partial(const RawBytes& buf, std::si
 
 template <typename Container>
 inline std::span<const std::byte> container_bytes(const Container& cont) noexcept {
-  return std::span<const std::byte>(reinterpret_cast<const std::byte*>(cont.data()), cont.size());
+  return std::as_bytes(std::span(cont));
 }
 
 // Helper to construct a MaskingKey from four bytes (LSB = first byte)
@@ -145,7 +144,7 @@ TEST_F(WebSocketFrameTest, BuildMaskedTextFrame) {
 }
 
 TEST_F(WebSocketFrameTest, BuildBinaryFrame) {
-  std::array payload{uint8_t{0xDE}, uint8_t{0xAD}, uint8_t{0xBE}};
+  uint8_t payload[]{uint8_t{0xDE}, uint8_t{0xAD}, uint8_t{0xBE}};
   BuildFrame(buffer, Opcode::Binary, container_bytes(payload));
 
   ASSERT_GE(buffer.size(), 5);
@@ -194,7 +193,7 @@ TEST_F(WebSocketFrameTest, BuildPongFrame) {
 
 TEST_F(WebSocketFrameTest, Build16BitLengthFrame) {
   // Payload of 200 bytes (requires 16-bit extended length)
-  std::array<uint8_t, 200> payload{};
+  uint8_t payload[200]{};
   BuildFrame(buffer, Opcode::Binary, container_bytes(payload));
 
   ASSERT_GE(buffer.size(), 204);  // 4 header + 200 payload
@@ -254,7 +253,7 @@ TEST_F(WebSocketFrameTest, BuildMaskedCloseFrame) {
 // ============================================================================
 
 TEST_F(WebSocketFrameTest, ParseIncompleteHeader) {
-  std::array<std::byte, 1> data = {std::byte{0x81}};
+  static constexpr std::byte data[]{std::byte{0x81}};
   auto result = ParseFrame(data);
   EXPECT_EQ(result.status, FrameParseResult::Status::Incomplete);
 }
@@ -262,7 +261,7 @@ TEST_F(WebSocketFrameTest, ParseIncompleteHeader) {
 TEST_F(WebSocketFrameTest, ParseIncompleteExtendedLength) {
   // 16-bit length marker but only 1 extra byte
   // Use client-side parsing (isServerSide=false) to avoid mask validation
-  std::array data{std::byte{0x81}, std::byte{126}, std::byte{0x00}};
+  std::byte data[]{std::byte{0x81}, std::byte{126}, std::byte{0x00}};
   auto result = ParseFrame(data, kNoLimit, false);
   EXPECT_EQ(result.status, FrameParseResult::Status::Incomplete);
 }
@@ -321,7 +320,7 @@ TEST_F(WebSocketFrameTest, ParseClientAcceptsUnmasked) {
 
 TEST_F(WebSocketFrameTest, ParsePayloadTooLarge) {
   // Create frame with length exceeding limit
-  std::array<std::byte, 10> data;
+  std::byte data[10];
   data[0] = std::byte{0x82};  // FIN=1, opcode=binary
   data[1] = std::byte{127};   // 64-bit length marker
   // Set length to very large value
@@ -360,7 +359,7 @@ TEST_F(WebSocketFrameTest, ParsePingFrame) {
 }
 
 TEST_F(WebSocketFrameTest, Parse16BitLength) {
-  std::array<uint8_t, 200> payload;
+  uint8_t payload[200];
   std::ranges::fill(payload, 0x42);
   BuildFrame(buffer, Opcode::Binary, container_bytes(payload));
 
@@ -388,7 +387,7 @@ TEST_F(WebSocketFrameTest, ParseIncompletePayload) {
 // ============================================================================
 
 TEST_F(WebSocketFrameTest, ApplyMaskBasic) {
-  std::array<std::byte, 4> data = {std::byte{'A'}, std::byte{'B'}, std::byte{'C'}, std::byte{'D'}};
+  std::byte data[]{std::byte{'A'}, std::byte{'B'}, std::byte{'C'}, std::byte{'D'}};
   MaskingKey mask = MakeMask(0x12, 0x34, 0x56, 0x78);
 
   ApplyMask(data, mask);
@@ -401,32 +400,33 @@ TEST_F(WebSocketFrameTest, ApplyMaskBasic) {
 
 TEST_F(WebSocketFrameTest, ApplyMaskReversible) {
   std::string original = "The quick brown fox";
-  std::array<std::byte, 19> data;
-  std::memcpy(data.data(), original.data(), 19);
+  std::byte data[19];
+  std::memcpy(data, original.data(), 19);
   MaskingKey mask = MakeMask(0xAB, 0xCD, 0xEF, 0x01);
 
   ApplyMask(data, mask);  // Mask
   ApplyMask(data, mask);  // Unmask
 
-  EXPECT_EQ(std::memcmp(data.data(), original.data(), 19), 0);
+  EXPECT_EQ(std::memcmp(data, original.data(), 19), 0);
 }
 
 TEST_F(WebSocketFrameTest, ApplyMaskLargeData) {
   // Test 64-bit optimization path
-  std::array<std::byte, 1024> data;
+  std::byte data[1024];
   std::ranges::fill(data, std::byte{0xFF});
   MaskingKey mask = MakeMask(0x11, 0x22, 0x33, 0x44);
 
-  std::array<std::byte, 1024> backup = data;
+  std::byte backup[1024];
+  std::ranges::copy(data, backup);
 
   ApplyMask(data, mask);
 
   // Verify mask was applied (data should be different)
-  EXPECT_NE(std::memcmp(data.data(), backup.data(), 1024), 0);
+  EXPECT_NE(std::memcmp(data, backup, 1024), 0);
 
   // Unmask and verify original
   ApplyMask(data, mask);
-  EXPECT_EQ(std::memcmp(data.data(), backup.data(), 1024), 0);
+  EXPECT_EQ(std::memcmp(data, backup, 1024), 0);
 }
 
 TEST_F(WebSocketFrameTest, ApplyMaskLargeDataNonMultipleVectorWidth) {
@@ -458,8 +458,8 @@ namespace {
 
 // Masks data byte per byte, as RFC 6455 section 5.3 defines it: byte i is XORed with byte i % 4 of the masking key.
 std::vector<std::byte> ReferenceMask(std::span<const std::byte> data, MaskingKey maskingKey) {
-  std::array<std::byte, kMaskingKeySize> keyBytes;
-  std::memcpy(keyBytes.data(), &maskingKey, kMaskingKeySize);
+  std::byte keyBytes[kMaskingKeySize];
+  std::memcpy(keyBytes, &maskingKey, kMaskingKeySize);
   std::vector<std::byte> masked(data.begin(), data.end());
   for (std::size_t idx = 0; idx < masked.size(); ++idx) {
     masked[idx] ^= keyBytes[idx % kMaskingKeySize];
@@ -587,7 +587,7 @@ TEST_F(WebSocketFrameTest, ParseClosePayloadEmpty) {
 
 TEST_F(WebSocketFrameTest, ParseClosePayloadOnlyCode) {
   // Manually create payload with just code
-  std::array payload{std::byte{0x03}, std::byte{0xE8}};  // 1000
+  std::byte payload[]{std::byte{0x03}, std::byte{0xE8}};  // 1000
   auto closePayload = ParseClosePayload(payload);
   EXPECT_EQ(closePayload.code, CloseCode::Normal);
   EXPECT_TRUE(closePayload.reason.empty());
@@ -653,7 +653,7 @@ TEST_F(WebSocketFrameTest, RoundTripMaskedText) {
 }
 
 TEST_F(WebSocketFrameTest, RoundTripBinary) {
-  std::array<uint8_t, 256> original;
+  uint8_t original[256];
   std::ranges::iota(original, 0);
 
   BuildFrame(buffer, Opcode::Binary, container_bytes(original));
@@ -720,7 +720,7 @@ TEST_F(WebSocketFrameTest, BuildCloseFrameMasked) {
 
 TEST_F(WebSocketFrameTest, ParseClosePayloadSingleByte) {
   // Single byte payload is invalid
-  std::array<std::byte, 1> payload = {std::byte{0x00}};
+  static constexpr std::byte payload[]{std::byte{0x00}};
   auto closePayload = ParseClosePayload(payload);
   EXPECT_EQ(closePayload.code, CloseCode::ProtocolError);
   EXPECT_NE(closePayload.pErrorMessage, nullptr);
@@ -741,7 +741,7 @@ TEST_F(WebSocketFrameTest, ParseClosePayloadValidCodesAndReasons) {
 // RFC 6455 §7.4: codes that may not be sent, an explicit 1005 included (an empty payload means no status code).
 TEST_F(WebSocketFrameTest, ParseClosePayloadInvalidCode) {
   for (const uint16_t code : std::initializer_list<uint16_t>{0, 999, 1004, 1005, 1006, 1015, 1016, 2999, 5000, 65535}) {
-    const std::array payload{static_cast<std::byte>(code >> 8U), static_cast<std::byte>(code & 0xFFU)};
+    const std::byte payload[]{static_cast<std::byte>(code >> 8U), static_cast<std::byte>(code & 0xFFU)};
     const auto closePayload = ParseClosePayload(payload);
     EXPECT_EQ(closePayload.code, CloseCode::ProtocolError) << code;
     EXPECT_NE(closePayload.pErrorMessage, nullptr) << code;
@@ -1043,7 +1043,7 @@ TEST_F(WebSocketFrameTest, ParseRSV1OnControlFrame) {
 
 TEST_F(WebSocketFrameTest, ParseRSV1OnContinuationFrame) {
   // FIN=1, RSV1=1, opcode=Continuation, then MASK=0, length=0
-  const std::array frame{std::byte{0xC0}, std::byte{0x00}};
+  const std::byte frame[]{std::byte{0xC0}, std::byte{0x00}};
 
   // allowRsv1 == true but RSV1 is only set on the first fragment of a compressed message (RFC 7692 §6.1)
   const auto result = ParseFrame(frame, kNoLimit, false, true);
@@ -1215,37 +1215,38 @@ TEST_F(WebSocketFrameTest, ParseIncomplete64BitLength) {
 
 TEST_F(WebSocketFrameTest, ApplyMaskSmallData) {
   // Test with data < 8 bytes (uses byte-by-byte path)
-  std::array data{std::byte{'H'}, std::byte{'e'}, std::byte{'l'}, std::byte{'l'}, std::byte{'o'}};
+  std::byte data[]{std::byte{'H'}, std::byte{'e'}, std::byte{'l'}, std::byte{'l'}, std::byte{'o'}};
   MaskingKey mask = MakeMask(0x12, 0x34, 0x56, 0x78);
 
   decltype(data) expected;
-  for (std::size_t idx = 0; idx < data.size(); ++idx) {
+  for (std::size_t idx = 0; idx < std::size(data); ++idx) {
     const uint8_t mk = static_cast<uint8_t>((mask >> ((idx % 4) * 8)) & 0xFFU);
     expected[idx] = std::byte{static_cast<uint8_t>(static_cast<uint8_t>(data[idx]) ^ mk)};
   }
 
   ApplyMask(data, mask);
 
-  for (std::size_t idx = 0; idx < data.size(); ++idx) {
+  for (std::size_t idx = 0; idx < std::size(data); ++idx) {
     EXPECT_EQ(data[idx], expected[idx]);
   }
 }
 
 TEST_F(WebSocketFrameTest, ApplyMaskExactly8Bytes) {
   // Test with exactly 8 bytes (boundary condition for 64-bit optimization)
-  std::array<std::byte, 8> data;
+  std::byte data[8];
   std::ranges::fill(data, std::byte{0xAB});
   MaskingKey mask = MakeMask(0x11, 0x22, 0x33, 0x44);
 
-  std::array<std::byte, 8> original = data;
+  std::byte original[8];
+  std::ranges::copy(data, original);
   ApplyMask(data, mask);
 
   // Verify mask was applied
-  EXPECT_NE(std::memcmp(data.data(), original.data(), 8), 0);
+  EXPECT_NE(std::memcmp(data, original, 8), 0);
 
   // Unmask and verify original restored
   ApplyMask(data, mask);
-  EXPECT_EQ(std::memcmp(data.data(), original.data(), 8), 0);
+  EXPECT_EQ(std::memcmp(data, original, 8), 0);
 }
 
 // ============================================================================

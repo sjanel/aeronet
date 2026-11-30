@@ -1,7 +1,6 @@
 #include "aeronet/websocket-handler.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -63,7 +62,7 @@ void ReleaseIfOversized(RawBytes& buffer) noexcept {
 struct WebSocketHandler::MaskingKeys {
   static constexpr uint32_t kNbKeys = 64;
 
-  std::array<MaskingKey, kNbKeys> keys;
+  MaskingKey keys[kNbKeys];
   uint32_t nextPos{kNbKeys};
 };
 

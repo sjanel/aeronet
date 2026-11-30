@@ -1,6 +1,6 @@
 #pragma once
 
-#include <array>
+#include <cstddef>
 #include <string_view>
 
 #include "aeronet/concatenated-strings.hpp"
@@ -12,7 +12,19 @@
 namespace aeronet {
 
 // Base64-encoded SHA-1 is always 28 chars
-using B64EncodedSha1 = std::array<char, 28>;
+class B64EncodedSha1 {
+ public:
+  [[nodiscard]] constexpr char* data() noexcept { return _data; }
+
+  [[nodiscard]] constexpr const char* data() const noexcept { return _data; }
+
+  static constexpr std::size_t size() noexcept { return sizeof(_data); }
+
+  [[nodiscard]] constexpr std::string_view view() const noexcept { return {data(), size()}; }
+
+ private:
+  char _data[28];
+};
 
 /// Configuration for WebSocket upgrade validation.
 struct WebSocketUpgradeConfig {

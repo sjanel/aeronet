@@ -9,7 +9,6 @@
 
 #include <cstdint>
 #include <cstddef>
-#include <functional>
 #include <cmath>
 #include <algorithm>
 #include <utility>

@@ -11,13 +11,11 @@
 #include <lexbor/dom/interfaces/document_fragment.h>
 #include <lexbor/dom/interfaces/node.h>
 
-#include <array>
 #include <cstddef>
 #include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <vector>
 
 #include "../src/html-encoding.hpp"
 #include "../src/html-node-access.hpp"
@@ -29,6 +27,7 @@
 #include "aeronet/html-element.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/sys-test-support.hpp"
+#include "aeronet/vector.hpp"
 #include "html-test-util.hpp"
 
 namespace aeronet::internal {
@@ -518,11 +517,13 @@ TEST(HtmlNameTableTest, NamesOfEachVariantAreFoundAfterAGrowth) {
   HtmlDocument doc("<p></p>");
   const lxb_dom_document_t& document = LexborDocument(doc);
   InternNamesOfEachVariant(doc.body());
+
   const std::size_t tagBuckets = document.tags->table_size;
   const std::size_t attributeBuckets = document.attrs->table_size;
+
   // Distinct names, in a fragment too small to reserve buckets first: the tables grow after its chunk.
   std::string names;
-  for (std::size_t idx = 0; idx < 2 * kMaxNamesPerBucket * tagBuckets; ++idx) {
+  for (uint32_t idx = 0; idx < 2UL * kMaxNamesPerBucket * tagBuckets; ++idx) {
     FormatTo(names, "<y-{} b{}>", idx, idx);
   }
   ASSERT_LT(names.size(), tagBuckets * kHtmlBytesPerNameBucket);
@@ -537,7 +538,7 @@ TEST(HtmlNameTableTest, NamesOfEachVariantAreFoundAfterAGrowth) {
 }
 
 TEST(HtmlNameTableTest, ParsingReservesBucketsForItsInput) {
-  const std::string html = "<p>" + std::string(1024 * kHtmlBytesPerNameBucket, 'x') + "</p>";
+  const std::string html = "<p>" + std::string(1024UL * kHtmlBytesPerNameBucket, 'x') + "</p>";
   const HtmlDocument doc(html);
   EXPECT_EQ(LexborDocument(doc).tags->table_size, html.size() / kHtmlBytesPerNameBucket);
   EXPECT_EQ(LexborDocument(doc).attrs->table_size, html.size() / kHtmlBytesPerNameBucket);
@@ -576,27 +577,16 @@ TEST(HtmlNameTableTest, ManyDistinctNamesParseInLinearTime) {
 // 2^bits distinct names of 4 * bits lower case letters of the same hash id in lexbor (lexbor_hash_make_id(), Jenkins
 // one-at-a-time): each name takes one of the 2 blocks of each pair, which reach the same internal state of the hash
 // from the one that the previous pairs reach (multicollisions of Joux, each pair found by a birthday search).
-std::vector<std::string> CollidingNames(std::size_t bits) {
-  static constexpr auto kBlockPairs = std::to_array<std::array<std::string_view, 2>>({
-      {"puwa", "thae"},
-      {"iima", "efae"},
-      {"duoa", "hrae"},
-      {"fewa", "jbae"},
-      {"bkoa", "fhae"},
-      {"yowa", "ubae"},
-      {"nsta", "bnld"},
-      {"ckma", "ghae"},
-      {"xzoa", "tgae"},
-      {"xnma", "taae"},
-      {"ftoa", "jqae"},
-      {"keaa", "kuta"},
-      {"cpka", "gcae"},
-      {"nnea", "jaae"},
-  });
-  EXPECT_LE(bits, kBlockPairs.size());
-  std::vector<std::string> names(std::size_t{1} << bits);
-  for (std::size_t idx = 0; idx < names.size(); ++idx) {
-    for (std::size_t pair = 0; pair < bits; ++pair) {
+vector<std::string> CollidingNames(std::size_t bits) {
+  static constexpr std::string_view kBlockPairs[][2]{
+      {"puwa", "thae"}, {"iima", "efae"}, {"duoa", "hrae"}, {"fewa", "jbae"}, {"bkoa", "fhae"},
+      {"yowa", "ubae"}, {"nsta", "bnld"}, {"ckma", "ghae"}, {"xzoa", "tgae"}, {"xnma", "taae"},
+      {"ftoa", "jqae"}, {"keaa", "kuta"}, {"cpka", "gcae"}, {"nnea", "jaae"},
+  };
+  EXPECT_LE(bits, std::size(kBlockPairs));
+  vector<std::string> names(1U << bits);
+  for (uint32_t idx = 0; idx < names.size(); ++idx) {
+    for (uint32_t pair = 0; pair < bits; ++pair) {
       names[idx] += kBlockPairs[pair][(idx >> pair) & 1U];
     }
   }
@@ -621,7 +611,7 @@ TEST(HtmlNameTableTest, CollidingNamesStopTheParsing) {
   // Each name of the same hash is compared to all the previous ones, in the same bucket whatever the size of the table:
   // 1.1 s for these 900 KB of attributes, 1 s for the tags (quadratic). The parsing stops after the chunk whose names
   // fill a bucket beyond kMaxCollidingNames.
-  const std::vector<std::string> names = CollidingNames(14);
+  const vector<std::string> names = CollidingNames(14);
   const std::size_t nameSize = names[0].size();
   std::string attributes = "<p id=before>x</p><i";
   std::string tags = "<p id=before>x</p>";
@@ -636,10 +626,10 @@ TEST(HtmlNameTableTest, CollidingNamesStopTheParsing) {
 }
 
 TEST(HtmlNameTableTest, BucketsHoldUpToTheLimitOfCollidingNames) {
-  const std::vector<std::string> names = CollidingNames(7);
-  for (const std::size_t count : {kMaxCollidingNames, kMaxCollidingNames + 1}) {
+  const vector<std::string> names = CollidingNames(7);
+  for (const uint32_t count : {kMaxCollidingNames, kMaxCollidingNames + 1}) {
     std::string html = "<i";
-    for (std::size_t idx = 0; idx < count; ++idx) {
+    for (uint32_t idx = 0; idx < count; ++idx) {
       FormatTo(html, " {}", names[idx]);
     }
     // The next chunks are only parsed if the first one leaves no bucket beyond the limit.

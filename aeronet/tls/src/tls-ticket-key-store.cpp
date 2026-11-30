@@ -9,7 +9,6 @@
 #include <openssl/types.h>
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -25,14 +24,15 @@
 
 namespace aeronet {
 
-TlsTicketKeyStore::KeyMaterial::KeyMaterial(KeyMaterial&& other) noexcept : bytes(other.bytes), created(other.created) {
+TlsTicketKeyStore::KeyMaterial::KeyMaterial(KeyMaterial&& other) noexcept : created(other.created) {
+  std::memcpy(bytes, other.bytes, sizeof(bytes));
   other.scrub();
 }
 
 TlsTicketKeyStore::KeyMaterial& TlsTicketKeyStore::KeyMaterial::operator=(KeyMaterial&& other) noexcept {
   if (this != &other) {
     scrub();
-    bytes = other.bytes;
+    std::memcpy(bytes, other.bytes, sizeof(bytes));
     created = other.created;
     other.scrub();
   }
@@ -58,7 +58,8 @@ void TlsTicketKeyStore::loadStaticKeys(std::span<const TLSConfig::SessionTicketK
               _maxKeys);
     keys = keys.first(_maxKeys);
   }
-  auto now = std::chrono::steady_clock::now();
+
+  const auto now = std::chrono::steady_clock::now();
   for (const auto& raw : keys) {
     KeyMaterial& mat = _keys.emplace_back();
     const auto matData = mat.data();

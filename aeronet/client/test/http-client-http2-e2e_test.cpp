@@ -4,7 +4,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -491,7 +490,8 @@ class LoopbackHttp2Transport final : public TransportBackend<LoopbackHttp2Transp
         break;
       }
       case ResponseMode::LargeBody: {
-        static constexpr std::array<std::byte, 4096> kBody{};
+        static constexpr std::byte kBody[4096]{};
+
         EXPECT_EQ(_server.sendHeaders(streamId, http::StatusCodeOK, HeadersView{}, false), http2::ErrorCode::NoError);
         for (int idx = 0; idx < 4; ++idx) {
           EXPECT_EQ(_server.sendData(streamId, kBody, false), http2::ErrorCode::NoError);
@@ -985,9 +985,9 @@ TEST(HttpClientHttp2TransportTest, PooledReuseDrainsFramesStillArrivingOnResetSt
   config.maxResponseBytes = 10000;  // below the size of the LargeBody response
   HttpClient client(config);
 
-  static constexpr std::array<std::byte, 4096> kPayload{};
+  static constexpr std::byte kPayload[4096]{};
   RawBytes dataFrame;
-  http2::WriteFrame(dataFrame, http2::FrameType::Data, 0, 1, kPayload.size());
+  http2::WriteFrame(dataFrame, http2::FrameType::Data, 0, 1, sizeof(kPayload));
   dataFrame.append(std::span<const std::byte>(kPayload));
   RawBytes goAwayFrame;
   http2::WriteGoAwayFrame(goAwayFrame, 1, http2::ErrorCode::NoError, http2::ErrorMsg::NoError);

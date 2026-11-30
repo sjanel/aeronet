@@ -1,7 +1,6 @@
 #include "aeronet/websocket-upgrade.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <limits>
 #include <string_view>
@@ -15,17 +14,21 @@ namespace aeronet {
 namespace {
 
 [[nodiscard]] constexpr bool IsBase64Symbol(char ch) noexcept {
+  struct IsBase64Table {
+    bool valid[std::numeric_limits<unsigned char>::max() + 1];
+  };
+
   // Tells whether a byte is one of the 64 symbols of the base64 alphabet ('=' padding excluded).
-  static constexpr auto kIsBase64SymbolTable = [] {
+  static constexpr IsBase64Table kIsBase64SymbolTable = [] {
     // One entry per byte value: header values may hold bytes 0x80-0xFF (obs-text, RFC 9110 §5.5).
-    std::array<bool, std::numeric_limits<unsigned char>::max() + 1> table{};
-    for (char ch : kB64Table) {
-      table[static_cast<unsigned char>(ch)] = true;
+    IsBase64Table table{};
+    for (char ch : kB64Table.data) {
+      table.valid[static_cast<unsigned char>(ch)] = true;
     }
     return table;
   }();
 
-  return kIsBase64SymbolTable[static_cast<unsigned char>(ch)];
+  return kIsBase64SymbolTable.valid[static_cast<unsigned char>(ch)];
 }
 }  // namespace
 
@@ -46,11 +49,11 @@ B64EncodedSha1 ComputeWebSocketAccept(std::string_view key) {
 
   static constexpr auto b64EncodedSz = B64EncodedLen(sizeof(hash));
 
-  static_assert(b64EncodedSz == B64EncodedSha1{}.size(), "Unexpected B64EncodedSha1 size");
+  static_assert(b64EncodedSz == B64EncodedSha1::size(), "Unexpected B64EncodedSha1 size");
 
   B64EncodedSha1 ret;
 
-  B64Encode(std::string_view(hash.data(), hash.size()), ret.data(), ret.data() + ret.size());
+  B64Encode(std::string_view(hash.data, sizeof(hash.data)), ret.data(), ret.data() + B64EncodedSha1::size());
 
   return ret;
 }

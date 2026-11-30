@@ -1,7 +1,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -315,7 +314,7 @@ TEST(ZstdEncoderDecoderTest, MaxCompressedBytesAndEndAreSane) {
 }
 
 TEST(ZstdEncoderDecoderTest, StreamingRoundTripsAcrossChunkSplits) {
-  static constexpr std::array kSplits{1ULL, 7ULL, 257ULL, 8192ULL, 10000ULL};
+  static constexpr uint64_t kSplits[]{1ULL, 7ULL, 257ULL, 8192ULL, 10000ULL};
   for (const auto& payload : SamplePayloads()) {
     for (const auto split : kSplits) {
       SCOPED_TRACE(testing::Message() << "payload bytes=" << payload.size() << " split=" << split);
@@ -325,7 +324,7 @@ TEST(ZstdEncoderDecoderTest, StreamingRoundTripsAcrossChunkSplits) {
 }
 
 TEST(ZstdEncoderDecoderTest, StreamingDecoderHandlesChunkSplits) {
-  static constexpr std::array<std::size_t, 4> kDecodeSplits{1U, 7U, 257U, 4096U};
+  static constexpr std::size_t kDecodeSplits[]{1U, 7U, 257U, 4096U};
   for (const auto& payload : SamplePayloads()) {
     for (const auto split : kDecodeSplits) {
       SCOPED_TRACE(testing::Message() << "payload bytes=" << payload.size() << " decode split=" << split);

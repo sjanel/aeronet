@@ -100,7 +100,7 @@ class FrameServer {
     const auto accept =
         aeronet::ComputeWebSocketAccept(std::string_view(head).substr(lower.find(kKeyLine) + kKeyLine.size(), 24));
     std::string response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n";
-    response.append("Sec-WebSocket-Accept: ").append(accept.data(), accept.size()).append("\r\n\r\n");
+    response.append("Sec-WebSocket-Accept: ").append(accept.view()).append("\r\n\r\n");
     if (SendAll(fd, response)) {
       if (_frames.empty()) {
         while (::recv(fd, buf, sizeof(buf), 0) > 0) {

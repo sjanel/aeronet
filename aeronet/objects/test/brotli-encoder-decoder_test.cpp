@@ -1,7 +1,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -555,7 +554,7 @@ TEST(BrotliEncoderDecoderTest, StreamingRoundTripsAcrossChunkSplits) {
   CompressionConfig cfg;
   BrotliEncoder encoder(cfg.brotli);
 
-  static constexpr std::array kSplits{1ULL, 5ULL, 113ULL, 4096ULL, 10000ULL};
+  static constexpr std::size_t kSplits[]{1ULL, 5ULL, 113ULL, 4096ULL, 10000ULL};
   for (const auto& payload : SamplePayloads()) {
     for (const auto split : kSplits) {
       SCOPED_TRACE(testing::Message() << "payload bytes=" << payload.size() << " split=" << split);
@@ -567,7 +566,7 @@ TEST(BrotliEncoderDecoderTest, StreamingRoundTripsAcrossChunkSplits) {
 TEST(BrotliEncoderDecoderTest, StreamingDecoderHandlesChunkSplits) {
   CompressionConfig cfg;
   BrotliEncoder encoder(cfg.brotli);
-  static constexpr std::array<std::size_t, 4> kDecodeSplits{1U, 7U, 257U, 4096U};
+  static constexpr std::size_t kDecodeSplits[]{1U, 7U, 257U, 4096U};
   for (const auto& payload : SamplePayloads()) {
     for (const auto split : kDecodeSplits) {
       SCOPED_TRACE(testing::Message() << "payload bytes=" << payload.size() << " decode split=" << split);

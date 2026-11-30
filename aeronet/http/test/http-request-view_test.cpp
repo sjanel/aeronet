@@ -3,7 +3,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -2348,14 +2347,14 @@ RawChars RandomBuffer(FuzzRng& rng, std::size_t size) {
 
 // Generate semi-valid HTTP request-like data
 RawChars SemiValidRequest(FuzzRng& rng) {
-  static constexpr std::array kMethods{"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE"};
-  static constexpr std::array kVersions{"HTTP/1.0", "HTTP/1.1", "HTTP/2.0", "HTTP/0.9", "HTXP/1.1"};
+  static constexpr std::string_view kMethods[]{"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE"};
+  static constexpr std::string_view kVersions[]{"HTTP/1.0", "HTTP/1.1", "HTTP/2.0", "HTTP/0.9", "HTXP/1.1"};
 
   RawChars buf;
 
   // Method
   if (rng.coin()) {
-    buf.append(kMethods[rng.range(0, kMethods.size())]);
+    buf.append(kMethods[rng.range(0, std::size(kMethods))]);
   } else {
     // Random method-like token
     std::size_t len = rng.range(1, 10);
@@ -2405,7 +2404,7 @@ RawChars SemiValidRequest(FuzzRng& rng) {
 
   // Version
   if (rng.coin()) {
-    buf.append(kVersions[rng.range(0, kVersions.size())]);
+    buf.append(kVersions[rng.range(0, std::size(kVersions))]);
   } else {
     std::size_t len = rng.range(0, 15);
     for (std::size_t ii = 0; ii < len; ++ii) {
@@ -2853,7 +2852,7 @@ TEST_F(HttpRequestViewTest, MakeResponseBytesBodyAndCustomContentType) {
   auto st = reqSet(BuildRaw("GET", "/test", "HTTP/1.1"));
   ASSERT_EQ(st, http::StatusCodeOK);
 
-  const std::array<std::byte, 8> pngHeader = {
+  static constexpr std::byte pngHeader[]{
       std::byte{0x89}, std::byte{0x50}, std::byte{0x4e}, std::byte{0x47},
       std::byte{0x0d}, std::byte{0x0a}, std::byte{0x1a}, std::byte{0x0a},
   };
@@ -2869,7 +2868,7 @@ TEST_F(HttpRequestViewTest, MakeResponseStatusCodeBytesBodyAndContentType) {
   auto st = reqSet(BuildRaw("GET", "/test", "HTTP/1.1"));
   ASSERT_EQ(st, http::StatusCodeOK);
 
-  const std::array<std::byte, 4> data = {std::byte{0x01}, std::byte{0x02}, std::byte{0x03}, std::byte{0x04}};
+  static constexpr std::byte data[]{std::byte{0x01}, std::byte{0x02}, std::byte{0x03}, std::byte{0x04}};
   auto resp = req.makeResponse(http::StatusCodePartialContent, std::span<const std::byte>{data}, "application/binary");
 
   EXPECT_EQ(resp.status(), http::StatusCodePartialContent);

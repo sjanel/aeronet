@@ -2,7 +2,6 @@
 // HttpClient: both protocols must answer them the same way.
 #include <gtest/gtest.h>
 
-#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -1010,8 +1009,12 @@ TEST_P(ProtocolParity, StreamedFileWithoutBytesCompletesTheResponse) {
     http::Method method;
     std::string_view target;
   };
-  static constexpr std::array kCases{Case{http::Method::HEAD, "/file"}, Case{http::Method::GET, "/empty-file"},
-                                     Case{http::Method::HEAD, "/empty-file"}, Case{http::Method::GET, "/empty-slice"}};
+  static constexpr Case kCases[]{
+      Case{http::Method::HEAD, "/file"},
+      Case{http::Method::GET, "/empty-file"},
+      Case{http::Method::HEAD, "/empty-file"},
+      Case{http::Method::GET, "/empty-slice"},
+  };
   HttpClientConfig cfg;
   cfg.withHttpVersion(GetParam());
   // A response that never ends fails the test in a few seconds.

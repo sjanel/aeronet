@@ -33,9 +33,11 @@ WebSocketConfig NoDeflateConfig() {
 TEST(WebSocketClientHandshake, GeneratesValidDistinctKeys) {
   const WebSocketKey key1 = GenerateWebSocketKey();
   const WebSocketKey key2 = GenerateWebSocketKey();
-  EXPECT_TRUE(IsValidWebSocketKey(std::string_view(key1.data(), key1.size())));
-  EXPECT_TRUE(IsValidWebSocketKey(std::string_view(key2.data(), key2.size())));
-  EXPECT_NE(key1, key2);
+
+  EXPECT_TRUE(IsValidWebSocketKey(key1.sv()));
+  EXPECT_TRUE(IsValidWebSocketKey(key2.sv()));
+
+  EXPECT_NE(key1.sv(), key2.sv());
 }
 
 TEST(WebSocketClientHandshake, AcceptsAValidResponse) {

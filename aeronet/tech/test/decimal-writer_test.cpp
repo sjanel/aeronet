@@ -2,7 +2,6 @@
 
 #include <gtest/gtest.h>
 
-#include <array>
 #include <bit>
 #include <charconv>
 #include <cstdint>
@@ -26,7 +25,7 @@ char refBuf[std::numeric_limits<uintmax_t>::digits10 + 2];
 // Powers of ten from 10^0 to 10^19 (10^19 still fits in a uint64_t, max being ~1.8447e19).
 // Used to probe digit-count transition boundaries, a classic source of off-by-one bugs
 // in hand-written integer-to-string routines.
-constexpr std::array<uint64_t, 20> kPow10 = {
+constexpr uint64_t kPow10[]{
     1ULL,
     10ULL,
     100ULL,

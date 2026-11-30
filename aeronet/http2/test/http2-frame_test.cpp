@@ -3,7 +3,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -79,11 +78,11 @@ TEST(Http2Frame, ParseFrameHeaderWithLength) {
 }
 
 TEST(Http2Frame, WriteFrameHeader) {
-  std::array<std::byte, 9> buffer;
+  std::byte buffer[9];
 
   const FrameHeader header(100, FrameType::Data, FrameFlags::DataEndStream, 5);
 
-  WriteFrameHeader(buffer.data(), header);
+  WriteFrameHeader(buffer, header);
 
   // Verify the written bytes
   EXPECT_EQ(buffer[0], std::byte{0x00});
@@ -99,7 +98,7 @@ TEST(Http2Frame, WriteFrameHeader) {
 // ============================
 
 TEST(Http2Frame, ParseDataFrameSimple) {
-  std::array<std::byte, 5> payload = {std::byte{'h'}, std::byte{'e'}, std::byte{'l'}, std::byte{'l'}, std::byte{'o'}};
+  std::byte payload[]{std::byte{'h'}, std::byte{'e'}, std::byte{'l'}, std::byte{'l'}, std::byte{'o'}};
 
   const FrameHeader header(5, FrameType::Data, FrameFlags::DataEndStream, 1);
 
@@ -155,9 +154,9 @@ TEST(Http2Frame, FrameHeaderMaxFieldValues) {
   EXPECT_EQ(header.flags(), 0xFF);
   EXPECT_EQ(header.streamId(), kMaxWindowSize);
 
-  std::array<std::byte, FrameHeader::kSize> buffer;
-  WriteFrameHeader(buffer.data(), header);
-  for (std::size_t pos = 0; pos < buffer.size(); ++pos) {
+  std::byte buffer[FrameHeader::kSize];
+  WriteFrameHeader(buffer, header);
+  for (std::size_t pos = 0; pos < std::size(buffer); ++pos) {
     EXPECT_EQ(buffer[pos], pos == 5 ? std::byte{0x7F} : std::byte{0xFF}) << "byte " << pos;
   }
   EXPECT_EQ(ParseFrameHeader(buffer), header);
@@ -177,8 +176,8 @@ TEST(Http2Frame, FrameHeaderFieldsDoNotOverlap) {
   EXPECT_EQ(header.flags(), 0x5A);
   EXPECT_EQ(header.streamId(), 0x01020304U);
 
-  std::array<std::byte, FrameHeader::kSize> buffer;
-  WriteFrameHeader(buffer.data(), header);
+  std::byte buffer[FrameHeader::kSize];
+  WriteFrameHeader(buffer, header);
   const std::byte expected[]{
       std::byte{0x0A}, std::byte{0x0B}, std::byte{0x0C},                   // length
       std::byte{0x04},                                                     // type: SETTINGS
@@ -194,8 +193,8 @@ TEST(Http2Frame, FrameHeaderReservedBitIsIgnored) {
   const FrameHeader built(0, FrameType::Ping, FrameFlags::None, 0x80000007U);
   EXPECT_EQ(built.streamId(), 7U);
 
-  std::array<std::byte, FrameHeader::kSize> buffer;
-  WriteFrameHeader(buffer.data(), built);
+  std::byte buffer[FrameHeader::kSize];
+  WriteFrameHeader(buffer, built);
   EXPECT_EQ(buffer[5], std::byte{0x00});
   EXPECT_EQ(buffer[8], std::byte{0x07});
 
@@ -664,13 +663,13 @@ TEST(Http2Frame, ParseWindowUpdateFrameInvalidLength) {
 
 TEST(Http2Frame, RoundTripDataFrame) {
   RawBytes buffer;
-  std::array<std::byte, 10> data;
+  std::byte data[10];
   for (int idx = 0; idx < 10; ++idx) {
     data[static_cast<std::size_t>(idx)] = static_cast<std::byte>(idx);
   }
 
-  std::byte* pData = PrepareDataFrameGetStartPtr(buffer, 7, static_cast<uint32_t>(data.size()), true);
-  Copy(data.data(), data.size(), pData);
+  std::byte* pData = PrepareDataFrameGetStartPtr(buffer, 7, static_cast<uint32_t>(std::size(data)), true);
+  Copy(data, std::size(data), pData);
 
   auto span = std::span<const std::byte>(reinterpret_cast<const std::byte*>(buffer.data()), buffer.size());
   FrameHeader header = ParseFrameHeader(span);

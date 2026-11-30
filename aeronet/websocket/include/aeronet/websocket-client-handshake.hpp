@@ -1,6 +1,5 @@
 #pragma once
 
-#include <array>
 #include <string_view>
 
 #include "aeronet/websocket-config.hpp"
@@ -12,7 +11,11 @@
 namespace aeronet::websocket {
 
 /// A Sec-WebSocket-Key value: the base64 encoding of 16 random bytes (RFC 6455 §4.1).
-using WebSocketKey = std::array<char, 24>;
+struct WebSocketKey {
+  [[nodiscard]] std::string_view sv() const noexcept { return {data, sizeof(data)}; }
+
+  char data[24];
+};
 
 /// A new Sec-WebSocket-Key, from the secure random generator of the system: each opening handshake uses a new one.
 [[nodiscard]] WebSocketKey GenerateWebSocketKey();

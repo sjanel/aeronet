@@ -2,7 +2,6 @@
 
 #include <gtest/gtest.h>
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -12,10 +11,10 @@ namespace aeronet {
 
 namespace {
 std::string FormatSize(std::uintmax_t size) {
-  std::array<char, 16> buf;
-  const auto len = static_cast<std::size_t>(WriteFormattedSize(size, buf.data()) - buf.data());
+  char buf[16];
+  const auto len = static_cast<std::size_t>(WriteFormattedSize(size, buf) - buf);
   EXPECT_EQ(len, FormattedSizeLen(size));
-  return {buf.data(), len};
+  return {buf, len};
 }
 }  // namespace
 
