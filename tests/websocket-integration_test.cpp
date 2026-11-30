@@ -32,6 +32,7 @@
 #include "aeronet/middleware.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/raw-bytes.hpp"
+#include "aeronet/request-metrics.hpp"
 #include "aeronet/router.hpp"
 #include "aeronet/test_server_fixture.hpp"
 #include "aeronet/test_util.hpp"
@@ -1232,6 +1233,37 @@ TEST_F(WebSocketTest, RequestTimeoutOfRouteDoesNotCloseWebSocket) {
   auto val = echo.value_or(ServerFrame{});
   ASSERT_TRUE(echo.has_value());
   EXPECT_EQ(PayloadToString(val.payload), "ping");
+}
+
+// An accepted upgrade is recorded once answered with 101, like any request (request metrics, access log): it was not
+// recorded at all, neither then nor when its WebSocket connection ended.
+TEST_F(WebSocketTest, AcceptedUpgradeIsRecordedInTheRequestMetrics) {
+  ts.postRouterUpdate([](Router& router) { router.setWebSocket("/echo-metrics", EchoEndpoint(WebSocketConfig{})); });
+  struct UpgradeRecord {
+    http::StatusCode status;
+    http::Method method;
+  };
+  std::mutex mutex;
+  vector<UpgradeRecord> records;
+  ts.server.setMetricsCallback([&mutex, &records](const RequestMetrics& metrics) {
+    if (metrics.path == "/echo-metrics") {
+      std::scoped_lock lock(mutex);
+      records.emplace_back(metrics.status, metrics.method);
+    }
+  });
+
+  test::ClientConnection conn(ts.port());
+  Upgrade(conn.fd(), "/echo-metrics");
+  // Echoed: the upgrade was processed. The WebSocket connection goes on.
+  SendFrame(conn.fd(), BuildClientTextFrame("recorded?"));
+  const auto echo = ReceiveServerFrame(conn.fd(), 1000ms);
+  ts.server.setMetricsCallback({});
+
+  EXPECT_TRUE(echo.has_value());
+  std::scoped_lock lock(mutex);
+  ASSERT_EQ(records.size(), 1U);
+  EXPECT_EQ(records[0].status, http::StatusCodeSwitchingProtocols);
+  EXPECT_EQ(records[0].method, http::Method::GET);
 }
 
 // ============================================================================

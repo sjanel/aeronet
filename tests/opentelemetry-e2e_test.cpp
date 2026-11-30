@@ -35,6 +35,11 @@
 #include "aeronet/test_server_fixture.hpp"
 #include "aeronet/test_util.hpp"
 #include "aeronet/tracing/tracer.hpp"
+#ifdef AERONET_ENABLE_WEBSOCKET
+#include "aeronet/router.hpp"
+#include "aeronet/websocket-endpoint.hpp"
+#include "aeronet/websocket-handler.hpp"
+#endif
 
 using namespace std::chrono_literals;
 
@@ -639,6 +644,74 @@ TEST(OpenTelemetryEndToEnd, SpanOfAnAbortedRequestEndsWithItsConnection) {
   EXPECT_FALSE(hasStatus);
   EXPECT_LT(durationNs, 1000000000ULL);
 }
+
+#ifdef AERONET_ENABLE_WEBSOCKET
+// The span of an accepted WebSocket upgrade ends with its 101 response. It stayed open for the life of the WebSocket
+// connection, ended without status code when the connection ended.
+TEST(OpenTelemetryEndToEnd, SpanOfAWebSocketUpgradeEndsWithIts101) {
+  test::OtlpTestCollector collector;
+
+  TelemetryConfig telemetryCfg;
+  telemetryCfg.otelEnabled = true;
+  telemetryCfg.withEndpoint(collector.endpointForTraces());
+  telemetryCfg.withServiceName("aeronet-websocket-upgrade-e2e");
+  telemetryCfg.withSampleRate(1.0);
+  telemetryCfg.exportInterval = std::chrono::milliseconds{100};
+  telemetryCfg.exportTimeout = std::chrono::milliseconds{99};
+
+  HttpServerConfig serverCfg;
+  serverCfg.withTelemetryConfig(telemetryCfg);
+
+  test::TestServer server(serverCfg);
+  server.postRouterUpdate([](Router& router) {
+    router.setWebSocket("/ws", WebSocketEndpoint::WithCallbacks(websocket::WebSocketCallbacks{}));
+  });
+
+  // The WebSocket connection stays open while the spans are exported.
+  test::ClientConnection cnx(server.port());
+  test::sendAll(cnx.fd(),
+                "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+  test::setRecvTimeout(cnx.fd(), 1s);
+  ASSERT_TRUE(test::RecvHead(cnx.fd()).starts_with("HTTP/1.1 101"));
+
+  int nbUpgradeSpans = 0;
+  int64_t status = 0;
+  for (const auto deadline = std::chrono::steady_clock::now() + 1500ms;
+       nbUpgradeSpans == 0 && std::chrono::steady_clock::now() < deadline;) {
+    try {
+      const auto req = collector.waitForRequest(100ms);
+      if (req.path != "/v1/traces") {
+        continue;
+      }
+      ::opentelemetry::proto::collector::trace::v1::ExportTraceServiceRequest proto;
+      ASSERT_TRUE(proto.ParseFromString(req.body));
+      for (const auto& rs : proto.resource_spans()) {
+        for (const auto& ss : rs.scope_spans()) {
+          for (const auto& span : ss.spans()) {
+            bool isUpgrade = false;
+            int64_t spanStatus = 0;
+            for (const auto& attr : span.attributes()) {
+              isUpgrade = isUpgrade || (attr.key() == "http.target" && attr.value().string_value() == "/ws");
+              if (attr.key() == "http.status_code") {
+                spanStatus = attr.value().int_value();
+              }
+            }
+            if (span.name() == "http.request" && isUpgrade) {
+              ++nbUpgradeSpans;
+              status = spanStatus;
+            }
+          }
+        }
+      }
+    } catch (const std::exception&) {
+      log::error("periodic exports are asynchronous: keep polling until the deadline.");
+    }
+  }
+  EXPECT_EQ(nbUpgradeSpans, 1);
+  EXPECT_EQ(status, http::StatusCodeSwitchingProtocols);
+}
+#endif
 
 // Spans end on the event loop thread. Exporting them there would stall all the connections of the server until the
 // collector answers - here until the exporter timeout (10 s by default) after each request.
