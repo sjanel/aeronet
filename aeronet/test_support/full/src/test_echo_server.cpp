@@ -40,6 +40,40 @@ namespace {
 // How often the echo thread looks at its stop flag: the upper bound of the time spent destroying an EchoServer.
 constexpr auto kStopCheckPeriod = std::chrono::milliseconds{10};
 
+// The echo server gives up on a peer that neither sends nor takes any byte for this long.
+constexpr auto kMaxIdle = std::chrono::seconds{3};
+
+// Writes 'data' back to the peer of 'fd', whose send timeout is kStopCheckPeriod. Backpressure is not idleness: it
+// gives up only once the peer took no byte for kMaxIdle, like the receive side, or when the server stops. A total
+// budget (sendAll() gives 500 ms) would lose the tunnels of a test process that a loaded CI runner starves of CPU for a
+// while.
+bool EchoBack(NativeHandle fd, std::string_view data, const std::atomic<bool>& stopFlag) {
+  auto idleDeadline = std::chrono::steady_clock::now() + kMaxIdle;
+  while (!data.empty()) {
+    const int64_t sent = SafeSend(fd, data.data(), data.size());
+    if (sent > 0) {
+      data.remove_prefix(static_cast<std::size_t>(sent));
+      idleDeadline = std::chrono::steady_clock::now() + kMaxIdle;
+      continue;
+    }
+    const int err = LastSystemError();
+    // The send timeout elapsed (WSAETIMEDOUT on Windows), or the blocking send was interrupted.
+    if (sent == -1 && (err == error::kWouldBlock || err == error::kTimedOut || err == error::kInterrupted)) {
+      if (stopFlag.load(std::memory_order_acquire)) {
+        return false;
+      }
+      if (std::chrono::steady_clock::now() >= idleDeadline) {
+        log::error("Echo server peer took no byte for {} s", kMaxIdle.count());
+        return false;
+      }
+      continue;
+    }
+    log::error("Echo server send failed with error {}", err);
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 EchoServer::EchoServer(BaseFd sock, uint16_t pt, std::shared_ptr<std::atomic<bool>> sf, std::thread thr)
@@ -182,10 +216,10 @@ EchoServer StartEchoServer(int family) {
       }
       // macOS: a send to a peer that closed (the tunnel under test) must fail with EPIPE, not kill the test process.
       SetNoSigPipe(clientFd.fd());
-      // Break out after a bounded idle period with no traffic.
+      // Break out after a bounded idle period with no traffic, looking at the stop flag meanwhile.
       setRecvTimeout(clientFd.fd(), kStopCheckPeriod);
-      const auto maxIdle = std::chrono::seconds{3};
-      auto idleDeadline = std::chrono::steady_clock::now() + maxIdle;
+      setSendTimeout(clientFd.fd(), kStopCheckPeriod);
+      auto idleDeadline = std::chrono::steady_clock::now() + kMaxIdle;
       char buf[16384];
 
       while (true) {
@@ -221,18 +255,11 @@ EchoServer StartEchoServer(int family) {
         if (recvBytes == 0) {
           break;
         }
-        idleDeadline = std::chrono::steady_clock::now() + maxIdle;
-
-        try {
-          sendAll(clientFd.fd(), std::string_view(buf, static_cast<std::size_t>(recvBytes)));
-          // Reset idle deadline after successful send — time spent blocked in
-          // ::send() (due to TCP backpressure on small-buffer platforms like
-          // macOS/Windows) is NOT idle time and must not count towards maxIdle.
-          idleDeadline = std::chrono::steady_clock::now() + maxIdle;
-        } catch (const std::exception& ex) {
-          log::error("Exception in echo server thread while sending data: {}", ex.what());
+        if (!EchoBack(clientFd.fd(), std::string_view(buf, static_cast<std::size_t>(recvBytes)), *stopFlag)) {
           break;
         }
+        // The time spent waiting for the peer to take the echo is not idle time either.
+        idleDeadline = std::chrono::steady_clock::now() + kMaxIdle;
       }
     } catch (const std::exception& ex) {
       log::error("Exception in echo server thread: {}", ex.what());
