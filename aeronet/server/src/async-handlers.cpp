@@ -196,12 +196,17 @@ void Http1Pipeline::resumeAsyncHandler(ConnectionIt cnxIt) {
     // It may have just started waiting for its body, or stopped: the timers of its client follow. They restart now, the
     // client not being responsible for the time spent by the deferred work. Not while output waits for the socket (its
     // 100 Continue, or the responses to the requests pipelined before it), which stops the reading: once it is written,
-    // from the serving of the input (see handleAsyncBodyProgress()), as after Http1Pipeline::processRequests().
+    // from the serving of the input (see handleAsyncBodyProgress()), as after Http1Pipeline::processRequests(). The
+    // output only batched while the input is served (see ConnectionIo::batchOutputOf()) does not wait for the socket:
+    // processRequests() writes it, and suspends them only if it then waits.
     state.lastActivity = std::chrono::steady_clock::now();
     _pCtx->maintenance.refreshKeepAliveDeadline(cnxIt);
     _pCtx->maintenance.trackBodyReception(state, asyncHandlerState.isWorking());
-    if (state.hasPendingOutputOrFile()) {
+    if (state.waitingWritable && state.hasPendingOutputOrFile()) {
       _pCtx->maintenance.suspendReadTimers(state);
+      // As in processRequests(): the input left behind (at least the head of the request) is served again once the
+      // output drained, whatever drained it (a writable event, or a flush retried by the maintenance sweep).
+      (void)state.stopReadingIfOutputBlocked();
     }
   }
 }
