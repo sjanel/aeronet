@@ -207,7 +207,7 @@ struct ConnectionState : public ConnectionInfo {
   // Progress of the decoding of the chunked body of the HTTP/1 request at the head of inBuffer, kept between the reads
   // of that body: each one decodes the chunks received since the previous one only, instead of the whole body again.
   // The chunks decoded are in bodyAndTrailersBuffer (unless the body is decompressed from its chunks, which are then
-  // not copied): it must be kept as is until the body is complete.
+  // not copied, decided with its first chunk): it must be kept as is until the body is complete.
   struct ChunkedBodyProgress {
     bool operator==(const ChunkedBodyProgress&) const noexcept = default;
 

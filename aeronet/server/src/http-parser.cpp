@@ -63,6 +63,14 @@ void CollectChunks(std::span<const char> input, std::size_t pos, vector<std::str
   }
 }
 
+// Tells whether the chunks decoded so far of the chunked body of the request of 'state' (at least one) were copied to
+// its bodyAndTrailersBuffer, rather than left in the input to decompress the body from them. The decoded chunks are not
+// empty (an empty one is the last-chunk): when copied, they are in the buffer, before the trailers of the body if they
+// were decoded.
+bool ChunksCopied(const ConnectionState& state) noexcept {
+  return state.bodyAndTrailersBuffer.size() != state.pendingRequest.trailerLen;
+}
+
 }  // namespace
 
 Http1Pipeline::BodyDecodeStatus Http1Pipeline::decodeBodyIfReady(ConnectionIt cnxIt, std::span<char> input,
@@ -124,12 +132,14 @@ Http1Pipeline::BodyDecodeStatus Http1Pipeline::decodeChunkedBody(ConnectionIt cn
   ConnectionState::ChunkedBodyProgress& progress = state.pendingRequest.chunkedBody;
   RawChars& bodyAndTrailers = state.bodyAndTrailersBuffer;
 
-  // Check if we should use direct decompression (avoids copying compressed chunks to bodyAndTrailers)
-  const bool decompressFromChunks = HttpCodec::WillDecompress(_pCtx->config.decompression, request.headers());
-
   // The chunks decoded by the previous reads of this body are not decoded again: this one continues where the last one
   // stopped, at the size line of the first chunk not complete.
   const bool resumed = progress.pos != 0;
+  // A body to decompress is decompressed directly from its chunks, left in the input instead of copied to
+  // bodyAndTrailers. Decided with its first chunk, and kept until the body ends: a configuration update while it is
+  // received does not split its chunks between the two places.
+  const bool decompressFromChunks =
+      resumed ? !ChunksCopied(state) : HttpCodec::WillDecompress(_pCtx->config.decompression, request.headers());
   std::size_t pos = progress.pos;
   std::size_t bodySize = progress.bodySize;
   if (!resumed) {
@@ -231,7 +241,9 @@ bool Http1Pipeline::finishDeferredChunkedBody(ConnectionIt cnxIt) {
   const std::size_t compressedSize = state.pendingRequest.chunkedBody.bodySize;
   vector<std::string_view>& compressedChunks = _pCtx->sharedBuffers.sv;
   compressedChunks.clear();
-  if (compressedSize != 0 && HttpCodec::WillDecompress(_pCtx->config.decompression, request.headers())) {
+  // Decompressed from its chunks if decided so when its first chunk was decoded (see decodeChunkedBody()), whatever the
+  // configuration is now.
+  if (compressedSize != 0 && !ChunksCopied(state)) {
     // The request starts the input buffer, where its body is received.
     CollectChunks(state.inBuffer, request.headSpanSize(), compressedChunks);
   }

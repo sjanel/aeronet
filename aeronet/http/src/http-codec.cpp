@@ -899,8 +899,8 @@ RequestDecompressionResult HttpCodec::DecompressChunkedBody(DecompressionState& 
                                                             RawChars& tmpBuffer) {
   auto& headersMap = request._headers;
   const auto encodingHeaderIt = headersMap.find(http::ContentEncoding);
-  assert(encodingHeaderIt != headersMap.end());  // this shouldn't happen, WillDecompress was checked before
-  assert(decompressionConfig.enable);
+  // WillDecompress was checked when the body started to be received (decompression may have been disabled since).
+  assert(encodingHeaderIt != headersMap.end());
 
   std::string_view src;
 
