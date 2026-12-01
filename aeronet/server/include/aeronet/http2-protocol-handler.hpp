@@ -101,6 +101,12 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
 
   [[nodiscard]] std::size_t pendingOutputSize() const noexcept override { return _connection.pendingOutputSize(); }
 
+  /// The input is read while the output waits for the socket, up to the high-water mark where the frame processing
+  /// stops (maxOutboundBufferBytes): the client keeps sending frames while it receives (the acknowledgement of the
+  /// SETTINGS, WINDOW_UPDATE, the bodies of its uploads), and the output of a download may never be written entirely
+  /// before its end, the pending sends refilling it each time it is.
+  [[nodiscard]] bool outputBlocksInput() const noexcept override;
+
   /// Records the write as progress of the client: of the responses waiting for the output (see
   /// StreamState::waitsForOutput), and of the connection for its PING keepalive. Resumes the pending sends once the
   /// output is written.

@@ -806,6 +806,11 @@ ErrorCode Http2ProtocolHandler::sendPendingFileBody(uint32_t streamId, FilePaylo
   return ErrorCode::NoError;
 }
 
+bool Http2ProtocolHandler::outputBlocksInput() const noexcept {
+  // The high-water mark of processInput(): below it, the frames read are processed.
+  return _connection.pendingOutputSize() >= _pCtx->config.maxOutboundBufferBytes;
+}
+
 void Http2ProtocolHandler::onOutputWritten(std::size_t bytesWritten) {
   assert(bytesWritten != 0);
   _connection.onOutputWritten(bytesWritten);

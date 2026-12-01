@@ -187,7 +187,9 @@ std::string MakeOcspResponseDer(int status) {
 
 std::string MakeSuccessfulOcspResponseDer() { return MakeOcspResponseDer(OCSP_RESPONSE_STATUS_SUCCESSFUL); }
 
-std::string MakeCrlPem(const std::pair<std::string, std::string>& issuer, bool revokeIssuerCertificate) {
+// A CRL signed by 'issuer' {certificate, key}, revoking 'revokedCertPem' unless empty. A CA issues the revoked
+// certificate: OpenSSL does not check the revocation of a self-signed one, which would revoke itself (since 3.5.10).
+std::string MakeCrlPem(const std::pair<std::string, std::string>& issuer, std::string_view revokedCertPem = {}) {
   auto certBio = MakeMemBio(issuer.first.data(), static_cast<int>(issuer.first.size()));
   auto certificate = MakeX509(::PEM_read_bio_X509(certBio.get(), nullptr, nullptr, nullptr));
   auto keyBio = MakeMemBio(issuer.second.data(), static_cast<int>(issuer.second.size()));
@@ -205,11 +207,13 @@ std::string MakeCrlPem(const std::pair<std::string, std::string>& issuer, bool r
       ::X509_CRL_set1_nextUpdate(crl.get(), nextUpdate.get()) != 1) {
     throw std::runtime_error("Failed to set test CRL validity");
   }
-  if (revokeIssuerCertificate) {
+  if (!revokedCertPem.empty()) {
+    auto revokedCertBio = MakeMemBio(revokedCertPem.data(), static_cast<int>(revokedCertPem.size()));
+    auto revokedCert = MakeX509(::PEM_read_bio_X509(revokedCertBio.get(), nullptr, nullptr, nullptr));
     std::unique_ptr<X509_REVOKED, decltype(&::X509_REVOKED_free)> revoked(::X509_REVOKED_new(), &::X509_REVOKED_free);
     std::unique_ptr<ASN1_TIME, decltype(&::ASN1_TIME_free)> revokedAt(::ASN1_TIME_new(), &::ASN1_TIME_free);
     if (!revoked || !revokedAt || ::X509_gmtime_adj(revokedAt.get(), -30) == nullptr ||
-        ::X509_REVOKED_set_serialNumber(revoked.get(), ::X509_get_serialNumber(certificate.get())) != 1 ||
+        ::X509_REVOKED_set_serialNumber(revoked.get(), ::X509_get_serialNumber(revokedCert.get())) != 1 ||
         ::X509_REVOKED_set_revocationDate(revoked.get(), revokedAt.get()) != 1 ||
         ::X509_CRL_add0_revoked(crl.get(), revoked.release()) != 1) {
       throw std::runtime_error("Failed to add test CRL entry");
@@ -250,7 +254,9 @@ std::string ConvertCrlPemToDer(std::string_view pem) {
   return {reinterpret_cast<const char*>(owned.get()), static_cast<std::size_t>(size)};
 }
 
-void InstallClientCertificate(SslTestPair& pair, const std::pair<std::string, std::string>& certKey) {
+// Installs the client certificate {certificate, key}, sent along with 'intermediateCertPem' unless empty.
+void InstallClientCertificate(SslTestPair& pair, const std::pair<std::string, std::string>& certKey,
+                              std::string_view intermediateCertPem = {}) {
   auto certBio = MakeMemBio(certKey.first.data(), static_cast<int>(certKey.first.size()));
   auto certificate = MakeX509(::PEM_read_bio_X509(certBio.get(), nullptr, nullptr, nullptr));
   auto keyBio = MakeMemBio(certKey.second.data(), static_cast<int>(certKey.second.size()));
@@ -258,6 +264,13 @@ void InstallClientCertificate(SslTestPair& pair, const std::pair<std::string, st
   if (::SSL_use_certificate(pair.clientSsl.get(), certificate.get()) != 1 ||
       ::SSL_use_PrivateKey(pair.clientSsl.get(), key.get()) != 1) {
     throw std::runtime_error("Failed to install TLS client certificate");
+  }
+  if (!intermediateCertPem.empty()) {
+    auto intermediateBio = MakeMemBio(intermediateCertPem.data(), static_cast<int>(intermediateCertPem.size()));
+    auto intermediate = MakeX509(::PEM_read_bio_X509(intermediateBio.get(), nullptr, nullptr, nullptr));
+    if (::SSL_add1_chain_cert(pair.clientSsl.get(), intermediate.get()) != 1) {
+      throw std::runtime_error("Failed to install the intermediate certificate of the TLS client certificate");
+    }
   }
 }
 
@@ -564,7 +577,7 @@ TEST(TlsContextTest, MissingCrlFailsAtContextCreation) {
 
 TEST(TlsContextTest, LoadsPemOrDerCrlAndEnablesLeafOrFullChainChecks) {
   auto clientCert = CertKeyCache::Get().client;
-  const std::string crlPem = MakeCrlPem(clientCert, false);
+  const std::string crlPem = MakeCrlPem(clientCert);
   test::ScopedTempDir tmpDir;
 
   for (const std::string& crl : {crlPem, ConvertCrlPemToDer(crlPem)}) {
@@ -587,18 +600,23 @@ TEST(TlsContextTest, LoadsPemOrDerCrlAndEnablesLeafOrFullChainChecks) {
 }
 
 TEST(TlsContextTest, CrlRejectsRevokedClientCertificate) {
-  auto clientCert = CertKeyCache::Get().client;
-  const std::string crlPem = MakeCrlPem(clientCert, true);
+  // The intermediate CA issuing the client certificate revokes it in its CRL. The same CA without the revocation is the
+  // control: the handshake fails for the revocation alone.
+  const auto chain = test::MakeCertificateChain("client.example.com");
+  const std::pair<std::string, std::string> crlIssuer{chain.intermediateCertPem, chain.intermediateKeyPem};
   test::ScopedTempDir tmpDir;
-  test::ScopedTempFile crlFile(tmpDir, crlPem);
-  TLSConfig cfg = MakeTlsConfig({"http/1.1"}, false);
-  cfg.requireClientCert = true;
-  cfg.withTlsTrustedClientCert(clientCert.first).withTlsCrlFile(crlFile.filePath().string());
-  SslTestPair pair(std::move(cfg), {"http/1.1"});
-  InstallClientCertificate(pair, clientCert);
+  for (const bool revoke : {false, true}) {
+    test::ScopedTempFile crlFile(tmpDir, MakeCrlPem(crlIssuer, revoke ? chain.leafCertPem : std::string_view{}));
+    TLSConfig cfg = MakeTlsConfig({"http/1.1"}, false);
+    cfg.requireClientCert = true;
+    cfg.withTlsTrustedClientCert(chain.rootCertPem).withTlsCrlFile(crlFile.filePath().string());
+    SslTestPair pair(std::move(cfg), {"http/1.1"});
+    InstallClientCertificate(pair, {chain.leafCertPem, chain.leafKeyPem}, chain.intermediateCertPem);
 
-  EXPECT_FALSE(PerformHandshake(pair));
-  ::ERR_clear_error();
+    EXPECT_EQ(PerformHandshake(pair), !revoke);
+    EXPECT_EQ(::SSL_get_verify_result(pair.serverSsl.get()), revoke ? X509_V_ERR_CERT_REVOKED : X509_V_OK);
+    ::ERR_clear_error();
+  }
 }
 
 TEST(TlsContextTest, AppliesHardenedContextDefaults) {
@@ -1015,7 +1033,8 @@ TEST(TlsContextTest, ChangedInputFileCoversEveryFileInput) {
       filePath("cert.pem", certificates.wildcard.first),
       filePath("key.pem", certificates.wildcard.second),
       filePath("ocsp.der", MakeSuccessfulOcspResponseDer()),
-      filePath("crl.pem", MakeCrlPem(certificates.client, false)),
+      filePath("crl.pem", MakeCrlPem(certificates.client)),
+      // The files of the SNI certificate.
       filePath("sni-cert.pem", certificates.serverA.first),
       filePath("sni-key.pem", certificates.serverA.second),
       filePath("sni-ocsp.der", MakeSuccessfulOcspResponseDer()),
@@ -2657,7 +2676,7 @@ TEST(TlsContextTest, SessionsDoNotResumeAfterTheCrlFileChanged) {
   const auto& certificates = CertKeyCache::Get();
   auto ticketKeyStore = std::make_shared<TlsTicketKeyStore>(std::chrono::hours{1}, 2);
   test::ScopedTempDir tmpDir;
-  test::ScopedTempFile crlFile(tmpDir, MakeCrlPem(certificates.client, false));
+  test::ScopedTempFile crlFile(tmpDir, MakeCrlPem(certificates.client));
 
   TLSConfig cfg = MakeMtlsTicketsConfig({certificates.client.first});
   cfg.withTlsCrlFile(crlFile.filePath().string());
@@ -2672,7 +2691,7 @@ TEST(TlsContextTest, SessionsDoNotResumeAfterTheCrlFileChanged) {
   std::this_thread::sleep_for(std::chrono::milliseconds{10});
   {
     std::ofstream out(crlFile.filePath(), std::ios::binary | std::ios::trunc);
-    out << MakeCrlPem(certificates.client, false) << '\n';
+    out << MakeCrlPem(certificates.client) << '\n';
   }
   TlsContext rotatedCrl(cfg, ticketKeyStore);
   auto afterRotation = HandshakeWithSession(rotatedCrl, first.session.get(), &certificates.client);

@@ -571,12 +571,12 @@ void SingleHttpServer::processBufferedInput(NativeHandle fd) {
   // high-water mark, or HTTP/1 requests pipelined behind a response that waited for the socket (not processed after a
   // close request). So can the fairness budget, once the responses to the pipelined HTTP/1 requests reached it.
   ConnectionState* pState = _ctx.connections.pConnectionState(fd);
-  if (pState == nullptr || pState->hasPendingOutput() || pState->inBuffer.empty()) {
+  if (pState == nullptr || pState->inBuffer.empty() || pState->outputBlocksInput()) {
     return;
   }
   if (pState->protocolHandler) {
     (void)processSpecialProtocolHandler(_ctx.connections.iterator(fd));
-  } else if (!pState->isSendingFile() && !pState->isTunneling() && !pState->isAnyCloseRequested()) {
+  } else if (!pState->isTunneling() && !pState->isAnyCloseRequested()) {
     (void)processHttp1Input(_ctx.connections.iterator(fd));
   }
 }
@@ -623,10 +623,10 @@ SingleHttpServer::CloseStatus SingleHttpServer::handleReadableClient(ConnectionI
   // This happens with partial writes and very commonly with TLS (SSL_read/handshake progress
   // can generate outbound records that must be written before further progress).
   // Opportunistically flush here; if still blocked on write, yield and wait for EPOLLOUT: the input is read once the
-  // output drained, edge-triggered polling not reporting it again.
+  // output drained, edge-triggered polling not reporting it again. HTTP/2 reads on up to its output high-water mark.
   if (pCnx->hasPendingOutputOrFile()) {
     _ctx.io.flushOutbound(cnxIt);
-    if (pCnx->hasPendingOutputOrFile()) {
+    if (pCnx->outputBlocksInput()) {
       // The flush waits for the writable event (a failure to register it drops the output).
       assert(pCnx->waitingWritable);
       pCnx->inputBlockedByOutput = true;
@@ -694,11 +694,17 @@ SingleHttpServer::CloseStatus SingleHttpServer::handleReadableClient(ConnectionI
 #ifdef AERONET_ENABLE_OPENSSL
       _ctx.tls.reportInterruptedHandshake(*pCnx, fd);
 #endif
-      // The reading stops while the output waits for the socket: the end of the input of a client half-closing its
-      // connection right after its requests is only read once their responses are written. (The TLS handshake that this
-      // read completed may have queued the HTTP/2 server preface, dropped with the connection.)
+      // The reading stops while the HTTP/1 output waits for the socket: the end of the input of a client half-closing
+      // its connection right after its requests is only read once their responses are written.
       assert(pCnx->outQueue.empty() && !pCnx->isSendingFile());
       pCnx->eofReceived = true;
+      if (pCnx->hasPendingOutput()) {
+        // HTTP/2 reads on while its output waits for the socket (see ConnectionState::outputBlocksInput()): its
+        // responses are written (flushed below), then it closes. (So is the server preface queued by the TLS handshake
+        // that this read completed.)
+        pCnx->requestDrainAndClose();
+        break;
+      }
       // An orderly EOF only tells that the peer stopped sending: while the kernel still sends with zerocopy, close once
       // these sends completed instead of aborting them (see ConnectionIo::closeConnection()).
       if (pCnx->hasZerocopySendsInFlight()) {
@@ -725,7 +731,7 @@ SingleHttpServer::CloseStatus SingleHttpServer::handleReadableClient(ConnectionI
       // the output drained.
       if (!drained) {
         ConnectionState& state = connections.connectionState(fd);
-        if (state.hasPendingOutputOrFile()) {
+        if (state.outputBlocksInput()) {
           state.inputBlockedByOutput = true;
         }
       }
