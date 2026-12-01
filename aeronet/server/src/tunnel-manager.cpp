@@ -205,57 +205,50 @@ void TunnelManager::refuseHttp1Tunnel(NativeHandle clientFd, std::size_t consume
 CloseStatus TunnelManager::relayInput(ConnectionIt cnxIt) {
   const auto selfFd = cnxIt->fd();
   ConnectionState& state = _ctx.connections.connectionState(cnxIt);
-  // Backpressure: while a whole output buffer waits for the peer, the bytes of this endpoint stay in its socket, which
-  // slows its sender down (TCP flow control). So do they while the HTTP/1 output of the peer waits (the 200 response,
-  // and the responses to the requests pipelined before the CONNECT request of a client): the tunnel bytes follow it,
-  // and a file response may stage its bytes in the tunnel buffer. The relay resumes once the peer wrote them (see
-  // resumeRelaysTowards()).
-  if (const auto peerIt = _ctx.connections.iterator(state.peerFd); IsValid(_ctx.connections, peerIt)) {
-    ConnectionState& peerState = _ctx.connections.connectionState(peerIt);
-    if (peerState.tunnelOrFileBuffer.size() >= _ctx.config.maxOutboundBufferBytes ||
-        peerState.hasPendingOutputOrFile()) {
-      peerState.relayPausedByBacklog = true;
-      return CloseStatus::Keep;
-    }
-  }
+  const auto peerIt = _ctx.connections.iterator(state.peerFd);
+  const bool peerValid = IsValid(_ctx.connections, peerIt);
   std::size_t bytesReadThisEvent = 0;
   bool hitEagain = false;
-  if (readInput(cnxIt, bytesReadThisEvent, hitEagain) == CloseStatus::Close) {
-    return CloseStatus::Close;
-  }
-
-  if (state.inBuffer.empty()) {
-    if (state.eofReceived) {
-      auto peerIt = _ctx.connections.iterator(state.peerFd);
-      if (IsValid(_ctx.connections, peerIt) && shutdownWrite(peerIt)) {
-        return CloseStatus::Keep;  // peer closed and cleaned up
+  // A read stops once maxOutboundBufferBytes are buffered, forwarded before the next one: the relay goes on until the
+  // socket is drained (no event reports the bytes left in it), the fairness budget of the event is spent (readInput()
+  // then defers this endpoint), or the peer has a whole output buffer to write.
+  do {
+    // Backpressure: while a whole output buffer waits for the peer, the bytes of this endpoint stay in its socket,
+    // which slows its sender down (TCP flow control). So do they while the HTTP/1 output of the peer waits (the 200
+    // response, and the responses to the requests pipelined before the CONNECT request of a client): the tunnel bytes
+    // follow it, and a file response may stage its bytes in the tunnel buffer. The relay resumes once the peer wrote
+    // them (see resumeRelaysTowards()).
+    if (peerValid) {
+      ConnectionState& peerState = _ctx.connections.connectionState(peerIt);
+      if (peerState.tunnelOrFileBuffer.size() >= _ctx.config.maxOutboundBufferBytes ||
+          peerState.hasPendingOutputOrFile()) {
+        peerState.relayPausedByBacklog = true;
+        return CloseStatus::Keep;
       }
-      // Stop reading from this side — wait for the peer to close or drain.
-      if (!_ctx.eventLoop.mod(EventLoop::EventFd{selfFd, EventOut | EventRdHup | EventEt})) [[unlikely]] {
+    }
+    if (readInput(cnxIt, bytesReadThisEvent, hitEagain) == CloseStatus::Close) {
+      return CloseStatus::Close;
+    }
+
+    if (!state.inBuffer.empty()) {
+      if (!peerValid) [[unlikely]] {
+        return CloseStatus::Close;
+      }
+      if (!forward(peerIt, state.inBuffer)) [[unlikely]] {
+        // Fatal transport error while forwarding to peer: close both sides.
         return CloseStatus::Close;
       }
     }
-    return CloseStatus::Keep;
-  }
 
-  auto peerIt = _ctx.connections.iterator(state.peerFd);
-  if (!IsValid(_ctx.connections, peerIt)) [[unlikely]] {
-    return CloseStatus::Close;
-  }
-
-  if (!forward(peerIt, state.inBuffer)) [[unlikely]] {
-    // Fatal transport error while forwarding to peer: close both sides.
-    return CloseStatus::Close;
-  }
-
-  if (state.eofReceived) {
-    if (shutdownWrite(peerIt)) {
-      return CloseStatus::Keep;  // already cleaned up
+    if (state.eofReceived) {
+      if (peerValid && shutdownWrite(peerIt)) {
+        return CloseStatus::Keep;  // peer closed and cleaned up
+      }
+      // Stop reading from this side: wait for the peer to close or drain.
+      return _ctx.eventLoop.mod(EventLoop::EventFd{selfFd, EventOut | EventRdHup | EventEt}) ? CloseStatus::Keep
+                                                                                             : CloseStatus::Close;
     }
-    if (!_ctx.eventLoop.mod(EventLoop::EventFd{selfFd, EventOut | EventRdHup | EventEt})) [[unlikely]] {
-      return CloseStatus::Close;
-    }
-  }
+  } while (!hitEagain);
   return CloseStatus::Keep;
 }
 
