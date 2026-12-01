@@ -3915,6 +3915,70 @@ TEST(HttpClientErrorE2ETest, PostOnStalePooledConnectionUsesFreshConnection) {
 }
 
 namespace {
+// A server answering the first request of its first connection, then closing that connection after reading the next
+// request, once it sent it 'answerBeforeClose': the closing of a persistent connection that the staleness check of the
+// client cannot see, as when the idle timeout of a server expires while the request is on its way. Its other
+// connections answer "second". Counts the connections in 'connections'.
+std::unique_ptr<RawServer> ServerClosingThePooledConnection(std::atomic<int>& connections,
+                                                            std::string_view answerBeforeClose = {}) {
+  return std::make_unique<RawServer>([&connections, answerBeforeClose](NativeHandle fd, int idx) {
+    connections.fetch_add(1, std::memory_order_relaxed);
+    test::RecvHead(fd);
+    if (idx != 0) {
+      SendAll(fd, "HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\nsecond");
+      return;
+    }
+    SendAll(fd, "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nfirst");
+    test::RecvHead(fd);
+    if (!answerBeforeClose.empty()) {
+      SendAll(fd, answerBeforeClose);
+    }
+  });
+}
+}  // namespace
+
+// An idempotent request on a pooled connection that the server closes without sending any byte of a response is sent
+// again on a new connection, without consuming the retry budget: the server did not answer it (RFC 9112 §9.3.1).
+TEST(HttpClientErrorE2ETest, IdempotentRequestUnansweredOnPooledConnectionIsRetried) {
+  std::atomic<int> connections{0};
+  const auto server = ServerClosingThePooledConnection(connections);
+  HttpClient client;  // maxAttempts = 1: no backoff retry
+  EXPECT_EQ(client.get(MakeUrl(server->port())).value().bodyInMemory(), "first");
+  const auto second = client.get(MakeUrl(server->port()));
+  ASSERT_TRUE(second) << ErrcToStr(second.error());
+  EXPECT_EQ(second->bodyInMemory(), "second");
+  EXPECT_EQ(connections.load(std::memory_order_relaxed), 2);
+}
+
+// A request of another method may have been processed by the server closing its connection without answering: it fails
+// instead of being sent again.
+TEST(HttpClientErrorE2ETest, NonIdempotentRequestUnansweredOnPooledConnectionIsNotRetried) {
+  std::atomic<int> connections{0};
+  const auto server = ServerClosingThePooledConnection(connections);
+  HttpClient client;
+  EXPECT_EQ(client.post(MakeUrl(server->port()), "a").value().bodyInMemory(), "first");
+  const auto second = client.post(MakeUrl(server->port()), "b");
+  ASSERT_FALSE(second);
+  EXPECT_EQ(second.error(), HttpClientErrc::connectionClosed);
+  // Leave time for a (wrongful) retry connection to be accepted before asserting.
+  std::this_thread::sleep_for(std::chrono::milliseconds{80});
+  EXPECT_EQ(connections.load(std::memory_order_relaxed), 1);
+}
+
+// A response started then cut by the closing of the connection is not retried, even for an idempotent request.
+TEST(HttpClientErrorE2ETest, IdempotentRequestPartlyAnsweredOnPooledConnectionIsNotRetried) {
+  std::atomic<int> connections{0};
+  const auto server = ServerClosingThePooledConnection(connections, "HTTP/1.1 200 OK\r\n");
+  HttpClient client;
+  EXPECT_EQ(client.get(MakeUrl(server->port())).value().bodyInMemory(), "first");
+  const auto second = client.get(MakeUrl(server->port()));
+  ASSERT_FALSE(second);
+  EXPECT_EQ(second.error(), HttpClientErrc::connectionClosed);
+  std::this_thread::sleep_for(std::chrono::milliseconds{80});
+  EXPECT_EQ(connections.load(std::memory_order_relaxed), 1);
+}
+
+namespace {
 // A small backoff config for retry tests: a couple of attempts with a near-zero delay so the tests stay
 // fast while still exercising the sleep path (a 1ms sleep is still a real sleep_for call).
 RetryConfig FastRetry(uint32_t maxAttempts) {

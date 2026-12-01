@@ -103,6 +103,11 @@ class ClientConnection {
   // HTTP/2).
   [[nodiscard]] bool keepAlive() const noexcept { return _keepAlive; }
 
+  // Whether the most recent exchange failed because the server closed (or reset) the connection before any byte of the
+  // response: no byte over HTTP/1.1, no HEADERS of the stream over HTTP/2, whose GOAWAY may also refuse the stream. A
+  // server closing a persistent connection (its idle timeout) when the request reaches it does so (RFC 9112 §9.3.1).
+  [[nodiscard]] bool closedUnanswered() const noexcept { return _closedUnanswered; }
+
   [[nodiscard]] bool isHttp2() const noexcept { return _type == Type::Http2; }
 
 #ifdef AERONET_ENABLE_HTTP2
@@ -148,6 +153,7 @@ class ClientConnection {
 #endif
   Type _type{Type::Empty};
   bool _keepAlive{false};
+  bool _closedUnanswered{false};
 };
 
 }  // namespace internal

@@ -80,7 +80,7 @@ A path can mix streaming and buffered handlers for different methods, see [Dispa
 
 ## Tests
 
-- Chunked and fixed-length streaming, `HEAD`, trailers, and backpressure with slow readers (`HttpBackpressure` tests): [tests/http-core_test.cpp](../../tests/http-core_test.cpp).
+- Chunked and fixed-length streaming, `HEAD`, trailers, and backpressure with slow readers (`HttpBackpressure` tests): [tests/http-core_test.cpp](../../tests/http-core_test.cpp) and [tests/http-backpressure_test.cpp](../../tests/http-backpressure_test.cpp).
 - `Connection: close` announced for keep-alive disabled, the request limit and the client's close (`StreamingKeepAlive` tests): [tests/http-core_test.cpp](../../tests/http-core_test.cpp); for a drain beginning before or after the head: [tests/http-server-lifecycle_test.cpp](../../tests/http-server-lifecycle_test.cpp).
 - Streaming handlers answering `204`, `205` or `304`, or whose response middleware changes their status to or from one of them (`HttpBodylessStatus` tests, `ProtocolParity.ResetContentDropsTheBody`, `ProtocolParity.StatusSetByResponseMiddlewareDecidesTheStreamedContent`): [tests/http-core_test.cpp](../../tests/http-core_test.cpp) and [tests/http-protocol-parity_test.cpp](../../tests/http-protocol-parity_test.cpp).
 - Streaming to an HTTP/1.0 client, close-delimited or with a `Content-Length` (`Http10` tests), and writes sent at once when a pipelined request or an empty line follows the request (`HttpPipeline.StreamedResponseIsNotHeldByTheInputBehindIt`): [tests/http-additional_test.cpp](../../tests/http-additional_test.cpp).

@@ -40,7 +40,9 @@ class ConnectionIo {
   void bind(ServerContext& ctx) noexcept { _pCtx = &ctx; }
 
   // Queues the data on the connection, writing it right away when no output is waiting for the socket. On transport
-  // failure, the connection is closed once its output is dropped.
+  // failure, the connection is closed once its output is dropped. The output may exceed maxOutboundBufferBytes: the
+  // input is not read while it waits for the socket, so a whole response, already in memory, keeps its persistent
+  // connection. Only a streamed response, whose output grows while it waits, is bounded (see Http1WriterTransport).
   void queueData(ConnectionIt cnxIt, HttpMessageData httpResponseData);
 
   // Writes the pending output of the connection: its HTTP/1 output (with its file payloads), then the output of its

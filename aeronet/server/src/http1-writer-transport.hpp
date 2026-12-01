@@ -21,6 +21,7 @@
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/http-version.hpp"
+#include "aeronet/internal/connection-storage.hpp"
 #include "aeronet/internal/server-context.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/memory-utils-sv.hpp"
@@ -96,11 +97,9 @@ class Http1WriterTransport final : public IWriterTransport {
     // Content-Length: 0.
     response._opts.setStreamingBody();
 
-    auto cnxIt = _ctx.connections.iterator(_fd);
-    _ctx.io.queueData(cnxIt, response.finalizeForHttp1(_ctx.dateHeader.current(), request.version(), response._opts,
-                                                       nullptr, _ctx.config.minCapturedBodySize));
-    ConnectionState& cnx = _ctx.connections.connectionState(cnxIt);
-    if (cnx.isAnyCloseRequested()) {
+    if (!queue(_ctx.connections.iterator(_fd),
+               response.finalizeForHttp1(_ctx.dateHeader.current(), request.version(), response._opts, nullptr,
+                                         _ctx.config.minCapturedBodySize))) {
       log::error("Http1WriterTransport: failed to enqueue headers fd # {} err={} msg={}", _fd, LastSystemError(),
                  SystemErrorMessage(LastSystemError()));
       return false;
@@ -177,8 +176,18 @@ class Http1WriterTransport final : public IWriterTransport {
 #endif
       return false;
     }
-    _ctx.io.queueData(cnxIt, std::move(responseData));
+    return queue(cnxIt, std::move(responseData));
+  }
+
+  // Queues `data` of the response, returning false once the connection closes. Unlike a buffered response, a streamed
+  // one grows while it waits for the socket, its handler writing on: beyond maxOutboundBufferBytes, the connection
+  // closes once its output is written, and the next writes fail.
+  bool queue(internal::ConnectionStorage::ConnectionIt cnxIt, HttpMessageData data) {
+    _ctx.io.queueData(cnxIt, std::move(data));
     ConnectionState& state = _ctx.connections.connectionState(cnxIt);
+    if (state.bufferedOutputBytes() > _ctx.config.maxOutboundBufferBytes) {
+      state.requestDrainAndClose();
+    }
     return !state.isAnyCloseRequested();
   }
 

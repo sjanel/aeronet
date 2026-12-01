@@ -110,6 +110,7 @@ class Http2ClientEngine : private EventSink {
     _nextStreamId += 2;
     _failure = Failure::None;
     _streamClosed = false;
+    _headersSeen = false;
     _finalHeadersSeen = false;
     _responseComplete = false;
     _streamingBody = false;
@@ -126,6 +127,8 @@ class Http2ClientEngine : private EventSink {
 
   [[nodiscard]] Failure failure() const noexcept { return _failure; }
   [[nodiscard]] bool streamClosed() const noexcept { return _streamClosed; }
+  // Whether a HEADERS block of the response (interim or final) was received for the current exchange.
+  [[nodiscard]] bool headersSeen() const noexcept { return _headersSeen; }
   // Whether the body of the current response is delivered to the streamer as it arrives.
   [[nodiscard]] bool streamingBody() const noexcept { return _streamingBody; }
   // Whether the response is fully received (END_STREAM seen). The stream itself may still be open on
@@ -313,6 +316,7 @@ class Http2ClientEngine : private EventSink {
     if (streamId != _streamId || _resp == nullptr) {
       return;  // foreign stream (push is disabled) or an exchange already detached: ignore
     }
+    _headersSeen = true;
     // RFC 9113 §8.2.2, in any of the field sections of the response.
     if (decodedHeaders.hasConnectionSpecificField) {
       log::error("HTTP/2 client: response field section on stream {} with a connection-specific field", streamId);
@@ -532,6 +536,7 @@ class Http2ClientEngine : private EventSink {
   uint32_t _minReadChunkBytes;
   Failure _failure{Failure::None};
   bool _streamClosed{false};
+  bool _headersSeen{false};       // a response HEADERS block (interim or final) was received
   bool _finalHeadersSeen{false};  // a non-interim (>= 200) response HEADERS block was received
   bool _responseComplete{false};  // END_STREAM received for the response (see responseComplete())
   bool _streamingBody{false};     // the body of the response goes to _streamer (see streamingBody())
@@ -558,6 +563,7 @@ void ClientConnection::reset() noexcept {
   _h2.reset();
   _type = Type::Empty;
   _keepAlive = false;
+  _closedUnanswered = false;
 }
 
 bool ClientConnection::canTakeAnotherStream() const noexcept { return _type != Type::Http2 || _h2->reusable(); }
@@ -574,6 +580,7 @@ HttpClientResult ClientConnection::exchangeForHttp2(HttpClient& client, Transpor
   auto& conn = engine.conn();
   const HttpClientConfig& config = client.config();
   _keepAlive = false;
+  _closedUnanswered = false;
 
   // Fresh connection: queue the client connection preface (magic + SETTINGS + connection WINDOW_UPDATE);
   // no-op on a pooled connection. The preface bytes ride the same flush as the first HEADERS frame, and
@@ -722,6 +729,12 @@ HttpClientResult ClientConnection::exchangeForHttp2(HttpClient& client, Transpor
   const http2::ErrorCode resetCode = engine.failure() == http2::internal::Http2ClientEngine::Failure::Malformed
                                          ? http2::ErrorCode::ProtocolError
                                          : http2::ErrorCode::Cancel;
+  // The server closed or reset the connection, or refused the stream with GOAWAY, before any HEADERS of the response
+  // (see closedUnanswered()).
+  _closedUnanswered =
+      !engine.headersSeen() && (ioRes == HttpClientErrc::connectionClosed || ioRes == HttpClientErrc::writeError ||
+                                (ioRes == HttpClientErrc::noError &&
+                                 engine.failure() == http2::internal::Http2ClientEngine::Failure::StreamRefused));
   engine.endExchange();
   if (ioRes != HttpClientErrc::noError) {
     return std::unexpected(ioRes);  // the connection is in an unknown state: never reused
