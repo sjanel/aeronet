@@ -79,7 +79,7 @@ The most important changes. Upgrade especially if one of these applies to you:
 
 #### HTTP/2 and HPACK
 
-- **Connection lifetime**: `settingsTimeout`, `pingInterval`, `pingTimeout`, `maxStreamsPerConnection` and `enablePriority` are no longer ignored, dead connections with open streams are closed, and a graceful `GOAWAY` (either side) serves the open streams. See [Connection lifetime](protocols/http2.md#connection-lifetime).
+- **Connection lifetime**: `settingsTimeout`, `pingInterval`, `pingTimeout`, `maxStreamsPerConnection` and `enablePriority` are no longer ignored, dead connections with open streams are closed, a graceful `GOAWAY` (either side) serves the open streams, and a connection closed by the server lingers (`lingeringCloseTimeout`), so that its client reading the end of a response does not reset it and lose that end. See [Connection lifetime](protocols/http2.md#connection-lifetime).
 - **HPACK**: no more table desynchronization (`COMPRESSION_ERROR` on every later request, server and client), out-of-bounds read on a crafted string length (crash) or 4 GiB decoder table. See [Flow control and memory](protocols/http2.md#flow-control-and-memory).
 - **Abuse bounds**: Rapid Reset (CVE-2023-44487), MadeYouReset (CVE-2025-8671) and empty frames floods (CVE-2019-9518) close the connection, idle streams are closed and priority cycles are impossible.
 - **Slow readers**: the frames of a client are read while the output of its connection waits for the socket, up to `maxOutboundBufferBytes`. Its uploads, new requests, `WINDOW_UPDATE` and `RST_STREAM` frames waited for the end of a download that it read slowly, and a cancelled download was sent whole. See [Flow control and memory](protocols/http2.md#flow-control-and-memory).

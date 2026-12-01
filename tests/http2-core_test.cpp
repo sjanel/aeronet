@@ -8,6 +8,7 @@
 #include <exception>
 #include <initializer_list>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
 #include <span>
@@ -63,8 +64,6 @@
 #endif
 
 #ifdef AERONET_ENABLE_ZLIB
-#include <limits>
-
 #include "aeronet/zlib-decoder.hpp"
 #include "aeronet/zlib-encoder.hpp"
 #include "aeronet/zlib-variant.hpp"
@@ -885,6 +884,32 @@ struct SlowDownload {
     return true;
   }
 
+  // Reads at most kReadSize at a time, pausing 5 ms after each read, until the server closes the connection (or 10 s
+  // elapsed), acknowledging each read with a WINDOW_UPDATE frame, as a client granting back the credit of the data it
+  // consumed: the last ones reach the server once it wrote all its output. Returns true if the connection ended with an
+  // orderly close, not a reset (nor a timeout).
+  bool readUntilClosedAcknowledgingEachRead() {
+    const NativeHandle fd = h2.cnx.fd();
+    // macOS: a write after a reset fails with EPIPE, not SIGPIPE.
+    SetNoSigPipe(fd);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    while (std::chrono::steady_clock::now() < deadline) {
+      const int64_t nbReceived = test::RecvAppend(fd, h2.inBuf, kReadSize);
+      if (nbReceived <= 0) {
+        return nbReceived == 0;
+      }
+      h2.nbReceivedBytes += static_cast<std::size_t>(nbReceived);
+      h2.processReceived();
+      h2.client.sendWindowUpdate(0, static_cast<uint32_t>(nbReceived));
+      // Written once, not retried: after a reset, the next read reports it.
+      const auto out = h2.client.getPendingOutput();
+      (void)SafeSend(fd, out.data(), out.size());
+      h2.client.onOutputWritten(out.size());
+      std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    }
+    return false;
+  }
+
   // Reads as read() does until the responses of 'streamIds' ended (or 10 s elapsed).
   void readUntilEnded(std::initializer_list<uint32_t> streamIds) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
@@ -1031,6 +1056,41 @@ TEST(Http2Core, UploadIsReadWhileTheOutputOfAnotherStreamWaitsForTheSocket) {
     return;
   }
   GTEST_SKIP() << "the client never sent its pieces in time in " << kMaxAttempts << " attempts (loaded machine)";
+}
+
+// A connection closed by the server, once the stream completing maxStreamsPerConnection or the streams open at a drain
+// are answered, while its client still reads the end of the output: a WINDOW_UPDATE frame of the client, arriving
+// after a plain close, would reset the connection, the kernel of the server dropping the output it did not send yet.
+// The server shuts its side down instead and discards the input until the client closes the connection.
+TEST(Http2Core, ConnectionClosedByTheServerLingersUntilItsClientReadTheWholeOutput) {
+  const std::string content = MakePositionedContent(kSlowDownloadFileSize);
+  test::ScopedTempDir tmpDir;
+  const test::ScopedTempFile file(tmpDir, content);
+  for (const bool drain : {false, true}) {
+    SCOPED_TRACE(drain ? "drain" : "maxStreamsPerConnection");
+    test::TestServer server(SlowDownloadServerConfig(Http2Config{}.withMaxStreamsPerConnection(drain ? 100 : 1)));
+    SetSlowDownloadRoutes(server, file.filePath().string());
+
+    SlowDownload download(server.port());
+    download.h2.sendRequest(1, http::Method::GET, "/file", true);
+    download.waitForTheSocketToFill();
+    if (drain) {
+      server.server.beginDrain();
+    }
+    EXPECT_TRUE(download.readUntilClosedAcknowledgingEachRead());
+
+    EXPECT_TRUE(download.goAwayReceived);
+    EXPECT_EQ(download.goAwayErrorCode, ErrorCode::NoError);
+    const SlowDownload::Response& response = download.responses[1];
+    EXPECT_EQ(response.status, "200");
+    EXPECT_TRUE(response.ended);
+    EXPECT_EQ(response.body.size(), content.size());
+    EXPECT_TRUE(response.body == content);
+
+    // The client closing its side ends the lingering close, long before lingeringCloseTimeout (5 s).
+    ASSERT_TRUE(ShutdownWrite(download.h2.cnx.fd()));
+    EXPECT_TRUE(test::DrainEndsWithin(server.server, std::chrono::seconds{3}));
+  }
 }
 
 TEST(Http2Core, PingKeepAliveClosesTheConnectionOfADeadPeer) {
@@ -1196,6 +1256,41 @@ TEST(Http2Core, ClientGracefulGoAwayStillAnswersTheRunningAsyncHandlers) {
   EXPECT_EQ(status, "200");
   // Its last stream answered, the connection closes.
   EXPECT_TRUE(test::WaitForPeerClose(h2.cnx.fd(), std::chrono::milliseconds{2000}));
+}
+
+TEST(Http2Core, ConnectionClosedWhileDeferredWorkRunsDoesNotLinger) {
+  // The handler of a connection whose deferred work still runs is kept until the work completes: a connection error
+  // closes the connection at once, without lingering, while its client keeps its side open.
+  static std::atomic<bool> releaseWork;
+  releaseWork.store(false, std::memory_order_relaxed);
+  test::TestServer server(HttpServerConfig{}
+                              .withHttp2(Http2Config{}.withEnableH2c(true))
+                              // A lingering connection would hold the drain below that long.
+                              .withLingeringCloseTimeout(std::chrono::hours{1})
+                              .withPollInterval(std::chrono::milliseconds{5}));
+  server.router().setPath(http::Method::GET, "/slow", [](HttpRequestView& req) -> RequestTask<HttpResponse> {
+    const int value = co_await req.deferWork([] {
+      while (!releaseWork.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+      }
+      return 1;
+    });
+    co_return req.makeResponse(std::to_string(value));
+  });
+
+  ManualH2cClient h2(server.port());
+  h2.receive(std::chrono::milliseconds{1000});
+  h2.sendRequest(1, http::Method::GET, "/slow", true);
+  // The server started the handler of stream 1.
+  h2.roundTrip();
+  // Credit taking the connection window of the server above 2^31-1: a connection error (FLOW_CONTROL_ERROR, RFC 9113
+  // §6.9.1).
+  h2.client.sendWindowUpdate(0, std::numeric_limits<int32_t>::max());
+  h2.writePending();
+  EXPECT_TRUE(test::WaitForPeerClose(h2.cnx.fd(), std::chrono::milliseconds{2000}));
+
+  releaseWork.store(true, std::memory_order_release);
+  EXPECT_TRUE(test::DrainEndsWithin(server.server, std::chrono::seconds{2}));
 }
 
 TEST(Http2Core, PerRouteTimeoutResponseIsSentWithoutWaitingForAnEvent) {

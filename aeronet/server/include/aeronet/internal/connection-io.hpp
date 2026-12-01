@@ -188,10 +188,11 @@ class ConnectionIo {
   bool flushUserSpaceTlsBuffer(ConnectionIt cnxIt);
 
   // RFC 9112 §9.6: closing a socket with unread input resets the connection, and the reset can destroy the response
-  // before the client reads it (Windows discards the received data). When the client of an HTTP/1.1 connection whose
-  // drain close is due may still be sending (bytes of the answered request, or of requests pipelined behind it, are
-  // left in its input buffer), shuts down its write side and keeps it open, discarding its input, until the client
-  // closes it or lingeringCloseTimeout elapsed. Returns true if the connection lingers.
+  // before the client reads it (Windows discards the received data, and the kernel of the server the output it did not
+  // send yet). When the client of a connection whose drain close is due may still be sending (bytes of the answered
+  // HTTP/1.1 request, or of requests pipelined behind it, are left in its input buffer; an HTTP/2 client at any time),
+  // shuts down its write side and keeps it open, discarding its input, until the client closes it or
+  // lingeringCloseTimeout elapsed. Returns true if the connection lingers.
   bool startLingeringClose(ConnectionIt cnxIt);
 
   // Largest output batched for a connection by queueData() (see batchOutputOf()): a response that would exceed it is

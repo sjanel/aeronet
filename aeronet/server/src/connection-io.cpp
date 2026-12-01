@@ -612,24 +612,39 @@ bool ConnectionIo::startLingeringClose(ConnectionIt cnxIt) {
   ConnectionState& state = ctx.connections.connectionState(cnxIt);
   // A connection still waiting for writable events (a TLS read wanting to write) closes right away: a level-triggered
   // poller (Windows) would keep reporting it writable while it lingers.
-  if (!state.canCloseConnectionForDrain() || state.waitingWritable || state.eofReceived ||
-      state.protocolHandler != nullptr || state.isTunneling() || ctx.config.lingeringCloseTimeout.count() == 0) {
+  if (!state.canCloseConnectionForDrain() || state.waitingWritable || state.eofReceived || state.isTunneling() ||
+      ctx.config.lingeringCloseTimeout.count() == 0) {
     return false;
   }
-#ifdef AERONET_ENABLE_ASYNC_HANDLERS
-  // The input buffer, reused to discard the input, holds the request that its handler or its deferred work may still
-  // read: closed right away instead, the request being kept until the work completes.
-  if (const AsyncHandlerState* pAsyncHandlerState = state.pAsyncHandlerState();
-      pAsyncHandlerState != nullptr && pAsyncHandlerState->holdsInput()) {
-    return false;
-  }
-#endif
   const NativeHandle fd = cnxIt->fd();
-  // Lingers on unread input: the request answered last starts the input buffer until it is entirely read, and the
-  // socket may hold more (requests pipelined behind the response, the reading stopping with it). Without any, the
-  // common case, nothing is to wait for. The receive queue is checked last, on drain closes only (a syscall).
-  if (state.inBuffer.empty() && ReceiveQueueBytes(fd) <= 0) {
-    return false;
+  if (state.protocolHandler != nullptr) {
+    // An HTTP/2 client sends frames while it reads (WINDOW_UPDATE, PING and SETTINGS acknowledgements): any of them
+    // arriving after the close would reset the connection, the kernel dropping the end of the output it did not send
+    // yet. Its connection always lingers, unless the deferred work of its streams still uses its handler (kept until it
+    // completes). Not a WebSocket one, its closing handshake telling when the input ends.
+    if (state.protocol != ProtocolType::Http2) {
+      return false;
+    }
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+    if (state.protocolHandler->hasAsyncWorkInFlight()) {
+      return false;
+    }
+#endif
+  } else {
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+    // The input buffer, reused to discard the input, holds the request that its handler or its deferred work may still
+    // read: closed right away instead, the request being kept until the work completes.
+    if (const AsyncHandlerState* pAsyncHandlerState = state.pAsyncHandlerState();
+        pAsyncHandlerState != nullptr && pAsyncHandlerState->holdsInput()) {
+      return false;
+    }
+#endif
+    // Lingers on unread input: the request answered last starts the input buffer until it is entirely read, and the
+    // socket may hold more (requests pipelined behind the response, the reading stopping with it). Without any, the
+    // common case, nothing is to wait for. The receive queue is checked last, on drain closes only (a syscall).
+    if (state.inBuffer.empty() && ReceiveQueueBytes(fd) <= 0) {
+      return false;
+    }
   }
 #ifdef AERONET_ENABLE_OPENSSL
   // Its close_notify alert ends the TLS stream before the TCP one.
@@ -643,6 +658,15 @@ bool ConnectionIo::startLingeringClose(ConnectionIt cnxIt) {
   }
   log::debug("fd # {} lingers before its close", fd);
   ctx.maintenance.forgetConnectionMaintenance(state);
+  if (state.protocolHandler != nullptr) {
+    // Its HTTP/2 protocol ends here: the tunnels of its streams close, and its handler, which reads no frame and writes
+    // none anymore, is released (its timers and its connection count with it, see forgetConnectionMaintenance()).
+    if (ctx.tunnels != nullptr) {
+      ctx.tunnels->closeTunnelsOf(cnxIt);
+    }
+    state.protocolHandler.reset();
+    state.protocol = ProtocolType::Http11;
+  }
   state.closeMode = ConnectionState::CloseMode::Linger;
   state.inBuffer.clear();
   releaseServedInBuffer(state);
