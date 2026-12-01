@@ -24,6 +24,7 @@
 #include "aeronet/protocol-handler.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/socket-ops.hpp"
+#include "aeronet/sv-buffer.hpp"
 #include "aeronet/system-error.hpp"
 #include "aeronet/tcp-cork-guard.hpp"
 #include "aeronet/transport-result.hpp"
@@ -267,7 +268,7 @@ std::size_t ConnectionIo::writeOutput(ConnectionIt cnxIt, TransportHint& want) {
   if (state.outQueue.size() == 1) {
     result = writeMessage(cnxIt, state.outQueue.front(), zerocopySent);
   } else {
-    auto& buffers = ctx.sharedBuffers.sv;
+    StringViewBuffer& buffers = ctx.sharedBuffers.sv;
     const ConnectionState::GatheredOutput output = state.gatherOutput(buffers, kMaxGatheredBuffers);
     result = writeMessages(cnxIt, buffers, output, zerocopySent);
   }
@@ -329,7 +330,7 @@ bool ConnectionIo::flushOutbound(ConnectionIt cnxIt) {
   }
   if (state.protocolHandler != nullptr && state.outQueue.empty()) {
     // The output of the protocol handler follows the HTTP/1 one (its 101 Switching Protocols response).
-    auto& fragments = ctx.sharedBuffers.sv;
+    StringViewBuffer& fragments = ctx.sharedBuffers.sv;
     while (state.protocolHandler->hasPendingOutput()) {
       state.protocolHandler->getPendingOutputFragments(fragments);
       assert(!fragments.empty());

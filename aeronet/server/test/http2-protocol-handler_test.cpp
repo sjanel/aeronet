@@ -52,6 +52,7 @@
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/request-metrics.hpp"
 #include "aeronet/router.hpp"
+#include "aeronet/sv-buffer.hpp"
 #include "aeronet/sv-to-sv-map.hpp"
 #ifdef AERONET_POSIX
 #define AERONET_WANT_SOCKET_OVERRIDES
@@ -170,7 +171,7 @@ template <class OutputSource>
   output.reserve(static_cast<decltype(output)::size_type>(source.pendingOutputSize()));
 
   std::size_t chunks = 0;
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   while (source.hasPendingOutput()) {
     if (++chunks > maxChunks) {
       ADD_FAILURE() << "Draining pending output exceeded maxChunks";
@@ -336,7 +337,7 @@ class Http2ProtocolLoopback {
   // Writes the whole pending output of the server to the client at once, like a socket taking all of it: the output
   // produced by this write (the deferred sends that it resumes) stays pending.
   void writeServerOutputOnce() {
-    vector<std::string_view> fragments;
+    StringViewBuffer fragments;
     handler.getPendingOutputFragments(fragments);
     vector<std::byte> output;
     for (const std::string_view fragment : fragments) {
@@ -350,7 +351,7 @@ class Http2ProtocolLoopback {
   // Writes at most 'maxBytes' of the pending output of the server, like a socket taking only part of it: the client
   // processes the frames received whole, the rest of a frame once written.
   void writeServerOutputPart(std::size_t maxBytes) {
-    vector<std::string_view> fragments;
+    StringViewBuffer fragments;
     handler.getPendingOutputFragments(fragments);
     std::size_t nbWritten = 0;
     for (const std::string_view fragment : fragments) {
@@ -862,7 +863,7 @@ namespace {
 
 // Number of pending output bytes of the handler read from 'storage' itself (not from a copy of it).
 [[nodiscard]] std::size_t PendingBytesReadFrom(const Http2ProtocolHandler& handler, std::string_view storage) {
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   handler.getPendingOutputFragments(fragments);
   const auto storageBeg = reinterpret_cast<std::uintptr_t>(storage.data());
   const auto storageEnd = storageBeg + storage.size();
@@ -5038,10 +5039,10 @@ TEST(Http2ProtocolHandler, DeferredBodyResumesOnceTheOutputIsWholeWritten) {
 
   // A partial write does not resume the deferred body either.
   const std::size_t pendingBefore = loop.handler.pendingOutputSize();
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   loop.handler.getPendingOutputFragments(fragments);
   ASSERT_FALSE(fragments.empty());
-  vector<std::byte> output{static_cast<std::byte>(fragments.front().front())};
+  vector<std::byte> output{static_cast<std::byte>(fragments.data()[0].front())};
   loop.handler.onOutputWritten(1);
   EXPECT_EQ(loop.handler.pendingOutputSize(), pendingBefore - 1U);
 
@@ -5091,7 +5092,7 @@ TEST(Http2ProtocolHandler, LargeFileIsReadInChunksOfSeveralFrames) {
   // follow each other too (the macOS allocator places large blocks back to back).
   const std::size_t maxFrameSize = loop.handler.connection().peerSettings().maxFrameSize;
   const std::size_t nbPayloadsPerRead = (256UL << 10U) / maxFrameSize;
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   loop.handler.getPendingOutputFragments(fragments);
   std::size_t nbPayloads = 0;
   const char* pPreviousPayloadEnd = nullptr;

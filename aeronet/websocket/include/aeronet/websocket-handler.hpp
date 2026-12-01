@@ -11,8 +11,8 @@
 #include "aeronet/http-message-data.hpp"
 #include "aeronet/protocol-handler.hpp"
 #include "aeronet/raw-bytes.hpp"
+#include "aeronet/sv-buffer.hpp"
 #include "aeronet/timedef.hpp"
-#include "aeronet/vector.hpp"
 #include "aeronet/websocket-config.hpp"
 #include "aeronet/websocket-constants.hpp"
 #include "aeronet/websocket-frame.hpp"
@@ -104,7 +104,7 @@ class WebSocketHandler final : public IProtocolHandler {
     return pending.empty() ? _unbufferedPayload : pending;
   }
 
-  void getPendingOutputFragments(vector<std::string_view>& fragments) const override;
+  void getPendingOutputFragments(StringViewBuffer& fragments) const override;
 
   [[nodiscard]] std::size_t pendingOutputSize() const noexcept override {
     return _outputBuffer.size() - _outputOffset + _unbufferedPayload.size();

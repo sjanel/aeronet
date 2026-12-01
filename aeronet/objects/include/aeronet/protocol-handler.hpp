@@ -8,7 +8,7 @@
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/http-message-data.hpp"
-#include "aeronet/vector.hpp"
+#include "aeronet/sv-buffer.hpp"
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 #include <coroutine>
@@ -77,7 +77,7 @@ class IProtocolHandler {
   [[nodiscard]] virtual std::span<const std::byte> getPendingOutput() const noexcept = 0;
 
   /// Replace `fragments` with all ordered pending output views for gather writes.
-  virtual void getPendingOutputFragments(vector<std::string_view>& fragments) const {
+  virtual void getPendingOutputFragments(StringViewBuffer& fragments) const {
     fragments.clear();
     const auto pending = getPendingOutput();
     assert(!pending.empty());

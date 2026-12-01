@@ -20,6 +20,7 @@
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/retry-config.hpp"
+#include "aeronet/sv-buffer.hpp"
 #include "aeronet/timedef.hpp"
 #include "aeronet/transport.hpp"
 #include "aeronet/upgraded-connection.hpp"
@@ -566,8 +567,8 @@ class WebSocketClient {
   vector<std::unique_ptr<WebSocketConnection>> _connections;
   // The socket watched for each connection, at its index: find() scans them without dereferencing the connections.
   vector<NativeHandle> _fds;
-  vector<std::string_view> _fragments;  // reused to write the pending output of a connection in one call
-  vector<HostAttempt> _hostAttempts;    // the last attempt to each host, while within minConnectInterval
+  StringViewBuffer _fragments;        // reused to write the pending output of a connection in one call
+  vector<HostAttempt> _hostAttempts;  // the last attempt to each host, while within minConnectInterval
   // Shared with other threads: the wakeup of poll(), the frames they post, the host resolver (stable address).
   std::unique_ptr<internal::WebSocketClientShared> _shared;
   WebSocketConnection* _pServed{nullptr};  // the connection being served by poll(), ended if a callback throws

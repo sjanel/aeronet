@@ -33,6 +33,7 @@
 #include "aeronet/native-handle.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/response-body-sink.hpp"
+#include "aeronet/sv-buffer.hpp"
 #include "aeronet/timedef.hpp"
 #include "aeronet/tracing/tracer.hpp"
 #include "aeronet/transport.hpp"
@@ -641,15 +642,11 @@ class HttpClient {
   // Cookies set by the responses, used when HttpClientConfig::cookies is enabled.
   CookieJar _cookieJar;
 
-  // Dual-role request / response-body scratch: one allocation shared between two exchange phases that are never live at
-  // once. Phase 1 holds the outgoing request (HTTP/1.1 head, HTTP/2 header block, or proxy CONNECT line); once it is
-  // fully written, phase 2 reuses it as the HTTP/1.1 chunked de-framing target (borrowed by Http1ResponseParser, which
-  // clears it in reset()). Kept distinct from _responseBuffer because chunked de-framing reads from that receive buffer
-  // while writing into this one. HTTP/2 only uses the phase-1 role. On body completion, a suitably-sized allocation
-  // moves into the response and gets an equal-capacity replacement; an oversized scratch is retained and the smaller
-  // body copied. This preserves steady-state reuse without pinning two high-water allocations after a large-to-small
-  // response transition. Exposed through the requestBuffer() / bodyBuffer() accessors, whose names document the two
-  // roles.
+  // Scratch shared by two phases that are never live at once: first the outgoing request (HTTP/1.1 head, HTTP/2 header
+  // block or proxy CONNECT line), then, once it is written, the HTTP/1.1 chunked de-framing target (HTTP/2 only uses
+  // the first role). Distinct from _responseBuffer, which de-framing reads from while writing here. When the body is
+  // complete, a suitably-sized scratch moves into the response and is replaced by one of equal capacity; an oversized
+  // one is kept and the body copied. See requestBuffer() / bodyBuffer().
   RawChars _reqBodyScratch;
 
   // HTTP/1.1 raw receive bytes or the HTTP/2 DATA accumulator. A suitably-sized HTTP/1.1 identity-body suffix or
@@ -659,7 +656,7 @@ class HttpClient {
   // Delivery of the final response to the ResponseBodySink of the current request (inactive for regular requests).
   internal::ResponseStreamer _streamer;
 #ifdef AERONET_ENABLE_HTTP2
-  vector<std::string_view> _outputFragmentsScratch;  // reused by HTTP/2 gather writes across flushes
+  StringViewBuffer _outputFragmentsScratch;  // reused by HTTP/2 gather writes across flushes
 #endif
   // Forward-proxy host, empty when no proxy is configured (parsed once from HttpClientConfig::proxyUrl at
   // construction). Valid as long as HttpClientConfig does not change (the client owns the config copy)

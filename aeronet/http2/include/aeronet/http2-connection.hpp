@@ -24,6 +24,7 @@
 #include "aeronet/http2-process-result-error-msg.hpp"
 #include "aeronet/http2-stream.hpp"
 #include "aeronet/raw-bytes.hpp"
+#include "aeronet/sv-buffer.hpp"
 #include "aeronet/vector.hpp"
 
 namespace aeronet::tracing {
@@ -159,7 +160,7 @@ class Http2Connection {
   [[nodiscard]] std::span<const std::byte> getPendingOutput() const noexcept;
 
   /// Replace `fragments` with all ordered pending output views for gather writes.
-  void getPendingOutputFragments(vector<std::string_view>& fragments) const;
+  void getPendingOutputFragments(StringViewBuffer& fragments) const;
 
   /// Get the total number of pending output bytes across all fragments.
   [[nodiscard]] std::size_t pendingOutputSize() const noexcept {
@@ -371,9 +372,9 @@ class Http2Connection {
 
     [[nodiscard]] std::string_view firstFragment() const noexcept;
 
-    [[nodiscard]] vector<std::string_view>::size_type pendingFragmentCount() const noexcept;
+    [[nodiscard]] uint32_t pendingFragmentCount() const noexcept;
 
-    void appendFragments(vector<std::string_view>& fragments) const;
+    std::string_view* appendFragments(std::string_view* pFragments) const;
 
     void consume(std::size_t bytesWritten) noexcept;
 

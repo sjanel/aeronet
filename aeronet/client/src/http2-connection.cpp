@@ -44,6 +44,7 @@
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/response-body-sink.hpp"
 #include "aeronet/socket-ops.hpp"
+#include "aeronet/sv-buffer.hpp"
 #include "aeronet/timedef.hpp"
 #include "aeronet/transport-result.hpp"
 #include "aeronet/transport.hpp"
@@ -228,7 +229,7 @@ class Http2ClientEngine : private EventSink {
   // `requestSent` as soon as any byte reaches the transport.
   [[nodiscard]] HttpClientErrc flushOutput(HttpClient& client, Transport& transport, NativeHandle fd,
                                            SteadyClock::time_point deadline, bool& requestSent) {
-    auto& fragments = client._outputFragmentsScratch;
+    StringViewBuffer& fragments = client._outputFragmentsScratch;
     while (_conn.hasPendingOutput()) {
       _conn.getPendingOutputFragments(fragments);
 

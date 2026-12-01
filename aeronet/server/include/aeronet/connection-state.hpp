@@ -17,9 +17,9 @@
 #include "aeronet/output-queue.hpp"
 #include "aeronet/protocol-handler.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/sv-buffer.hpp"
 #include "aeronet/transport-result.hpp"
 #include "aeronet/transport.hpp"
-#include "aeronet/vector.hpp"
 #include "aeronet/zerocopy-buffers.hpp"
 #include "aeronet/zerocopy.hpp"
 
@@ -194,7 +194,7 @@ struct ConnectionState : public ConnectionInfo {
   /// Gathers in 'buffers' (cleared first) the non-empty unsent buffers of the first entries of outQueue, written in a
   /// single write: up to the first one with a file payload included (its file is sent before what follows it), within
   /// 'maxBuffers' buffers. No file must be being sent (it is sent before outQueue).
-  GatheredOutput gatherOutput(vector<std::string_view>& buffers, std::size_t maxBuffers) const;
+  GatheredOutput gatherOutput(StringViewBuffer& buffers, std::size_t maxBuffers) const;
 
   /// Records that the first 'written' bytes of outQueue (gathered in a single write) were written, with MSG_ZEROCOPY if
   /// 'zerocopySent'. The written entries are released, or retained while zerocopy sends may read them, the file of the

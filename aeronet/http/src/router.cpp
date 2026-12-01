@@ -956,6 +956,9 @@ const Router::RadixNode* Router::matchImpl(std::string_view path, bool requestHa
   const RadixNode* pCatchAllFallback = nullptr;
   decltype(_matchStateBuffer.size()) catchAllFallbackMatchStateSize = 0;
 
+  // Drops the views captured after the first 'nbViews' (backtracking).
+  auto restoreMatchState = [this](uint32_t nbViews) { _matchStateBuffer.setEnd(_matchStateBuffer.data() + nbViews); };
+
   auto rememberCatchAllFallback = [&](const RadixNode* node) {
     const auto wildcardIdx = node->indices.size();
     if (wildcardIdx >= node->children.size()) {
@@ -977,7 +980,7 @@ const Router::RadixNode* Router::matchImpl(std::string_view path, bool requestHa
       return nullptr;
     }
 
-    _matchStateBuffer.resize(catchAllFallbackMatchStateSize);
+    restoreMatchState(catchAllFallbackMatchStateSize);
     if (_config.trailingSlashPolicy == RouterConfig::TrailingSlashPolicy::Strict && requestHasTrailingSlash) {
       return nullptr;
     }
@@ -1046,7 +1049,7 @@ const Router::RadixNode* Router::matchImpl(std::string_view path, bool requestHa
 
               if (!matched) {
                 // Restore match state buffer
-                _matchStateBuffer.resize(savedBufferSize);
+                restoreMatchState(savedBufferSize);
                 continue;
               }
 
@@ -1060,7 +1063,7 @@ const Router::RadixNode* Router::matchImpl(std::string_view path, bool requestHa
                   goto continueWalk;
                 }
                 // More path but no children - restore and try next alternative
-                _matchStateBuffer.resize(savedBufferSize);
+                restoreMatchState(savedBufferSize);
                 continue;
               }
 
@@ -1084,7 +1087,7 @@ const Router::RadixNode* Router::matchImpl(std::string_view path, bool requestHa
 
               // This param child matched structurally but has no handler at this position.
               // Restore and try next alternative.
-              _matchStateBuffer.resize(savedBufferSize);
+              restoreMatchState(savedBufferSize);
               continue;
             }
 
@@ -1226,7 +1229,7 @@ Router::RoutingResult Router::matchNonLiteral(http::Method method, std::string_v
 
   _pathParamCaptureBuffer.clear();
   for (auto [paramPos, param] : std::views::enumerate(pRoute->paramNames)) {
-    _pathParamCaptureBuffer.emplace_back(param, _matchStateBuffer[static_cast<uint32_t>(paramPos)]);
+    _pathParamCaptureBuffer.emplace_back(param, _matchStateBuffer.data()[paramPos]);
   }
   pathParams = _pathParamCaptureBuffer;
 

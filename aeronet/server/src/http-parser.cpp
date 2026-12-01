@@ -24,9 +24,9 @@
 #include "aeronet/safe-cast.hpp"
 #include "aeronet/search-crlf.hpp"
 #include "aeronet/string-view-size-only-sentinel.hpp"
+#include "aeronet/sv-buffer.hpp"
 #include "aeronet/sv-to-sv-map.hpp"
 #include "aeronet/tolower-str.hpp"
-#include "aeronet/vector.hpp"
 
 namespace aeronet::internal {
 
@@ -46,7 +46,7 @@ constexpr std::size_t kMaxChunkFramingBytesPerDataByte = 5;
 
 // Collects in 'chunks' the data of the chunks of the body in 'input' starting at the offset 'pos', up to its
 // last-chunk. The body was validated while it was received: only its framing is read again.
-void CollectChunks(std::span<const char> input, std::size_t pos, vector<std::string_view>& chunks) {
+void CollectChunks(std::span<const char> input, std::size_t pos, StringViewBuffer& chunks) {
   const char* pInputBeg = input.data();
   const char* pLast = pInputBeg + input.size();
   while (true) {
@@ -150,7 +150,7 @@ Http1Pipeline::BodyDecodeStatus Http1Pipeline::decodeChunkedBody(ConnectionIt cn
   }
 
   // For direct decompression, we collect chunk positions instead of copying data
-  vector<std::string_view>& compressedChunks = _pCtx->sharedBuffers.sv;
+  StringViewBuffer& compressedChunks = _pCtx->sharedBuffers.sv;
   compressedChunks.clear();
 
   char* const pInputBeg = input.data();
@@ -239,7 +239,7 @@ bool Http1Pipeline::finishDeferredChunkedBody(ConnectionIt cnxIt) {
   ConnectionState& state = _pCtx->connections.connectionState(cnxIt);
   const HttpRequestView& request = state.request;
   const std::size_t compressedSize = state.pendingRequest.chunkedBody.bodySize;
-  vector<std::string_view>& compressedChunks = _pCtx->sharedBuffers.sv;
+  StringViewBuffer& compressedChunks = _pCtx->sharedBuffers.sv;
   compressedChunks.clear();
   // Decompressed from its chunks if decided so when its first chunk was decoded (see decodeChunkedBody()), whatever the
   // configuration is now.

@@ -16,8 +16,8 @@
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/secure-random.hpp"
+#include "aeronet/sv-buffer.hpp"
 #include "aeronet/timedef.hpp"
-#include "aeronet/vector.hpp"
 #include "aeronet/websocket-config.hpp"
 #include "aeronet/websocket-constants.hpp"
 #include "aeronet/websocket-frame.hpp"
@@ -405,7 +405,7 @@ void WebSocketHandler::onOutputWritten(std::size_t bytesWritten) {
   _unbufferedPayload = _unbufferedPayload.subspan(bytesWritten - bufferedSize);
 }
 
-void WebSocketHandler::getPendingOutputFragments(vector<std::string_view>& fragments) const {
+void WebSocketHandler::getPendingOutputFragments(StringViewBuffer& fragments) const {
   fragments.clear();
   if (_outputOffset != _outputBuffer.size()) {
     fragments.emplace_back(reinterpret_cast<const char*>(_outputBuffer.data() + _outputOffset),

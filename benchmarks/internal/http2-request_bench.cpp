@@ -27,6 +27,7 @@
 #include "aeronet/protocol-handler.hpp"
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/router.hpp"
+#include "aeronet/sv-buffer.hpp"
 #include "aeronet/vector.hpp"
 
 namespace aeronet::http2 {
@@ -179,7 +180,7 @@ class Http2RequestBench {
   ::aeronet::ConnectionState _connectionState;
   Http2ProtocolHandler _handler;
   std::string _responseBody;
-  vector<std::string_view> _fragments;
+  StringViewBuffer _fragments;
   RawBytes _frame;
   RawBytes _creditFrame;
   std::size_t _usedConnectionCredit{0};
