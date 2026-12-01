@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <string>
 #include <string_view>
@@ -17,6 +18,7 @@
 #include "aeronet/native-handle.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/test_echo_server.hpp"
+#include "aeronet/test_server_fixture.hpp"
 #include "aeronet/test_server_http2_tls_fixture.hpp"
 #include "aeronet/test_tls_http2_client.hpp"
 #include "aeronet/test_util.hpp"
@@ -368,6 +370,41 @@ TEST(Http2ConnectTest, ClientGrantingCreditWithoutReadingStopsReadingTheUpstream
     client.receiveTunnelData(received, streamId, 1s);
   }
   EXPECT_EQ(received.size(), written);
+}
+
+// A connection error closes the connection of the client with a lingering close: its tunnels close when it starts, the
+// connection waiting for its client to close it.
+TEST(Http2ConnectTest, LingeringCloseClosesTheTunnelsOfTheConnection) {
+  test::TlsHttp2TestServer ts;
+  AllowConnectHost(ts, "127.0.0.1");
+  test::LoopbackPeer upstream;
+  {
+    test::TlsHttp2Client client(ts.port());
+    ASSERT_TRUE(client.isConnected());
+    const uint32_t streamId = client.connect("127.0.0.1:" + std::to_string(upstream.port()));
+    ASSERT_GT(streamId, 0);
+    const NativeHandle upstreamFd = upstream.accept();
+
+    // Credit taking the connection window of the server above 2^31-1: a connection error (FLOW_CONTROL_ERROR, RFC 9113
+    // §6.9.1).
+    client.connection().sendWindowUpdate(0, std::numeric_limits<int32_t>::max());
+    ASSERT_TRUE(client.sendTunnelData(streamId, {}));  // flushes the WINDOW_UPDATE frame
+
+    // The client keeps its connection open: the upstream is closed all the same.
+    std::string upstreamInput;
+    int64_t nbReceived = -1;
+    for (const auto deadline = std::chrono::steady_clock::now() + 3s;
+         nbReceived != 0 && std::chrono::steady_clock::now() < deadline;) {
+      nbReceived = test::RecvAppend(upstreamFd, upstreamInput, 1024);
+      if (nbReceived < 0) {
+        std::this_thread::sleep_for(1ms);
+      }
+    }
+    EXPECT_EQ(nbReceived, 0);
+    EXPECT_TRUE(upstreamInput.empty());
+  }
+  // The client closed its connection: the lingering close ends.
+  EXPECT_TRUE(test::DrainEndsWithin(ts.server.server, 3s));
 }
 
 #ifdef AERONET_POSIX

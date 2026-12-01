@@ -231,7 +231,9 @@ class Http2ClientEngine : private EventSink {
     auto& fragments = client._outputFragmentsScratch;
     while (_conn.hasPendingOutput()) {
       _conn.getPendingOutputFragments(fragments);
+
       assert(!fragments.empty());
+
       const TransportResult res = transport.write(fragments);
       if (res.bytesProcessed != 0) {
         _conn.onOutputWritten(res.bytesProcessed);

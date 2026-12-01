@@ -283,11 +283,12 @@ struct HttpServerConfig {
   // Default: disabled.
   std::chrono::milliseconds bodyReadTimeout{std::chrono::milliseconds::max()};
 
-  // Maximum duration of the lingering close of an HTTP/1.1 connection closed while its client may still be sending (a
-  // response answering a request before its body was read, or with requests pipelined behind it): the server shuts its
-  // side down and discards the input until the client closes the connection, at most for this duration. Closing it
-  // right away would reset it, the client losing the response if it had not read it yet (RFC 9112 §9.6). A value of 0
-  // disables the lingering close. Default: 5000 ms.
+  // Maximum duration of the lingering close of a connection closed while its client may still be sending (an HTTP/1.1
+  // response answering a request before its body was read, or with requests pipelined behind it, and any HTTP/2
+  // connection closed by the server, its client sending frames while it reads): the server shuts its side down and
+  // discards the input until the client closes the connection, at most for this duration. Closing it right away would
+  // reset it, the client losing the end of the output if it had not read it yet (RFC 9112 §9.6). A value of 0 disables
+  // the lingering close. Default: 5000 ms.
   std::chrono::milliseconds lingeringCloseTimeout{std::chrono::milliseconds{5000}};
 
 #ifdef AERONET_ENABLE_OPENSSL
@@ -509,7 +510,7 @@ struct HttpServerConfig {
   // Set blocking body read timeout (std::chrono::milliseconds::max() = off)
   HttpServerConfig& withBodyReadTimeout(std::chrono::milliseconds timeout);
 
-  // Set the maximum duration of the lingering close of an HTTP/1.1 connection (0=off)
+  // Set the maximum duration of the lingering close of a connection (0=off)
   HttpServerConfig& withLingeringCloseTimeout(std::chrono::milliseconds timeout);
 
   // Set the CONNECT target allowlist (hostnames or IP strings), replacing existing entries. Empty disables CONNECT;

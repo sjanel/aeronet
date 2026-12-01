@@ -400,22 +400,25 @@ std::span<const std::byte> Http2Connection::getPendingOutput() const noexcept {
 }
 
 void Http2Connection::getPendingOutputFragments(vector<std::string_view>& fragments) const {
-  fragments.clear();
   std::size_t bufferPos = _outputWritePos;
-  vector<std::string_view>::size_type fragmentCount = 0;
-  for (auto blockIndex = _outputBlockReadPos; blockIndex < _outputBlocks.size(); ++blockIndex) {
+
+  using BlockSizeType = vector<std::string_view>::size_type;
+
+  BlockSizeType fragmentCount = 0;
+  for (BlockSizeType blockIndex = _outputBlockReadPos; blockIndex < _outputBlocks.size(); ++blockIndex) {
     const OutputBlock& block = _outputBlocks[blockIndex];
-    fragmentCount += static_cast<vector<std::string_view>::size_type>(bufferPos < block.bufferOffset()) +
-                     block.pendingFragmentCount();
+    fragmentCount += static_cast<BlockSizeType>(bufferPos < block.bufferOffset()) + block.pendingFragmentCount();
     bufferPos = block.bufferOffset();
   }
-  fragmentCount += static_cast<vector<std::string_view>::size_type>(bufferPos < _outputBuffer.size());
+  fragmentCount += static_cast<BlockSizeType>(bufferPos < _outputBuffer.size());
+
+  fragments.clear();
   fragments.reserve(fragmentCount);
 
   // The output buffer bytes before each block, the block, and the buffer bytes after the last one.
   const char* pBuffer = reinterpret_cast<const char*>(_outputBuffer.data());
   bufferPos = _outputWritePos;
-  for (auto blockIndex = _outputBlockReadPos; blockIndex < _outputBlocks.size(); ++blockIndex) {
+  for (BlockSizeType blockIndex = _outputBlockReadPos; blockIndex < _outputBlocks.size(); ++blockIndex) {
     const OutputBlock& block = _outputBlocks[blockIndex];
     if (bufferPos < block.bufferOffset()) {
       fragments.emplace_back(pBuffer + bufferPos, block.bufferOffset() - bufferPos);
