@@ -26,6 +26,8 @@ struct CertificateChain {
 
   std::string rootCertPem;
   std::string intermediateCertPem;
+  // The key of the intermediate CA, which issues the CRLs of the leaf certificate.
+  std::string intermediateKeyPem;
   std::string leafCertPem;
   std::string leafKeyPem;
 };

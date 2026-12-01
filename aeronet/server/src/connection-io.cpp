@@ -383,8 +383,9 @@ bool ConnectionIo::flushOutbound(ConnectionIt cnxIt) {
 
 void ConnectionIo::resumeInputIfOutputDrained(NativeHandle fd, ConnectionState& state) {
   // Whatever drained the output (a writable event, a flush before reading, the maintenance retry of a missed writable
-  // event), no read event reports the input left by its backpressure.
-  if (state.inputBlockedByOutput && !state.hasPendingOutputOrFile()) {
+  // event), no read event reports the input left by its backpressure. HTTP/2 resumes it below its output high-water
+  // mark (see ConnectionState::outputBlocksInput()): the output of its downloads may never be written entirely.
+  if (state.inputBlockedByOutput && !state.outputBlocksInput()) {
     state.inputBlockedByOutput = false;
     if (!state.isAnyCloseRequested()) {
       deferInput(fd, state);

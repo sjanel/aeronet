@@ -199,6 +199,8 @@ config.withTlsTrustedClientCert(clientCaPem)
 
 The default `false` enables `X509_V_FLAG_CRL_CHECK`, which checks the client leaf. Passing `true` also enables `X509_V_FLAG_CRL_CHECK_ALL`; the verification store then needs suitable CRLs for every applicable issuer in the verified chain. A missing or invalid CRL fails context creation. CRL freshness and replacement scheduling remain operator responsibilities: a CRL replaced at the same path is reloaded by the next config update (see [Hot reload](#hot-reload-and-failure-behavior)).
 
+A CRL revokes certificates issued by a CA. OpenSSL does not check the revocation of a self-signed certificate (since 3.5.10 in the 3.5 series), which would revoke itself: a self-signed client certificate trusted directly by `withTlsTrustedClientCert()` is revoked by removing it from the trusted certificates. Test: `TlsContextTest.CrlRejectsRevokedClientCertificate` in [tls-components_test.cpp](../../aeronet/tls/test/tls-components_test.cpp).
+
 ### Application revocation hook
 
 The optional callback is useful for a bounded in-memory denylist, a previously refreshed OCSP/CRL index, or an enterprise policy engine whose decision is already local. Its signature is:

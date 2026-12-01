@@ -172,6 +172,7 @@ CertificateChain MakeCertificateChain(const char* leafCommonName) {
   CertificateChain chain;
   chain.rootCertPem = CertPem(root.get());
   chain.intermediateCertPem = CertPem(intermediate.get());
+  chain.intermediateKeyPem = KeyPem(intermediateKey.get());
   chain.leafCertPem = CertPem(leaf.get());
   chain.leafKeyPem = KeyPem(leafKey.get());
   return chain;

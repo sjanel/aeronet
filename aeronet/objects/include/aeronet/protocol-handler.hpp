@@ -90,6 +90,10 @@ class IProtocolHandler {
 
   [[nodiscard]] bool hasPendingOutput() const noexcept { return pendingOutputSize() != 0; }
 
+  /// Tells whether the pending output, waiting for the socket, stops the reading of the input. By default, any pending
+  /// output does: it is read once the output is written.
+  [[nodiscard]] virtual bool outputBlocksInput() const noexcept { return hasPendingOutput(); }
+
   /// Notify the handler that output was successfully written.
   /// @param bytesWritten Number of bytes successfully written to transport
   virtual void onOutputWritten(std::size_t bytesWritten) = 0;

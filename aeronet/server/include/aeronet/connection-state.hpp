@@ -70,6 +70,13 @@ struct ConnectionState : public ConnectionInfo {
   // socket.
   [[nodiscard]] bool hasPendingOutputOrFile() const noexcept { return hasPendingOutput() || isSendingFile(); }
 
+  // Tells whether the output waiting for the socket stops the reading of the input (see inputBlockedByOutput): any
+  // HTTP/1 output (the 101 response of an upgrade included), and the output of a protocol handler unless it reads on
+  // below its own limit (see IProtocolHandler::outputBlocksInput()).
+  [[nodiscard]] bool outputBlocksInput() const noexcept {
+    return !outQueue.empty() || isSendingFile() || (protocolHandler != nullptr && protocolHandler->outputBlocksInput());
+  }
+
   // Size of the HTTP/1 output not written yet (the files to send excluded).
   [[nodiscard]] std::size_t bufferedOutputBytes() const noexcept { return outQueue.bytes(); }
 

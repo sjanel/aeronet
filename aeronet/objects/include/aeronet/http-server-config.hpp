@@ -214,8 +214,9 @@ struct HttpServerConfig {
   // Upper bound (bytes) for data queued but not yet written to the client socket for a single connection.
   // Includes HTTP/1 headers + body and HTTP/2 queued + flow-control-deferred payloads. When exceeded further
   // writes are rejected and HTTP/1 connections are marked for closure after flushing what is already queued.
-  // HTTP/2 pauses frame processing while its wire-output queue is at the limit and rejects new response work when
-  // retained output has exhausted the connection budget, and reads files ahead of the socket up to half of it.
+  // HTTP/2 reads frames while its output waits for the socket, pausing while its wire-output queue is at the limit, and
+  // rejects new response work when retained output has exhausted the connection budget, and reads files ahead of the
+  // socket up to half of it.
   // Default: 4 MiB per connection.
   uint32_t maxOutboundBufferBytes{4U << 20U};  // 4 MiB
 

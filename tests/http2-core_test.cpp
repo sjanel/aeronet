@@ -6,7 +6,9 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <initializer_list>
 #include <iterator>
+#include <map>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -20,6 +22,7 @@
 #include "aeronet/compression-config.hpp"
 #include "aeronet/cors-policy.hpp"
 #include "aeronet/encoding.hpp"
+#include "aeronet/file.hpp"
 #include "aeronet/format-lite.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-headers-view.hpp"
@@ -32,6 +35,7 @@
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/http2-config.hpp"
 #include "aeronet/http2-connection.hpp"
+#include "aeronet/http2-error-code-name.hpp"
 #include "aeronet/http2-frame-types.hpp"
 #include "aeronet/http2-frame.hpp"
 #include "aeronet/http2-process-result-error-msg.hpp"
@@ -42,7 +46,9 @@
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/request-task.hpp"
 #include "aeronet/single-http-server.hpp"
+#include "aeronet/socket-ops.hpp"
 #include "aeronet/sv-to-sv-map.hpp"
+#include "aeronet/temp-file.hpp"
 #include "aeronet/test_server_fixture.hpp"
 #include "aeronet/test_util.hpp"
 #include "aeronet/vector.hpp"
@@ -628,8 +634,9 @@ namespace {
 // An h2c client connection over a socket, driven by hand: the test decides when it reads, and therefore when it answers
 // the SETTINGS and PING frames of the server.
 struct ManualH2cClient {
-  explicit ManualH2cClient(uint16_t port, const Http2Config& config = Http2Config{})
-      : cnx(port), client(config, false) {
+  // A positive 'receiveBufferSize' keeps the TCP window of the client that small (see test::ClientConnection).
+  explicit ManualH2cClient(uint16_t port, const Http2Config& config = Http2Config{}, int receiveBufferSize = 0)
+      : cnx(port, std::chrono::milliseconds{500}, receiveBufferSize), client(config, false) {
     client.sendClientPreface();
     writePending();
   }
@@ -645,6 +652,23 @@ struct ManualH2cClient {
   // Process the frames received within `timeout` (returning as soon as some arrive), then write the answers.
   void receive(std::chrono::milliseconds timeout) {
     inBuf += test::recvWithTimeout(cnx.fd(), timeout, 1);
+    processReceived();
+  }
+
+  // Receives at most 'maxBytes' in a single read (waiting for some up to the receive timeout of the socket), like a
+  // client reading slowly, then processes the frames received whole and writes the answers. Returns false once the
+  // server closed the connection, or the read failed.
+  bool receiveAtMost(std::size_t maxBytes) {
+    const int64_t nbReceived = test::RecvAppend(cnx.fd(), inBuf, maxBytes);
+    if (nbReceived > 0) {
+      nbReceivedBytes += static_cast<std::size_t>(nbReceived);
+    }
+    processReceived();
+    return nbReceived > 0;
+  }
+
+  // Processes the frames received whole, then writes the answers.
+  void processReceived() {
     const std::span<const std::byte> received(reinterpret_cast<const std::byte*>(inBuf.data()), inBuf.size());
     for (const ParsedFrame& frame : ParseFrames(received)) {
       if (frame.header.type() == FrameType::Ping) {
@@ -665,13 +689,18 @@ struct ManualH2cClient {
   }
 
   void sendRequest(uint32_t streamId, http::Method method, std::string_view path, bool endStream) {
+    queueRequest(streamId, method, path, endStream);
+    writePending();
+  }
+
+  // Queues the HEADERS of a request without writing them: requests queued together are written at once.
+  void queueRequest(uint32_t streamId, http::Method method, std::string_view path, bool endStream) {
     RawChars hdrs;
     hdrs.append(MakeHttp1HeaderLine(":method", http::MethodToStr(method)));
     hdrs.append(MakeHttp1HeaderLine(":scheme", "http"));
     hdrs.append(MakeHttp1HeaderLine(":authority", "localhost"));
     hdrs.append(MakeHttp1HeaderLine(":path", path));
     ASSERT_EQ(client.sendHeaders(streamId, http::StatusCode{}, HeadersView(hdrs), endStream), ErrorCode::NoError);
-    writePending();
   }
 
   test::ClientConnection cnx;
@@ -690,6 +719,8 @@ struct ManualH2cClient {
   }
 
   std::string inBuf;
+  // The bytes received by receiveAtMost().
+  std::size_t nbReceivedBytes{0};
   int nbPings{0};
   int nbPingAcks{0};
 };
@@ -754,6 +785,252 @@ TEST(Http2Core, UnacknowledgedServerSettingsCloseTheConnection) {
   GoAwayFrame goAway{};
   ASSERT_EQ(ParseGoAwayFrame(goAwayIt->payload, goAway), FrameParseResult::Ok);
   EXPECT_EQ(goAway.errorCode, ErrorCode::SettingsTimeout);
+}
+
+namespace {
+
+// A file downloaded slowly (see SlowDownload): the kernel takes little of the output of the server, which refills it
+// from the file each time the socket took all of it. The output waits for the socket all along the download.
+constexpr std::size_t kSlowDownloadFileSize = 4UL << 20U;
+
+// Content whose bytes tell their position (modulo 251, a prime): a reordered or missing part does not go unnoticed.
+std::string MakePositionedContent(std::size_t size) {
+  std::string content(size, '\0');
+  for (std::size_t pos = 0; pos < size; ++pos) {
+    content[pos] = static_cast<char>(pos % 251U);
+  }
+  return content;
+}
+
+HttpServerConfig SlowDownloadServerConfig(Http2Config http2Config) {
+  return HttpServerConfig{}
+      .withHttp2(http2Config.withEnableH2c(true))
+      // The kernel takes little of the output of the server.
+      .withSocketSendBufferBytes(64U << 10U)
+      .withPollInterval(std::chrono::milliseconds{5});
+}
+
+// Answers GET /file with 'filePath', and POST /upload with the size of the request body.
+void SetSlowDownloadRoutes(test::TestServer& server, const std::string& filePath) {
+  server.router().setPath(http::Method::GET, "/file",
+                          [filePath](const HttpRequestView& req) { return req.makeResponse().file(File(filePath)); });
+  server.router().setPath(http::Method::POST, "/upload", [](const HttpRequestView& req) {
+    return req.makeResponse(std::to_string(req.body().size()));
+  });
+}
+
+// An h2c client reading a few MB/s with a small TCP window, granting the server all the credit it needs from the start:
+// the server never waits for its WINDOW_UPDATE frames.
+struct SlowDownload {
+  static constexpr uint32_t kWindowSize = 16U << 20U;
+  static constexpr std::size_t kReadSize = 32UL << 10U;
+  static constexpr int kReceiveBufferSize = 256 * 1024;
+
+  struct Response {
+    std::string status;
+    std::string body;
+    bool ended{false};
+  };
+
+  explicit SlowDownload(uint16_t port)
+      : h2(port, Http2Config{}.withInitialWindowSize(kWindowSize).withConnectionWindowSize(kWindowSize),
+           kReceiveBufferSize) {
+    test::setRecvTimeout(h2.cnx.fd(), std::chrono::seconds{2});
+    h2.sink.onHeadersDecodedFn = [this](uint32_t streamId, const SvToSvMap& headers, bool endStream) {
+      Response& response = responses[streamId];
+      if (const auto it = headers.find(":status"); it != headers.end()) {
+        response.status.assign(it->second);
+      }
+      response.ended |= endStream;
+    };
+    h2.sink.onDataFn = [this](uint32_t streamId, std::span<const std::byte> data, bool endStream) {
+      Response& response = responses[streamId];
+      response.body.append(reinterpret_cast<const char*>(data.data()), data.size());
+      response.ended |= endStream;
+    };
+    h2.sink.onGoAwayFn = [this](uint32_t, ErrorCode errorCode, std::string_view) {
+      goAwayReceived = true;
+      goAwayErrorCode = errorCode;
+    };
+  }
+
+  // Waits, without reading, for the response bytes to fill half of the socket receive buffer of the client: the output
+  // of the server then waits for the socket, and the client did not acknowledge its SETTINGS yet.
+  void waitForTheSocketToFill() const {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    while (ReceiveQueueBytes(h2.cnx.fd()) < kReceiveBufferSize / 2 && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+  }
+
+  // Reads at most kReadSize 'nbReads' times, pausing 5 ms after each read, until the server sends a GOAWAY or closes
+  // the connection. Returns false in the latter cases.
+  bool read(int nbReads) {
+    for (int readPos = 0; readPos < nbReads; ++readPos) {
+      if (!h2.receiveAtMost(kReadSize) || goAwayReceived) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    }
+    return true;
+  }
+
+  // Reads as read() does until 'deadline' (not at all once it passed). Returns false as read() does.
+  bool readUntil(std::chrono::steady_clock::time_point deadline) {
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (!read(1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Reads as read() does until the responses of 'streamIds' ended (or 10 s elapsed).
+  void readUntilEnded(std::initializer_list<uint32_t> streamIds) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    while (!std::ranges::all_of(streamIds, [this](uint32_t streamId) { return responses[streamId].ended; }) &&
+           std::chrono::steady_clock::now() < deadline) {
+      if (!read(1)) {
+        return;
+      }
+    }
+  }
+
+  ManualH2cClient h2;
+  std::map<uint32_t, Response> responses;
+  bool goAwayReceived{false};
+  ErrorCode goAwayErrorCode{ErrorCode::NoError};
+};
+
+}  // namespace
+
+TEST(Http2Core, SettingsAcknowledgementIsReadWhileTheOutputWaitsForTheSocket) {
+  // The client acknowledges the SETTINGS of the server once it reads them, behind the first frames of the file it
+  // requested along with its preface. The output of the server waits for the socket during the whole download, much
+  // longer than settingsTimeout: the acknowledgement is read meanwhile.
+  const std::string content = MakePositionedContent(kSlowDownloadFileSize);
+  test::ScopedTempDir tmpDir;
+  const test::ScopedTempFile file(tmpDir, content);
+  test::TestServer server(SlowDownloadServerConfig(Http2Config{}.withSettingsTimeout(std::chrono::milliseconds{250})));
+  SetSlowDownloadRoutes(server, file.filePath().string());
+
+  SlowDownload download(server.port());
+  download.h2.sendRequest(1, http::Method::GET, "/file", true);
+  download.waitForTheSocketToFill();
+  download.readUntilEnded({1});
+
+  EXPECT_FALSE(download.goAwayReceived) << ErrorCodeName(download.goAwayErrorCode);
+  const SlowDownload::Response& response = download.responses[1];
+  EXPECT_EQ(response.status, "200");
+  EXPECT_TRUE(response.ended);
+  EXPECT_EQ(response.body.size(), content.size());
+  EXPECT_TRUE(response.body == content);
+}
+
+TEST(Http2Core, HalfCloseWhileTheOutputWaitsForTheSocketStillGetsTheWholeResponse) {
+  // The server reads the end of the input of the client during the download: it writes the rest of the response, then
+  // closes the connection.
+  const std::string content = MakePositionedContent(kSlowDownloadFileSize);
+  test::ScopedTempDir tmpDir;
+  const test::ScopedTempFile file(tmpDir, content);
+  test::TestServer server(SlowDownloadServerConfig(Http2Config{}));
+  SetSlowDownloadRoutes(server, file.filePath().string());
+
+  SlowDownload download(server.port());
+  download.h2.sendRequest(1, http::Method::GET, "/file", true);
+  download.waitForTheSocketToFill();
+  // The client acknowledges the SETTINGS of the server: it has nothing more to write.
+  ASSERT_TRUE(download.read(8));
+  ASSERT_TRUE(ShutdownWrite(download.h2.cnx.fd()));
+  download.readUntilEnded({1});
+
+  EXPECT_FALSE(download.goAwayReceived) << ErrorCodeName(download.goAwayErrorCode);
+  const SlowDownload::Response& response = download.responses[1];
+  EXPECT_TRUE(response.ended);
+  EXPECT_EQ(response.body.size(), content.size());
+  EXPECT_TRUE(response.body == content);
+  EXPECT_TRUE(test::WaitForPeerClose(download.h2.cnx.fd(), std::chrono::milliseconds{2000}));
+}
+
+TEST(Http2Core, DownloadResetWhileTheOutputWaitsForTheSocketStopsBeforeItsEnd) {
+  // The client cancels the download of stream 1 while its output waits for the socket, then sends a request on stream
+  // 3: the server reads both frames during the download, stops reading the file, and answers stream 3 behind the frames
+  // of stream 1 already queued, long before the end of the file.
+  const std::string content = MakePositionedContent(kSlowDownloadFileSize);
+  test::ScopedTempDir tmpDir;
+  const test::ScopedTempFile file(tmpDir, content);
+  test::TestServer server(SlowDownloadServerConfig(Http2Config{}));
+  SetSlowDownloadRoutes(server, file.filePath().string());
+
+  SlowDownload download(server.port());
+  download.h2.sendRequest(1, http::Method::GET, "/file", true);
+  download.waitForTheSocketToFill();
+  ASSERT_TRUE(download.read(4));
+  download.h2.client.sendRstStream(1, ErrorCode::Cancel);
+  download.h2.sendRequest(3, http::Method::POST, "/upload", true);
+  download.readUntilEnded({3});
+
+  EXPECT_FALSE(download.goAwayReceived) << ErrorCodeName(download.goAwayErrorCode);
+  EXPECT_EQ(download.responses[3].status, "200");
+  EXPECT_EQ(download.responses[3].body, "0");
+  EXPECT_LT(download.h2.nbReceivedBytes, content.size());
+}
+
+TEST(Http2Core, UploadIsReadWhileTheOutputOfAnotherStreamWaitsForTheSocket) {
+  // Stream 3 uploads its body piece by piece while the output of the file of stream 1 waits for the socket, a piece a
+  // quarter of streamIdleTimeout after the previous one, the whole upload lasting longer than streamIdleTimeout: the
+  // pieces are read meanwhile, and the upload is answered once complete. The pace is a time, not a number of reads: a
+  // read takes 3 to 4 times longer on a macOS runner.
+  // A loaded runner may still send a piece after streamIdleTimeout (its sleeps overshoot by up to a second on macOS):
+  // its 408 is then legitimate, and the attempt, proving nothing, is retried, a few times at most.
+  static constexpr std::chrono::milliseconds kStreamIdleTimeout{300};
+  static constexpr int kMaxAttempts = 3;
+  static constexpr std::size_t kNbPieces = 6;
+  static constexpr std::size_t kPieceSize = 1024;
+  const std::string content = MakePositionedContent(kSlowDownloadFileSize);
+  test::ScopedTempDir tmpDir;
+  const test::ScopedTempFile file(tmpDir, content);
+  test::TestServer server(SlowDownloadServerConfig(Http2Config{}.withStreamIdleTimeout(kStreamIdleTimeout)));
+  SetSlowDownloadRoutes(server, file.filePath().string());
+
+  const std::string piece(kPieceSize, 'u');
+  for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+    SlowDownload download(server.port());
+    // The idle time of stream 3 starts once the server reads its HEADERS, after this time.
+    auto lastSendStart = std::chrono::steady_clock::now();
+    // Both requests are read together: the server knows stream 3 before the output of stream 1 waits.
+    download.h2.queueRequest(1, http::Method::GET, "/file", true);
+    download.h2.sendRequest(3, http::Method::POST, "/upload", false);
+    download.waitForTheSocketToFill();
+    bool inTime = true;
+    for (std::size_t piecePos = 0; inTime && piecePos < kNbPieces; ++piecePos) {
+      ASSERT_TRUE(download.readUntil(lastSendStart + kStreamIdleTimeout / 4));
+      const auto sendDeadline = lastSendStart + kStreamIdleTimeout;
+      const auto sendStart = std::chrono::steady_clock::now();
+      if (sendStart >= sendDeadline) {
+        inTime = false;
+        break;
+      }
+      // The previous pieces all came in time: the stream did not time out.
+      ASSERT_FALSE(download.responses[3].ended) << "stream 3 answered " << download.responses[3].status;
+      ASSERT_EQ(download.h2.client.sendData(3, std::as_bytes(std::span<const char>(piece)), piecePos + 1 == kNbPieces),
+                ErrorCode::NoError);
+      download.h2.writePending();
+      inTime = std::chrono::steady_clock::now() < sendDeadline;
+      lastSendStart = sendStart;
+    }
+    if (!inTime) {
+      continue;
+    }
+    download.readUntilEnded({1, 3});
+
+    EXPECT_FALSE(download.goAwayReceived) << ErrorCodeName(download.goAwayErrorCode);
+    EXPECT_EQ(download.responses[3].status, "200");
+    EXPECT_EQ(download.responses[3].body, std::to_string(kNbPieces * kPieceSize));
+    EXPECT_EQ(download.responses[1].body.size(), content.size());
+    return;
+  }
+  GTEST_SKIP() << "the client never sent its pieces in time in " << kMaxAttempts << " attempts (loaded machine)";
 }
 
 TEST(Http2Core, PingKeepAliveClosesTheConnectionOfADeadPeer) {
