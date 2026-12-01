@@ -214,6 +214,10 @@ std::string recvWithTimeout(NativeHandle fd, std::chrono::milliseconds totalTime
                                  }
                                  ThrowSystemError("Error from non-blocking recv");
                                }
+                               if (recvBytes == 0) {
+                                 // End of the input: nothing more can arrive, whatever the bytes received so far.
+                                 peerClosed = true;
+                               }
                                return oldSize + static_cast<std::size_t>(recvBytes);
                              });
 
