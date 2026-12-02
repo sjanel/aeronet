@@ -52,11 +52,11 @@ AERONET_ALWAYS_INLINE bool AsyncHandlerWorking([[maybe_unused]] const Connection
 #endif
 }
 
-// Tells whether HTTP/1 output (a response, its file) is still to write: it waits for its client to read it. Then
-// keepAliveTimeout bounds the time without any write progress, whether keep-alive is enabled or not (see
-// closeExpiredKeepAliveConnections()).
-AERONET_ALWAYS_INLINE bool HasPendingHttp1Output(const ConnectionState& state) noexcept {
-  return !state.outQueue.empty() || state.isSendingFile();
+// Tells whether the connection persists between its requests, closed once idle for keepAliveTimeout. An HTTP/2 one
+// always does (RFC 9113 §9.1): enableKeepAlive is about the Connection header field of HTTP/1.1, which HTTP/2 does not
+// have.
+AERONET_ALWAYS_INLINE bool IsPersistent(const HttpServerConfig& config, const ConnectionState& state) noexcept {
+  return config.enableKeepAlive || state.protocol == ProtocolType::Http2;
 }
 
 // Delay after the last activity of a connection at which its deadline checks it: its keep-alive expiry, or the release
@@ -90,9 +90,11 @@ void ConnectionMaintenance::refreshKeepAliveDeadline(ConnectionIt cnxIt) {
     return;
   }
   // A CONNECT waiting for its target resolution has a deadline of its own (TunnelManager::expirePendingTunnels()), and
-  // the connection to its target the timeout of the system.
+  // the connection to its target the timeout of the system. Output still to write waits for its client to read it:
+  // keepAliveTimeout bounds the time without any write progress, whether keep-alive is enabled or not (see
+  // closeExpiredKeepAliveConnections()).
   if (state.isTunneling() || state.tunnelPending || AsyncHandlerWorking(state) ||
-      (!config.enableKeepAlive && !HasPendingHttp1Output(state))) {
+      (!IsPersistent(config, state) && !state.hasPendingOutputOrFile())) {
 #ifdef AERONET_LINUX
     // Still watched while its zerocopy sends are in flight (see watchZerocopySends()).
     if (state.hasZerocopySendsInFlight()) {
@@ -216,8 +218,8 @@ bool ConnectionMaintenance::closeExpiredKeepAliveConnections() {
     if (state.isTunneling() || state.tunnelPending || AsyncHandlerWorking(state)) {
       continue;
     }
-    const bool outputPending = HasPendingHttp1Output(state);
-    if (!config.enableKeepAlive && !outputPending) {
+    const bool outputPending = state.hasPendingOutputOrFile();
+    if (!IsPersistent(config, state) && !outputPending) {
       continue;
     }
 
@@ -230,7 +232,7 @@ bool ConnectionMaintenance::closeExpiredKeepAliveConnections() {
       continue;
     }
 
-    // The writes of the HTTP/1 output count as activity (see ConnectionIo::flushOutbound()).
+    // The writes of the output count as activity (see ConnectionIo::flushOutbound()).
     const std::chrono::steady_clock::time_point currentExpiry = state.lastActivity + config.keepAliveTimeout;
     if (currentExpiry > now) {
       _deadlines.upsert(state, expired.fd, nextIdleCheck(state, currentExpiry));

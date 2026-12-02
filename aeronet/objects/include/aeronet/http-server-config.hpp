@@ -73,7 +73,8 @@ struct HttpServerConfig {
   // ===========================================
 
   // Whether HTTP/1.1 persistent connections (keep-alive) are enabled. When false, server always closes after
-  // each response regardless of client headers. Default: true.
+  // each response regardless of client headers. Does not apply to HTTP/2, whose connections are always persistent
+  // (RFC 9113 §9.1) and close once idle for keepAliveTimeout. Default: true.
   bool enableKeepAlive{true};
 
   // ===========================================
@@ -263,9 +264,10 @@ struct HttpServerConfig {
   // ===========================================
 
   // Idle timeout for keep-alive connections (duration to wait for next request after previous response is fully
-  // sent). Once exceeded the server proactively closes the connection. It also bounds the time an HTTP/1.1 response
-  // (buffered or a file) waits for a client that stopped reading it, keep-alive enabled or not: the connection is
-  // closed after keepAliveTimeout without any write progress. A client reading slowly but steadily is never closed.
+  // sent). Once exceeded the server proactively closes the connection. It also bounds the time a response (buffered or
+  // a file) waits for a client that stopped reading it, keep-alive enabled or not: the connection is closed after
+  // keepAliveTimeout without any write progress. A client reading slowly but steadily is never closed. The open streams
+  // of an HTTP/2 connection have their own timeout instead (Http2Config::streamIdleTimeout).
   // At least 1 ms. Default: 5000 ms.
   std::chrono::milliseconds keepAliveTimeout{std::chrono::milliseconds{5000}};
 
@@ -445,7 +447,7 @@ struct HttpServerConfig {
   // Enable/disable SO_REUSEPORT
   HttpServerConfig& withReusePort(bool on = true);
 
-  // Toggle persistent connections
+  // Toggle HTTP/1.1 persistent connections (no effect on HTTP/2)
   HttpServerConfig& withKeepAliveMode(bool on = true);
 
   // Toggle TcpNoDelay mode (enabled / disabled).

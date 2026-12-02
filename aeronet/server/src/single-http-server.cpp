@@ -298,9 +298,8 @@ void SingleHttpServer::updateMaintenanceTimer() {
   milliseconds minTimeout = milliseconds::max();
   const auto consider = [&](milliseconds dur) { minTimeout = std::min(minTimeout, dur); };
 
-  if (config.enableKeepAlive) {
-    consider(config.keepAliveTimeout);
-  }
+  // Keep-alive enabled or not: it also applies to the HTTP/2 connections and to the output waiting for its client.
+  consider(config.keepAliveTimeout);
   consider(config.headerReadTimeout);
   consider(config.bodyReadTimeout);
   consider(config.pollInterval);

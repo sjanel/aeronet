@@ -308,15 +308,7 @@ bool ConnectionIo::flushOutbound(ConnectionIt cnxIt) {
       break;
     }
   }
-  // The client reads its response: the connection is active, even if its writes are only retried by the maintenance
-  // sweeps (a slow but steady reader may cause no writable event). Not the output of the protocol handler below: the
-  // WebSocket idle timeout watches the messages of the peer. The time of the iteration may be older than the last
-  // activity: a handler outliving keepAliveTimeout restarts its idle window from its end, before the sweep of the same
-  // iteration retries the writes.
-  const bool http1OutputWritten = ctx.stats.totalBytesWrittenFlush.load() != bytesWrittenBefore;
-  if (http1OutputWritten) {
-    state.lastActivity = std::max(state.lastActivity, ctx.connections.now);
-  }
+  bool httpOutputWritten = ctx.stats.totalBytesWrittenFlush.load() != bytesWrittenBefore;
   if (state.protocolHandler != nullptr && state.outQueue.empty()) {
     // The output of the protocol handler follows the HTTP/1 one (its 101 Switching Protocols response).
     StringViewBuffer& fragments = ctx.sharedBuffers.sv;
@@ -329,6 +321,8 @@ bool ConnectionIo::flushOutbound(ConnectionIt cnxIt) {
       ctx.stats.totalBytesWrittenFlush += written;
       if (written != 0) {
         state.protocolHandler->onOutputWritten(written);
+        // Not the output of a WebSocket: its idle timeout watches the messages of the peer.
+        httpOutputWritten |= state.protocol != ProtocolType::WebSocket;
       }
       if (want == TransportHint::Error) [[unlikely]] {
         const auto savedErr = LastSystemError();
@@ -343,8 +337,16 @@ bool ConnectionIo::flushOutbound(ConnectionIt cnxIt) {
     }
   }
 
+  // The client reads its responses: the connection is active, even if its writes are only retried by the maintenance
+  // sweeps (a slow but steady reader may cause no writable event). The time of the iteration may be older than the last
+  // activity: a handler outliving keepAliveTimeout restarts its idle window from its end, before the sweep of the same
+  // iteration retries the writes.
+  if (httpOutputWritten) {
+    state.lastActivity = std::max(state.lastActivity, ctx.connections.now);
+  }
+
   if (state.hasPendingOutput() && !state.waitingWritable && !enableWritableInterest(cnxIt)) {
-    return http1OutputWritten;
+    return httpOutputWritten;
   }
 
   // Determine if we can drop EPOLLOUT: only when no buffered data AND no handshake wantWrite pending.
@@ -352,7 +354,7 @@ bool ConnectionIo::flushOutbound(ConnectionIt cnxIt) {
       (state.tlsEstablished || state.transport.handshakeDone()) &&
       (!state.isTunneling() || state.tunnelOrFileBuffer.empty()) && disableWritableInterest(cnxIt) &&
       state.isAnyCloseRequested()) {
-    return http1OutputWritten;
+    return httpOutputWritten;
   }
   resumeInputIfOutputDrained(fd, state);
   // Clear writable interest if no buffered data and transport no longer needs write progress.
@@ -362,13 +364,13 @@ bool ConnectionIo::flushOutbound(ConnectionIt cnxIt) {
     const bool transportNeedsWrite = !state.tlsEstablished && want == TransportHint::WriteReady;
     if (transportNeedsWrite) {
       if (!state.waitingWritable && !enableWritableInterest(cnxIt)) {
-        return http1OutputWritten;  // failure logged
+        return httpOutputWritten;  // failure logged
       }
     } else if (state.waitingWritable) {
       disableWritableInterest(cnxIt);
     }
   }
-  return http1OutputWritten;
+  return httpOutputWritten;
 }
 
 void ConnectionIo::resumeInputIfOutputDrained(NativeHandle fd, ConnectionState& state) {

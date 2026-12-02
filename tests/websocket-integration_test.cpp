@@ -784,15 +784,24 @@ TEST(WebSocketTimeouts, IdleConnectionIsPingedThenClosed) {
   config.idleTimeout = 400ms;
   server.postRouterUpdate([config](Router& router) { router.setWebSocket("/echo", EchoEndpoint(config)); });
 
-  test::ClientConnection conn(server.port());
-  Upgrade(conn.fd(), "/echo");
+  // A Ping after half of the idle timeout, then the connection is closed when the peer does not answer, half of the
+  // idle timeout later: the idle period runs from the last bytes received, the Ping written does not restart it. A
+  // loaded runner may see one close late, not each of them.
+  static constexpr int kMaxAttempts = 5;
+  bool closedInTime = false;
+  for (int attempt = 0; !closedInTime && attempt < kMaxAttempts; ++attempt) {
+    test::ClientConnection conn(server.port());
+    Upgrade(conn.fd(), "/echo");
 
-  // A Ping after half of the idle timeout, then the connection is closed when the peer does not answer.
-  const auto ping = ReceiveServerFrame(conn.fd(), 1000ms);
-  ASSERT_TRUE(ping.has_value());
-  auto val = ping.value_or(ServerFrame{});
-  EXPECT_EQ(val.opcode, Opcode::Ping);
-  EXPECT_TRUE(test::WaitForPeerClose(conn.fd(), 2000ms));
+    const auto ping = ReceiveServerFrame(conn.fd(), 1000ms);
+    ASSERT_TRUE(ping.has_value());
+    const auto pingReceivedAt = std::chrono::steady_clock::now();
+    auto val = ping.value_or(ServerFrame{});
+    EXPECT_EQ(val.opcode, Opcode::Ping);
+    ASSERT_TRUE(test::WaitForPeerClose(conn.fd(), 2000ms));
+    closedInTime = std::chrono::steady_clock::now() - pingReceivedAt < config.idleTimeout * 3 / 4;
+  }
+  EXPECT_TRUE(closedInTime);
 }
 
 TEST(WebSocketTimeouts, PongsKeepIdleConnectionOpen) {
