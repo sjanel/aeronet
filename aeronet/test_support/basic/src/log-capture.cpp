@@ -29,8 +29,8 @@ int DupFd(int fd) { return ::_dup(fd); }
 int Dup2Fd(int fd, int fd2) { return ::_dup2(fd, fd2); }
 int CloseFd(int fd) { return ::_close(fd); }
 #else
-int StdoutFd() { return ::fileno(stdout); }
-int FileFd(std::FILE* file) { return ::fileno(file); }
+int StdoutFd() { return ::fileno(stdout); }             // NOLINT(misc-include-cleaner)
+int FileFd(std::FILE* file) { return ::fileno(file); }  // NOLINT(misc-include-cleaner)
 int DupFd(int fd) { return ::dup(fd); }
 int Dup2Fd(int fd, int fd2) { return ::dup2(fd, fd2); }
 int CloseFd(int fd) { return ::close(fd); }

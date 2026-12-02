@@ -382,6 +382,60 @@ void BM_ConnectionWindowUpdatesAheadOfOutput(benchmark::State& state) {
 }
 BENCHMARK(BM_ConnectionWindowUpdatesAheadOfOutput)->Arg(0)->Arg(1 << 20)->Arg(4 << 20)->ArgName("body");
 
+// A peer sends PING frames without reading the output: the next 16 KiB of it, ahead of which no acknowledgement goes,
+// hold the DATA frames of a response ("body" bytes), or only acknowledgements (the smallest frames) without it.
+void BM_ConnectionPingFlood(benchmark::State& state) {
+  const auto bodySize = static_cast<std::size_t>(state.range(0));
+  const auto nbPings = static_cast<std::size_t>(state.range(1));
+
+  RawBytes clientInput;
+  clientInput.append(reinterpret_cast<const std::byte*>(kConnectionPreface.data()), kConnectionPreface.size());
+  WriteSettingsFrame(clientInput, {});
+  WriteSettingsAckFrame(clientInput);
+  WriteWindowUpdateFrame(clientInput, 0, 1U << 24U);
+
+  RawBytes pings;
+  for (std::size_t pingIndex = 0; pingIndex < nbPings; ++pingIndex) {
+    WritePingFrame(pings, PingFrame{});
+  }
+
+  const std::string body(bodySize, 'x');
+  for ([[maybe_unused]] auto iter : state) {
+    state.PauseTiming();
+    {
+      Http2Connection connection(Http2Config{}, /*isServer=*/true);
+      auto input = std::span<const std::byte>(clientInput.begin(), clientInput.size());
+      while (!input.empty()) {
+        const auto result = connection.processInput(input);
+        input = input.subspan(result.bytesConsumed);
+      }
+      auto headerError = connection.sendHeaders(/*streamId=*/1, http::StatusCodeOK, HeadersView{}, /*endStream=*/false);
+      benchmark::DoNotOptimize(headerError);
+      RawBytes credit;
+      WriteWindowUpdateFrame(credit, 1, 1U << 24U);
+      benchmark::DoNotOptimize(connection.processInput(std::span<const std::byte>(credit.begin(), credit.size())));
+      connection.onOutputWritten(connection.pendingOutputSize());
+      if (bodySize != 0) {
+        benchmark::DoNotOptimize(
+            connection.sendData(/*streamId=*/1, std::as_bytes(std::span<const char>(body)), /*endStream=*/true));
+      }
+      input = std::span<const std::byte>(pings.begin(), pings.size());
+      state.ResumeTiming();
+
+      while (!input.empty()) {
+        const auto result = connection.processInput(input);
+        input = input.subspan(result.bytesConsumed);
+      }
+      benchmark::ClobberMemory();
+
+      state.PauseTiming();
+    }
+    state.ResumeTiming();
+  }
+  state.SetItemsProcessed(static_cast<int64_t>(state.iterations()) * static_cast<int64_t>(nbPings));
+}
+BENCHMARK(BM_ConnectionPingFlood)->ArgsProduct({{0, 1 << 20}, {100, 10000}})->ArgNames({"body", "pings"});
+
 // ---------------------------------------------------------------------------
 // Connection: responses with owned bodies, written per batch or after each response
 // ---------------------------------------------------------------------------

@@ -3770,6 +3770,38 @@ TEST(TlsHttp2Client, BodiesEchoedWithDefaultWindowsAndWindowUpdates) {
   ExpectBodiesEchoedOverTls(kSizes, 65535);
 }
 
+TEST(Http2Core, PingIsAcknowledgedAheadOfTheOutputOfAStream) {
+  // The client reads slowly a file that the server read ahead of the socket (2 MiB, half of maxOutboundBufferBytes):
+  // the acknowledgement of its PING does not wait for them (RFC 9113 §6.7), so that it does not take the connection for
+  // a dead one.
+  static constexpr std::size_t kReadAheadSize = 2UL << 20U;
+  const RawChars content = MakePositionedContent(kSlowDownloadFileSize);
+  test::ScopedTempDir tmpDir;
+  const test::ScopedTempFile file(tmpDir, content);
+  test::TestServer server(SlowDownloadServerConfig(Http2Config{}));
+  SetSlowDownloadRoutes(server, file.filePath().string());
+
+  SlowDownload download(server.port());
+  download.h2.sendRequest(1, http::Method::GET, "/file", true);
+  download.waitForTheSocketToFill();
+  download.h2.client.sendPing(PingFrame{});
+  download.h2.writePending();
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+  while (download.h2.nbPingAcks == 0 && std::chrono::steady_clock::now() < deadline) {
+    ASSERT_TRUE(download.read(1));
+  }
+  EXPECT_EQ(download.h2.nbPingAcks, 1);
+  // What the kernel buffers held, and 2 DATA frames at most.
+  EXPECT_LT(download.h2.nbReceivedBytes, (kReadAheadSize * 3U) / 4U);
+
+  download.readUntilEnded({1});
+  EXPECT_FALSE(download.goAwayReceived) << ErrorCodeName(download.goAwayErrorCode);
+  EXPECT_EQ(download.responses[1].status, "200");
+  EXPECT_TRUE(download.responses[1].ended);
+  EXPECT_TRUE(download.responses[1].body == std::string_view(content));
+}
+
 TEST(TlsHttp2Client, UploadGetsItsCreditWhileATlsRecordWaitsForTheSocket) {
   // The server sends the credit of an upload while a large response waits for the socket. OpenSSL then holds a record
   // already encrypted, whose bytes the next write must start with: the WINDOW_UPDATE frames go behind them (they would
@@ -3809,12 +3841,12 @@ TEST(TlsHttp2Client, UploadGetsItsCreditWhileATlsRecordWaitsForTheSocket) {
 
     const auto download = client.waitAndGetResponse(downloadId, std::chrono::seconds{10});
     ASSERT_TRUE(download.has_value());
-    EXPECT_EQ(download->statusCode, 200);
-    EXPECT_TRUE(download->body == std::string_view(content));
+    EXPECT_EQ(download.value_or(test::TlsHttp2Client::Response{}).statusCode, 200);
+    EXPECT_TRUE(download.value_or(test::TlsHttp2Client::Response{}).body == std::string_view(content));
     const auto uploaded = client.waitAndGetResponse(uploadId, std::chrono::seconds{10});
     ASSERT_TRUE(uploaded.has_value());
-    EXPECT_EQ(uploaded->statusCode, 200);
-    EXPECT_EQ(uploaded->body, std::to_string(upload.size()));
+    EXPECT_EQ(uploaded.value_or(test::TlsHttp2Client::Response{}).statusCode, 200);
+    EXPECT_EQ(uploaded.value_or(test::TlsHttp2Client::Response{}).body, std::to_string(upload.size()));
   }
 }
 

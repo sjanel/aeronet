@@ -1180,10 +1180,58 @@ TEST(Http2Connection, WindowUpdatesAreSentAheadOfTheQueuedOutput) {
   EXPECT_TRUE(receivedBody == body);
   const vector<std::pair<uint32_t, uint32_t>> expectedWindowUpdates{{3U, 1234U}, {0U, 5678U}, {0U, 91011U}};
   EXPECT_EQ(windowUpdates, expectedWindowUpdates);
-  const vector<std::size_t> expectedWindowUpdatePos{2U * maxWireFrameSize,
-                                                    (2U * maxWireFrameSize) + kWindowUpdateFrameSize,
-                                                    (3U * maxWireFrameSize) + (2U * kWindowUpdateFrameSize)};
+  const vector<std::size_t> expectedWindowUpdatePos{
+      2U * maxWireFrameSize,
+      (2U * maxWireFrameSize) + kWindowUpdateFrameSize,
+      (3U * maxWireFrameSize) + (2U * kWindowUpdateFrameSize),
+  };
   EXPECT_EQ(windowUpdatePos, expectedWindowUpdatePos);
+}
+
+// A PING is acknowledged ahead of the queued output too (RFC 9113 §6.7), with its opaque data. The frames sent ahead
+// keep their order and share a block while no output is written, however many PING frames the peer sends.
+TEST(Http2Connection, PingAcknowledgementsAreSentAheadOfTheQueuedOutput) {
+  Http2Connection connection(Http2Config{}, true);
+  constexpr std::size_t kBodySize = 200000;
+  StartResponseWithCredit(connection, 2U * kBodySize);
+  SendOwnedData(connection, 1, std::string(kBodySize, 'b'), false);
+  const std::string before = PendingOutput(connection);
+  const std::size_t aheadPos = FrameHeader::kSize + connection.peerSettings().maxFrameSize;
+
+  RawBytes expectedAhead;
+  for (uint32_t pingIndex = 0; pingIndex < 1000; ++pingIndex) {
+    PingFrame ping{};
+    std::memcpy(ping.opaqueData, &pingIndex, sizeof(pingIndex));
+    RawBytes input;
+    WritePingFrame(input, ping);
+    FeedConnection(connection, input);
+    ping.isAck = true;
+    WritePingFrame(expectedAhead, ping);
+    if (pingIndex % 100U == 0) {
+      connection.sendWindowUpdate(0, pingIndex + 1U);
+      WriteWindowUpdateFrame(expectedAhead, 0, pingIndex + 1U);
+    }
+  }
+  EXPECT_EQ(Http2ConnectionTest::NbOutputBlocks(connection), 3U);
+
+  const std::string_view ahead(reinterpret_cast<const char*>(expectedAhead.data()), expectedAhead.size());
+  std::string expected = before;
+  expected.insert(aheadPos, ahead);
+  EXPECT_TRUE(PendingOutput(connection) == expected);
+
+  // The blocks of a discarded output are forgotten: the next frame goes to a new one.
+  connection.discardPendingOutput();
+  EXPECT_FALSE(connection.hasPendingOutput());
+  SendOwnedData(connection, 1, std::string(kBodySize, 'c'), true);
+  RawBytes input;
+  WritePingFrame(input, PingFrame{});
+  FeedConnection(connection, input);
+  const std::string wire = PendingOutput(connection);
+  const auto frames = ParseWire(wire);
+  ASSERT_GT(frames.size(), 2U);
+  EXPECT_EQ(frames[1].header.type(), FrameType::Ping);
+  EXPECT_TRUE(frames[1].header.hasFlag(FrameFlags::PingAck));
+  EXPECT_EQ(frames[1].pos, aheadPos);
 }
 
 // With less than 16 KiB of pending output, a frame follows it in the output buffer. From 16 KiB, the frames share a
@@ -1307,25 +1355,30 @@ TEST(Http2Connection, WindowUpdateFollowsTheClientPreface) {
   for (const WireFrame& frame : ParseWire(wire)) {
     types.push_back(frame.header.type());
   }
-  const vector<FrameType> expectedTypes{FrameType::Settings, FrameType::WindowUpdate, FrameType::Headers,
-                                        FrameType::Data,     FrameType::WindowUpdate, FrameType::Data,
-                                        FrameType::Data,     FrameType::Data};
+  const vector<FrameType> expectedTypes{
+      FrameType::Settings,     FrameType::WindowUpdate, FrameType::Headers, FrameType::Data,
+      FrameType::WindowUpdate, FrameType::Data,         FrameType::Data,    FrameType::Data,
+  };
   EXPECT_EQ(types, expectedTypes);
   EXPECT_EQ(PendingOutput(client).substr(0, kUnchangedOutputBytes), before.substr(0, kUnchangedOutputBytes));
 }
 
-// Any sequence of frames and partial writes: each WINDOW_UPDATE frame goes to the first frame boundary beyond the next
-// 16 KiB of the pending output (behind the ones already there), and nothing else changes.
-TEST(Http2Connection, WindowUpdatesNeverChangeTheOtherFramesNorTheNextOutputBytes) {
+// Any sequence of frames and partial writes: each WINDOW_UPDATE frame and PING acknowledgement goes to the first frame
+// boundary beyond the next 16 KiB of the pending output (behind the ones already there), and nothing else changes.
+TEST(Http2Connection, FramesSentAheadNeverChangeTheOtherFramesNorTheNextOutputBytes) {
   // NOLINTNEXTLINE(bugprone-random-generator-seed) reproducible
   std::mt19937 rng(20261202);
   const auto random = [&rng](std::size_t min, std::size_t max) { return min + (rng() % (max - min + 1U)); };
+  const auto isSentAhead = [](FrameHeader header) {
+    return header.type() == FrameType::WindowUpdate ||
+           (header.type() == FrameType::Ping && header.hasFlag(FrameFlags::PingAck));
+  };
   for (int run = 0; run < 20; ++run) {
     Http2Connection connection(Http2Config{}, true);
     StartResponseWithCredit(connection, 1U << 30U);
     std::string wire;  // all the bytes written
     std::string expectedBody;
-    vector<uint32_t> expectedIncrements;
+    std::string expectedSentAhead;
     uint32_t nextStreamId = 3;
     for (int step = 0; step < 300; ++step) {
       switch (random(0, 9)) {
@@ -1365,28 +1418,34 @@ TEST(Http2Connection, WindowUpdatesNeverChangeTheOtherFramesNorTheNextOutputByte
         }
         default: {
           const std::string before = PendingOutput(connection);
-          expectedIncrements.push_back(static_cast<uint32_t>(step + 1));
-          connection.sendWindowUpdate(0, expectedIncrements.back());
-          const std::string after = PendingOutput(connection);
-          ASSERT_EQ(after.size(), before.size() + kWindowUpdateFrameSize);
+          RawBytes frameSentAhead;
+          if (random(0, 1) == 0) {
+            connection.sendWindowUpdate(0, static_cast<uint32_t>(step + 1));
+            WriteWindowUpdateFrame(frameSentAhead, 0, static_cast<uint32_t>(step + 1));
+          } else {
+            PingFrame ping{};
+            std::memcpy(ping.opaqueData, &step, sizeof(step));
+            RawBytes input;
+            WritePingFrame(input, ping);
+            FeedConnection(connection, input);
+            ping.isAck = true;
+            WritePingFrame(frameSentAhead, ping);
+          }
+          const std::string_view sentAhead(reinterpret_cast<const char*>(frameSentAhead.data()), frameSentAhead.size());
+          expectedSentAhead += sentAhead;
 
           // The first position where the frame can be sent.
           std::size_t expectedPos = before.size();
           for (const WireFrame& frame : ParseWire(wire + before)) {
             if (frame.pos >= wire.size() + kUnchangedOutputBytes && frame.header.type() != FrameType::Continuation &&
-                frame.header.type() != FrameType::WindowUpdate) {
+                !isSentAhead(frame.header)) {
               expectedPos = frame.pos - wire.size();
               break;
             }
           }
-          ASSERT_TRUE(after.starts_with(std::string_view(before).substr(0, expectedPos)));
-          ASSERT_TRUE(std::string_view(after).substr(expectedPos + kWindowUpdateFrameSize) ==
-                      std::string_view(before).substr(expectedPos));
-          const WireFrame frame{ParseFrameHeader(std::as_bytes(
-                                    std::span(std::string_view(after).substr(expectedPos, FrameHeader::kSize)))),
-                                expectedPos};
-          ASSERT_EQ(frame.header.type(), FrameType::WindowUpdate);
-          ASSERT_EQ(WindowUpdateIncrement(after, frame), expectedIncrements.back());
+          std::string expected = before;
+          expected.insert(expectedPos, sentAhead);
+          ASSERT_TRUE(PendingOutput(connection) == expected);
           break;
         }
       }
@@ -1396,16 +1455,16 @@ TEST(Http2Connection, WindowUpdatesNeverChangeTheOtherFramesNorTheNextOutputByte
     EXPECT_FALSE(connection.hasPendingOutput());
 
     std::string body;
-    vector<uint32_t> increments;
+    std::string sentAhead;
     for (const WireFrame& frame : ParseWire(wire)) {
       if (frame.header.type() == FrameType::Data) {
         body.append(wire, frame.pos + FrameHeader::kSize, frame.header.length());
-      } else if (frame.header.type() == FrameType::WindowUpdate) {
-        increments.push_back(WindowUpdateIncrement(wire, frame));
+      } else if (isSentAhead(frame.header)) {
+        sentAhead.append(wire, frame.pos, FrameHeader::kSize + frame.header.length());
       }
     }
     ASSERT_TRUE(body == expectedBody);
-    ASSERT_EQ(increments, expectedIncrements);
+    ASSERT_TRUE(sentAhead == expectedSentAhead);
   }
 }
 

@@ -8,7 +8,6 @@
 #include <fstream>
 #include <glaze/json/read.hpp>
 #include <glaze/json/write.hpp>
-#include <iterator>
 #include <limits>
 #include <map>
 #include <stdexcept>

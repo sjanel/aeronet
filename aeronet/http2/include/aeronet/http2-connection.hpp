@@ -548,12 +548,23 @@ class Http2Connection {
   void queueOutputBlock(HttpMessageData&& owner, std::span<const std::byte> payload, uint32_t streamId, bool endStream,
                         OutputBlock::Kind kind);
 
+  static constexpr auto kNoOutputBlock = static_cast<vector<OutputBlock>::size_type>(-1);
+
   // Insert a block before the one at 'blockIndex'. Not inlined in its two calls: its code is large, and rarely run.
   AERONET_NOINLINE void insertOutputBlock(vector<OutputBlock>::size_type blockIndex, OutputBlock&& block);
+
+  // Send the control frame written last, the last 'frameSize' bytes of the output buffer, ahead of the output queued
+  // before it, if there is enough of it (see sendLastFrameAhead()).
+  void prioritizeLastFrame(std::size_t frameSize);
 
   // Move the control frame written last, the last 'frameSize' bytes of the output buffer, to the first frame boundary
   // of the pending output which is beyond the bytes that the transport may already have encrypted.
   void sendLastFrameAhead(std::size_t frameSize);
+
+  // Copy 'frame' to a Control block at this boundary, 'bufferSize' being the size of the output buffer without it.
+  // Returns the index of the block.
+  [[nodiscard]] vector<OutputBlock>::size_type insertControlBlock(std::span<const std::byte> frame,
+                                                                  std::size_t bufferSize);
 
   // Move forward a position of the output buffer, at the start of a frame, to the start of the next one.
   [[nodiscard]] std::size_t nextBufferFramePos(std::size_t framePos) const noexcept {
@@ -637,6 +648,8 @@ class Http2Connection {
   RawBytes _outputBuffer;
   std::size_t _outputBlocksSize{0};
   vector<OutputBlock>::size_type _outputBlockReadPos{0};
+  // The Control block of the frames sent ahead since the last write, kNoOutputBlock if there is none.
+  vector<OutputBlock>::size_type _controlBlockIndex{kNoOutputBlock};
   std::size_t _outputWritePos{0};
   // The start of a frame of the output buffer, or its end. It follows _outputWritePos, which may be in the middle of a
   // frame, only when needed (see skipWrittenBufferFrames()).

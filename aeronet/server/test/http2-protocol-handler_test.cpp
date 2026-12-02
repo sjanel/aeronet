@@ -2689,8 +2689,8 @@ TEST(Http2ProtocolHandler, ParsesSupportedMethodsAndReturns501ForUnknown) {
   loop.connect();
 
   struct MethodCase {
-    uint32_t streamId;
     std::string_view method;
+    uint32_t streamId;
     http::Method expected;
     bool reachesHandler;  // false for methods handled before reaching handler
   };
@@ -2699,22 +2699,22 @@ TEST(Http2ProtocolHandler, ParsesSupportedMethodsAndReturns501ForUnknown) {
   // It gets handled by ProcessSpecialMethods and never reaches the default handler.
   // CONNECT also does not reach the handler; its target has no port and is answered 400.
   const MethodCase cases[]{
-      MethodCase{1, "PUT", http::Method::PUT, true},           MethodCase{3, "PAT", http::kMethodInvalid, false},
+      MethodCase{"PUT", 1, http::Method::PUT, true},           MethodCase{"PAT", 3, http::kMethodInvalid, false},
 
-      MethodCase{5, "DELETE", http::Method::DELETE, true},     MethodCase{7, "DELATE", http::kMethodInvalid, false},
+      MethodCase{"DELETE", 5, http::Method::DELETE, true},     MethodCase{"DELATE", 7, http::kMethodInvalid, false},
 
-      MethodCase{9, "HEAD", http::Method::HEAD, true},         MethodCase{11, "HEED", http::kMethodInvalid, false},
+      MethodCase{"HEAD", 9, http::Method::HEAD, true},         MethodCase{"HEED", 11, http::kMethodInvalid, false},
 
-      MethodCase{13, "OPTIONS", http::Method::OPTIONS, true},  MethodCase{15, "OPTIANS", http::kMethodInvalid, false},
+      MethodCase{"OPTIONS", 13, http::Method::OPTIONS, true},  MethodCase{"OPTIANS", 15, http::kMethodInvalid, false},
 
-      MethodCase{17, "PATCH", http::Method::PATCH, true},      MethodCase{19, "POTCH", http::kMethodInvalid, false},
+      MethodCase{"PATCH", 17, http::Method::PATCH, true},      MethodCase{"POTCH", 19, http::kMethodInvalid, false},
 
-      MethodCase{21, "CONNECT", http::Method::CONNECT, false}, MethodCase{23, "CONNACT", http::kMethodInvalid, false},
+      MethodCase{"CONNECT", 21, http::Method::CONNECT, false}, MethodCase{"CONNACT", 23, http::kMethodInvalid, false},
 
-      MethodCase{25, "TRACE", http::Method::TRACE, false},  // HTTP/2 TRACE -> 405 before handler
-      MethodCase{27, "TRYCE", http::kMethodInvalid, false},    MethodCase{29, "POST", http::Method::POST, true},
-      MethodCase{31, "GET", http::Method::GET, true},          MethodCase{33, "GAT", http::kMethodInvalid, false},
-      MethodCase{35, "PAST", http::kMethodInvalid, false},     MethodCase{37, "BREW", http::kMethodInvalid, false},
+      MethodCase{"TRACE", 25, http::Method::TRACE, false},  // HTTP/2 TRACE -> 405 before handler
+      MethodCase{"TRYCE", 27, http::kMethodInvalid, false},    MethodCase{"POST", 29, http::Method::POST, true},
+      MethodCase{"GET", 31, http::Method::GET, true},          MethodCase{"GAT", 33, http::kMethodInvalid, false},
+      MethodCase{"PAST", 35, http::kMethodInvalid, false},     MethodCase{"BREW", 37, http::kMethodInvalid, false},
   };
 
   for (const auto& tc : cases) {

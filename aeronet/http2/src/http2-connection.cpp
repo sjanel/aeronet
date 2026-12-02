@@ -511,6 +511,8 @@ void Http2Connection::getPendingOutputFragments(StringViewBuffer& fragments) con
 void Http2Connection::onOutputWritten(std::size_t bytesWritten) {
   assert(bytesWritten <= pendingOutputSize());
 
+  _controlBlockIndex = kNoOutputBlock;
+
   while (bytesWritten != 0 && _outputBlockReadPos < _outputBlocks.size()) {
     OutputBlock& block = _outputBlocks[_outputBlockReadPos];
     // The output buffer bytes before the block are sent first.
@@ -570,6 +572,7 @@ void Http2Connection::discardPendingOutput() noexcept {
   _outputBlocks.clear();
   _outputBlocksSize = 0;
   _outputBlockReadPos = 0;
+  _controlBlockIndex = kNoOutputBlock;
   _outputBuffer.clear();
   _outputWritePos = 0;
   _outputFramePos = 0;
@@ -593,11 +596,33 @@ void Http2Connection::skipWrittenBufferFrames() noexcept {
   assert(_outputFramePos <= _outputBuffer.size());
 }
 
+inline void Http2Connection::prioritizeLastFrame(std::size_t frameSize) {
+  if (pendingOutputSize() - frameSize >= kMaxEncryptedOutputBytes) [[unlikely]] {
+    sendLastFrameAhead(frameSize);
+  }
+}
+
 void Http2Connection::sendLastFrameAhead(std::size_t frameSize) {
   assert(pendingOutputSize() - frameSize >= kMaxEncryptedOutputBytes);
+
+  // The frames sent ahead while no output is written share a single block, behind each other: however many they are
+  // (a peer may flood the connection with PING frames), they cost neither a search, a block nor a move of the next
+  // blocks each.
+  const std::size_t lastFramePos = _outputBuffer.size() - frameSize;
+  const std::span<const std::byte> frame(_outputBuffer.data() + lastFramePos, frameSize);
+  if (_controlBlockIndex == kNoOutputBlock) {
+    _controlBlockIndex = insertControlBlock(frame, lastFramePos);
+  } else {
+    _outputBlocks[_controlBlockIndex].appendControlFrame(frame);
+  }
+  _outputBlocksSize += frameSize;
+  _outputBuffer.setSize(lastFramePos);
+}
+
+vector<Http2Connection::OutputBlock>::size_type Http2Connection::insertControlBlock(std::span<const std::byte> frame,
+                                                                                    std::size_t bufferSize) {
   skipWrittenBufferFrames();
 
-  const std::size_t lastFramePos = _outputBuffer.size() - frameSize;
   std::size_t nbBytesAhead = 0;  // the pending bytes before 'bufferPos', then before 'framePos'
   std::size_t bufferPos = _outputWritePos;
   std::size_t framePos = _outputFramePos;
@@ -605,7 +630,7 @@ void Http2Connection::sendLastFrameAhead(std::size_t frameSize) {
   for (;; ++blockIndex) {
     // The frames of the output buffer before the block.
     const std::size_t bufferEnd =
-        blockIndex == _outputBlocks.size() ? lastFramePos : _outputBlocks[blockIndex].bufferOffset();
+        blockIndex == _outputBlocks.size() ? bufferSize : _outputBlocks[blockIndex].bufferOffset();
     while (framePos < bufferEnd && nbBytesAhead + (framePos - bufferPos) < kMaxEncryptedOutputBytes) {
       framePos = nextBufferFramePos(framePos);
     }
@@ -628,18 +653,15 @@ void Http2Connection::sendLastFrameAhead(std::size_t frameSize) {
     nbBytesAhead += block.remainingSize();
   }
 
-  // The frames sent ahead while no output is written share a single block, behind each other: however many they are,
-  // they cost neither a block nor a move of the next blocks each.
-  const std::span<const std::byte> frame(_outputBuffer.data() + lastFramePos, frameSize);
   if (blockIndex < _outputBlocks.size() && _outputBlocks[blockIndex].kind() == OutputBlock::Kind::Control) {
-    // The write position only moves forward: a frame never goes before those already sent ahead.
+    // The little output written since the previous frame sent ahead did not move the place of the next one. The write
+    // position only moves forward: a frame never goes before those already sent ahead.
     assert(_outputBlocks[blockIndex].bufferOffset() == framePos);
     _outputBlocks[blockIndex].appendControlFrame(frame);
   } else {
     insertOutputBlock(blockIndex, OutputBlock(frame, framePos));
   }
-  _outputBlocksSize += frameSize;
-  _outputBuffer.setSize(lastFramePos);
+  return blockIndex;
 }
 
 void Http2Connection::initiateGoAway(ErrorCode errorCode, ErrorMsg msg) {
@@ -1101,10 +1123,7 @@ void Http2Connection::sendWindowUpdate(uint32_t streamId, uint32_t increment) {
   assert(increment != 0);  // a PROTOCOL_ERROR for the peer (RFC 9113 §6.9)
   // The peer may wait for this credit to send the rest of a request body, whereas it may read the output already queued
   // (a large response, or a file read ahead of the socket) slowly: the frame is sent ahead of it.
-  const std::size_t frameSize = WriteWindowUpdateFrame(_outputBuffer, streamId, increment);
-  if (pendingOutputSize() - frameSize >= kMaxEncryptedOutputBytes) [[unlikely]] {
-    sendLastFrameAhead(frameSize);
-  }
+  prioritizeLastFrame(WriteWindowUpdateFrame(_outputBuffer, streamId, increment));
   recordFrame(true, FrameType::WindowUpdate, sizeof(uint32_t));
 
   // Security hardening: check for recv-window overflow (must not exceed 2^31-1
@@ -1650,9 +1669,10 @@ Http2Connection::ProcessResult Http2Connection::handlePingFrame(FrameHeader head
   }
 
   if (!frame.isAck) {
-    // Send PING response
+    // Send PING response, with a higher priority than the other frames (RFC 9113 §6.7): a peer reading the output
+    // slowly could otherwise consider the connection dead, or measure the time it takes to read it.
     frame.isAck = true;
-    WritePingFrame(_outputBuffer, frame);
+    prioritizeLastFrame(WritePingFrame(_outputBuffer, frame));
     recordFrame(true, FrameType::Ping, sizeof(frame.opaqueData));
     return ProcessResult{ProcessResult::Action::OutputReady};
   }
