@@ -1234,6 +1234,36 @@ TEST(Http2Connection, PingAcknowledgementsAreSentAheadOfTheQueuedOutput) {
   EXPECT_EQ(frames[1].pos, aheadPos);
 }
 
+// The output holds DATA from the first byte of it queued until the whole output is written. Control frames and DATA
+// frames without bytes do not count.
+TEST(Http2Connection, OutputHoldsDataUntilItIsWholeWritten) {
+  Http2Connection connection(Http2Config{}, true);
+  StartResponseWithCredit(connection, 100000U);
+  connection.sendPing(PingFrame{});
+  ASSERT_EQ(connection.sendData(1, std::span<const std::byte>{}, false), ErrorCode::NoError);
+  ASSERT_TRUE(connection.hasPendingOutput());
+  EXPECT_FALSE(connection.outputHoldsData());
+
+  // A small payload is copied in the output buffer, a larger one is queued as a block.
+  for (const std::size_t size : {1UL, 50000UL}) {
+    SendOwnedData(connection, 1, std::string(size, 'b'), false);
+    EXPECT_TRUE(connection.outputHoldsData());
+    connection.sendPing(PingFrame{});
+    EXPECT_TRUE(connection.outputHoldsData());
+    connection.onOutputWritten(connection.pendingOutputSize() - 1U);
+    EXPECT_TRUE(connection.outputHoldsData());
+    connection.onOutputWritten(1U);
+    EXPECT_FALSE(connection.outputHoldsData());
+    connection.sendPing(PingFrame{});
+    EXPECT_FALSE(connection.outputHoldsData());
+  }
+
+  SendOwnedData(connection, 1, "discarded", true);
+  EXPECT_TRUE(connection.outputHoldsData());
+  connection.discardPendingOutput();
+  EXPECT_FALSE(connection.outputHoldsData());
+}
+
 // With less than 16 KiB of pending output, a frame follows it in the output buffer. From 16 KiB, the frames share a
 // block instead, even if no other frame follows yet.
 TEST(Http2Connection, WindowUpdatesFollowTheOutputSoonWritten) {

@@ -566,6 +566,7 @@ void Http2Connection::onOutputWritten(std::size_t bytesWritten) {
     _outputBuffer.erase_front(_outputWritePos);
     _outputWritePos = 0;
   }
+  _outputHoldsData = _outputHoldsData && hasPendingOutput();
 }
 
 void Http2Connection::discardPendingOutput() noexcept {
@@ -576,6 +577,7 @@ void Http2Connection::discardPendingOutput() noexcept {
   _outputBuffer.clear();
   _outputWritePos = 0;
   _outputFramePos = 0;
+  _outputHoldsData = false;
 }
 
 void Http2Connection::queueOutputBlock(HttpMessageData&& owner, std::span<const std::byte> payload, uint32_t streamId,
@@ -957,6 +959,7 @@ ErrorCode Http2Connection::prepareSendData(uint32_t streamId, std::size_t dataSi
   }
 
   _connectionSendWindow -= static_cast<int32_t>(dataSize);
+  _outputHoldsData = _outputHoldsData || dataSize != 0;
 
   // canSend() above ensures the stream is Open or HalfClosedRemote, which are exactly the states onSendData() handles.
   const ErrorCode err = pStream->onSendData(endStream);
@@ -1225,7 +1228,7 @@ Http2Connection::ProcessResult Http2Connection::processFrames(std::span<const st
 
 Http2Connection::ProcessResult Http2Connection::processFrame(FrameHeader header, std::span<const std::byte> payload) {
   // CONTINUATION frames must follow HEADERS/PUSH_PROMISE
-  if (_expectingContinuation && header.type() != FrameType::Continuation) {
+  if (_headerBlockStreamId != 0 && header.type() != FrameType::Continuation) {
     return connectionError(ErrorCode::ProtocolError, ErrorMsg::ExpectedCONTINUATIONFrame);
   }
 
@@ -1475,7 +1478,7 @@ Http2Connection::ProcessResult Http2Connection::startFieldBlock(uint32_t streamI
   if (fragment.size() > kMaxHeaderBlockAccumulationSize) [[unlikely]] {
     return connectionError(ErrorCode::EnhanceYourCalm, ErrorMsg::HeaderBlockTooLarge);
   }
-  _expectingContinuation = true;
+  assert(streamId != 0);
   _headerBlockStreamId = streamId;
   _headerBlockEndStream = endStream;
   _headerBlockBuffer.assign(fragment);
@@ -1749,7 +1752,7 @@ Http2Connection::ProcessResult Http2Connection::handleWindowUpdateFrame(FrameHea
 
 Http2Connection::ProcessResult Http2Connection::handleContinuationFrame(FrameHeader header,
                                                                         std::span<const std::byte> payload) {
-  if (!_expectingContinuation) [[unlikely]] {
+  if (_headerBlockStreamId == 0) [[unlikely]] {
     return connectionError(ErrorCode::ProtocolError, ErrorMsg::UnexpectedCONTINUATIONFrame);
   }
 
@@ -1778,16 +1781,15 @@ Http2Connection::ProcessResult Http2Connection::handleContinuationFrame(FrameHea
   }
 
   // Complete header block
-  _expectingContinuation = false;
+  const uint32_t streamId = std::exchange(_headerBlockStreamId, 0U);
 
   // An unknown stream when its HEADERS frame was ignored (see handleHeadersOnUnknownStream()), or when it was reset and
   // pruned meanwhile: its field block is only decoded.
-  const auto it = _streams.find(_headerBlockStreamId);
+  const auto it = _streams.find(streamId);
   const std::span<const std::byte> headerBlock(_headerBlockBuffer);
   const ProcessResult res =
       it == _streams.end() ? discardFieldBlock(headerBlock) : processFieldBlock(it, headerBlock, _headerBlockEndStream);
   _headerBlockBuffer.clear();
-  _headerBlockStreamId = 0;
   return res;
 }
 

@@ -210,6 +210,107 @@ void BM_Http2GetResponseBody(benchmark::State& state) {
 }
 BENCHMARK(BM_Http2GetResponseBody)->Arg(16)->Arg(256)->Arg(1024)->Arg(4096)->Arg(16384);
 
+// Responses downloaded in parallel by a client giving as little credit to the connection as by default: they compete
+// for it, each flush of the pending responses (see Http2ProtocolHandler::flushPendingSends()) sending on one or two
+// streams.
+class Http2ParallelDownloadsBench {
+ public:
+  explicit Http2ParallelDownloadsBench(std::size_t bodySize)
+      : _body(bodySize, 'x'), _ctx(MakeConfig(), Router{}), _handler(_ctx, _connectionState, kInvalidHandle) {
+    _ctx.config.validate();
+    _ctx.router.setDefault(
+        [body = std::string_view(_body)](const HttpRequestView&) { return HttpResponse().bodyStatic(body); });
+
+    RawBytes setup;
+    setup.append(std::as_bytes(std::span<const char>(kConnectionPreface)));
+    // Only the credit of the connection limits the responses.
+    const SettingsEntry settings[]{{SettingsParameter::InitialWindowSize, kMaxWindowSize}};
+    WriteSettingsFrame(setup, settings);
+    WriteSettingsAckFrame(setup);
+    feed(setup);
+
+    // Literals without indexing: the same block for each request.
+    HpackEncoder encoder(0);
+    _block.setSize(FrameHeader::kSize);
+    for (const http::HeaderView& field : kPseudoHeaderFields) {
+      encoder.encode(_block, field.name, field.value);
+    }
+  }
+
+  // Download 'nbStreams' responses, the client giving back the credit it consumed each time it read the output.
+  void download(uint32_t nbStreams) {
+    _input.clear();
+    for (uint32_t idx = 0; idx < nbStreams; ++idx) {
+      WriteFrameHeader(_block.data(), FrameHeader(static_cast<uint32_t>(_block.size() - FrameHeader::kSize),
+                                                  FrameType::Headers, ComputeHeaderFrameFlags(true, true), _streamId));
+      _input.append(_block);
+      _streamId += 2;
+    }
+    feed(_input);
+    std::size_t nbRounds = 0;
+    while (_handler.hasRequestsInProgress()) {
+      const int32_t window = _handler.connection().connectionSendWindow();
+      if (++nbRounds > _body.size() * nbStreams || window == static_cast<int32_t>(kDefaultInitialWindowSize)) {
+        std::fprintf(stderr, "HTTP/2 downloads stalled before stream %u\n", _streamId);
+        std::abort();
+      }
+      _input.clear();
+      WriteWindowUpdateFrame(_input, 0, kDefaultInitialWindowSize - static_cast<uint32_t>(window));
+      feed(_input);
+    }
+    // The credit of the last bytes.
+    const auto window = static_cast<uint32_t>(_handler.connection().connectionSendWindow());
+    if (window != kDefaultInitialWindowSize) {
+      _input.clear();
+      WriteWindowUpdateFrame(_input, 0, kDefaultInitialWindowSize - window);
+      feed(_input);
+    }
+  }
+
+ private:
+  [[nodiscard]] static HttpServerConfig MakeConfig() {
+    HttpServerConfig config;
+    config.maxOutboundBufferBytes = 64U << 20U;
+    config.http2.withMaxStreamsPerConnection(std::numeric_limits<uint32_t>::max());
+    return config;
+  }
+
+  void feed(std::span<const std::byte> input) {
+    while (!input.empty()) {
+      const std::size_t bytesConsumed = _handler.processInput(input).bytesConsumed;
+      if (bytesConsumed == 0) {
+        std::fprintf(stderr, "HTTP/2 connection stopped processing at stream %u\n", _streamId);
+        std::abort();
+      }
+      input = input.subspan(bytesConsumed);
+    }
+    while (_handler.hasPendingOutput()) {
+      _handler.onOutputWritten(_handler.pendingOutputSize());
+    }
+  }
+
+  std::string _body;
+  ::aeronet::internal::ServerContext _ctx;
+  ::aeronet::ConnectionState _connectionState;
+  Http2ProtocolHandler _handler;
+  RawBytes _block{256};
+  RawBytes _input;
+  uint32_t _streamId{1};
+};
+
+// Arguments: number of responses downloaded in parallel, and size of each.
+void BM_Http2ParallelDownloads(benchmark::State& state) {
+  const auto nbStreams = static_cast<uint32_t>(state.range(0));
+  const auto bodySize = static_cast<std::size_t>(state.range(1));
+  Http2ParallelDownloadsBench bench(bodySize);
+  for ([[maybe_unused]] auto iter : state) {
+    bench.download(nbStreams);
+  }
+  state.SetItemsProcessed(state.iterations() * nbStreams);
+  state.SetBytesProcessed(state.iterations() * nbStreams * static_cast<int64_t>(bodySize));
+}
+BENCHMARK(BM_Http2ParallelDownloads)->ArgsProduct({{1, 4, 32, 100}, {100000, 400000}})->ArgNames({"streams", "body"});
+
 }  // namespace
 }  // namespace aeronet::http2
 

@@ -8434,6 +8434,250 @@ TEST(Http2ProtocolHandler, ResponseGrantedCreditWaitsForTheOutputLikeTheOthers) 
   EXPECT_FALSE(loop.handler.hasRequestsInProgress());
 }
 
+namespace {
+
+// The credit that a client gives to the connection when it creates it (Http2Config::connectionWindowSize).
+constexpr std::size_t kConnectionWindowSize = 1UL << 20U;
+
+// Large enough to never limit a response.
+constexpr uint32_t kLargeStreamWindowSize = 8U << 20U;
+
+// The responses compete for the credit of the connection: the first one took all the credit that the client gives when
+// it creates the connection, and the others wait for more.
+void StartResponsesWithoutConnectionCredit(Http2ProtocolLoopback& loop, std::span<const std::string_view> paths) {
+  loop.connect();
+  uint32_t streamId = 1;
+  for (const std::string_view path : paths) {
+    const RawChars headers = MakeGetHeaders(path);
+    EXPECT_EQ(loop.client.sendHeaders(streamId, http::StatusCode{}, HeadersView(headers), true), ErrorCode::NoError);
+    streamId += 2;
+  }
+  loop.pumpClientToServer();
+  loop.pumpServerToClient();
+  EXPECT_EQ(loop.receivedData(1).size(), kConnectionWindowSize);
+  EXPECT_EQ(loop.handler.connection().connectionSendWindow(), 0);
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), paths.size());
+}
+
+// The client gives 'credit' to the connection and nothing else (it gives back the credit that it consumed by itself),
+// then receives what the server sends with it.
+void GiveConnectionCredit(Http2ProtocolLoopback& loop, uint32_t credit) {
+  loop.client.discardPendingOutput();
+  loop.client.sendWindowUpdate(0, credit);
+  loop.pumpClientToServer();
+  loop.pumpServerToClient();
+}
+
+}  // namespace
+
+// The pending responses were always served in the same order, each taking all the credit that it could: when the
+// connection lacks credit (two downloads of a client giving as much credit to the connection as to each stream), the
+// first one was sent whole before the others got a byte. They take turns instead.
+TEST(Http2ProtocolHandler, ResponsesTakeTurnsWithTheCreditOfTheConnection) {
+  test::ScopedTempDir tmpDir;
+  const std::string fileContent = MakePatternedContent(2UL << 20U, 'a');
+  test::ScopedTempFile tmpFile(tmpDir, fileContent);
+  const std::string filePath = tmpFile.filePath().string();
+  const std::string body = MakePatternedBody(2UL << 20U);
+
+  Router router;
+  SetFileRoute(router, filePath);
+  router.setPath(http::Method::GET, "/string",
+                 [&body](const HttpRequestView&) { return HttpResponse(200, std::string(body)); });
+
+  // The files are read ahead while the output retained is under half of this limit (see
+  // FileSendsShareTheReadAheadRoom): the bodies kept in memory leave them room.
+  static constexpr uint32_t kMaxOutboundBufferBytes = 16U << 20U;
+  Http2ProtocolLoopback loop(router, kMaxOutboundBufferBytes, Http2ProtocolLoopback::kDefaultBufferBytes,
+                             kLargeStreamWindowSize);
+  static constexpr std::string_view kPaths[]{"/file", "/string", "/file", "/string", "/file"};
+  StartResponsesWithoutConnectionCredit(loop, kPaths);
+
+  static constexpr uint32_t kCredit = 32U << 10U;
+  static constexpr std::size_t kNbTurns = 4;
+  std::size_t received[std::size(kPaths)]{kConnectionWindowSize};
+  for (std::size_t turn = 1; turn <= kNbTurns; ++turn) {
+    for (std::size_t grant = 0; grant < std::size(kPaths); ++grant) {
+      GiveConnectionCredit(loop, kCredit);
+    }
+    for (std::size_t stream = 0; stream < std::size(kPaths); ++stream) {
+      received[stream] += kCredit;
+      EXPECT_EQ(loop.receivedData(static_cast<uint32_t>((2 * stream) + 1)).size(), received[stream])
+          << "stream " << (2 * stream) + 1 << " turn " << turn;
+    }
+  }
+
+  // Credit for all of them.
+  GiveConnectionCredit(loop, 16U << 20U);
+  EXPECT_FALSE(loop.handler.hasRequestsInProgress());
+  EXPECT_TRUE(loop.streamResets.empty());
+  for (std::size_t stream = 0; stream < std::size(kPaths); ++stream) {
+    EXPECT_EQ(loop.receivedData(static_cast<uint32_t>((2 * stream) + 1)),
+              kPaths[stream] == "/file" ? fileContent : body)
+        << "stream " << (2 * stream) + 1;
+  }
+}
+
+// A response that got only a part of the credit that it could use is served first with the next one: otherwise, a
+// response without stream credit for more than what the connection is given would leave it the same few bytes each
+// time.
+TEST(Http2ProtocolHandler, ResponseCutByTheCreditOfTheConnectionIsServedFirstNext) {
+  const std::string body = MakePatternedBody(2UL << 20U);
+
+  Router router;
+  router.setPath(http::Method::GET, "/string",
+                 [&body](const HttpRequestView&) { return HttpResponse(200, std::string(body)); });
+
+  // The first stream has a credit of its own of kCredit each time, the second one has no limit.
+  static constexpr uint32_t kCredit = 32U << 10U;
+  Http2ProtocolLoopback loop(router, 8U << 20U, Http2ProtocolLoopback::kDefaultBufferBytes, kConnectionWindowSize);
+  static constexpr std::string_view kPaths[]{"/string", "/string"};
+  StartResponsesWithoutConnectionCredit(loop, kPaths);
+  ASSERT_EQ(loop.handler.connection().getStream(1)->sendWindow(), 0);
+
+  for (std::size_t turn = 0; turn < 8U; ++turn) {
+    loop.client.discardPendingOutput();
+    loop.client.sendWindowUpdate(1, kCredit);
+    loop.client.sendWindowUpdate(0, kCredit + 1U);
+    loop.pumpClientToServer();
+    loop.pumpServerToClient();
+  }
+  EXPECT_GE(loop.receivedData(1).size(), kConnectionWindowSize + (3U * kCredit));
+  EXPECT_GE(loop.receivedData(3).size(), 3U * kCredit);
+  EXPECT_EQ(loop.receivedData(1).size() + loop.receivedData(3).size(), kConnectionWindowSize + (8U * (kCredit + 1U)));
+}
+
+// So is a response cut by the end of another one: the last bytes of the responses that complete use credit too.
+TEST(Http2ProtocolHandler, ResponseCutByTheEndOfAnotherOneIsServedFirstNext) {
+  static constexpr uint32_t kCredit = 32U << 10U;
+  const std::string body = MakePatternedBody(1UL << 20U);
+
+  Router router;
+  // The first response waits for its last kCredit bytes.
+  router.setPath(http::Method::GET, "/first", [](const HttpRequestView&) {
+    return HttpResponse(200, std::string(kConnectionWindowSize + kCredit, 'F'));
+  });
+  router.setPath(http::Method::GET, "/string",
+                 [&body](const HttpRequestView&) { return HttpResponse(200, std::string(body)); });
+
+  Http2ProtocolLoopback loop(router, 8U << 20U, Http2ProtocolLoopback::kDefaultBufferBytes, kLargeStreamWindowSize);
+  static constexpr std::string_view kPaths[]{"/first", "/string", "/string", "/string"};
+  StartResponsesWithoutConnectionCredit(loop, kPaths);
+
+  // Stream 3 has no credit of its own: stream 5 is the first one that lacks the credit used by the end of stream 1.
+  // The streams before it then follow the others.
+  RawBytes settings;
+  const SettingsEntry noStreamCredit[]{{SettingsParameter::InitialWindowSize, 0}};
+  WriteSettingsFrame(settings, noStreamCredit);
+  loop.feedHandler(settings);
+  loop.client.discardPendingOutput();
+  for (const uint32_t streamId : {1U, 5U, 7U}) {
+    loop.client.sendWindowUpdate(streamId, kLargeStreamWindowSize);
+  }
+  loop.pumpClientToServer();
+  loop.pumpServerToClient();
+  ASSERT_LE(loop.handler.connection().getStream(3)->sendWindow(), 0);
+
+  GiveConnectionCredit(loop, kCredit);
+  EXPECT_EQ(loop.receivedData(1).size(), kConnectionWindowSize + kCredit);
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), 3U);
+
+  loop.client.sendWindowUpdate(3, kLargeStreamWindowSize);
+  loop.pumpClientToServer();
+  for (const uint32_t streamId : {5U, 7U, 3U, 5U}) {
+    const std::size_t receivedBefore = loop.receivedData(streamId).size();
+    GiveConnectionCredit(loop, kCredit);
+    EXPECT_EQ(loop.receivedData(streamId).size(), receivedBefore + kCredit) << "stream " << streamId;
+  }
+}
+
+// The turn of a response may come later than streamIdleTimeout, with many responses and a client reading slowly: a
+// response that only lacks the credit of the connection, used by the others, is kept as long as they are written.
+// Once the client gives no credit anymore, they are all released, whatever it sends besides.
+TEST(Http2ProtocolHandler, ResponsesWaitingForTheirTurnAreKeptWhileTheOthersProgress) {
+  using namespace std::chrono_literals;
+  const std::string body = MakePatternedBody((1UL << 20U) + 100000U);
+
+  Router router;
+  router.setPath(http::Method::GET, "/string",
+                 [&body](const HttpRequestView&) { return HttpResponse(200, std::string(body)); });
+
+  Http2ProtocolLoopback loop(router, 16U << 20U, Http2ProtocolLoopback::kDefaultBufferBytes, kLargeStreamWindowSize);
+  static constexpr std::string_view kPaths[]{"/string", "/string", "/string", "/string",
+                                             "/string", "/string", "/string", "/string"};
+  StartResponsesWithoutConnectionCredit(loop, kPaths);
+
+  // A credit every 10 s: 80 s between two turns.
+  static constexpr uint32_t kCredit = 4U << 10U;
+  static constexpr std::size_t kNbTurns = 3;
+  for (std::size_t grant = 0; grant < kNbTurns * std::size(kPaths); ++grant) {
+    loop.advanceTime(10s);
+    GiveConnectionCredit(loop, kCredit);
+    ASSERT_TRUE(loop.handler.onSweep(loop.ctx.connections.now, false));
+    ASSERT_EQ(loop.handler.connection().activeStreamCount(), std::size(kPaths)) << "grant " << grant;
+  }
+  EXPECT_TRUE(loop.streamResets.empty());
+  for (uint32_t streamId = 3; streamId < 2U * std::size(kPaths); streamId += 2U) {
+    EXPECT_EQ(loop.receivedData(streamId).size(), kNbTurns * kCredit) << "stream " << streamId;
+  }
+
+  const auto lastProgress = loop.ctx.connections.now;
+  loop.client.discardPendingOutput();
+  while (loop.ctx.connections.now < lastProgress + 50s) {
+    loop.advanceTime(10s);
+    loop.client.sendPing(PingFrame{});
+    loop.client.sendWindowUpdate(3, 1000);
+    loop.pumpClientToServer();
+    loop.pumpServerToClient();
+    ASSERT_TRUE(loop.handler.onSweep(loop.ctx.connections.now, false));
+  }
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), std::size(kPaths));
+
+  EXPECT_TRUE(loop.handler.onSweep(lastProgress + kDefaultStreamIdleTimeout + 1ms, false));
+  loop.pumpServerToClient();
+  EXPECT_FALSE(loop.handler.hasRequestsInProgress());
+  for (uint32_t streamId = 1; streamId < 2U * std::size(kPaths); streamId += 2U) {
+    EXPECT_TRUE(WasCancelled(loop, streamId)) << "stream " << streamId;
+  }
+}
+
+// The responses to new requests are sent as soon as they are ready: they may use the credit that the connection just
+// got before the responses waiting for it, which are kept as well.
+TEST(Http2ProtocolHandler, ResponseWaitingForCreditIsKeptWhileNewResponsesUseIt) {
+  using namespace std::chrono_literals;
+  static constexpr uint32_t kSmallBodySize = 4U << 10U;
+  const std::string body = MakePatternedBody((1UL << 20U) + 100000U);
+
+  Router router;
+  router.setDefault([](const HttpRequestView&) { return HttpResponse(200, std::string(kSmallBodySize, 'S')); });
+  router.setPath(http::Method::GET, "/string",
+                 [&body](const HttpRequestView&) { return HttpResponse(200, std::string(body)); });
+
+  Http2ProtocolLoopback loop(router, Http2ProtocolLoopback::kDefaultBufferBytes,
+                             Http2ProtocolLoopback::kDefaultBufferBytes, kLargeStreamWindowSize);
+  static constexpr std::string_view kPaths[]{"/string"};
+  StartResponsesWithoutConnectionCredit(loop, kPaths);
+
+  for (uint32_t streamId = 3; streamId <= 41U; streamId += 2U) {
+    loop.advanceTime(10s);
+    loop.client.discardPendingOutput();
+    loop.client.sendWindowUpdate(0, kSmallBodySize);
+    const RawChars headers = MakeGetHeaders("/small");
+    ASSERT_EQ(loop.client.sendHeaders(streamId, http::StatusCode{}, HeadersView(headers), true), ErrorCode::NoError);
+    loop.pumpClientToServer();
+    loop.pumpServerToClient();
+    ASSERT_EQ(loop.receivedData(streamId).size(), kSmallBodySize);
+    ASSERT_TRUE(loop.handler.onSweep(loop.ctx.connections.now, false));
+    ASSERT_EQ(loop.handler.connection().activeStreamCount(), 1U) << "stream " << streamId;
+  }
+  EXPECT_EQ(loop.receivedData(1).size(), kConnectionWindowSize);
+
+  GiveConnectionCredit(loop, static_cast<uint32_t>(body.size()));
+  EXPECT_EQ(loop.receivedData(1), body);
+  EXPECT_TRUE(loop.streamResets.empty());
+  EXPECT_FALSE(loop.handler.hasRequestsInProgress());
+}
+
 // std::chrono::milliseconds::max() keeps the streams waiting for the client as long as the connection lives.
 TEST(Http2ProtocolHandler, StreamIdleTimeoutAtTheMaximumValueDisablesIt) {
   const std::string body = MakePatternedBody(100000);
