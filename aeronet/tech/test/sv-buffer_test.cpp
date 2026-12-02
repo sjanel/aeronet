@@ -477,16 +477,16 @@ TEST(StringViewBufferTest, CopyAndMove) {
   StringViewBuffer moved(std::move(buf));
   EXPECT_EQ(moved.data(), pData);
   ExpectViews(moved, 20);
-  EXPECT_TRUE(buf.empty());  // NOLINT(bugprone-use-after-move)
-  EXPECT_EQ(buf.capacity(), 0U);
-  EXPECT_EQ(buf.data(), nullptr);
+  EXPECT_TRUE(buf.empty());        // NOLINT(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
+  EXPECT_EQ(buf.capacity(), 0U);   // NOLINT(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
+  EXPECT_EQ(buf.data(), nullptr);  // NOLINT(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
 
   StringViewBuffer moveAssigned;
   moveAssigned.push_back(ViewAt(98));
   moveAssigned = std::move(moved);
   EXPECT_EQ(moveAssigned.data(), pData);
   ExpectViews(moveAssigned, 20);
-  EXPECT_TRUE(moved.empty());  // NOLINT(bugprone-use-after-move)
+  EXPECT_TRUE(moved.empty());  // NOLINT(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
 
   // The moved-from buffers can be used again.
   buf.push_back(ViewAt(0));

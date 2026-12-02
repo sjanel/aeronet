@@ -12,6 +12,7 @@
 #include <lexbor/dom/interfaces/node.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <new>
 #include <stdexcept>
 #include <string>

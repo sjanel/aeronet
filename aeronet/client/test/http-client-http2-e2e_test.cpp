@@ -569,8 +569,11 @@ TEST(HttpClientHttp2TransportTest, PeerResetAndGoAwayAbortCurrentExchange) {
   config.withHttpVersion(HttpVersionMode::Http2);
   HttpClient client(config);
 
-  for (const auto action : {ScriptedHttp2Transport::Action::RstStream, ScriptedHttp2Transport::Action::RefusedStream,
-                            ScriptedHttp2Transport::Action::GoAway}) {
+  for (const auto action : {
+           ScriptedHttp2Transport::Action::RstStream,
+           ScriptedHttp2Transport::Action::RefusedStream,
+           ScriptedHttp2Transport::Action::GoAway,
+       }) {
     SCOPED_TRACE(static_cast<int>(action));
     HttpRequest req = MakeFinalizedHttp2Request(client);
 

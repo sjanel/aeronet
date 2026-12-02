@@ -53,9 +53,8 @@ constexpr std::size_t kClosedStreamsMaxRetained = 16;
 // shift: GCC compiles a signed division by 2 into an idiv in the blocks it optimizes for size.
 constexpr int32_t ReplenishThreshold(uint32_t windowSize) noexcept { return static_cast<int32_t>(windowSize / 2U); }
 
-// Security hardening (CVE-2024-27316 mitigation): limit the total accumulated
-// header block size across HEADERS + CONTINUATION frames to prevent unbounded
-// memory growth from a CONTINUATION flood attack.
+// Security hardening (CVE-2024-27316 mitigation): limit the total accumulated header block size across HEADERS +
+// CONTINUATION frames to prevent unbounded memory growth from a CONTINUATION flood attack.
 constexpr std::size_t kMaxHeaderBlockAccumulationSize = 256UL * 1024;
 
 // Security hardening: cap the PRIORITY frames received since the last stream opened by the peer, to prevent an attacker
@@ -95,6 +94,12 @@ constexpr std::size_t kMinWrittenOutputBufferBytesToCompact = 16UL * 1024;
 
 static_assert(kMaxInlineDataFrameCopySize <= kMinMaxFrameSize);
 
+// The first pending output bytes that cannot change anymore once a write was tried: when the socket would block,
+// OpenSSL keeps the record it encrypted, of at most 2^14 bytes (RFC 8446 §5.1), and reports its bytes as written by the
+// next write, which must start with the same ones. A cleartext connection does not need it, but the transport is not
+// known here.
+constexpr std::size_t kMaxEncryptedOutputBytes = 16UL * 1024;
+
 // Hands over the allocation of 'buf' (not its bytes) to an output block.
 HttpMessageData OwnerOf(RawBytes&& buf) noexcept { return HttpMessageData(RawChars(std::move(buf))); }
 
@@ -106,14 +111,16 @@ HttpMessageData OwnerOf(RawBytes&& buf) noexcept { return HttpMessageData(RawCha
 
 Http2Connection::OutputBlock::OutputBlock(HttpMessageData&& owner, std::span<const std::byte> payload,
                                           std::size_t bufferOffset, uint32_t maxFrameSize, uint32_t streamId,
-                                          bool endStream, bool headers)
+                                          bool endStream, Kind kind)
     : _owner(std::move(owner)),
       _pPayload(payload.data()),
       _payloadSize(payload.size()),
       _bufferOffset(bufferOffset),
-      _maxFrameSize(maxFrameSize) {
+      _maxFrameSize(maxFrameSize),
+      _kind(kind) {
   assert(!payload.empty());
   assert(maxFrameSize != 0);
+  assert(kind != Kind::Control);
 
   const uint32_t frameCount = this->frameCount();
   _remainingSize = payload.size() + (static_cast<std::size_t>(frameCount) * FrameHeader::kSize);
@@ -128,7 +135,7 @@ Http2Connection::OutputBlock::OutputBlock(HttpMessageData&& owner, std::span<con
     const bool last = frameIndex + 1U == frameCount;
     FrameType frameType = FrameType::Data;
     uint8_t flags = FrameFlags::None;
-    if (headers) {
+    if (kind == Kind::Headers) {
       if (first) {
         frameType = FrameType::Headers;
         flags = ComputeHeaderFrameFlags(endStream, last);
@@ -145,6 +152,67 @@ Http2Connection::OutputBlock::OutputBlock(HttpMessageData&& owner, std::span<con
                                                                     static_cast<std::ptrdiff_t>(FrameHeader::kSize));
     WriteFrameHeader(pHeaderData, {static_cast<uint32_t>(framePayloadSize(frameIndex)), frameType, flags, streamId});
   }
+}
+
+// The frames of a Control block are the payload of a single frame whose header is already written.
+Http2Connection::OutputBlock::OutputBlock(std::span<const std::byte> frame, std::size_t bufferOffset)
+    : _continuationHeaders(frame),
+      _pPayload(_continuationHeaders.data()),
+      _payloadSize(frame.size()),
+      _remainingSize(frame.size()),
+      _bufferOffset(bufferOffset),
+      _maxFrameSize(kMaxWindowSize),
+      _headerOffset(FrameHeader::kSize),
+      _kind(Kind::Control) {}
+
+Http2Connection::OutputBlock::OutputBlock(OutputBlock& block, uint32_t endFrameIndex)
+    : _pPayload(block._pPayload + (static_cast<std::size_t>(block._frameIndex) * block._maxFrameSize)),
+      // Frames of the maximum size: the block has others after them.
+      _payloadSize(static_cast<std::size_t>(endFrameIndex - block._frameIndex) * block._maxFrameSize),
+      _bufferOffset(block._bufferOffset),
+      _maxFrameSize(block._maxFrameSize),
+      _framePayloadOffset(block._framePayloadOffset),
+      _headerOffset(block._headerOffset) {
+  assert(block._kind == Kind::Data);
+  assert(block._frameIndex < endFrameIndex && endFrameIndex < block.frameCount());
+
+  const uint32_t nbFrames = endFrameIndex - block._frameIndex;
+  Copy(block.frameHeader(block._frameIndex), FrameHeader::kSize, _firstHeader);
+  if (nbFrames > 1U) {
+    _continuationHeaders = RawBytes32(block.frameHeader(block._frameIndex + 1U),
+                                      static_cast<uint64_t>((nbFrames - 1U) * FrameHeader::kSize));
+  }
+  _remainingSize =
+      _payloadSize + (static_cast<std::size_t>(nbFrames) * FrameHeader::kSize) - _headerOffset - _framePayloadOffset;
+
+  block._remainingSize -= _remainingSize;
+  block._frameIndex = endFrameIndex;
+  block._framePayloadOffset = 0;
+  block._headerOffset = 0;
+}
+
+uint32_t Http2Connection::OutputBlock::separableFrameIndex(std::size_t nbBytes) const noexcept {
+  assert(!empty());
+  assert(nbBytes != 0);
+  const uint32_t frameCount = this->frameCount();
+  if (_kind != Kind::Data) {
+    return frameCount;
+  }
+  std::size_t framePos = FrameHeader::kSize - _headerOffset + framePayloadSize(_frameIndex) - _framePayloadOffset;
+  uint32_t frameIndex = _frameIndex + 1U;
+  for (; frameIndex < frameCount && framePos < nbBytes; ++frameIndex) {
+    framePos += FrameHeader::kSize + framePayloadSize(frameIndex);
+  }
+  return frameIndex;
+}
+
+void Http2Connection::OutputBlock::appendControlFrame(std::span<const std::byte> frame) {
+  assert(_kind == Kind::Control);
+  assert(_remainingSize == _payloadSize);
+  _continuationHeaders.append(frame);
+  _pPayload = _continuationHeaders.data();
+  _payloadSize += frame.size();
+  _remainingSize += frame.size();
 }
 
 std::size_t Http2Connection::OutputBlock::framePayloadSize(uint32_t frameIndex) const noexcept {
@@ -443,6 +511,8 @@ void Http2Connection::getPendingOutputFragments(StringViewBuffer& fragments) con
 void Http2Connection::onOutputWritten(std::size_t bytesWritten) {
   assert(bytesWritten <= pendingOutputSize());
 
+  _controlBlockIndex = kNoOutputBlock;
+
   while (bytesWritten != 0 && _outputBlockReadPos < _outputBlocks.size()) {
     OutputBlock& block = _outputBlocks[_outputBlockReadPos];
     // The output buffer bytes before the block are sent first.
@@ -487,6 +557,12 @@ void Http2Connection::onOutputWritten(std::size_t bytesWritten) {
     for (auto blockIndex = _outputBlockReadPos; blockIndex < _outputBlocks.size(); ++blockIndex) {
       _outputBlocks[blockIndex].onBufferFrontErased(_outputWritePos);
     }
+    if (_outputWritePos == _outputBuffer.size()) {
+      _outputFramePos = 0;
+    } else {
+      skipWrittenBufferFrames();
+      _outputFramePos -= _outputWritePos;
+    }
     _outputBuffer.erase_front(_outputWritePos);
     _outputWritePos = 0;
   }
@@ -496,15 +572,96 @@ void Http2Connection::discardPendingOutput() noexcept {
   _outputBlocks.clear();
   _outputBlocksSize = 0;
   _outputBlockReadPos = 0;
+  _controlBlockIndex = kNoOutputBlock;
   _outputBuffer.clear();
   _outputWritePos = 0;
+  _outputFramePos = 0;
 }
 
 void Http2Connection::queueOutputBlock(HttpMessageData&& owner, std::span<const std::byte> payload, uint32_t streamId,
-                                       bool endStream, bool headers) {
+                                       bool endStream, OutputBlock::Kind kind) {
   const OutputBlock& block = _outputBlocks.emplace_back(std::move(owner), payload, _outputBuffer.size(),
-                                                        _peerSettings.maxFrameSize, streamId, endStream, headers);
+                                                        _peerSettings.maxFrameSize, streamId, endStream, kind);
   _outputBlocksSize += block.remainingSize();
+}
+
+void Http2Connection::insertOutputBlock(vector<OutputBlock>::size_type blockIndex, OutputBlock&& block) {
+  _outputBlocks.insert(_outputBlocks.begin() + static_cast<std::ptrdiff_t>(blockIndex), std::move(block));
+}
+
+void Http2Connection::skipWrittenBufferFrames() noexcept {
+  while (_outputFramePos < _outputWritePos) {
+    _outputFramePos = nextBufferFramePos(_outputFramePos);
+  }
+  assert(_outputFramePos <= _outputBuffer.size());
+}
+
+inline void Http2Connection::prioritizeLastFrame(std::size_t frameSize) {
+  if (pendingOutputSize() - frameSize >= kMaxEncryptedOutputBytes) [[unlikely]] {
+    sendLastFrameAhead(frameSize);
+  }
+}
+
+void Http2Connection::sendLastFrameAhead(std::size_t frameSize) {
+  assert(pendingOutputSize() - frameSize >= kMaxEncryptedOutputBytes);
+
+  // The frames sent ahead while no output is written share a single block, behind each other: however many they are
+  // (a peer may flood the connection with PING frames), they cost neither a search, a block nor a move of the next
+  // blocks each.
+  const std::size_t lastFramePos = _outputBuffer.size() - frameSize;
+  const std::span<const std::byte> frame(_outputBuffer.data() + lastFramePos, frameSize);
+  if (_controlBlockIndex == kNoOutputBlock) {
+    _controlBlockIndex = insertControlBlock(frame, lastFramePos);
+  } else {
+    _outputBlocks[_controlBlockIndex].appendControlFrame(frame);
+  }
+  _outputBlocksSize += frameSize;
+  _outputBuffer.setSize(lastFramePos);
+}
+
+vector<Http2Connection::OutputBlock>::size_type Http2Connection::insertControlBlock(std::span<const std::byte> frame,
+                                                                                    std::size_t bufferSize) {
+  skipWrittenBufferFrames();
+
+  std::size_t nbBytesAhead = 0;  // the pending bytes before 'bufferPos', then before 'framePos'
+  std::size_t bufferPos = _outputWritePos;
+  std::size_t framePos = _outputFramePos;
+  auto blockIndex = _outputBlockReadPos;
+  for (;; ++blockIndex) {
+    // The frames of the output buffer before the block.
+    const std::size_t bufferEnd =
+        blockIndex == _outputBlocks.size() ? bufferSize : _outputBlocks[blockIndex].bufferOffset();
+    while (framePos < bufferEnd && nbBytesAhead + (framePos - bufferPos) < kMaxEncryptedOutputBytes) {
+      framePos = nextBufferFramePos(framePos);
+    }
+    nbBytesAhead += framePos - bufferPos;
+    bufferPos = framePos;
+    if (nbBytesAhead >= kMaxEncryptedOutputBytes) {
+      break;
+    }
+
+    // At least that much output is pending before the frame.
+    assert(blockIndex < _outputBlocks.size());
+    OutputBlock& block = _outputBlocks[blockIndex];
+    const uint32_t frameIndex = block.separableFrameIndex(kMaxEncryptedOutputBytes - nbBytesAhead);
+    if (frameIndex != block.frameCount()) {
+      // The frame goes between two DATA frames of the block.
+      insertOutputBlock(blockIndex, block.splitBefore(frameIndex));
+      ++blockIndex;
+      break;
+    }
+    nbBytesAhead += block.remainingSize();
+  }
+
+  if (blockIndex < _outputBlocks.size() && _outputBlocks[blockIndex].kind() == OutputBlock::Kind::Control) {
+    // The little output written since the previous frame sent ahead did not move the place of the next one. The write
+    // position only moves forward: a frame never goes before those already sent ahead.
+    assert(_outputBlocks[blockIndex].bufferOffset() == framePos);
+    _outputBlocks[blockIndex].appendControlFrame(frame);
+  } else {
+    insertOutputBlock(blockIndex, OutputBlock(frame, framePos));
+  }
+  return blockIndex;
 }
 
 void Http2Connection::initiateGoAway(ErrorCode errorCode, ErrorMsg msg) {
@@ -573,6 +730,7 @@ void Http2Connection::sendClientPreface() {
 
   // Write the client connection preface magic string
   _outputBuffer.append(reinterpret_cast<const std::byte*>(kConnectionPreface.data()), kConnectionPrefaceLength);
+  _outputFramePos = _outputBuffer.size();
 
   // Send SETTINGS frame
   sendSettings();
@@ -963,7 +1121,9 @@ bool Http2Connection::finalizeSendClosedStream(uint32_t streamId) {
 
 void Http2Connection::sendWindowUpdate(uint32_t streamId, uint32_t increment) {
   assert(increment != 0);  // a PROTOCOL_ERROR for the peer (RFC 9113 §6.9)
-  WriteWindowUpdateFrame(_outputBuffer, streamId, increment);
+  // The peer may wait for this credit to send the rest of a request body, whereas it may read the output already queued
+  // (a large response, or a file read ahead of the socket) slowly: the frame is sent ahead of it.
+  prioritizeLastFrame(WriteWindowUpdateFrame(_outputBuffer, streamId, increment));
   recordFrame(true, FrameType::WindowUpdate, sizeof(uint32_t));
 
   // Security hardening: check for recv-window overflow (must not exceed 2^31-1
@@ -1509,9 +1669,10 @@ Http2Connection::ProcessResult Http2Connection::handlePingFrame(FrameHeader head
   }
 
   if (!frame.isAck) {
-    // Send PING response
+    // Send PING response, with a higher priority than the other frames (RFC 9113 §6.7): a peer reading the output
+    // slowly could otherwise consider the connection dead, or measure the time it takes to read it.
     frame.isAck = true;
-    WritePingFrame(_outputBuffer, frame);
+    prioritizeLastFrame(WritePingFrame(_outputBuffer, frame));
     recordFrame(true, FrameType::Ping, sizeof(frame.opaqueData));
     return ProcessResult{ProcessResult::Action::OutputReady};
   }
@@ -1653,9 +1814,9 @@ void Http2Connection::finishHeaderBlock(uint32_t streamId, bool endStream, std::
     static constexpr bool kEndHeaders = true;  // All headers fit in one HEADERS frame, so END_HEADERS is always true
     const auto flags = ComputeHeaderFrameFlags(endStream, kEndHeaders);
     // Write the HEADERS frame header directly into the reserved gap.
-    // We must NOT use setSize() to shrink + WriteFrame() + addSize() here, because
-    // with AERONET_ENABLE_ADDITIONAL_MEMORY_CHECKS, setSize() poisons the bytes being
-    // "freed" (the HPACK-encoded data) with 0xFF before we can re-claim them.
+    // We must NOT use setSize() to shrink + WriteFrame() + addSize() here, because with
+    // AERONET_ENABLE_ADDITIONAL_MEMORY_CHECKS, setSize() poisons the bytes being "freed" (the HPACK-encoded data) with
+    // 0xFF before we can re-claim them.
     WriteFrameHeader(_outputBuffer.data() + outputSizeBeforeHeaders,
                      {headerBlockSize, FrameType::Headers, flags, streamId});
     recordFrame(true, FrameType::Headers, headerBlockSize);
@@ -1669,14 +1830,15 @@ void Http2Connection::finishHeaderBlock(uint32_t streamId, bool endStream, std::
     HttpMessageData owner = OwnerOf(std::move(_outputBuffer));
     _outputBuffer = {};
     _outputWritePos = 0;
-    queueOutputBlock(std::move(owner), headerBlock, streamId, endStream, true);
+    assert(_outputFramePos == 0);
+    queueOutputBlock(std::move(owner), headerBlock, streamId, endStream, OutputBlock::Kind::Headers);
   } else {
     // Keep the earlier frames of the output buffer ahead of this oversized header block, which is copied out of it (the
     // buffer may move as it grows). Oversized fields are rare.
     RawBytes owner(std::span<const std::byte>(_outputBuffer.data() + blockPos, headerBlockSize));
     _outputBuffer.setSize(outputSizeBeforeHeaders);
     const std::span<const std::byte> headerBlock(owner.data(), owner.size());
-    queueOutputBlock(OwnerOf(std::move(owner)), headerBlock, streamId, endStream, true);
+    queueOutputBlock(OwnerOf(std::move(owner)), headerBlock, streamId, endStream, OutputBlock::Kind::Headers);
   }
   recordFrame(true, FrameType::Headers, _peerSettings.maxFrameSize);
   recordFrame(true, FrameType::Continuation, continuationBytes,

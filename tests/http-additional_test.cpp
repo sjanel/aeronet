@@ -647,11 +647,15 @@ TEST(HttpPipeline, StreamedResponseIsNotHeldByTheInputBehindIt) {
     std::string_view expected;
   };
   static constexpr Variant kVariants[]{
-      {"POST /events HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\nconnection: close\r\n\r\nhi\r\n",
-       "[event-1-hi][event-2]"},
-      {"GET /a HTTP/1.1\r\nhost: x\r\n\r\nPOST /events HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n\r\nhi"
-       "GET /a HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n",
-       "[a][event-1-hi][event-2][a]"},
+      {
+          "POST /events HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\nconnection: close\r\n\r\nhi\r\n",
+          "[event-1-hi][event-2]",
+      },
+      {
+          "GET /a HTTP/1.1\r\nhost: x\r\n\r\nPOST /events HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n\r\nhi"
+          "GET /a HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n",
+          "[a][event-1-hi][event-2][a]",
+      },
   };
   for (const Variant& variant : kVariants) {
     SCOPED_TRACE(variant.requests);

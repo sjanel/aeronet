@@ -25,9 +25,19 @@ constexpr std::string_view kTable = R"(<table class="fees">
 }  // namespace
 
 TEST(CssSelector, CompilesSelectorsOfLevel4) {
-  for (std::string_view selector :
-       {"div", "a[href]", "table.fees tr > td:first-child", "p:not(.x)", ":is(h1, h2)", "div:has(> p)",
-        "li:nth-child(2n+1)", "a[href^=\"https\" i]", "td, .name", "*", "#id ~ span + b"}) {
+  for (std::string_view selector : {
+           "div",
+           "a[href]",
+           "table.fees tr > td:first-child",
+           "p:not(.x)",
+           ":is(h1, h2)",
+           "div:has(> p)",
+           "li:nth-child(2n+1)",
+           "a[href^=\"https\" i]",
+           "td, .name",
+           "*",
+           "#id ~ span + b",
+       }) {
     EXPECT_NO_THROW(CssSelector{selector}) << selector;
   }
 }
