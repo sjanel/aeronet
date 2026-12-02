@@ -913,6 +913,9 @@ HttpClientResult HttpClient::performExchange(HttpRequest& req, bool redirectFoll
             .and_then([&] { return conn.proto.exchange(*this, conn.transport, fd, req, ioDeadline, requestSent); });
 
     const bool closedUnanswered = conn.proto.closedUnanswered();
+    // A request refused by the server was not processed (HTTP/2, RFC 9113 §8.7): retried like one never sent, whatever
+    // its method.
+    const bool unsent = !requestSent || conn.proto.refused();
     // The connection goes back to the pool when it stays usable (also after a failure confined to its HTTP/2 stream,
     // which was reset), for a retry or a later request.
     if (_config.keepAlive && conn.proto.keepAlive()) {
@@ -948,14 +951,14 @@ HttpClientResult HttpClient::performExchange(HttpRequest& req, bool redirectFoll
       return result;  // the sink already received part of this response: retrying would deliver it twice
     }
     // The stale keep-alive race: the server closed the pooled connection before the request reached it, or when it did
-    // (its idle timeout), without answering. Free retry on another connection (no backoff), when nothing was sent, or
-    // for an idempotent method (RFC 9112 §9.3.1). Bounded: each retry consumes a pooled connection.
-    if (reused && (!requestSent || (closedUnanswered && http::IsIdempotent(req.method())))) {
+    // (its idle timeout), without answering. Free retry on another connection (no backoff), when the request was not
+    // sent or refused, or for an idempotent method (RFC 9112 §9.3.1). Bounded: each retry consumes a pooled connection.
+    if (reused && (unsent || (closedUnanswered && http::IsIdempotent(req.method())))) {
       continue;
     }
-    // Genuine failure on a connection we cannot reuse. A pre-send failure is always safe to retry; a
-    // post-send failure only for an idempotent method when the caller explicitly opted in (a re-submission).
-    const bool safeToRetry = !requestSent || (retry.retryIdempotentAfterSend && http::IsIdempotent(req.method()));
+    // Genuine failure on a connection we cannot reuse. A pre-send failure (or a refused request) is always safe to
+    // retry; a post-send failure only for an idempotent method when the caller explicitly opted in (a re-submission).
+    const bool safeToRetry = unsent || (retry.retryIdempotentAfterSend && http::IsIdempotent(req.method()));
     if (canBackoff() && safeToRetry) {
       sleepBackoff(computedBackoff());
       continue;

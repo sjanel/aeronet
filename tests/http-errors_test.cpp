@@ -659,6 +659,39 @@ TEST(HttpResponseDispatchErrors, QueueDataTransportError) {
   EXPECT_TRUE(test::WaitForPeerClose(client.fd(), 2000ms));
 }
 
+// An interim response whose write fails closes the connection, while its request is still served: its final response
+// is not written (the close guard of ConnectionIo::queueData()). The interim response is written right away, not
+// batched, as it follows a streamed response in the same read: a server of its own reads the whole input at once,
+// whatever the read budget left by the other tests.
+TEST(HttpResponseDispatchErrors, FinalResponseNotWrittenAfterAFailedInterimResponse) {
+  test::QueueResetGuard<decltype(test::g_write_actions)> guardWrite(test::g_write_actions);
+  test::TestServer server;
+  server.server.setExpectationHandler([](const HttpRequestView& /*req*/, std::string_view token) {
+    SingleHttpServer::ExpectationResult res;
+    res.kind = token == "proc" ? SingleHttpServer::ExpectationResultKind::Interim
+                               : SingleHttpServer::ExpectationResultKind::Continue;
+    res.interimStatus = 102;
+    return res;
+  });
+  server.router().setPath(http::Method::GET, "/stream", [](const HttpRequestView&, HttpResponseWriter& writer) {
+    writer.status(http::StatusCodeOK);
+    writer.writeBody("streamed");
+    writer.end();
+    // The next write of the connection, the 102 response, fails.
+    test::PushWriteAction(test::g_last_accepted_fd.load(std::memory_order_acquire), {-1, error::kBrokenPipe});
+  });
+  server.router().setPath(http::Method::POST, "/final", [](const HttpRequestView&) { return HttpResponse("final"); });
+
+  test::ClientConnection client(server.port());
+  test::sendAll(client.fd(),
+                "GET /stream HTTP/1.1\r\nHost: x\r\n\r\n"
+                "POST /final HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: proc\r\n\r\nhello");
+
+  const std::string resp = test::recvUntilClosed(client.fd());
+  EXPECT_TRUE(resp.contains("streamed")) << resp;
+  EXPECT_FALSE(resp.contains("final")) << resp;
+}
+
 // Test flushOutbound TransportHint::Error path (line 364-372)
 TEST(HttpResponseDispatchErrors, FlushOutboundTransportError) {
   test::QueueResetGuard<decltype(test::g_write_actions)> guardWrite(test::g_write_actions);

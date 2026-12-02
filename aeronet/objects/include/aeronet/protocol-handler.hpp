@@ -135,6 +135,10 @@ class IProtocolHandler {
   /// requests, does not close it meanwhile (a response waiting for flow-control credit produces no socket event).
   [[nodiscard]] virtual bool hasRequestsInProgress() const noexcept { return false; }
 
+  /// Called when the connection reached its keep-alive idle timeout, without request in progress: the handler queues
+  /// what announces the close to its peer, the connection closing once its output is written.
+  virtual void onKeepAliveTimeout() {}
+
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   /// Tells whether background work started by an async handler of this connection is still running: the handler (and
   /// its connection state) must then be kept until it completes, even after the connection is closed.

@@ -351,7 +351,7 @@ HttpClientResult ClientConnection::exchangeForHttp11(HttpClient& client, Transpo
                                                      bool& requestSent) {
   const HttpClientConfig& config = client.config();
   _keepAlive = false;  // until the response is complete: a failed exchange never leaves the connection reusable
-  _closedUnanswered = false;
+  _unanswered = Unanswered::No;
   RawChars& responseBuffer = client.responseBuffer();
   responseBuffer.clear();  // reuse the buffer's allocation across requests (the response may arrive during the write)
   Http11RequestWriter writer(client, transport, fd, ioDeadline, requestSent);
@@ -381,9 +381,9 @@ HttpClientResult ClientConnection::exchangeForHttp11(HttpClient& client, Transpo
   // records whether it sent no byte of the response (see closedUnanswered()), only streamed body bytes being discarded
   // from the receive buffer.
   const auto closedFailure = [&](HttpClientErrc errc) {
-    _closedUnanswered = responseBuffer.empty() && !parser.streaming();
+    _unanswered = responseBuffer.empty() && !parser.streaming() ? Unanswered::Closed : Unanswered::No;
     if (errc == HttpClientErrc::connectionClosed) {
-      if (_closedUnanswered) {
+      if (_unanswered == Unanswered::Closed) {
         // A persistent connection closed when the request reached the server: HttpClient sends an idempotent request
         // again on a new connection.
         log::debug("HTTP/1.1 client: {} closed the connection without answering", req.originKey());

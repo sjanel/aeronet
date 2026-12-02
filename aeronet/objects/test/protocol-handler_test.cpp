@@ -102,4 +102,11 @@ TEST(ProtocolHandlerTest, DefaultSweepKeepsTheConnectionWithoutOutput) {
   EXPECT_FALSE(handler.hasRequestsInProgress());
 }
 
+// By default, a handler has nothing to tell its peer before the keep-alive idle timeout closes its connection.
+TEST(ProtocolHandlerTest, DefaultKeepAliveTimeoutQueuesNothing) {
+  StringOutputHandler handler;
+  handler.onKeepAliveTimeout();
+  EXPECT_FALSE(handler.hasPendingOutput());
+}
+
 }  // namespace aeronet

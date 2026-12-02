@@ -2529,13 +2529,13 @@ TEST(Http1WriterTransport, WriteBodyReturnsFalseAfterTransportError) {
   test::QueueResetGuard<decltype(test::g_writev_actions)> guardWritev(test::g_writev_actions);
   test::QueueResetGuard<decltype(test::g_on_accept_install_actions)> guardOnAccept(test::g_on_accept_install_actions);
 
-  bool firstWriteOk = false;
-  bool secondWriteOk = true;
+  // Written by the server thread: the close of the connection, seen by the client, does not synchronize with it.
+  std::atomic<bool> secondWriteOk{true};
 
   test::TestServer localTs(TestServerConfig());
-  localTs.router().setDefault([&firstWriteOk, &secondWriteOk](const HttpRequestView&, HttpResponseWriter& writer) {
+  localTs.router().setDefault([&secondWriteOk](const HttpRequestView&, HttpResponseWriter& writer) {
     writer.status(http::StatusCodeOK);
-    firstWriteOk = writer.writeBody("first-chunk");
+    (void)writer.writeBody("first-chunk");
     // After the first write triggers a transport error, writeBody should return false
     secondWriteOk = writer.writeBody("second-chunk");
     writer.end();

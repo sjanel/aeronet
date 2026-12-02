@@ -118,6 +118,8 @@ constexpr std::string_view ConvertProcessResultErrorMsgToSv(ErrorMsg msg) {
       return "Max Streams Per Connection Reached";
     case ErrorMsg::ServerDraining:
       return "Server Draining";
+    case ErrorMsg::IdleTimeout:
+      return "Idle Timeout";
     default:
       return "Unknown Error";
   }

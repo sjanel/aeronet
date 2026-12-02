@@ -761,6 +761,63 @@ TEST(Http2Core, ConnectionClosesAfterTheStreamsOfItsBudget) {
   EXPECT_TRUE(test::WaitForPeerClose(h2.cnx.fd(), std::chrono::milliseconds{2000}));
 }
 
+TEST(Http2Core, IdleConnectionClosesWithAGracefulGoAway) {
+  // At its keep-alive timeout, a connection announces its close with a graceful GOAWAY naming the last stream
+  // processed: its client knows that a request sent meanwhile was not, and can send it again on another connection (RFC
+  // 9113 §8.7).
+  static constexpr auto kKeepAlive = std::chrono::milliseconds{100};
+  test::TestServer server(HttpServerConfig{}
+                              .withHttp2(Http2Config{}.withEnableH2c(true))
+                              .withKeepAliveTimeout(kKeepAlive)
+                              .withPollInterval(std::chrono::milliseconds{5}));
+  server.router().setPath(http::Method::GET, "/hello",
+                          [](const HttpRequestView& req) { return req.makeResponse("world"); });
+
+  for (const uint32_t nbRequests : {0U, 1U}) {
+    SCOPED_TRACE(nbRequests);
+    ManualH2cClient h2(server.port());
+    vector<uint32_t> streamsAnswered;
+    h2.sink.onHeadersDecodedFn = [&streamsAnswered](uint32_t streamId, const SvToSvMap& headers, bool) {
+      if (headers.contains(":status")) {
+        streamsAnswered.push_back(streamId);
+      }
+    };
+    vector<uint32_t> goAwayLastStreamIds;
+    ErrorCode goAwayErrorCode = ErrorCode::InternalError;
+    std::string goAwayDebugData;
+    h2.sink.onGoAwayFn = [&](uint32_t lastStreamId, ErrorCode errorCode, std::string_view debugData) {
+      goAwayLastStreamIds.push_back(lastStreamId);
+      goAwayErrorCode = errorCode;
+      goAwayDebugData = debugData;
+    };
+    h2.receive(std::chrono::milliseconds{1000});
+    if (nbRequests != 0) {
+      h2.sendRequest(1, http::Method::GET, "/hello", true);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    while (goAwayLastStreamIds.empty() && std::chrono::steady_clock::now() < deadline) {
+      h2.receive(std::chrono::milliseconds{20});
+    }
+    ASSERT_EQ(goAwayLastStreamIds, vector<uint32_t>{nbRequests == 0 ? 0U : 1U});
+    EXPECT_EQ(goAwayErrorCode, ErrorCode::NoError);
+    EXPECT_EQ(goAwayDebugData, "Idle Timeout");
+
+    // A request crossing the GOAWAY is not processed: the connection closes without answering it, lingering so that it
+    // does not reset the connection. Written by hand, the client connection opening no stream after a GOAWAY.
+    RawBytes crossing;
+    static constexpr std::byte kGetRoot[]{std::byte{0x82}, std::byte{0x86}, std::byte{0x84}};  // GET, http, /
+    WriteFrame(crossing, FrameType::Headers, ComputeHeaderFrameFlags(true, true), nbRequests == 0 ? 1U : 3U,
+               static_cast<uint32_t>(std::size(kGetRoot)));
+    crossing.append(kGetRoot);
+    test::sendAll(h2.cnx.fd(), std::string_view(reinterpret_cast<const char*>(crossing.data()), crossing.size()));
+    const test::ReceivedUntilEnd received = test::RecvUntilEnd(h2.cnx.fd(), std::chrono::seconds{2});
+    EXPECT_EQ(received.end, test::ReceivedUntilEnd::End::Closed);
+    h2.inBuf += received.data;
+    h2.processReceived();
+    EXPECT_EQ(streamsAnswered, vector<uint32_t>(nbRequests, 1U));
+  }
+}
+
 TEST(Http2Core, UnacknowledgedServerSettingsCloseTheConnection) {
   // A client not acknowledging the SETTINGS of the server within settingsTimeout gets a GOAWAY SETTINGS_TIMEOUT.
   test::TestServer server(
@@ -1009,6 +1066,8 @@ TEST(Http2Core, UploadIsReadWhileTheOutputOfAnotherStreamWaitsForTheSocket) {
   // read takes 3 to 4 times longer on a macOS runner.
   // A loaded runner may still send a piece after streamIdleTimeout (its sleeps overshoot by up to a second on macOS):
   // its 408 is then legitimate, and the attempt, proving nothing, is retried, a few times at most.
+  // The end of the download is not waited for: streamIdleTimeout applies to stream 1 as well, which is legitimately
+  // reset if such a runner stops reading that long before the last bytes of the file are queued.
   static constexpr std::chrono::milliseconds kStreamIdleTimeout{300};
   static constexpr int kMaxAttempts = 3;
   static constexpr std::size_t kNbPieces = 6;
@@ -1048,12 +1107,14 @@ TEST(Http2Core, UploadIsReadWhileTheOutputOfAnotherStreamWaitsForTheSocket) {
     if (!inTime) {
       continue;
     }
-    download.readUntilEnded({1, 3});
+    download.readUntilEnded({3});
 
     EXPECT_FALSE(download.goAwayReceived) << ErrorCodeName(download.goAwayErrorCode);
     EXPECT_EQ(download.responses[3].status, "200");
     EXPECT_EQ(download.responses[3].body, std::to_string(kNbPieces * kPieceSize));
-    EXPECT_EQ(download.responses[1].body.size(), content.size());
+    EXPECT_EQ(download.responses[1].status, "200");
+    EXPECT_FALSE(download.responses[1].body.empty());
+    EXPECT_TRUE(content.starts_with(download.responses[1].body));
     return;
   }
   GTEST_SKIP() << "the client never sent its pieces in time in " << kMaxAttempts << " attempts (loaded machine)";
