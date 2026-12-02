@@ -60,6 +60,7 @@ enum class ErrorMsg : uint8_t {
   PINGTimeout,
   MaxStreamsPerConnectionReached,
   ServerDraining,
+  IdleTimeout,
 };
 
 }

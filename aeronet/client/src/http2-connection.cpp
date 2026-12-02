@@ -83,7 +83,8 @@ class Http2ClientEngine : private EventSink {
     Malformed,      // invalid :status, pseudo-header or content-length, body not matching it, connection-specific
                     // field, trailers not ending the stream, other stream error of the server
     StreamReset,    // peer sent RST_STREAM for our stream
-    StreamRefused,  // peer sent GOAWAY with lastStreamId below our stream (request not processed)
+    StreamRefused,  // peer sent GOAWAY with lastStreamId below our stream, or RST_STREAM(REFUSED_STREAM): request not
+                    // processed (RFC 9113 §8.7)
     Sink,           // delivery to the ResponseBodySink failed (see ResponseStreamer::error())
   };
 
@@ -496,6 +497,10 @@ class Http2ClientEngine : private EventSink {
       // with this code), or a malformed one, a flow-control violation, a frame that the state of the stream forbids.
       log::error("HTTP/2 client: response on stream {} rejected ({})", streamId, ErrorCodeName(errorCode));
       setFailure(errorCode == ErrorCode::EnhanceYourCalm ? Failure::TooBig : Failure::Malformed);
+    } else if (errorCode == ErrorCode::RefusedStream) {
+      // Not processed by the server: HttpClient sends the request again on another connection.
+      log::debug("HTTP/2 client: stream {} refused by peer", streamId);
+      setFailure(Failure::StreamRefused);
     } else if (errorCode != ErrorCode::NoError || !_responseComplete) {
       // A server answering before the whole request was sent may stop its upload without error once the response is
       // complete: the response must not be discarded (RFC 9113 §8.1).
@@ -513,8 +518,8 @@ class Http2ClientEngine : private EventSink {
   void onGoAway(uint32_t lastStreamId, ErrorCode errorCode, std::string_view debugData) override {
     _goAwayReceived = true;
     if (_streamId > lastStreamId && !_streamClosed && _resp != nullptr) {
-      log::warn("HTTP/2 client: stream {} refused by GOAWAY ({}{}{})", _streamId, ErrorCodeName(errorCode),
-                debugData.empty() ? "" : ": ", debugData);
+      log::debug("HTTP/2 client: stream {} refused by GOAWAY ({}{}{})", _streamId, ErrorCodeName(errorCode),
+                 debugData.empty() ? "" : ": ", debugData);
       setFailure(Failure::StreamRefused);
     }
   }
@@ -563,7 +568,7 @@ void ClientConnection::reset() noexcept {
   _h2.reset();
   _type = Type::Empty;
   _keepAlive = false;
-  _closedUnanswered = false;
+  _unanswered = Unanswered::No;
 }
 
 bool ClientConnection::canTakeAnotherStream() const noexcept { return _type != Type::Http2 || _h2->reusable(); }
@@ -580,7 +585,7 @@ HttpClientResult ClientConnection::exchangeForHttp2(HttpClient& client, Transpor
   auto& conn = engine.conn();
   const HttpClientConfig& config = client.config();
   _keepAlive = false;
-  _closedUnanswered = false;
+  _unanswered = Unanswered::No;
 
   // Fresh connection: queue the client connection preface (magic + SETTINGS + connection WINDOW_UPDATE);
   // no-op on a pooled connection. The preface bytes ride the same flush as the first HEADERS frame, and
@@ -729,12 +734,16 @@ HttpClientResult ClientConnection::exchangeForHttp2(HttpClient& client, Transpor
   const http2::ErrorCode resetCode = engine.failure() == http2::internal::Http2ClientEngine::Failure::Malformed
                                          ? http2::ErrorCode::ProtocolError
                                          : http2::ErrorCode::Cancel;
-  // The server closed or reset the connection, or refused the stream with GOAWAY, before any HEADERS of the response
-  // (see closedUnanswered()).
-  _closedUnanswered =
-      !engine.headersSeen() && (ioRes == HttpClientErrc::connectionClosed || ioRes == HttpClientErrc::writeError ||
-                                (ioRes == HttpClientErrc::noError &&
-                                 engine.failure() == http2::internal::Http2ClientEngine::Failure::StreamRefused));
+  // The server closed or reset the connection, or refused the stream, before any HEADERS of the response (see
+  // closedUnanswered() and refused()).
+  const bool streamRefused = engine.failure() == http2::internal::Http2ClientEngine::Failure::StreamRefused;
+  if (!engine.headersSeen()) {
+    if (ioRes == HttpClientErrc::noError && streamRefused) {
+      _unanswered = Unanswered::Refused;
+    } else if (ioRes == HttpClientErrc::connectionClosed || ioRes == HttpClientErrc::writeError) {
+      _unanswered = Unanswered::Closed;
+    }
+  }
   engine.endExchange();
   if (ioRes != HttpClientErrc::noError) {
     return std::unexpected(ioRes);  // the connection is in an unknown state: never reused
@@ -763,7 +772,9 @@ HttpClientResult ClientConnection::exchangeForHttp2(HttpClient& client, Transpor
   if (conn.hasPendingOutput()) {
     flushedClean = engine.flushOutput(client, transport, fd, ioDeadline, requestSent) == HttpClientErrc::noError;
   }
-  _keepAlive = flushedClean && engine.reusable();
+  // A refused stream drops the connection: its refusal is usually tied to it (its server at an output or stream limit),
+  // and a request sent again right away on it would most likely be refused again.
+  _keepAlive = flushedClean && engine.reusable() && !streamRefused;
   if (streamErr != HttpClientErrc::noError) {
     return std::unexpected(streamErr);
   }

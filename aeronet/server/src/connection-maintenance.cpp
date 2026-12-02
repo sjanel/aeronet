@@ -252,6 +252,14 @@ bool ConnectionMaintenance::closeExpiredKeepAliveConnections() {
       continue;
     }
 
+    if (state.protocolHandler != nullptr) {
+      // An HTTP/2 one announces its close: its client, whose next request may already be on its way, would not know
+      // otherwise whether it was processed (RFC 9113 §6.8). Once this is written, the connection lingers (closed right
+      // away otherwise, its client not reading).
+      state.protocolHandler->onKeepAliveTimeout();
+      state.requestDrainAndClose();
+      ctx.io.flushOutbound(cnxIt);
+    }
     log::debug("sweepIdleConnections: fd # {} closed for keep-alive timeout", expired.fd);
     ctx.io.closeConnection(cnxIt);
     ctx.telemetry.counterAdd("aeronet.connections.closed_for_keep_alive");

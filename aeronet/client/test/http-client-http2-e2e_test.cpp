@@ -54,6 +54,7 @@
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/response-body-sink.hpp"
+#include "aeronet/retry-config.hpp"
 #include "aeronet/router.hpp"
 #include "aeronet/socket-ops.hpp"
 #include "aeronet/sv-to-sv-map.hpp"
@@ -66,6 +67,7 @@
 #include "aeronet/transport.hpp"
 #include "collecting-body-sink.hpp"
 #include "first-read-recording-transport.hpp"
+#include "raw-test-server.hpp"
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 #include "aeronet/http-response.hpp"
@@ -230,6 +232,8 @@ class ScriptedHttp2Transport final : public TransportBackend<ScriptedHttp2Transp
  public:
   enum class Action : uint8_t {
     RstStream,
+    RefusedStream,
+    HeadThenRefusedStream,
     GoAway,
     CloseOnRead,
     WriteError,
@@ -240,16 +244,29 @@ class ScriptedHttp2Transport final : public TransportBackend<ScriptedHttp2Transp
   };
 
   explicit ScriptedHttp2Transport(Action action) : _action(action) {
-    if (action != Action::RstStream && action != Action::GoAway) {
-      return;
+    switch (action) {
+      case Action::RstStream:
+      case Action::RefusedStream:
+      case Action::HeadThenRefusedStream:
+      case Action::GoAway:
+        break;
+      default:
+        return;
     }
     addSettings();
 
+    if (action == Action::HeadThenRefusedStream) {
+      http2::HpackEncoder encoder(4096);
+      RawBytes head;
+      encoder.encode(head, http::PseudoHeaderStatus, "200", http2::HpackEncoder::IndexingMode::WithoutIndexing);
+      addHeadersFrame(head, /*endStream=*/false);
+    }
     RawBytes fault;
-    if (action == Action::RstStream) {
-      http2::WriteRstStreamFrame(fault, 1, http2::ErrorCode::Cancel);
-    } else {
+    if (action == Action::GoAway) {
       http2::WriteGoAwayFrame(fault, 0, http2::ErrorCode::NoError, http2::ErrorMsg::NoError);
+    } else {
+      http2::WriteRstStreamFrame(
+          fault, 1, action == Action::RstStream ? http2::ErrorCode::Cancel : http2::ErrorCode::RefusedStream);
     }
     addRead(fault);
   }
@@ -552,7 +569,9 @@ TEST(HttpClientHttp2TransportTest, PeerResetAndGoAwayAbortCurrentExchange) {
   config.withHttpVersion(HttpVersionMode::Http2);
   HttpClient client(config);
 
-  for (const auto action : {ScriptedHttp2Transport::Action::RstStream, ScriptedHttp2Transport::Action::GoAway}) {
+  for (const auto action : {ScriptedHttp2Transport::Action::RstStream, ScriptedHttp2Transport::Action::RefusedStream,
+                            ScriptedHttp2Transport::Action::GoAway}) {
+    SCOPED_TRACE(static_cast<int>(action));
     HttpRequest req = MakeFinalizedHttp2Request(client);
 
     ScriptedHttp2Transport transport(action);
@@ -565,11 +584,33 @@ TEST(HttpClientHttp2TransportTest, PeerResetAndGoAwayAbortCurrentExchange) {
     EXPECT_EQ(result.error(), HttpClientErrc::connectionClosed);
     EXPECT_TRUE(requestSent);
     EXPECT_GT(transport.bytesWritten(), 0U);
-    // A stream reset by the server leaves the connection usable, unlike a GOAWAY.
+    // A stream reset by the server leaves the connection usable, unlike a GOAWAY. A refused one does not: its refusal
+    // is usually tied to the connection.
     EXPECT_EQ(connection.keepAlive(), action == ScriptedHttp2Transport::Action::RstStream);
-    // The stream refused by the GOAWAY got no answer: HttpClient sends an idempotent request again.
-    EXPECT_EQ(connection.closedUnanswered(), action == ScriptedHttp2Transport::Action::GoAway);
+    // The stream refused by the RST_STREAM or the GOAWAY was not processed: HttpClient sends the request again,
+    // whatever its method.
+    EXPECT_EQ(connection.closedUnanswered(), action != ScriptedHttp2Transport::Action::RstStream);
+    EXPECT_EQ(connection.refused(), action != ScriptedHttp2Transport::Action::RstStream);
   }
+}
+
+// A server refusing a stream after the head of its response contradicts itself: the request may have been processed.
+TEST(HttpClientHttp2TransportTest, RefusedStreamAfterTheHeadOfTheResponseIsNotRefused) {
+  HttpClientConfig config;
+  config.withHttpVersion(HttpVersionMode::Http2);
+  HttpClient client(config);
+  HttpRequest req = MakeFinalizedHttp2Request(client);
+  ScriptedHttp2Transport transport(ScriptedHttp2Transport::Action::HeadThenRefusedStream);
+  internal::ClientConnection connection(config);
+  bool requestSent = false;
+
+  auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error(), HttpClientErrc::connectionClosed);
+  EXPECT_FALSE(connection.closedUnanswered());
+  EXPECT_FALSE(connection.refused());
+  EXPECT_FALSE(connection.keepAlive());
 }
 
 // The response takes a round trip at least: the client waits for it instead of trying a read first, which would fail
@@ -638,6 +679,8 @@ TEST(HttpClientHttp2TransportTest, ReadCloseAndWriteReadinessAreReported) {
                                                                                     : HttpClientErrc::timeout);
     EXPECT_TRUE(requestSent);
     EXPECT_EQ(connection.closedUnanswered(), action == ScriptedHttp2Transport::Action::CloseOnRead);
+    // The request may have been processed by the server closing the connection.
+    EXPECT_FALSE(connection.refused());
   }
 }
 
@@ -1816,6 +1859,167 @@ TEST(HttpClientHttp2E2ETest, ServerGoAwayAfterStreamBudgetReconnects) {
     auto resp = client.get(Url("/hello")).value();
     ASSERT_EQ(resp.status(), 200);
     ASSERT_EQ(resp.bodyInMemory(), "world");
+  }
+}
+
+namespace {
+
+// How a raw HTTP/2 server replies to a request (see ServeHttp2()).
+enum class Http2Reply : uint8_t {
+  Echo,           // a 200 response whose body is the one of the request
+  RefusedStream,  // RST_STREAM(REFUSED_STREAM)
+  GoAway,         // a GOAWAY naming the stream before it as the last one
+};
+
+// Serves the h2c connection 'fd' of a raw server: replies to its requests in order with 'replies' (Echo after the last
+// one), counting the echoed ones in 'nbEchoed'. Reads until the client closes the connection, like the lingering close
+// of a server: closing it with unread input would reset it, the client then possibly losing the GOAWAY.
+void ServeHttp2(NativeHandle fd, std::span<const Http2Reply> replies, std::atomic<int>& nbEchoed) {
+  http2::Http2Connection server(Http2Config{}, /*isServer=*/true);
+  http2::RecordingEventSink sink(server);
+  std::string body;
+  uint32_t endedStreamId = 0;
+  sink.onHeadersDecodedFn = [&endedStreamId](uint32_t streamId, const SvToSvMap&, bool endStream) {
+    if (endStream) {
+      endedStreamId = streamId;
+    }
+  };
+  sink.onDataFn = [&body, &endedStreamId](uint32_t streamId, std::span<const std::byte> data, bool endStream) {
+    body.append(reinterpret_cast<const char*>(data.data()), data.size());
+    if (endStream) {
+      endedStreamId = streamId;
+    }
+  };
+  const auto sendAll = [fd](std::span<const std::byte> bytes) {
+    for (std::size_t offset = 0; offset < bytes.size();) {
+      const int64_t nbSent = SafeSend(fd, bytes.data() + offset, bytes.size() - offset);
+      if (nbSent <= 0) {
+        return;
+      }
+      offset += static_cast<std::size_t>(nbSent);
+    }
+  };
+  const auto sendPendingOutput = [&server, &sendAll] {
+    while (server.hasPendingOutput()) {
+      const std::span<const std::byte> output = server.getPendingOutput();
+      sendAll(output);
+      server.onOutputWritten(output.size());
+    }
+  };
+
+  RawChars input;
+  std::size_t nbReplies = 0;
+  bool goAwaySent = false;
+  char buf[16384];
+  while (test::WaitReadable(fd, 5000)) {
+    const auto nbRead = ::recv(fd, buf, static_cast<int>(sizeof(buf)), 0);
+    if (nbRead <= 0) {
+      break;
+    }
+    if (goAwaySent) {
+      continue;  // discarded, as by a lingering close
+    }
+    input.append(std::string_view(buf, static_cast<std::size_t>(nbRead)));
+    std::size_t consumed = 0;
+    while (consumed < input.size()) {
+      const auto res =
+          server.processInput(std::as_bytes(std::span<const char>(input.data() + consumed, input.size() - consumed)));
+      EXPECT_NE(res.action, http2::Http2Connection::ProcessResult::Action::Error);
+      if (res.bytesConsumed == 0) {
+        break;
+      }
+      consumed += res.bytesConsumed;
+    }
+    input.erase_front(consumed);
+    if (endedStreamId != 0) {
+      switch (nbReplies < replies.size() ? replies[nbReplies] : Http2Reply::Echo) {
+        case Http2Reply::Echo:
+          EXPECT_EQ(server.sendHeaders(endedStreamId, http::StatusCodeOK, HeadersView{}, false),
+                    http2::ErrorCode::NoError);
+          EXPECT_EQ(server.sendData(endedStreamId, std::as_bytes(std::span<const char>(body)), true),
+                    http2::ErrorCode::NoError);
+          nbEchoed.fetch_add(1, std::memory_order_relaxed);
+          break;
+        case Http2Reply::RefusedStream:
+          server.sendRstStream(endedStreamId, http2::ErrorCode::RefusedStream);
+          break;
+        case Http2Reply::GoAway: {
+          // Not Http2Connection::initiateGoAway(), which would name the stream of the request as the last one.
+          sendPendingOutput();
+          RawBytes goAway;
+          http2::WriteGoAwayFrame(goAway, endedStreamId - 2U, http2::ErrorCode::NoError, http2::ErrorMsg::NoError);
+          sendAll(goAway);
+          goAwaySent = true;
+          break;
+        }
+      }
+      ++nbReplies;
+      endedStreamId = 0;
+      body.clear();
+    }
+    sendPendingOutput();
+  }
+}
+
+}  // namespace
+
+// A request refused by an HTTP/2 server on a pooled connection, by RST_STREAM(REFUSED_STREAM) or GOAWAY, was not
+// processed: it is sent again on a new connection, whatever its method, without consuming the retry budget (RFC 9113
+// §8.7).
+TEST(HttpClientHttp2E2ETest, RequestRefusedOnPooledConnectionIsSentAgain) {
+  for (const Http2Reply refusal : {Http2Reply::RefusedStream, Http2Reply::GoAway}) {
+    SCOPED_TRACE(refusal == Http2Reply::GoAway ? "GOAWAY" : "REFUSED_STREAM");
+    std::atomic<int> nbConnections{0};
+    std::atomic<int> nbEchoed{0};
+    const test::RawServer server([&nbConnections, &nbEchoed, refusal](NativeHandle fd, int idx) {
+      nbConnections.fetch_add(1, std::memory_order_relaxed);
+      const Http2Reply replies[]{Http2Reply::Echo, refusal};
+      ServeHttp2(fd, idx == 0 ? std::span<const Http2Reply>(replies) : std::span<const Http2Reply>{}, nbEchoed);
+    });
+    const std::string url = "http://127.0.0.1:" + std::to_string(server.port()) + "/echo";
+    HttpClient client = MakeHttp2Client();  // maxAttempts = 1: no backoff retry
+
+    EXPECT_EQ(client.post(url, "first").value().bodyInMemory(), "first");
+    const auto second = client.post(url, "second");
+    ASSERT_TRUE(second) << ErrcToStr(second.error());
+    EXPECT_EQ(second->bodyInMemory(), "second");
+    EXPECT_EQ(nbConnections.load(std::memory_order_relaxed), 2);
+    EXPECT_EQ(nbEchoed.load(std::memory_order_relaxed), 2);
+  }
+}
+
+// A request refused on a new connection consumes the retry budget, like a failed connect: it fails without budget, and
+// is sent again on another connection with it.
+TEST(HttpClientHttp2E2ETest, RequestRefusedOnNewConnectionUsesTheRetryBudget) {
+  for (const uint32_t maxAttempts : {1U, 2U}) {
+    SCOPED_TRACE(maxAttempts);
+    std::atomic<int> nbConnections{0};
+    std::atomic<int> nbEchoed{0};
+    const test::RawServer server([&nbConnections, &nbEchoed](NativeHandle fd, int idx) {
+      nbConnections.fetch_add(1, std::memory_order_relaxed);
+      static constexpr Http2Reply kRefused[]{Http2Reply::RefusedStream};
+      ServeHttp2(fd, idx == 0 ? std::span<const Http2Reply>(kRefused) : std::span<const Http2Reply>{}, nbEchoed);
+    });
+    HttpClientConfig cfg;
+    cfg.withHttpVersion(HttpVersionMode::Http2);
+    RetryConfig retry;
+    retry.maxAttempts = maxAttempts;
+    retry.baseDelay = std::chrono::milliseconds{1};
+    retry.maxDelay = std::chrono::milliseconds{4};
+    cfg.withRetry(retry);
+    HttpClient client(std::move(cfg));
+
+    const auto result = client.post("http://127.0.0.1:" + std::to_string(server.port()) + "/echo", "body");
+    if (maxAttempts == 1U) {
+      ASSERT_FALSE(result);
+      EXPECT_EQ(result.error(), HttpClientErrc::connectionClosed);
+      EXPECT_EQ(nbConnections.load(std::memory_order_relaxed), 1);
+    } else {
+      ASSERT_TRUE(result) << ErrcToStr(result.error());
+      EXPECT_EQ(result->bodyInMemory(), "body");
+      EXPECT_EQ(nbConnections.load(std::memory_order_relaxed), 2);
+    }
+    EXPECT_EQ(nbEchoed.load(std::memory_order_relaxed), maxAttempts == 1U ? 0 : 1);
   }
 }
 

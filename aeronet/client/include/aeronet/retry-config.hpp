@@ -16,15 +16,16 @@ namespace aeronet {
 // cooperating retry layers exist:
 //
 //   * The always-on, *free* stale-pool retry (independent of this config): a pooled keep-alive connection the origin
-//   closed under us is silently re-issued on a fresh connection, when the request never reached the wire, or when the
+//   closed under us is silently re-issued on a fresh connection, when the request never reached the wire, when the
 //   origin closed it without sending any byte of a response to an idempotent request (its idle timeout expiring as the
-//   request arrived, RFC 9112 §9.3.1). It is naturally bounded (it can only consume an origin's pooled connections),
-//   spends no `maxAttempts` budget and never sleeps. This is exactly the behaviour the default config
+//   request arrived, RFC 9112 §9.3.1), or when an HTTP/2 origin refused the request (GOAWAY or REFUSED_STREAM: not
+//   processed, whatever its method, RFC 9113 §8.7). It is naturally bounded (it can only consume an origin's pooled
+//   connections), spends no `maxAttempts` budget and never sleeps. This is exactly the behaviour the default config
 //   (`maxAttempts == 1`) preserves.
 //
-//   * The configurable backoff retry governed by this struct: a connect failure, a *post-send* failure on an idempotent
-//   method (only when `retryIdempotentAfterSend`), or a response whose status is in `retryStatuses` is retried after an
-//   exponential-backoff sleep, up to `maxAttempts` total tries.
+//   * The configurable backoff retry governed by this struct: a connect failure, an HTTP/2 request refused on a new
+//   connection, a *post-send* failure on an idempotent method (only when `retryIdempotentAfterSend`), or a response
+//   whose status is in `retryStatuses` is retried after an exponential-backoff sleep, up to `maxAttempts` total tries.
 //
 // Backoff is a blocking sleep: acceptable because HttpClient is already synchronous and blocking.
 struct RetryConfig {

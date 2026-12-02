@@ -22,6 +22,7 @@
 #include "aeronet/http2-connection.hpp"
 #include "aeronet/http2-event-sink.hpp"
 #include "aeronet/http2-frame-types.hpp"
+#include "aeronet/http2-process-result-error-msg.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/object-pool.hpp"
 #include "aeronet/protocol-handler.hpp"
@@ -145,6 +146,10 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   [[nodiscard]] bool onSweep(std::chrono::steady_clock::time_point now, bool draining) override;
 
   [[nodiscard]] bool hasRequestsInProgress() const noexcept override { return _connection.activeStreamCount() != 0; }
+
+  /// Sends a graceful GOAWAY (NO_ERROR) naming the last stream processed: the client knows that the requests it sent
+  /// meanwhile were not, and may send them again on another connection, whatever their method (RFC 9113 §8.7).
+  void onKeepAliveTimeout() override { initiateGoAway(ErrorMsg::IdleTimeout); }
 
   // ============================
   // HTTP/2 specific
@@ -334,10 +339,11 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
 
   void onWindowUpdate(uint32_t streamId, [[maybe_unused]] uint32_t increment) override;
 
-  /// Send a graceful GOAWAY (NO_ERROR), for a drain of the server: the client opens its next streams on another
-  /// connection, while this one serves its open streams, then closes. No-op once a GOAWAY was sent. A connection whose
-  /// client preface was not received yet, without streams, is closed without GOAWAY.
-  void initiateGoAway();
+  /// Send a graceful GOAWAY (NO_ERROR) with 'msg' as debug data, for a drain of the server or the keep-alive timeout:
+  /// the client opens its next streams on another connection, while this one serves its open streams, then closes.
+  /// No-op once a GOAWAY was sent. A connection whose client preface was not received yet, without streams, is closed
+  /// without GOAWAY.
+  void initiateGoAway(ErrorMsg msg);
 
   /// Once the streams served after a GOAWAY of the connection are closed, the connection closes when its output is
   /// written.

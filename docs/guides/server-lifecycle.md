@@ -157,7 +157,7 @@ While a response waits for the socket (a client reading slowly), the server stop
 
 `keepAliveTimeout` bounds that wait: a client reading the response, even slowly, keeps its connection, each write counting as activity, but once the response, buffered or a file, made no progress for `keepAliveTimeout`, the connection is closed and the rest of the response dropped. This also holds with `enableKeepAlive` set to `false`, so that a client that never reads its response cannot hold its connection, its output and its open file forever. The `aeronet.connections.closed_for_stalled_output` counter counts these closes (see [Observability](../operations/observability.md#built-in-instrumentation)).
 
-An HTTP/2 connection with open streams is not closed by `keepAliveTimeout`, as its streams are independent: each stream waiting for its client, for the rest of its request body or for the client to read its response, is closed after `Http2Config::streamIdleTimeout` without progress instead (see [Connection lifetime](../protocols/http2.md#connection-lifetime)).
+An idle HTTP/2 connection announces its close with a graceful `GOAWAY`, which tells its client that a request crossing the close was not processed (see [Connection lifetime](../protocols/http2.md#connection-lifetime)). An HTTP/2 connection with open streams is not closed by `keepAliveTimeout`, as its streams are independent: each stream waiting for its client, for the rest of its request body or for the client to read its response, is closed after `Http2Config::streamIdleTimeout` without progress instead (see [Connection lifetime](../protocols/http2.md#connection-lifetime)).
 
 ### Lingering close
 

@@ -1648,13 +1648,13 @@ void Http2ProtocolHandler::onRequestCompleted(HttpRequestView& request, http::St
   }
 }
 
-void Http2ProtocolHandler::initiateGoAway() {
+void Http2ProtocolHandler::initiateGoAway(ErrorMsg msg) {
   // Before the client preface, the connection has no stream, and a GOAWAY would make the preface be read as frames.
   if (_connection.state() == ConnectionState::AwaitingPreface) {
     _pConnectionState->requestDrainAndClose();
     return;
   }
-  _connection.initiateGoAway(ErrorCode::NoError, ErrorMsg::ServerDraining);
+  _connection.initiateGoAway(ErrorCode::NoError, msg);
   requestCloseIfGoAwayCompleted();
 }
 
@@ -1667,7 +1667,7 @@ bool Http2ProtocolHandler::onSweep(std::chrono::steady_clock::time_point now, bo
   // A drain ends HTTP/2 connections like the HTTP/1.1 ones, once their current requests are answered: a graceful GOAWAY
   // makes their clients open their next streams elsewhere.
   if (draining) {
-    initiateGoAway();
+    initiateGoAway(ErrorMsg::ServerDraining);
   }
   for (auto it = _streams.begin(); it != _streams.end();) {
     auto& streamState = it->second;
