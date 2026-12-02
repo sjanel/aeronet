@@ -230,6 +230,13 @@ AeronetAddUnitTest(
 )
 
 AeronetAddUnitTest(
+    sv-buffer_test
+    test/sv-buffer_test.cpp
+    LIBRARIES
+    aeronet_basic_test_support
+)
+
+AeronetAddUnitTest(
     timedef_test
     test/timedef_test.cpp
 )

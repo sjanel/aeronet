@@ -26,6 +26,7 @@
 #include "aeronet/route-constraint.hpp"
 #include "aeronet/route-group.hpp"
 #include "aeronet/router-config.hpp"
+#include "aeronet/sv-buffer.hpp"
 #include "aeronet/vector.hpp"
 
 namespace aeronet {
@@ -515,7 +516,7 @@ class Router {
 
   // Temporary buffers used during matching; reused across match() calls to minimize allocations.
   vector<PathParamCapture> _pathParamCaptureBuffer;
-  vector<std::string_view> _matchStateBuffer;
+  StringViewBuffer _matchStateBuffer;
   vector<uint32_t> _uint32VectorBuffer;  // for passing to RouteConstraint matching without per-call allocations
 
   // The union of the methods registered on the routes (see supportedMethods()). Methods are never unregistered, only

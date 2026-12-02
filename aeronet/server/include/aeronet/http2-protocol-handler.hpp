@@ -27,6 +27,7 @@
 #include "aeronet/protocol-handler.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/router.hpp"
+#include "aeronet/sv-buffer.hpp"
 #include "aeronet/tunnel-bridge.hpp"
 #include "aeronet/vector.hpp"
 
@@ -95,7 +96,7 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
     return _connection.getPendingOutput();
   }
 
-  void getPendingOutputFragments(vector<std::string_view>& fragments) const override {
+  void getPendingOutputFragments(StringViewBuffer& fragments) const override {
     _connection.getPendingOutputFragments(fragments);
   }
 

@@ -46,11 +46,11 @@
 #include "aeronet/output-queue.hpp"
 #include "aeronet/protocol-handler.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/sv-buffer.hpp"
 #include "aeronet/sys-test-support.hpp"
 #include "aeronet/temp-file.hpp"
 #include "aeronet/transport-result.hpp"
 #include "aeronet/transport.hpp"
-#include "aeronet/vector.hpp"
 #include "aeronet/zerocopy-buffers.hpp"
 #include "aeronet/zerocopy-mode.hpp"
 #include "aeronet/zerocopy.hpp"
@@ -949,7 +949,7 @@ TEST(ConnectionStateZerocopyTest, GatheredZerocopyWriteRetainsTheWrittenEntries)
 
   // One send of the first 2 entries, and of the start of the third one.
   test::PushSendmsgAction(cnx.fd(), IoAction{static_cast<int64_t>((2 * kEntrySize) + 100), 0});
-  vector<std::string_view> buffers;
+  StringViewBuffer buffers;
   const auto gathered = state.gatherOutput(buffers, ZeroCopyState::kMaxBuffers);
   EXPECT_EQ(gathered.size, 3 * kEntrySize);
   EXPECT_EQ(gathered.nbMessages, 3U);
@@ -1419,14 +1419,15 @@ TEST(ConnectionStateOutputTest, GatheredOutputStopsAtTheHeadOfTheFirstFileRespon
   state.queueOutput(FileResponse());
   state.queueOutput(test::MakeMessageData(kSize, 'd'));
 
-  vector<std::string_view> buffers{"stale"};
+  StringViewBuffer buffers;
+  buffers.push_back("stale");
   const auto [size, retainedSize, nbMessages] = state.gatherOutput(buffers, ZeroCopyState::kMaxBuffers);
   ASSERT_EQ(buffers.size(), 5U);
-  EXPECT_EQ(buffers[0], std::string(kSize - 100, 'a'));
-  EXPECT_EQ(buffers[1], std::string(kSize, 'b'));
-  EXPECT_EQ(buffers[2], "head");
-  EXPECT_EQ(buffers[3], std::string(kSize, 'c'));
-  EXPECT_EQ(buffers[4], kFileResponseHead);
+  EXPECT_EQ(buffers.data()[0], std::string(kSize - 100, 'a'));
+  EXPECT_EQ(buffers.data()[1], std::string(kSize, 'b'));
+  EXPECT_EQ(buffers.data()[2], "head");
+  EXPECT_EQ(buffers.data()[3], std::string(kSize, 'c'));
+  EXPECT_EQ(buffers.data()[4], kFileResponseHead);
   EXPECT_EQ(size, (3 * kSize) - 100 + 4 + kFileResponseHead.size());
   // The first entry retains its written start as well.
   EXPECT_EQ(retainedSize, (3 * kSize) + 4 + kFileResponseHead.size());
@@ -1449,12 +1450,12 @@ TEST(ConnectionStateOutputTest, GatheredOutputIsBoundedByMaxBuffers) {
     state.queueOutput(test::MakeMessageData(kSize, static_cast<char>('b' + pos)));
   }
 
-  vector<std::string_view> buffers;
+  StringViewBuffer buffers;
   // Room for 2 buffers per message: 1 for the first entry, then 3 entries.
   const auto [size, retainedSize, nbMessages] = state.gatherOutput(buffers, 5);
   ASSERT_EQ(buffers.size(), 4U);
-  EXPECT_EQ(buffers[0], std::string(kSize, 'a'));
-  EXPECT_EQ(buffers[3], std::string(kSize, 'd'));
+  EXPECT_EQ(buffers.data()[0], std::string(kSize, 'a'));
+  EXPECT_EQ(buffers.data()[3], std::string(kSize, 'd'));
   EXPECT_EQ(size, 4 * kSize);
   EXPECT_EQ(retainedSize, (4 * kSize) + 4);
   EXPECT_EQ(nbMessages, 4U);

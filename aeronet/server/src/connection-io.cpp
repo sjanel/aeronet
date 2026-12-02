@@ -24,6 +24,7 @@
 #include "aeronet/protocol-handler.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/socket-ops.hpp"
+#include "aeronet/sv-buffer.hpp"
 #include "aeronet/system-error.hpp"
 #include "aeronet/tcp-cork-guard.hpp"
 #include "aeronet/transport-result.hpp"
@@ -164,8 +165,8 @@ void ConnectionIo::queueData(ConnectionIt cnxIt, HttpMessageData httpResponseDat
   FilePayload* pFilePayload = httpResponseData.getIfFilePayload();
   // A small file is read after the head of its response, written with it at once (see
   // HttpServerConfig::inlineFileThresholdBytes). Its bytes then count in the output of the connection: it stays a file
-  // if they could take that output over maxOutboundBufferBytes, which would close the connection if the socket did not
-  // take them at once. The file of a HEAD response has no bytes: it is only closed.
+  // if they could take that output over maxOutboundBufferBytes, the server not reading files into memory beyond it. The
+  // file of a HEAD response has no bytes: it is only closed.
   if (pFilePayload != nullptr && pFilePayload->length <= ctx.config.inlineFileThresholdBytes &&
       state.bufferedOutputBytes() + httpResponseData.remainingSize() + pFilePayload->length <=
           ctx.config.maxOutboundBufferBytes) {
@@ -195,21 +196,14 @@ void ConnectionIo::queueData(ConnectionIt cnxIt, HttpMessageData httpResponseDat
     // socket to become writable. Queue this data (its file payload included) after it.
     const bool merged = state.queueOutput(std::move(httpResponseData));
     ctx.stats.totalBytesQueued += static_cast<uint64_t>(bufferedSz + extraQueuedBytes);
-    // The batched output is written first, with this data: maxOutboundBufferBytes bounds the output left waiting for
-    // the socket, as for a response written alone (queued in full, a large response behind batched ones would close
-    // the connection, after a response announcing a persistent one). While the socket is full (its writable event
-    // awaited), small data merged into the waiting output leaves the write to that event: retrying it would most often
-    // fail, for each event of a stream. A new queued entry (at most every OutputQueue::kMaxMergedSize bytes) retries
-    // it, so that a handler writing a long response without returning to the event loop keeps it flowing out as the
-    // peer reads.
+    // The batched output is written first, with this data. While the socket is full (its writable event awaited), small
+    // data merged into the waiting output leaves the write to that event: retrying it would most often fail, for each
+    // event of a stream. A new queued entry (at most every OutputQueue::kMaxMergedSize bytes) retries it, so that a
+    // handler writing a long response without returning to the event loop keeps it flowing out as the peer reads.
     if (!merged || !state.waitingWritable) {
       flushOutbound(cnxIt);
     }
-    const std::size_t bufferedBytes = state.bufferedOutputBytes();
-    ctx.stats.maxConnectionOutboundBuffer.updateMax(bufferedBytes);
-    if (bufferedBytes > ctx.config.maxOutboundBufferBytes) {
-      state.requestDrainAndClose();
-    }
+    ctx.stats.maxConnectionOutboundBuffer.updateMax(state.bufferedOutputBytes());
     return;
   }
 
@@ -246,11 +240,7 @@ void ConnectionIo::queueData(ConnectionIt cnxIt, HttpMessageData httpResponseDat
   (void)state.queueOutput(std::move(httpResponseData));
   state.outQueueFrontZerocopySent = zerocopySent;
 
-  const std::size_t remainingSize = state.bufferedOutputBytes();
-  ctx.stats.maxConnectionOutboundBuffer.updateMax(remainingSize);
-  if (remainingSize > ctx.config.maxOutboundBufferBytes) {
-    state.requestDrainAndClose();
-  }
+  ctx.stats.maxConnectionOutboundBuffer.updateMax(state.bufferedOutputBytes());
   if (!state.waitingWritable) {
     enableWritableInterest(cnxIt);
   }
@@ -267,7 +257,7 @@ std::size_t ConnectionIo::writeOutput(ConnectionIt cnxIt, TransportHint& want) {
   if (state.outQueue.size() == 1) {
     result = writeMessage(cnxIt, state.outQueue.front(), zerocopySent);
   } else {
-    auto& buffers = ctx.sharedBuffers.sv;
+    StringViewBuffer& buffers = ctx.sharedBuffers.sv;
     const ConnectionState::GatheredOutput output = state.gatherOutput(buffers, kMaxGatheredBuffers);
     result = writeMessages(cnxIt, buffers, output, zerocopySent);
   }
@@ -329,7 +319,7 @@ bool ConnectionIo::flushOutbound(ConnectionIt cnxIt) {
   }
   if (state.protocolHandler != nullptr && state.outQueue.empty()) {
     // The output of the protocol handler follows the HTTP/1 one (its 101 Switching Protocols response).
-    auto& fragments = ctx.sharedBuffers.sv;
+    StringViewBuffer& fragments = ctx.sharedBuffers.sv;
     while (state.protocolHandler->hasPendingOutput()) {
       state.protocolHandler->getPendingOutputFragments(fragments);
       assert(!fragments.empty());

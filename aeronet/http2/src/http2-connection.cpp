@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -30,6 +31,7 @@
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/reserved-headers.hpp"
 #include "aeronet/simple-charconv.hpp"
+#include "aeronet/sv-buffer.hpp"
 #include "aeronet/timedef.hpp"
 #include "aeronet/tracing/tracer.hpp"
 #include "aeronet/vector.hpp"
@@ -164,15 +166,15 @@ std::string_view Http2Connection::OutputBlock::firstFragment() const noexcept {
           payloadSize - _framePayloadOffset};
 }
 
-vector<std::string_view>::size_type Http2Connection::OutputBlock::pendingFragmentCount() const noexcept {
+uint32_t Http2Connection::OutputBlock::pendingFragmentCount() const noexcept {
   assert(!empty());
   // A frame header and a payload fragment per pending frame, minus the header of the current frame once written.
-  auto fragmentCount = static_cast<vector<std::string_view>::size_type>((frameCount() - _frameIndex) * 2U);
-  fragmentCount -= static_cast<vector<std::string_view>::size_type>(_headerOffset == FrameHeader::kSize);
+  uint32_t fragmentCount = static_cast<uint32_t>((frameCount() - _frameIndex) * 2U);
+  fragmentCount -= static_cast<uint32_t>(_headerOffset == FrameHeader::kSize);
   return fragmentCount;
 }
 
-void Http2Connection::OutputBlock::appendFragments(vector<std::string_view>& fragments) const {
+std::string_view* Http2Connection::OutputBlock::appendFragments(std::string_view* pFragments) const {
   assert(!empty());
   const uint32_t frameCount = this->frameCount();
   uint32_t frameIndex = _frameIndex;
@@ -181,20 +183,23 @@ void Http2Connection::OutputBlock::appendFragments(vector<std::string_view>& fra
 
   while (frameIndex < frameCount) {
     if (headerOffset < FrameHeader::kSize) {
-      fragments.emplace_back(reinterpret_cast<const char*>(frameHeader(frameIndex) + headerOffset),
-                             FrameHeader::kSize - headerOffset);
+      *pFragments++ = std::string_view(reinterpret_cast<const char*>(frameHeader(frameIndex) + headerOffset),
+                                       FrameHeader::kSize - headerOffset);
     }
 
     // The payload of a pending frame is never fully written (the frame would be done).
     const std::size_t payloadSize = framePayloadSize(frameIndex);
     assert(framePayloadOffset < payloadSize);
     const std::size_t frameOffset = static_cast<std::size_t>(frameIndex) * _maxFrameSize;
-    fragments.emplace_back(reinterpret_cast<const char*>(_pPayload + frameOffset + framePayloadOffset),
-                           payloadSize - framePayloadOffset);
+    *pFragments++ = std::string_view(reinterpret_cast<const char*>(_pPayload + frameOffset + framePayloadOffset),
+                                     payloadSize - framePayloadOffset);
+
     ++frameIndex;
     framePayloadOffset = 0;
     headerOffset = 0;
   }
+
+  return pFragments;
 }
 
 void Http2Connection::OutputBlock::consume(std::size_t bytesWritten) noexcept {
@@ -399,37 +404,40 @@ std::span<const std::byte> Http2Connection::getPendingOutput() const noexcept {
   return {_outputBuffer.data() + _outputWritePos, bufferEnd - _outputWritePos};
 }
 
-void Http2Connection::getPendingOutputFragments(vector<std::string_view>& fragments) const {
+void Http2Connection::getPendingOutputFragments(StringViewBuffer& fragments) const {
   std::size_t bufferPos = _outputWritePos;
 
-  using BlockSizeType = vector<std::string_view>::size_type;
-
-  BlockSizeType fragmentCount = 0;
-  for (BlockSizeType blockIndex = _outputBlockReadPos; blockIndex < _outputBlocks.size(); ++blockIndex) {
+  uint32_t fragmentCount = 0;
+  for (uint32_t blockIndex = _outputBlockReadPos; blockIndex < _outputBlocks.size(); ++blockIndex) {
     const OutputBlock& block = _outputBlocks[blockIndex];
-    fragmentCount += static_cast<BlockSizeType>(bufferPos < block.bufferOffset()) + block.pendingFragmentCount();
+    fragmentCount += static_cast<uint32_t>(bufferPos < block.bufferOffset()) + block.pendingFragmentCount();
     bufferPos = block.bufferOffset();
   }
-  fragmentCount += static_cast<BlockSizeType>(bufferPos < _outputBuffer.size());
+  fragmentCount += static_cast<uint32_t>(bufferPos < _outputBuffer.size());
 
   fragments.clear();
   fragments.reserve(fragmentCount);
 
+  std::string_view* pSv = fragments.data();
+
   // The output buffer bytes before each block, the block, and the buffer bytes after the last one.
   const char* pBuffer = reinterpret_cast<const char*>(_outputBuffer.data());
   bufferPos = _outputWritePos;
-  for (BlockSizeType blockIndex = _outputBlockReadPos; blockIndex < _outputBlocks.size(); ++blockIndex) {
+  for (uint32_t blockIndex = _outputBlockReadPos; blockIndex < _outputBlocks.size(); ++blockIndex) {
     const OutputBlock& block = _outputBlocks[blockIndex];
     if (bufferPos < block.bufferOffset()) {
-      fragments.emplace_back(pBuffer + bufferPos, block.bufferOffset() - bufferPos);
+      std::construct_at(pSv, pBuffer + bufferPos, block.bufferOffset() - bufferPos);
+      ++pSv;
       bufferPos = block.bufferOffset();
     }
-    block.appendFragments(fragments);
+    pSv = block.appendFragments(pSv);
   }
   if (bufferPos < _outputBuffer.size()) {
-    fragments.emplace_back(pBuffer + bufferPos, _outputBuffer.size() - bufferPos);
+    std::construct_at(pSv, pBuffer + bufferPos, _outputBuffer.size() - bufferPos);
+    ++pSv;
   }
-  assert(fragments.size() == fragmentCount);
+  assert(pSv == fragments.data() + fragmentCount);
+  fragments.setEnd(pSv);
 }
 
 void Http2Connection::onOutputWritten(std::size_t bytesWritten) {

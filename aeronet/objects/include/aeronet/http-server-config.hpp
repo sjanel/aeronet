@@ -204,20 +204,21 @@ struct HttpServerConfig {
   // client acknowledges the head when the file fits in a TCP segment, up to 40 ms with delayed acknowledgments (see
   // TcpNoDelayMode). The default covers the segments of a loopback interface (64 KiB), as between a reverse proxy and
   // the server on the same host. 0 never reads a file. The bytes read count in the output of the connection, like an
-  // in-memory body: a file that would take it over maxOutboundBufferBytes is sent as a larger one, a connection being
-  // closed when output over that limit waits for its socket. HTTP/2 always reads files to frame them. Default: 64 KiB.
+  // in-memory body: a file that would take it over maxOutboundBufferBytes is sent as a larger one, the server not
+  // reading files into memory beyond that limit. HTTP/2 always reads files to frame them. Default: 64 KiB.
   std::size_t inlineFileThresholdBytes{64UL << 10U};  // 64 KiB
 
   // =============================================
   // Outbound buffering & backpressure management
   // =============================================
   // Upper bound (bytes) for data queued but not yet written to the client socket for a single connection.
-  // Includes HTTP/1 headers + body and HTTP/2 queued + flow-control-deferred payloads. When exceeded further
-  // writes are rejected and HTTP/1 connections are marked for closure after flushing what is already queued.
-  // HTTP/2 reads frames while its output waits for the socket, pausing while its wire-output queue is at the limit, and
-  // rejects new response work when retained output has exhausted the connection budget, and reads files ahead of the
-  // socket up to half of it.
-  // Default: 4 MiB per connection.
+  // Includes HTTP/1 headers + body and HTTP/2 queued + flow-control-deferred payloads. HTTP/1 stops reading a
+  // connection while its output waits for the socket, so a buffered response larger than this limit, already in memory,
+  // is written whole and keeps its persistent connection. A streamed response (HttpResponseWriter) exceeding it while
+  // it waits for the socket has its further writes rejected, its connection closing after flushing what is already
+  // queued. HTTP/2 reads frames while its output waits for the socket, pausing while its wire-output queue is at the
+  // limit, and rejects new response work when retained output has exhausted the connection budget, and reads files
+  // ahead of the socket up to half of it. Default: 4 MiB per connection.
   uint32_t maxOutboundBufferBytes{4U << 20U};  // 4 MiB
 
   // Upper bound (bytes) for the response buffers of a connection retained until the completion of their Linux

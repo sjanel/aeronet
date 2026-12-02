@@ -386,33 +386,6 @@ TEST(ObjectArrayPoolShrinkTest, NonTrivialTypeDestroyThenShrink) {
   EXPECT_EQ(arr2[1], "new2");
 }
 
-namespace {
-constinit bool gElemDoThrow = false;
-
-struct ThrowingDefaultCtor {
-  ThrowingDefaultCtor() {
-    if (gElemDoThrow) {
-      throw std::runtime_error("boom");
-    }
-  }
-};
-}  // namespace
-
-TEST(ObjectArrayPoolTest, ThrowingConstructionDoesNotConsumeSpace) {
-  ObjectArrayPool<ThrowingDefaultCtor> pool(8);
-  ThrowingDefaultCtor* arr = pool.allocateAndDefaultConstruct(2);
-
-  gElemDoThrow = true;
-  EXPECT_THROW((void)pool.allocateAndDefaultConstruct(3), std::runtime_error);
-  gElemDoThrow = false;
-
-#if AERONET_ASAN_ENABLED
-  EXPECT_FALSE(AsanIsPoisoned(arr + 1));
-  EXPECT_TRUE(AsanIsPoisoned(arr + 2));
-#endif
-  EXPECT_EQ(pool.allocateAndDefaultConstruct(1), arr + 2);
-}
-
 #if AERONET_ASAN_ENABLED
 TEST(ObjectArrayPoolTest, AsanPoisonsUnallocatedPart) {
   ObjectArrayPool<char> pool(16);

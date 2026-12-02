@@ -35,6 +35,7 @@
 #include "aeronet/http2-test-helpers.hpp"
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/sv-buffer.hpp"
 #include "aeronet/sv-to-sv-map.hpp"
 #include "aeronet/time-constants.hpp"
 #include "aeronet/timedef.hpp"
@@ -176,7 +177,7 @@ vector<std::byte> MakePreface() {
   vector<std::byte> output;
   output.reserve(static_cast<decltype(output)::size_type>(connection.pendingOutputSize()));
 
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   while (connection.hasPendingOutput()) {
     connection.getPendingOutputFragments(fragments);
     if (fragments.empty()) {
@@ -669,11 +670,11 @@ TEST(Http2Connection, SmallResponsesShareOneOutputFragment) {
     ASSERT_EQ(connection.sendData(streamId, std::move(owner), 0, sizeof(kBody), true), ErrorCode::NoError);
   }
 
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   connection.getPendingOutputFragments(fragments);
   ASSERT_EQ(fragments.size(), 1U);
 
-  const auto wire = std::as_bytes(std::span(fragments.front()));
+  const auto wire = std::as_bytes(std::span(*fragments.data()));
   std::size_t pos = 0;
   for (const uint32_t streamId : {1U, 3U}) {
     const FrameHeader headers = ParseFrameHeader(wire.subspan(pos));
@@ -742,7 +743,7 @@ TEST(Http2Connection, OutputQueueStaysBoundedWhenNeverFullyDrained) {
   std::string expectedPayload;
   std::string wire;
   std::string pending;
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   std::size_t maxNbOutputBlocks = 0;
   std::size_t maxOutputBufferSize = 0;
   for (std::size_t step = 0; step < kNbSteps; ++step) {
@@ -802,7 +803,7 @@ TEST(Http2Connection, SmallDataPayloadsAreCopiedInTheOutputBuffer) {
   Http2Connection connection(config, true);
   AdvanceToOpenAndDrainSettingsAck(connection);
 
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   for (const std::size_t payloadSize : {1U, 1024U, 1025U}) {
     ASSERT_EQ(connection.sendHeaders(1, http::StatusCodeOK, HeadersView{}, false), ErrorCode::NoError);
     (void)DrainPendingOutput(connection);
@@ -866,7 +867,7 @@ TEST(Http2Connection, OutputBufferIsKeptAcrossOwnedDataBlocks) {
   AdvanceToOpenAndDrainSettingsAck(connection);
 
   constexpr std::size_t kPayloadSize = 2048;  // above the inline copy size: each payload is its own output block
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   const char* pOutputBuffer = nullptr;
   for (uint32_t streamId = 1; streamId < 12; streamId += 4) {
     const char* payloads[2]{};
@@ -883,19 +884,19 @@ TEST(Http2Connection, OutputBufferIsKeptAcrossOwnedDataBlocks) {
     // HEADERS, then the DATA frame header and payload of each response.
     connection.getPendingOutputFragments(fragments);
     ASSERT_EQ(fragments.size(), 6U);
-    EXPECT_EQ(fragments[0].data() + fragments[0].size(), fragments[3].data());
-    EXPECT_EQ(fragments[2].data(), payloads[0]);
-    EXPECT_EQ(fragments[5].data(), payloads[1]);
+    EXPECT_EQ(fragments.data()[0].data() + fragments.data()[0].size(), fragments.data()[3].data());
+    EXPECT_EQ(fragments.data()[2].data(), payloads[0]);
+    EXPECT_EQ(fragments.data()[5].data(), payloads[1]);
     for (const uint32_t headersPos : {0U, 3U}) {
-      const FrameHeader headers = ParseFrameHeader(std::as_bytes(std::span(fragments[headersPos])));
+      const FrameHeader headers = ParseFrameHeader(std::as_bytes(std::span(fragments.data()[headersPos])));
       EXPECT_EQ(headers.type(), FrameType::Headers);
       EXPECT_EQ(headers.streamId(), streamId + (headersPos == 0 ? 0U : 2U));
-      EXPECT_EQ(fragments[headersPos].size(), FrameHeader::kSize + headers.length());
+      EXPECT_EQ(fragments.data()[headersPos].size(), FrameHeader::kSize + headers.length());
     }
     if (pOutputBuffer != nullptr) {
-      EXPECT_EQ(fragments[0].data(), pOutputBuffer);
+      EXPECT_EQ(fragments.data()[0].data(), pOutputBuffer);
     }
-    pOutputBuffer = fragments[0].data();
+    pOutputBuffer = fragments.data()[0].data();
 
     connection.onOutputWritten(connection.pendingOutputSize());
     EXPECT_FALSE(connection.hasPendingOutput());
@@ -985,7 +986,7 @@ TEST(Http2Connection, BufferedFramesAndBlocksAreSentInQueuingOrderThroughSmallWr
   ASSERT_EQ(connection.sendData(1, std::move(largeOwner), 0, kLargeBlockSize, true), ErrorCode::NoError);
   connection.sendWindowUpdate(0, 1000);
 
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   connection.getPendingOutputFragments(fragments);
   std::string expected;
   for (const std::string_view fragment : fragments) {
@@ -1054,16 +1055,16 @@ TEST(Http2Connection, OwnedDataUsesGatherFragmentsAcrossPartialWrites) {
   ASSERT_EQ(connection.sendData(1, std::move(owner), 0, kPayloadSize, true), ErrorCode::NoError);
   EXPECT_EQ(connection.pendingOutputSize(), kPayloadSize + (2UL * FrameHeader::kSize));
 
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   connection.getPendingOutputFragments(fragments);
   ASSERT_EQ(fragments.size(), 4U);
-  EXPECT_EQ(fragments[1].data(), payloadData);
-  EXPECT_EQ(fragments[1].size(), maxFrameSize);
-  EXPECT_EQ(fragments[3].data(), payloadData + maxFrameSize);
-  EXPECT_EQ(fragments[3].size(), kPayloadSize - maxFrameSize);
+  EXPECT_EQ(fragments.data()[1].data(), payloadData);
+  EXPECT_EQ(fragments.data()[1].size(), maxFrameSize);
+  EXPECT_EQ(fragments.data()[3].data(), payloadData + maxFrameSize);
+  EXPECT_EQ(fragments.data()[3].size(), kPayloadSize - maxFrameSize);
 
-  const auto firstHeader = ParseFrameHeader(std::as_bytes(std::span(fragments[0])));
-  const auto secondHeader = ParseFrameHeader(std::as_bytes(std::span(fragments[2])));
+  const auto firstHeader = ParseFrameHeader(std::as_bytes(std::span(fragments.data()[0])));
+  const auto secondHeader = ParseFrameHeader(std::as_bytes(std::span(fragments.data()[2])));
   EXPECT_EQ(firstHeader.type(), FrameType::Data);
   EXPECT_EQ(firstHeader.length(), maxFrameSize);
   EXPECT_EQ(firstHeader.flags(), FrameFlags::None);
@@ -1073,15 +1074,15 @@ TEST(Http2Connection, OwnedDataUsesGatherFragmentsAcrossPartialWrites) {
   connection.onOutputWritten(5);
   connection.getPendingOutputFragments(fragments);
   ASSERT_EQ(fragments.size(), 4U);
-  EXPECT_EQ(fragments[0].size(), FrameHeader::kSize - 5U);
+  EXPECT_EQ(fragments.data()[0].size(), FrameHeader::kSize - 5U);
 
   constexpr std::size_t kSecondFramePartialPayload = 17;
   connection.onOutputWritten((FrameHeader::kSize - 5U) + maxFrameSize + FrameHeader::kSize +
                              kSecondFramePartialPayload);
   connection.getPendingOutputFragments(fragments);
   ASSERT_EQ(fragments.size(), 1U);
-  EXPECT_EQ(fragments[0].data(), payloadData + maxFrameSize + kSecondFramePartialPayload);
-  EXPECT_EQ(fragments[0].size(), kPayloadSize - maxFrameSize - kSecondFramePartialPayload);
+  EXPECT_EQ(fragments.data()[0].data(), payloadData + maxFrameSize + kSecondFramePartialPayload);
+  EXPECT_EQ(fragments.data()[0].size(), kPayloadSize - maxFrameSize - kSecondFramePartialPayload);
 
   connection.onOutputWritten(connection.pendingOutputSize());
   EXPECT_FALSE(connection.hasPendingOutput());
@@ -1107,18 +1108,18 @@ TEST(Http2Connection, OwnedMessageDataSendsItsEmbeddedPayloadWithoutCopy) {
             ErrorCode::NoError);
   EXPECT_EQ(connection.pendingOutputSize(), kPayloadSize + (2UL * FrameHeader::kSize));
 
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   connection.getPendingOutputFragments(fragments);
   ASSERT_EQ(fragments.size(), 4U);
-  EXPECT_EQ(fragments[1].data(), payload.data());
-  EXPECT_EQ(fragments[1].size(), maxFrameSize);
-  EXPECT_EQ(fragments[3].data(), payload.data() + maxFrameSize);
-  EXPECT_EQ(fragments[3].size(), kPayloadSize - maxFrameSize);
-  EXPECT_EQ(ParseFrameHeader(std::as_bytes(std::span(fragments[2]))).flags(), FrameFlags::DataEndStream);
+  EXPECT_EQ(fragments.data()[1].data(), payload.data());
+  EXPECT_EQ(fragments.data()[1].size(), maxFrameSize);
+  EXPECT_EQ(fragments.data()[3].data(), payload.data() + maxFrameSize);
+  EXPECT_EQ(fragments.data()[3].size(), kPayloadSize - maxFrameSize);
+  EXPECT_EQ(ParseFrameHeader(std::as_bytes(std::span(fragments.data()[2]))).flags(), FrameFlags::DataEndStream);
 
   std::string wirePayload;
-  wirePayload.append(fragments[1]);
-  wirePayload.append(fragments[3]);
+  wirePayload.append(fragments.data()[1]);
+  wirePayload.append(fragments.data()[3]);
   EXPECT_EQ(wirePayload, std::string(kPayloadSize, 'P'));
 
   connection.onOutputWritten(connection.pendingOutputSize());
@@ -1142,12 +1143,12 @@ TEST(Http2Connection, SmallOwnedMessageDataIsCopiedAndLeftToItsOwner) {
   EXPECT_EQ(owner.secondBuffer().data(), payload.data());
   EXPECT_EQ(Http2ConnectionTest::NbOutputBlocks(connection), 0U);
 
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   connection.getPendingOutputFragments(fragments);
   ASSERT_EQ(fragments.size(), 1U);
-  ASSERT_EQ(fragments[0].size(), FrameHeader::kSize + payload.size());
-  EXPECT_EQ(fragments[0].substr(FrameHeader::kSize), payload);
-  EXPECT_NE(fragments[0].data() + FrameHeader::kSize, payload.data());
+  ASSERT_EQ(fragments.data()[0].size(), FrameHeader::kSize + payload.size());
+  EXPECT_EQ(fragments.data()[0].substr(FrameHeader::kSize), payload);
+  EXPECT_NE(fragments.data()[0].data() + FrameHeader::kSize, payload.data());
 }
 
 // Data refused on a stream that does not exist (or is closed) leaves its owner untouched.
@@ -1187,7 +1188,7 @@ TEST(Http2Connection, GatherFragmentsExposeEntireOutputQueue) {
     ASSERT_EQ(connection.sendData(1, std::move(owner), 0, kPayloadSize, false), ErrorCode::NoError);
   }
 
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   connection.getPendingOutputFragments(fragments);
   ASSERT_EQ(fragments.size(), kBlockCount * 2U);
 
@@ -1212,17 +1213,17 @@ TEST(Http2Connection, OversizedHeaderBlockGathersContinuationWithoutRecopy) {
 
   ASSERT_EQ(connection.sendHeaders(1, http::StatusCodeOK, HeadersView(headers), true), ErrorCode::NoError);
 
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   connection.getPendingOutputFragments(fragments);
   ASSERT_GE(fragments.size(), 4U);
 
-  const auto firstHeader = ParseFrameHeader(std::as_bytes(std::span(fragments[0])));
-  const auto continuationHeader = ParseFrameHeader(std::as_bytes(std::span(fragments[2])));
+  const auto firstHeader = ParseFrameHeader(std::as_bytes(std::span(fragments.data()[0])));
+  const auto continuationHeader = ParseFrameHeader(std::as_bytes(std::span(fragments.data()[2])));
   EXPECT_EQ(firstHeader.type(), FrameType::Headers);
   EXPECT_EQ(firstHeader.length(), connection.peerSettings().maxFrameSize);
   EXPECT_EQ(continuationHeader.type(), FrameType::Continuation);
   EXPECT_EQ(continuationHeader.streamId(), 1U);
-  EXPECT_EQ(fragments[1].data() + fragments[1].size(), fragments[3].data());
+  EXPECT_EQ(fragments.data()[1].data() + fragments.data()[1].size(), fragments.data()[3].data());
 
   const auto wire = DrainPendingOutput(connection);
   const auto decoded = DecodeFirstHeadersFromOutput(wire);
@@ -1244,20 +1245,20 @@ TEST(Http2Connection, OversizedHeaderBlockPreservesEarlierBatchedFrames) {
   headers.append(MakeHttp1HeaderLine("x-large", largeValue));
   ASSERT_EQ(connection.sendHeaders(3, http::StatusCodeOK, HeadersView(headers), true), ErrorCode::NoError);
 
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   connection.getPendingOutputFragments(fragments);
   ASSERT_GE(fragments.size(), 5U);
 
-  const FrameHeader earlierHeaders = ParseFrameHeader(std::as_bytes(std::span(fragments[0])));
-  const FrameHeader largeHeaders = ParseFrameHeader(std::as_bytes(std::span(fragments[1])));
-  const FrameHeader continuation = ParseFrameHeader(std::as_bytes(std::span(fragments[3])));
+  const FrameHeader earlierHeaders = ParseFrameHeader(std::as_bytes(std::span(fragments.data()[0])));
+  const FrameHeader largeHeaders = ParseFrameHeader(std::as_bytes(std::span(fragments.data()[1])));
+  const FrameHeader continuation = ParseFrameHeader(std::as_bytes(std::span(fragments.data()[3])));
   EXPECT_EQ(earlierHeaders.type(), FrameType::Headers);
   EXPECT_EQ(earlierHeaders.streamId(), 1U);
   EXPECT_EQ(largeHeaders.type(), FrameType::Headers);
   EXPECT_EQ(largeHeaders.streamId(), 3U);
   EXPECT_EQ(continuation.type(), FrameType::Continuation);
   EXPECT_EQ(continuation.streamId(), 3U);
-  EXPECT_EQ(fragments[2].data() + fragments[2].size(), fragments[4].data());
+  EXPECT_EQ(fragments.data()[2].data() + fragments.data()[2].size(), fragments.data()[4].data());
 }
 
 TEST(Http2Connection, ResponseHeadersIncludeDateWhenBodyFollows) {

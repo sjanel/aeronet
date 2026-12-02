@@ -31,6 +31,7 @@
 #include "aeronet/memory-utils.hpp"
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/sv-buffer.hpp"
 #include "aeronet/sv-to-sv-map.hpp"
 #include "aeronet/vector.hpp"
 
@@ -174,7 +175,7 @@ void BM_ConnectionQueueOwnedDataFragments(benchmark::State& state) {
                                 /*streamDependency=*/0, /*weight=*/16, /*exclusive=*/false,
                                 /*endStream=*/true, /*endHeaders=*/true);
 
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   for ([[maybe_unused]] auto iter : state) {
     state.PauseTiming();
     {
@@ -235,7 +236,7 @@ void BM_ConnectionSendCapturedBody(benchmark::State& state) {
                                 /*streamDependency=*/0, /*weight=*/16, /*exclusive=*/false,
                                 /*endStream=*/true, /*endHeaders=*/true);
 
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   for ([[maybe_unused]] auto iter : state) {
     state.PauseTiming();
     {
@@ -300,7 +301,7 @@ void BM_ConnectionBatchSmallResponses(benchmark::State& state) {
   }
 
   static constexpr std::byte kBody[]{std::byte{'p'}, std::byte{'o'}, std::byte{'n'}, std::byte{'g'}};
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   for ([[maybe_unused]] auto iteration : state) {
     state.PauseTiming();
     Http2Connection connection(Http2Config(), true);
@@ -359,7 +360,7 @@ void BM_ConnectionResponsesWithOwnedBodies(benchmark::State& state) {
   }
 
   vector<RawBytes> bodies;
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   const auto writeOutput = [&fragments](Http2Connection& connection) {
     connection.getPendingOutputFragments(fragments);
     benchmark::DoNotOptimize(fragments.data());

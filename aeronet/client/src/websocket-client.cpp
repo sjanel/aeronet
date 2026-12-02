@@ -39,6 +39,7 @@
 #include "aeronet/retry-config.hpp"
 #include "aeronet/static-string-view-helpers.hpp"
 #include "aeronet/string-equal-ignore-case.hpp"
+#include "aeronet/sv-buffer.hpp"
 #include "aeronet/tcp-connector.hpp"
 #include "aeronet/timedef.hpp"
 #include "aeronet/transport-result.hpp"
@@ -345,13 +346,13 @@ bool WebSocketConnection::flush() {
   // writing: a connection that only receives makes no system call for it.
   const SigpipeBlocker sigpipeBlocker(_transport.isTls() && _handler.pendingOutputSize() != 0);
 #endif
-  vector<std::string_view>& fragments = _pClient->_fragments;
+  StringViewBuffer& fragments = _pClient->_fragments;
   _writeBlocked = false;
   _writeWantsRead = false;
   while (_handler.pendingOutputSize() != 0) {
     // The buffered frames, then the payload sent from where it is (a large compressed message): a single write call.
     _handler.getPendingOutputFragments(fragments);
-    const TransportResult res = _transport.write(std::span<const std::string_view>(fragments));
+    const TransportResult res = _transport.write(fragments);
     _handler.onOutputWritten(res.bytesProcessed);
     if (res.want == TransportHint::Error) {
       return false;

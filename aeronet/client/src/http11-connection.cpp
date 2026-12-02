@@ -351,6 +351,7 @@ HttpClientResult ClientConnection::exchangeForHttp11(HttpClient& client, Transpo
                                                      bool& requestSent) {
   const HttpClientConfig& config = client.config();
   _keepAlive = false;  // until the response is complete: a failed exchange never leaves the connection reusable
+  _closedUnanswered = false;
   RawChars& responseBuffer = client.responseBuffer();
   responseBuffer.clear();  // reuse the buffer's allocation across requests (the response may arrive during the write)
   Http11RequestWriter writer(client, transport, fd, ioDeadline, requestSent);
@@ -376,6 +377,22 @@ HttpClientResult ClientConnection::exchangeForHttp11(HttpClient& client, Transpo
   }
   bool eof = writer.eof();
   const auto minReadChunkBytes = config.minReadChunkBytes;
+  // Fails the exchange with `errc` (writeError or connectionClosed), the server having closed or reset the connection:
+  // records whether it sent no byte of the response (see closedUnanswered()), only streamed body bytes being discarded
+  // from the receive buffer.
+  const auto closedFailure = [&](HttpClientErrc errc) {
+    _closedUnanswered = responseBuffer.empty() && !parser.streaming();
+    if (errc == HttpClientErrc::connectionClosed) {
+      if (_closedUnanswered) {
+        // A persistent connection closed when the request reached the server: HttpClient sends an idempotent request
+        // again on a new connection.
+        log::debug("HTTP/1.1 client: {} closed the connection without answering", req.originKey());
+      } else {
+        log::error("HTTP/1.1 client: {} closed the connection before the end of the response", req.originKey());
+      }
+    }
+    return std::unexpected(errc);
+  };
 
   // The response takes a round trip at least: when nothing was received while the request was written, a read would
   // mostly fail with EAGAIN before a wait (a wasted system call per exchange), so the wait comes first. It is
@@ -395,7 +412,7 @@ HttpClientResult ClientConnection::exchangeForHttp11(HttpClient& client, Transpo
         if (transportRes.want == TransportHint::ReadReady || transportRes.want == TransportHint::WriteReady) {
           if (writer.writeFailed()) {
             // No complete response came before the failure of the write, nor will on a broken connection.
-            return std::unexpected(HttpClientErrc::writeError);
+            return closedFailure(HttpClientErrc::writeError);
           }
           if (!client.waitExchangeIo(fd, InterestFor(transportRes.want), ioDeadline)) {
             return std::unexpected(HttpClientErrc::timeout);
@@ -440,11 +457,7 @@ HttpClientResult ClientConnection::exchangeForHttp11(HttpClient& client, Transpo
       case Http1ResponseParser::Status::Complete:
         break;
       case Http1ResponseParser::Status::Truncated:
-        if (writer.writeFailed()) {
-          return std::unexpected(HttpClientErrc::writeError);
-        }
-        log::error("HTTP/1.1 client: {} closed the connection before the end of the response", req.originKey());
-        return std::unexpected(HttpClientErrc::connectionClosed);
+        return closedFailure(writer.writeFailed() ? HttpClientErrc::writeError : HttpClientErrc::connectionClosed);
       case Http1ResponseParser::Status::TooLarge:
         log::error("HTTP/1.1 client: response of {} exceeds maxResponseBytes ({}) or the decompression limits",
                    req.originKey(), config.maxResponseBytes);

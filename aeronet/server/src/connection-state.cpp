@@ -26,11 +26,11 @@
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/sendfile.hpp"
 #include "aeronet/socket-ops.hpp"
+#include "aeronet/sv-buffer.hpp"
 #include "aeronet/system-error-message.hpp"
 #include "aeronet/system-error.hpp"
 #include "aeronet/transport-result.hpp"
 #include "aeronet/transport.hpp"
-#include "aeronet/vector.hpp"
 #include "aeronet/zerocopy-mode.hpp"
 #include "aeronet/zerocopy.hpp"
 
@@ -482,10 +482,11 @@ void ConnectionState::popWrittenOutput() {
 #endif
 }
 
-ConnectionState::GatheredOutput ConnectionState::gatherOutput(vector<std::string_view>& buffers,
-                                                              std::size_t maxBuffers) const {
+ConnectionState::GatheredOutput ConnectionState::gatherOutput(StringViewBuffer& buffers, std::size_t maxBuffers) const {
   assert(!isSendingFile() && maxBuffers >= 2);
+
   buffers.clear();
+
   GatheredOutput gathered{0, 0, 0};
   for (const HttpMessageData& entry : outQueue.entries()) {
     if (buffers.size() + 2 > maxBuffers) {

@@ -78,7 +78,7 @@ Cookies are opt-in: see [Cookies](../modules/http-client.md#cookies) for the rul
 
 ## Retries
 
-`RetryConfig` has two layers. A safe stale pooled connection retry is always performed before sending the request and consumes no retry budget. Configured retries are disabled by default because `maxAttempts = 1`.
+`RetryConfig` has two layers. A safe stale pooled connection retry is always performed and consumes no retry budget: before sending the request, or after it for an idempotent request that the server closed the connection on without sending any byte of a response (see [Connections](../modules/http-client.md#connections)). Configured retries are disabled by default because `maxAttempts = 1`.
 
 | `RetryConfig` setting | Default | Meaning |
 | --- | --- | --- |

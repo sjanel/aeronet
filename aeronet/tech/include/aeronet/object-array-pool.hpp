@@ -22,6 +22,7 @@ namespace aeronet {
 template <class T, class SizeType = std::size_t>
 class ObjectArrayPool {
   static_assert(alignof(T) <= alignof(std::max_align_t), "blocks come from malloc: over-aligned types not supported");
+  static_assert(std::is_nothrow_default_constructible_v<T>, "allocateAndDefaultConstruct needs to be adapted.");
 
  public:
   using size_type = SizeType;
@@ -62,10 +63,7 @@ class ObjectArrayPool {
   // Returned pointer remains valid until the pool is destroyed.
   // Note: calling allocate with 0 elements is possible, and returns a non-null pointer
   // that MUST NOT be dereferenced.
-  // Exception guarantee: allocateAndDefaultConstruct provides the basic exception
-  // guarantee. If construction of T throws, the pool remains in a valid state
-  // (no live object is added, pool size is unchanged and the slot is returned
-  // to the free-list). The pool's capacity may increase if a new block was
+  // The pool's capacity may increase if a new block was
   // allocated before the constructor threw; that allocation is not rolled
   // back by this function.
   // The returned pointer can then be wrapped in a std::span<T> with nbElems size if desired.
@@ -239,12 +237,7 @@ T* ObjectArrayPool<T, SizeType>::allocateAndDefaultConstruct(size_type nbElems) 
   T* pSlot = _pCurrentBlock->begin() + _pCurrentBlock->size;
 
   AsanUnpoison(pSlot, nbElems * sizeof(T));
-  try {
-    std::uninitialized_default_construct_n(pSlot, nbElems);
-  } catch (...) {
-    AsanPoison(pSlot, nbElems * sizeof(T));
-    throw;
-  }
+  std::uninitialized_default_construct_n(pSlot, nbElems);
 
   _pCurrentBlock->size += nbElems;
 

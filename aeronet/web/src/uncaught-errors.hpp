@@ -5,7 +5,7 @@
 #include <string_view>
 
 #include "aeronet/object-array-pool.hpp"
-#include "aeronet/vector.hpp"
+#include "aeronet/sv-buffer.hpp"
 
 namespace aeronet::internal {
 
@@ -28,7 +28,7 @@ class UncaughtErrors {
   static constexpr ObjectArrayPool<char>::size_type kFirstBlockSize = 1024;
 
   ObjectArrayPool<char> _chars{kFirstBlockSize};
-  vector<std::string_view> _texts;
+  StringViewBuffer _texts;
 };
 
 }  // namespace aeronet::internal

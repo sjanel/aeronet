@@ -29,6 +29,7 @@
 #include "aeronet/file.hpp"
 #include "aeronet/format-lite.hpp"
 #include "aeronet/http-constants.hpp"
+#include "aeronet/http-helpers.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/http-response-writer.hpp"
@@ -726,9 +727,9 @@ TEST(HttpBackpressure, AsyncBodyAwaitedAfterDeferredWorkBehindBlockedOutputIsNot
 }
 #endif
 
-// maxOutboundBufferBytes bounds the output waiting for the socket: a larger response written at once keeps its
-// persistent connection. Pipelined behind responses batched for the requests before it, it is written with them: queued
-// behind them first, it exceeded the limit, the connection closing after a response announcing a persistent one.
+// A buffered response larger than maxOutboundBufferBytes keeps its persistent connection (see
+// LargeResponseWaitingForTheSocketKeepsItsConnection), also pipelined behind responses batched for the requests before
+// it, with which it is written.
 TEST(HttpBackpressure, LargeResponseBehindBatchedOnesKeepsItsConnection) {
   HttpServerConfig cfg;
   cfg.withZerocopyMode(ZerocopyMode::Disabled)
@@ -743,6 +744,33 @@ TEST(HttpBackpressure, LargeResponseBehindBatchedOnesKeepsItsConnection) {
   test::sendAll(cnx.fd(),
                 std::string(kSmallRequest) + "GET /body HTTP/1.1\r\nHost: x\r\n\r\n" + std::string(kSmallRequest));
   EXPECT_EQ(test::RecvPipelinedResponses(cnx.fd(), 3, 5s), 3);
+  test::sendAll(cnx.fd(), "GET /s HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+  EXPECT_TRUE(test::recvUntilClosed(cnx.fd(), 5s).ends_with("ok"));
+}
+
+// maxOutboundBufferBytes bounds the output of a streamed response only: a buffered response is already in memory, and
+// the input of its connection is not read while it waits for the socket. Left over the limit by a first write that the
+// socket took in part (a small send buffer, as by default on macOS), it keeps its persistent connection: closed once
+// written, the connection could be reused by its client meanwhile, the next request getting no response.
+TEST(HttpBackpressure, LargeResponseWaitingForTheSocketKeepsItsConnection) {
+  HttpServerConfig cfg;
+  cfg.withZerocopyMode(ZerocopyMode::Disabled)
+      .withMaxOutboundBufferBytes(128U << 10U)
+      .withSocketSendBufferBytes(kSmallSendBufferBytes);
+  test::TestServer server(std::move(cfg));
+  const std::string body(1UL << 20U, 'l');
+  auto router = server.router();
+  router.setPath(http::Method::GET, "/body", [body](const HttpRequestView& req) { return req.makeResponse(body); });
+  router.setPath(http::Method::GET, "/s", [](const HttpRequestView& req) { return req.makeResponse("ok"); });
+
+  test::ClientConnection cnx(server.port(), 500ms, kMinimalReceiveBufferSize);
+  test::sendAll(cnx.fd(), "GET /body HTTP/1.1\r\nHost: x\r\n\r\n");
+  std::this_thread::sleep_for(100ms);  // most of the response now waits for the socket
+  test::SetReceiveBufferSize(cnx.fd(), kLargeReceiveBufferSize);
+  const std::string resp = test::recvWithTimeout(cnx.fd(), 5s);
+  EXPECT_TRUE(resp.ends_with(body)) << "received " << resp.size() << " bytes";
+  EXPECT_FALSE(resp.contains(MakeHttp1HeaderLine(http::Connection, http::close)));
+
   test::sendAll(cnx.fd(), "GET /s HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
   EXPECT_TRUE(test::recvUntilClosed(cnx.fd(), 5s).ends_with("ok"));
 }

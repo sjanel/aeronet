@@ -23,6 +23,7 @@
 #include "aeronet/protocol-handler.hpp"
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/sv-buffer.hpp"
 #include "aeronet/vector.hpp"
 #include "aeronet/websocket-config.hpp"
 #include "aeronet/websocket-constants.hpp"
@@ -2783,7 +2784,7 @@ std::size_t TotalSize(std::span<const std::string_view> fragments) {
 
 // Writes all the pending output of 'handler' like the server does: gathers its fragments, then reports them written.
 std::string WriteAllOutput(WebSocketHandler& handler) {
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   std::string written;
   while (handler.hasPendingOutput()) {
     handler.getPendingOutputFragments(fragments);
@@ -2808,13 +2809,13 @@ TEST(WebSocketInputPayloadTest, LargeEchoIsSentFromInput) {
   EXPECT_EQ(server.nbMessages, 1);
 
   // The frame header is buffered, the payload is sent from the input, where it was unmasked.
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   server.handler->getPendingOutputFragments(fragments);
   ASSERT_EQ(fragments.size(), 2U);
-  EXPECT_EQ(fragments[0].size(), 10U);
-  EXPECT_EQ(static_cast<const void*>(fragments[1].data()),
+  EXPECT_EQ(fragments.data()[0].size(), 10U);
+  EXPECT_EQ(static_cast<const void*>(fragments.data()[1].data()),
             static_cast<const void*>(input.data() + input.size() - payload.size()));
-  EXPECT_EQ(fragments[1], payload);
+  EXPECT_EQ(fragments.data()[1], payload);
   EXPECT_EQ(server.handler->pendingOutputSize(), 10U + payload.size());
   EXPECT_EQ(server.handler->getPendingOutput().size(), 10U);
 
@@ -2842,7 +2843,7 @@ TEST(WebSocketInputPayloadTest, UnsentPartIsCopiedOnRelease) {
     server.handler->releaseInput();
     // The input may now be reused: the output no longer refers to it.
     std::ranges::fill(input, std::byte{0});
-    vector<std::string_view> fragments;
+    StringViewBuffer fragments;
     server.handler->getPendingOutputFragments(fragments);
     EXPECT_EQ(fragments.size(), 1U);
     EXPECT_EQ(WriteAllOutput(*server.handler), expected) << writtenBytes;
@@ -2856,7 +2857,7 @@ TEST(WebSocketInputPayloadTest, SmallEchoIsCopied) {
 
   const auto result = server.handler->processInput(buf_bytes(input));
   EXPECT_FALSE(result.outputRefersToInput);
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   server.handler->getPendingOutputFragments(fragments);
   EXPECT_EQ(fragments.size(), 1U);
   EXPECT_EQ(WriteAllOutput(*server.handler), ServerFrameBytes(Opcode::Binary, payload));
@@ -2973,7 +2974,7 @@ TEST(WebSocketInputPayloadTest, SendOutsideOfProcessInputIsCopied) {
   // The span of the processed input is forgotten after processInput(): a later send of the same bytes copies them.
   EXPECT_TRUE(server.handler->sendBinary(
       std::span<const std::byte>(input.data() + input.size() - payload.size(), payload.size())));
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   server.handler->getPendingOutputFragments(fragments);
   EXPECT_EQ(fragments.size(), 1U);
 }
@@ -3272,12 +3273,12 @@ TEST(WebSocketInputPayloadTest, LargeCompressedEchoIsSentFromTheCompressionBuffe
   EXPECT_FALSE(result.outputRefersToInput);
   echo.server.handler->releaseInput();
 
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   echo.server.handler->getPendingOutputFragments(fragments);
   ASSERT_EQ(fragments.size(), 2U);
-  EXPECT_GE(fragments[1].size(), 4096U);
-  EXPECT_EQ(fragments[0].size(), fragments[1].size() > 0xFFFFU ? 10U : 4U);  // the frame header
-  EXPECT_EQ(echo.server.handler->pendingOutputSize(), fragments[0].size() + fragments[1].size());
+  EXPECT_GE(fragments.data()[1].size(), 4096U);
+  EXPECT_EQ(fragments.data()[0].size(), fragments.data()[1].size() > 0xFFFFU ? 10U : 4U);  // the frame header
+  EXPECT_EQ(echo.server.handler->pendingOutputSize(), fragments.data()[0].size() + fragments.data()[1].size());
 
   EXPECT_EQ(ParseServerFrames(echo.client, WriteAllOutput(*echo.server.handler)),
             (vector<ServerMessage>{{Opcode::Text, text}}));
@@ -3293,11 +3294,11 @@ TEST(WebSocketInputPayloadTest, PendingCompressedPayloadIsCopiedBeforeDecompress
   const RawBytes input1 = CompressedClientFrame(echo.client, first);
   ASSERT_FALSE(echo.server.handler->processInput(buf_bytes(input1)).outputRefersToInput);
   // The socket only takes the header and the start of the payload.
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   echo.server.handler->getPendingOutputFragments(fragments);
   ASSERT_EQ(fragments.size(), 2U);
-  std::string written(fragments[0]);
-  written.append(fragments[1].substr(0, 1000));
+  std::string written(fragments.data()[0]);
+  written.append(fragments.data()[1].substr(0, 1000));
   echo.server.handler->onOutputWritten(written.size());
   echo.server.handler->releaseInput();
 
@@ -3323,7 +3324,7 @@ TEST(WebSocketInputPayloadTest, FramesQueuedAfterACompressedPayloadKeepTheirOrde
   EXPECT_EQ(result.bytesConsumed, input.size());
   EXPECT_FALSE(result.outputRefersToInput);
   EXPECT_EQ(echo.server.nbMessages, 2);
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   echo.server.handler->getPendingOutputFragments(fragments);
   EXPECT_EQ(fragments.size(), 2U);
   EXPECT_EQ(ParseServerFrames(echo.client, WriteAllOutput(*echo.server.handler)),
@@ -3338,7 +3339,7 @@ TEST(WebSocketInputPayloadTest, ClientSideLargeCompressedMessageIsMaskedInPlace)
   WebSocketHandler client(config, WebSocketCallbacks(), NoContextTakeoverParams());
   const std::string text = MakeMixedText(80000);
   ASSERT_TRUE(client.sendText(text));
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   client.getPendingOutputFragments(fragments);
   ASSERT_EQ(fragments.size(), 2U);
 

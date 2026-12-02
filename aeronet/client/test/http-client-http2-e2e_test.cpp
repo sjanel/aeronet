@@ -567,6 +567,8 @@ TEST(HttpClientHttp2TransportTest, PeerResetAndGoAwayAbortCurrentExchange) {
     EXPECT_GT(transport.bytesWritten(), 0U);
     // A stream reset by the server leaves the connection usable, unlike a GOAWAY.
     EXPECT_EQ(connection.keepAlive(), action == ScriptedHttp2Transport::Action::RstStream);
+    // The stream refused by the GOAWAY got no answer: HttpClient sends an idempotent request again.
+    EXPECT_EQ(connection.closedUnanswered(), action == ScriptedHttp2Transport::Action::GoAway);
   }
 }
 
@@ -635,7 +637,25 @@ TEST(HttpClientHttp2TransportTest, ReadCloseAndWriteReadinessAreReported) {
     EXPECT_EQ(result.error(), action == ScriptedHttp2Transport::Action::CloseOnRead ? HttpClientErrc::connectionClosed
                                                                                     : HttpClientErrc::timeout);
     EXPECT_TRUE(requestSent);
+    EXPECT_EQ(connection.closedUnanswered(), action == ScriptedHttp2Transport::Action::CloseOnRead);
   }
+}
+
+// A connection closed after the head of the response is not a request left unanswered.
+TEST(HttpClientHttp2TransportTest, CloseAfterTheHeadOfTheResponseIsNotUnanswered) {
+  HttpClientConfig config;
+  config.withHttpVersion(HttpVersionMode::Http2);
+  HttpClient client(config);
+  HttpRequest req = MakeFinalizedHttp2Request(client);
+  ScriptedHttp2Transport transport("x-field", "value", /*inTrailers=*/false, /*endStream=*/false);
+  internal::ClientConnection connection(config);
+  bool requestSent = false;
+
+  auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error(), HttpClientErrc::connectionClosed);
+  EXPECT_FALSE(connection.closedUnanswered());
 }
 
 TEST(HttpClientHttp2TransportTest, MissingAndInvalidStatusAreMalformedResponses) {

@@ -48,6 +48,7 @@
 #include "aeronet/request-task.hpp"
 #include "aeronet/single-http-server.hpp"
 #include "aeronet/socket-ops.hpp"
+#include "aeronet/sv-buffer.hpp"
 #include "aeronet/sv-to-sv-map.hpp"
 #include "aeronet/temp-file.hpp"
 #include "aeronet/test_server_fixture.hpp"
@@ -90,7 +91,7 @@ namespace {
   vector<std::byte> output;
   output.reserve(static_cast<decltype(output)::size_type>(connection.pendingOutputSize()));
 
-  vector<std::string_view> fragments;
+  StringViewBuffer fragments;
   while (connection.hasPendingOutput()) {
     connection.getPendingOutputFragments(fragments);
     if (fragments.empty()) {

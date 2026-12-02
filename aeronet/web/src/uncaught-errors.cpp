@@ -6,7 +6,6 @@
 
 #include "aeronet/memory-utils-sv.hpp"
 #include "aeronet/object-array-pool.hpp"
-#include "aeronet/vector.hpp"
 
 namespace aeronet::internal {
 

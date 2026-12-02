@@ -9,7 +9,7 @@
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/http-message-data.hpp"
-#include "aeronet/vector.hpp"
+#include "aeronet/sv-buffer.hpp"
 
 namespace aeronet {
 
@@ -53,10 +53,11 @@ TEST(ProtocolHandlerTest, DefaultFragmentsAreThePendingOutput) {
 
   EXPECT_TRUE(handler.hasPendingOutput());
   EXPECT_EQ(handler.pendingOutputSize(), 4U);
-  vector<std::string_view> fragments{"stale"};
+  StringViewBuffer fragments;
+  fragments.push_back("stale");
   handler.getPendingOutputFragments(fragments);
   ASSERT_EQ(fragments.size(), 1U);
-  EXPECT_EQ(fragments[0], "data");
+  EXPECT_EQ(*fragments.data(), "data");
 
   // Without output referring to its input, releasing the input changes nothing.
   handler.releaseInput();

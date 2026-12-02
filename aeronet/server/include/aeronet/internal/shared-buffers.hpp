@@ -1,9 +1,7 @@
 #pragma once
 
-#include <string_view>
-
 #include "aeronet/raw-chars.hpp"
-#include "aeronet/vector.hpp"
+#include "aeronet/sv-buffer.hpp"
 
 namespace aeronet::internal {
 
@@ -23,7 +21,7 @@ struct SharedBuffers {
   // Two mutually exclusive uses: the request trailers preserved during the decompression of a chunked body, and the
   // head of the HTTP/1 TRACE request being served, as received (see CopyTraceEcho()), only echoed without body.
   RawChars32 trailersOrTraceEcho;
-  vector<std::string_view> sv;  // scratch views for chunked decoding and protocol gather writes
+  StringViewBuffer sv;  // scratch views for chunked decoding and protocol gather writes
 };
 
 }  // namespace aeronet::internal

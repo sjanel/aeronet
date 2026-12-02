@@ -15,10 +15,11 @@ namespace aeronet {
 // Transparent retry + exponential-backoff policy for HttpClient. Subsumes the previous single-knob `maxRetries`. Two
 // cooperating retry layers exist:
 //
-//   * The always-on, *free* pre-send stale-pool retry (independent of this config): a pooled keep-alive connection the
-//   origin closed under us -- the request never reached the wire -- is silently re-issued on a fresh connection. It is
-//   naturally bounded (it can only consume an origin's pooled connections), spends no `maxAttempts` budget and never
-//   sleeps, because nothing was transmitted so it is always safe. This is exactly the behaviour the default config
+//   * The always-on, *free* stale-pool retry (independent of this config): a pooled keep-alive connection the origin
+//   closed under us is silently re-issued on a fresh connection, when the request never reached the wire, or when the
+//   origin closed it without sending any byte of a response to an idempotent request (its idle timeout expiring as the
+//   request arrived, RFC 9112 §9.3.1). It is naturally bounded (it can only consume an origin's pooled connections),
+//   spends no `maxAttempts` budget and never sleeps. This is exactly the behaviour the default config
 //   (`maxAttempts == 1`) preserves.
 //
 //   * The configurable backoff retry governed by this struct: a connect failure, a *post-send* failure on an idempotent
@@ -51,7 +52,7 @@ struct RetryConfig {
   Duration maxDelay{std::chrono::seconds{2}};
 
   // Maximum total attempts for one exchange. 1 (the default) disables backoff retries;
-  // the free pre-send stale-pool retry described above is independent and still applies.
+  // the free stale-pool retry described above is independent and still applies.
   // Must be > 0.
   uint32_t maxAttempts{1};
 
