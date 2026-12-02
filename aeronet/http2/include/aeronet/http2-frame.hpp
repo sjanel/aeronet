@@ -75,7 +75,6 @@ void WriteFrameHeader(std::byte* buffer, FrameHeader header) noexcept;
 
 /// Helper to write a complete frame (header + payload) to a buffer.
 /// Returns the total number of bytes written.
-/// The buffer must have sufficient capacity (header + payload).
 std::size_t WriteFrame(RawBytes& buffer, FrameType type, uint8_t flags, uint32_t streamId, uint32_t payloadSize);
 
 // ============================

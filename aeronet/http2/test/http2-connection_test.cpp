@@ -10,6 +10,7 @@
 #include <initializer_list>
 #include <iterator>
 #include <limits>
+#include <random>
 #include <span>
 #include <string>
 #include <string_view>
@@ -962,7 +963,7 @@ TEST(Http2Connection, WrittenOutputBufferBytesAreErasedOnceHalfOfIt) {
 }
 
 // The frames of the output buffer and the blocks queued between them are sent in their queuing order, whatever the
-// size of the writes.
+// size of the writes, except the WINDOW_UPDATE frame (see WindowUpdatesAreSentAheadOfTheQueuedOutput).
 TEST(Http2Connection, BufferedFramesAndBlocksAreSentInQueuingOrderThroughSmallWrites) {
   Http2Config config;
   Http2Connection connection(config, true);
@@ -1016,8 +1017,8 @@ TEST(Http2Connection, BufferedFramesAndBlocksAreSentInQueuingOrderThroughSmallWr
       {8, FrameType::Ping, 0},
       {kInlineSize, FrameType::Data, 'b'},
       {maxFrameSize, FrameType::Data, 'C'},
-      {kLargeBlockSize - maxFrameSize, FrameType::Data, 'C'},
       {4, FrameType::WindowUpdate, 0},
+      {kLargeBlockSize - maxFrameSize, FrameType::Data, 'C'},
   };
   std::size_t pos = 0;
   for (const ExpectedFrame& expectedFrame : expectedFrames) {
@@ -1035,6 +1036,377 @@ TEST(Http2Connection, BufferedFramesAndBlocksAreSentInQueuingOrderThroughSmallWr
     pos += header.length();
   }
   EXPECT_EQ(pos, wire.size());
+}
+
+namespace {
+
+// The pending output is unchanged until this position: the transport may already have encrypted these bytes in a TLS
+// record which waits for the socket.
+constexpr std::size_t kUnchangedOutputBytes = 16UL * 1024;
+
+constexpr std::size_t kWindowUpdateFrameSize = FrameHeader::kSize + sizeof(uint32_t);
+
+[[nodiscard]] std::string PendingOutput(const Http2Connection& connection) {
+  StringViewBuffer fragments;
+  connection.getPendingOutputFragments(fragments);
+  std::string output;
+  for (const std::string_view fragment : fragments) {
+    output.append(fragment);
+  }
+  EXPECT_EQ(output.size(), connection.pendingOutputSize());
+  return output;
+}
+
+struct WireFrame {
+  FrameHeader header;
+  std::size_t pos;
+};
+
+// The frames of 'wire', which holds only whole ones.
+[[nodiscard]] vector<WireFrame> ParseWire(std::string_view wire) {
+  vector<WireFrame> frames;
+  std::size_t pos = 0;
+  while (wire.size() - pos >= FrameHeader::kSize) {
+    const FrameHeader header = ParseFrameHeader(std::as_bytes(std::span(wire.substr(pos, FrameHeader::kSize))));
+    frames.push_back({header, pos});
+    pos += FrameHeader::kSize + header.length();
+    if (pos > wire.size()) {
+      ADD_FAILURE() << "the last frame is truncated";
+      return frames;
+    }
+  }
+  EXPECT_EQ(pos, wire.size());
+  return frames;
+}
+
+[[nodiscard]] uint32_t WindowUpdateIncrement(std::string_view wire, const WireFrame& frame) {
+  WindowUpdateFrame update{};
+  EXPECT_EQ(ParseWindowUpdateFrame(
+                std::as_bytes(std::span(wire.substr(frame.pos + FrameHeader::kSize, frame.header.length()))), update),
+            FrameParseResult::Ok);
+  return update.windowSizeIncrement;
+}
+
+// Opens the response of stream 1 on a server connection, with enough credit for 'bodySize' bytes, and writes its
+// HEADERS.
+void StartResponseWithCredit(Http2Connection& connection, std::size_t bodySize) {
+  AdvanceToOpenAndDrainSettingsAck(connection);
+  ASSERT_EQ(connection.sendHeaders(1, http::StatusCodeOK, HeadersView{}, false), ErrorCode::NoError);
+  RawBytes windowUpdates;
+  WriteWindowUpdateFrame(windowUpdates, 0, static_cast<uint32_t>(bodySize));
+  WriteWindowUpdateFrame(windowUpdates, 1, static_cast<uint32_t>(bodySize));
+  FeedConnection(connection, windowUpdates);
+  (void)DrainPendingOutput(connection);
+}
+
+void SendOwnedData(Http2Connection& connection, uint32_t streamId, std::string_view data, bool endStream) {
+  RawBytes owner(std::as_bytes(std::span(data)));
+  const std::size_t size = owner.size();
+  ASSERT_EQ(connection.sendData(streamId, std::move(owner), 0, size, endStream), ErrorCode::NoError);
+}
+
+}  // namespace
+
+// The peer may wait for credit to send a request body while it reads a large response slowly: the WINDOW_UPDATE frames
+// are sent between two DATA frames of the response, whose payload does not move. The output that the transport may have
+// encrypted already does not change.
+TEST(Http2Connection, WindowUpdatesAreSentAheadOfTheQueuedOutput) {
+  Http2Connection connection(Http2Config{}, true);
+  constexpr std::size_t kBodySize = 1000000;
+  StartResponseWithCredit(connection, kBodySize);
+  std::string body(kBodySize, '\0');
+  for (std::size_t pos = 0; pos < kBodySize; ++pos) {
+    body[pos] = static_cast<char>(pos % 251U);
+  }
+  SendOwnedData(connection, 1, body, true);
+  const std::size_t maxFrameSize = connection.peerSettings().maxFrameSize;
+  const std::size_t maxWireFrameSize = FrameHeader::kSize + maxFrameSize;
+
+  // Part of the first frame is written: the first boundary beyond the next 16 KiB is the end of the second frame.
+  std::string wire = PendingOutput(connection).substr(0, 100);
+  connection.onOutputWritten(100);
+  const std::string before = PendingOutput(connection);
+  StringViewBuffer fragments;
+  connection.getPendingOutputFragments(fragments);
+  const char* pLastPayload = fragments.data()[fragments.size() - 1U].data();
+
+  connection.sendWindowUpdate(3, 1234);
+  connection.sendWindowUpdate(0, 5678);
+  EXPECT_EQ(connection.pendingOutputSize(), before.size() + (2U * kWindowUpdateFrameSize));
+  std::string after = PendingOutput(connection);
+  const std::size_t firstPos = (2U * maxWireFrameSize) - 100U;
+  EXPECT_EQ(std::string_view(after).substr(0, firstPos), std::string_view(before).substr(0, firstPos));
+  EXPECT_EQ(std::string_view(after).substr(firstPos + (2U * kWindowUpdateFrameSize)),
+            std::string_view(before).substr(firstPos));
+  connection.getPendingOutputFragments(fragments);
+  EXPECT_EQ(fragments.data()[fragments.size() - 1U].data(), pLastPayload);
+  // The rest of the response and its beginning, with the two frames between them in a single block.
+  EXPECT_EQ(Http2ConnectionTest::NbOutputBlocks(connection), 3U);
+
+  // Nearer than 16 KiB, these frames are not changed anymore: the next one goes behind them, and splits the rest of the
+  // response again.
+  constexpr std::size_t kWritten = 20000;
+  wire.append(after, 0, kWritten);
+  connection.onOutputWritten(kWritten);
+  connection.sendWindowUpdate(0, 91011);
+  after = PendingOutput(connection);
+  EXPECT_EQ(Http2ConnectionTest::NbOutputBlocks(connection), 5U);
+
+  // Small writes: the frames are sent whole, across the blocks.
+  while (connection.hasPendingOutput()) {
+    const auto output = connection.getPendingOutput();
+    ASSERT_FALSE(output.empty());
+    const std::size_t nbWritten = std::min<std::size_t>(output.size(), 1021U);
+    wire.append(reinterpret_cast<const char*>(output.data()), nbWritten);
+    connection.onOutputWritten(nbWritten);
+  }
+
+  std::string receivedBody;
+  vector<std::pair<uint32_t, uint32_t>> windowUpdates;
+  vector<std::size_t> windowUpdatePos;
+  bool ended = false;
+  for (const WireFrame& frame : ParseWire(wire)) {
+    if (frame.header.type() == FrameType::WindowUpdate) {
+      windowUpdates.emplace_back(frame.header.streamId(), WindowUpdateIncrement(wire, frame));
+      windowUpdatePos.push_back(frame.pos);
+      continue;
+    }
+    ASSERT_EQ(frame.header.type(), FrameType::Data);
+    EXPECT_FALSE(ended);
+    ended = frame.header.hasFlag(FrameFlags::DataEndStream);
+    receivedBody.append(wire, frame.pos + FrameHeader::kSize, frame.header.length());
+  }
+  EXPECT_TRUE(ended);
+  EXPECT_TRUE(receivedBody == body);
+  const vector<std::pair<uint32_t, uint32_t>> expectedWindowUpdates{{3U, 1234U}, {0U, 5678U}, {0U, 91011U}};
+  EXPECT_EQ(windowUpdates, expectedWindowUpdates);
+  const vector<std::size_t> expectedWindowUpdatePos{2U * maxWireFrameSize,
+                                                    (2U * maxWireFrameSize) + kWindowUpdateFrameSize,
+                                                    (3U * maxWireFrameSize) + (2U * kWindowUpdateFrameSize)};
+  EXPECT_EQ(windowUpdatePos, expectedWindowUpdatePos);
+}
+
+// With less than 16 KiB of pending output, a frame follows it in the output buffer. From 16 KiB, the frames share a
+// block instead, even if no other frame follows yet.
+TEST(Http2Connection, WindowUpdatesFollowTheOutputSoonWritten) {
+  Http2Connection connection(Http2Config{}, true);
+  StartResponseWithCredit(connection, 100000);
+  for (const std::size_t pendingSize : {kUnchangedOutputBytes - 1U, kUnchangedOutputBytes}) {
+    // Frames of the output buffer only: the last one ends at 'pendingSize'.
+    const std::string piece(1000 - FrameHeader::kSize, 's');
+    while (connection.pendingOutputSize() + 2000U < pendingSize) {
+      ASSERT_EQ(connection.sendData(1, std::as_bytes(std::span(piece)), false), ErrorCode::NoError);
+    }
+    while (connection.pendingOutputSize() != pendingSize) {
+      const std::string lastPiece(
+          std::min<std::size_t>(pendingSize - connection.pendingOutputSize(), 1000U) - FrameHeader::kSize, 'l');
+      ASSERT_EQ(connection.sendData(1, std::as_bytes(std::span(lastPiece)), false), ErrorCode::NoError);
+    }
+    const std::string before = PendingOutput(connection);
+    connection.sendWindowUpdate(0, 1);
+    EXPECT_EQ(Http2ConnectionTest::NbOutputBlocks(connection), pendingSize < kUnchangedOutputBytes ? 0U : 1U);
+    // The first frame makes the pending output reach 16 KiB in both cases.
+    connection.sendWindowUpdate(0, 2);
+    connection.sendWindowUpdate(0, 3);
+    EXPECT_EQ(Http2ConnectionTest::NbOutputBlocks(connection), 1U);
+    const std::string after = PendingOutput(connection);
+    ASSERT_TRUE(after.starts_with(before));
+    const std::string_view windowUpdates = std::string_view(after).substr(before.size());
+    uint32_t increment = 0;
+    for (const WireFrame& frame : ParseWire(windowUpdates)) {
+      EXPECT_EQ(WindowUpdateIncrement(windowUpdates, frame), ++increment);
+    }
+    EXPECT_EQ(increment, 3U);
+    (void)DrainPendingOutput(connection);
+  }
+}
+
+// Many small frames in the output buffer (a response streamed in small pieces), the first pending one being partly
+// written, before and after the written ones are erased from the buffer.
+TEST(Http2Connection, WindowUpdateIsSentBetweenTheFramesOfTheOutputBuffer) {
+  Http2Connection connection(Http2Config{}, true);
+  constexpr std::size_t kNbFrames = 1000;
+  constexpr std::size_t kPayloadSize = 91;
+  constexpr std::size_t kWireFrameSize = FrameHeader::kSize + kPayloadSize;
+  StartResponseWithCredit(connection, kNbFrames * kPayloadSize);
+  std::string expectedBody;
+  for (std::size_t frameIndex = 0; frameIndex < kNbFrames; ++frameIndex) {
+    const std::string piece(kPayloadSize, static_cast<char>(frameIndex % 251U));
+    expectedBody += piece;
+    ASSERT_EQ(connection.sendData(1, std::as_bytes(std::span(piece)), false), ErrorCode::NoError);
+  }
+  ASSERT_EQ(Http2ConnectionTest::NbOutputBlocks(connection), 0U);
+
+  std::string wire;
+  vector<std::size_t> expectedPos;
+  for (const std::size_t nbWritten : {50UL, 30000UL, 25000UL, 1000UL}) {
+    wire += PendingOutput(connection).substr(0, nbWritten);
+    connection.onOutputWritten(nbWritten);
+    connection.sendWindowUpdate(0, 1000);
+    const std::size_t minPos = wire.size() + kUnchangedOutputBytes - (expectedPos.size() * kWindowUpdateFrameSize);
+    expectedPos.push_back((((minPos + kWireFrameSize - 1U) / kWireFrameSize) * kWireFrameSize) +
+                          (expectedPos.size() * kWindowUpdateFrameSize));
+  }
+  // The written half of the buffer was erased meanwhile.
+  EXPECT_LT(Http2ConnectionTest::OutputBufferSize(connection), kNbFrames * kWireFrameSize);
+  EXPECT_EQ(Http2ConnectionTest::NbOutputBlocks(connection), 2U);  // the first two were written
+  wire += PendingOutput(connection);
+
+  std::string body;
+  vector<std::size_t> windowUpdatePos;
+  for (const WireFrame& frame : ParseWire(wire)) {
+    if (frame.header.type() == FrameType::WindowUpdate) {
+      windowUpdatePos.push_back(frame.pos);
+    } else {
+      body.append(wire, frame.pos + FrameHeader::kSize, frame.header.length());
+    }
+  }
+  EXPECT_TRUE(body == expectedBody);
+  EXPECT_EQ(windowUpdatePos, expectedPos);
+}
+
+// No frame can separate a HEADERS frame from its CONTINUATION frames (RFC 9113 §6.10).
+TEST(Http2Connection, WindowUpdateDoesNotSeparateTheFramesOfAHeaderBlock) {
+  Http2Connection connection(Http2Config{}, true);
+  AdvanceToOpenAndDrainSettingsAck(connection);
+  RawChars headers;
+  headers.append(MakeHttp1HeaderLine("x-large", std::string(100000, '{')));  // longer with the Huffman encoding: raw
+  ASSERT_EQ(connection.sendHeaders(1, http::StatusCodeOK, HeadersView(headers), false), ErrorCode::NoError);
+  ASSERT_EQ(connection.sendHeaders(3, http::StatusCodeOK, HeadersView{}, true), ErrorCode::NoError);
+  connection.sendWindowUpdate(0, 1000);
+
+  vector<FrameType> types;
+  for (const WireFrame& frame : ParseWire(PendingOutput(connection))) {
+    types.push_back(frame.header.type());
+  }
+  ASSERT_GE(types.size(), 8U);
+  EXPECT_EQ(types.front(), FrameType::Headers);
+  EXPECT_TRUE(
+      std::all_of(types.begin() + 1, types.end() - 2, [](FrameType type) { return type == FrameType::Continuation; }));
+  EXPECT_EQ(types[types.size() - 2U], FrameType::WindowUpdate);
+  EXPECT_EQ(types.back(), FrameType::Headers);
+}
+
+// The client preface is not a frame: the WINDOW_UPDATE frames written before the output is sent follow it all the same.
+TEST(Http2Connection, WindowUpdateFollowsTheClientPreface) {
+  Http2Connection client(Http2Config{}, false);
+  client.sendClientPreface();
+  const std::string preface = PendingOutput(client);
+  ASSERT_TRUE(preface.starts_with(kConnectionPreface));
+  ASSERT_EQ(client.sendHeaders(1, http::StatusCode{}, HeadersView{}, false), ErrorCode::NoError);
+  const std::string body(60000, 'u');
+  SendOwnedData(client, 1, body, true);
+  // The preface is partly written.
+  client.onOutputWritten(10);
+  const std::string before = PendingOutput(client);
+  client.sendWindowUpdate(0, 1000);
+
+  const std::string wire =
+      preface.substr(kConnectionPreface.size()) + PendingOutput(client).substr(preface.size() - 10U);
+  vector<FrameType> types;
+  for (const WireFrame& frame : ParseWire(wire)) {
+    types.push_back(frame.header.type());
+  }
+  const vector<FrameType> expectedTypes{FrameType::Settings, FrameType::WindowUpdate, FrameType::Headers,
+                                        FrameType::Data,     FrameType::WindowUpdate, FrameType::Data,
+                                        FrameType::Data,     FrameType::Data};
+  EXPECT_EQ(types, expectedTypes);
+  EXPECT_EQ(PendingOutput(client).substr(0, kUnchangedOutputBytes), before.substr(0, kUnchangedOutputBytes));
+}
+
+// Any sequence of frames and partial writes: each WINDOW_UPDATE frame goes to the first frame boundary beyond the next
+// 16 KiB of the pending output (behind the ones already there), and nothing else changes.
+TEST(Http2Connection, WindowUpdatesNeverChangeTheOtherFramesNorTheNextOutputBytes) {
+  // NOLINTNEXTLINE(bugprone-random-generator-seed) reproducible
+  std::mt19937 rng(20261202);
+  const auto random = [&rng](std::size_t min, std::size_t max) { return min + (rng() % (max - min + 1U)); };
+  for (int run = 0; run < 20; ++run) {
+    Http2Connection connection(Http2Config{}, true);
+    StartResponseWithCredit(connection, 1U << 30U);
+    std::string wire;  // all the bytes written
+    std::string expectedBody;
+    vector<uint32_t> expectedIncrements;
+    uint32_t nextStreamId = 3;
+    for (int step = 0; step < 300; ++step) {
+      switch (random(0, 9)) {
+        case 0:
+        case 1: {
+          const std::string data(random(1, 1024), static_cast<char>(step));
+          expectedBody += data;
+          ASSERT_EQ(connection.sendData(1, std::as_bytes(std::span(data)), false), ErrorCode::NoError);
+          break;
+        }
+        case 2: {
+          const std::string data(random(1025, 70000), static_cast<char>(step));
+          expectedBody += data;
+          SendOwnedData(connection, 1, data, false);
+          break;
+        }
+        case 3:
+          connection.sendPing(PingFrame{});
+          break;
+        case 4:
+          if (nextStreamId < 60U) {
+            RawChars headers;
+            headers.append(MakeHttp1HeaderLine("x-large", std::string(random(1, 40000), '{')));
+            ASSERT_EQ(connection.sendHeaders(nextStreamId, http::StatusCodeOK, HeadersView(headers), true),
+                      ErrorCode::NoError);
+            nextStreamId += 2U;
+          }
+          break;
+        case 5:
+        case 6: {
+          const std::size_t nbWritten = random(0, std::min<std::size_t>(connection.pendingOutputSize(), 60000));
+          if (nbWritten != 0) {
+            wire += PendingOutput(connection).substr(0, nbWritten);
+            connection.onOutputWritten(nbWritten);
+          }
+          break;
+        }
+        default: {
+          const std::string before = PendingOutput(connection);
+          expectedIncrements.push_back(static_cast<uint32_t>(step + 1));
+          connection.sendWindowUpdate(0, expectedIncrements.back());
+          const std::string after = PendingOutput(connection);
+          ASSERT_EQ(after.size(), before.size() + kWindowUpdateFrameSize);
+
+          // The first position where the frame can be sent.
+          std::size_t expectedPos = before.size();
+          for (const WireFrame& frame : ParseWire(wire + before)) {
+            if (frame.pos >= wire.size() + kUnchangedOutputBytes && frame.header.type() != FrameType::Continuation &&
+                frame.header.type() != FrameType::WindowUpdate) {
+              expectedPos = frame.pos - wire.size();
+              break;
+            }
+          }
+          ASSERT_TRUE(after.starts_with(std::string_view(before).substr(0, expectedPos)));
+          ASSERT_TRUE(std::string_view(after).substr(expectedPos + kWindowUpdateFrameSize) ==
+                      std::string_view(before).substr(expectedPos));
+          const WireFrame frame{ParseFrameHeader(std::as_bytes(
+                                    std::span(std::string_view(after).substr(expectedPos, FrameHeader::kSize)))),
+                                expectedPos};
+          ASSERT_EQ(frame.header.type(), FrameType::WindowUpdate);
+          ASSERT_EQ(WindowUpdateIncrement(after, frame), expectedIncrements.back());
+          break;
+        }
+      }
+    }
+    wire += PendingOutput(connection);
+    connection.onOutputWritten(connection.pendingOutputSize());
+    EXPECT_FALSE(connection.hasPendingOutput());
+
+    std::string body;
+    vector<uint32_t> increments;
+    for (const WireFrame& frame : ParseWire(wire)) {
+      if (frame.header.type() == FrameType::Data) {
+        body.append(wire, frame.pos + FrameHeader::kSize, frame.header.length());
+      } else if (frame.header.type() == FrameType::WindowUpdate) {
+        increments.push_back(WindowUpdateIncrement(wire, frame));
+      }
+    }
+    ASSERT_TRUE(body == expectedBody);
+    ASSERT_EQ(increments, expectedIncrements);
+  }
 }
 
 TEST(Http2Connection, OwnedDataUsesGatherFragmentsAcrossPartialWrites) {

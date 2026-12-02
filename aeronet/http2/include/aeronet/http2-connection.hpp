@@ -10,6 +10,7 @@
 
 #include "aeronet/amc-type-traits.hpp"
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/compiler-config.hpp"
 #include "aeronet/concatenated-headers.hpp"
 #include "aeronet/flat-hash-map.hpp"
 #include "aeronet/hpack.hpp"
@@ -279,7 +280,7 @@ class Http2Connection {
   /// Send PING frame.
   void sendPing(PingFrame pingFrame);
 
-  /// Send WINDOW_UPDATE frame.
+  /// Send WINDOW_UPDATE frame, ahead of the output queued beyond its next 16 KiB: the peer waits for this credit.
   /// @param streamId Stream ID (0 for connection-level)
   /// @param increment Window size increment, not 0 (a PROTOCOL_ERROR for the peer, RFC 9113 §6.9)
   void sendWindowUpdate(uint32_t streamId, uint32_t increment);
@@ -352,10 +353,36 @@ class Http2Connection {
   // output buffer before its buffer offset: the output buffer keeps accumulating the next frames after it.
   class OutputBlock {
    public:
-    // 'payload' sent after the first 'bufferOffset' bytes of the output buffer, as DATA frames, or as a HEADERS frame
-    // and its CONTINUATION frames for a header block ('headers'). Its memory is owned by 'owner'.
+    enum class Kind : uint8_t {
+      Data,     // DATA frames
+      Headers,  // a HEADERS frame and its CONTINUATION frames, that no other frame can separate (RFC 9113 §6.10)
+      Control,  // whole control frames, sent ahead of the output queued before them (see sendLastFrameAhead())
+    };
+
+    // 'payload' sent after the first 'bufferOffset' bytes of the output buffer, as the frames of 'kind' (Data or
+    // Headers). Its memory is owned by 'owner'.
     OutputBlock(HttpMessageData&& owner, std::span<const std::byte> payload, std::size_t bufferOffset,
-                uint32_t maxFrameSize, uint32_t streamId, bool endStream, bool headers);
+                uint32_t maxFrameSize, uint32_t streamId, bool endStream, Kind kind);
+
+    // A Control block of a copy of 'frame' (see also appendControlFrame()).
+    OutputBlock(std::span<const std::byte> frame, std::size_t bufferOffset);
+
+    [[nodiscard]] Kind kind() const noexcept { return _kind; }
+
+    [[nodiscard]] uint32_t frameCount() const noexcept {
+      return static_cast<uint32_t>((_payloadSize + _maxFrameSize - 1U) / _maxFrameSize);
+    }
+
+    // Index of the first frame starting at least 'nbBytes' (not 0) after the first pending byte of the block, and
+    // before which another frame can be sent. frameCount() if there is none.
+    [[nodiscard]] uint32_t separableFrameIndex(std::size_t nbBytes) const noexcept;
+
+    // Take the pending frames before 'frameIndex' out of the block, as a block to send before this one, which keeps
+    // owning the memory of their payload.
+    [[nodiscard]] OutputBlock splitBefore(uint32_t frameIndex) { return {*this, frameIndex}; }
+
+    // Send a copy of 'frame' after those of the Control block, not written yet.
+    void appendControlFrame(std::span<const std::byte> frame);
 
     [[nodiscard]] bool empty() const noexcept { return _remainingSize == 0; }
 
@@ -384,9 +411,8 @@ class Http2Connection {
                                                      amc::is_trivially_relocatable_v<RawBytes32>>;
 
    private:
-    [[nodiscard]] uint32_t frameCount() const noexcept {
-      return static_cast<uint32_t>((_payloadSize + _maxFrameSize - 1U) / _maxFrameSize);
-    }
+    // See splitBefore().
+    OutputBlock(OutputBlock& block, uint32_t endFrameIndex);
 
     [[nodiscard]] std::size_t framePayloadSize(uint32_t frameIndex) const noexcept;
 
@@ -398,6 +424,7 @@ class Http2Connection {
 
     // Owns the memory of the payload, which may be a captured body embedded in it: moving it does not move the payload.
     HttpMessageData _owner;
+    // The headers of the frames after the first one. The whole frames of a Control block.
     RawBytes32 _continuationHeaders;
     const std::byte* _pPayload{nullptr};
     std::size_t _payloadSize{0};
@@ -408,6 +435,7 @@ class Http2Connection {
     uint32_t _framePayloadOffset{0};
     std::byte _firstHeader[FrameHeader::kSize]{};
     uint8_t _headerOffset{0};
+    Kind _kind{Kind::Data};
   };
 
   // ============================
@@ -513,12 +541,28 @@ class Http2Connection {
   [[nodiscard]] ErrorCode prepareSendData(uint32_t streamId, std::size_t dataSize, bool endStream);
 
   void queueDataBlock(HttpMessageData&& owner, std::span<const std::byte> data, uint32_t streamId, bool endStream) {
-    queueOutputBlock(std::move(owner), data, streamId, endStream, false);
+    queueOutputBlock(std::move(owner), data, streamId, endStream, OutputBlock::Kind::Data);
   }
 
-  // Queue 'payload' (a header block if 'headers', DATA otherwise), owned by 'owner', after the output buffer bytes.
+  // Queue 'payload' (DATA or a header block, depending on 'kind'), owned by 'owner', after the output buffer bytes.
   void queueOutputBlock(HttpMessageData&& owner, std::span<const std::byte> payload, uint32_t streamId, bool endStream,
-                        bool headers);
+                        OutputBlock::Kind kind);
+
+  // Insert a block before the one at 'blockIndex'. Not inlined in its two calls: its code is large, and rarely run.
+  AERONET_NOINLINE void insertOutputBlock(vector<OutputBlock>::size_type blockIndex, OutputBlock&& block);
+
+  // Move the control frame written last, the last 'frameSize' bytes of the output buffer, to the first frame boundary
+  // of the pending output which is beyond the bytes that the transport may already have encrypted.
+  void sendLastFrameAhead(std::size_t frameSize);
+
+  // Move forward a position of the output buffer, at the start of a frame, to the start of the next one.
+  [[nodiscard]] std::size_t nextBufferFramePos(std::size_t framePos) const noexcept {
+    return framePos + FrameHeader::kSize +
+           ParseFrameHeader({_outputBuffer.data() + framePos, FrameHeader::kSize}).length();
+  }
+
+  // Move _outputFramePos forward to the first frame starting at or after _outputWritePos.
+  void skipWrittenBufferFrames() noexcept;
 
   void recordFrame(bool sent, FrameType type, uint64_t payloadBytes, uint64_t count = 1UL) const noexcept;
 
@@ -594,6 +638,9 @@ class Http2Connection {
   std::size_t _outputBlocksSize{0};
   vector<OutputBlock>::size_type _outputBlockReadPos{0};
   std::size_t _outputWritePos{0};
+  // The start of a frame of the output buffer, or its end. It follows _outputWritePos, which may be in the middle of a
+  // frame, only when needed (see skipWrittenBufferFrames()).
+  std::size_t _outputFramePos{0};
 
   // Callbacks
   EventSink* _pSink{nullptr};

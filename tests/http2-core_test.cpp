@@ -40,6 +40,7 @@
 #include "aeronet/http2-frame-types.hpp"
 #include "aeronet/http2-frame.hpp"
 #include "aeronet/http2-process-result-error-msg.hpp"
+#include "aeronet/http2-stream.hpp"
 #include "aeronet/http2-test-helpers.hpp"
 #include "aeronet/middleware.hpp"
 #include "aeronet/native-handle.hpp"
@@ -1164,6 +1165,58 @@ TEST(Http2Core, UploadIsReadWhileTheOutputOfAnotherStreamWaitsForTheSocket) {
     return;
   }
   GTEST_SKIP() << "the client never sent its pieces in time in " << kMaxAttempts << " attempts (loaded machine)";
+}
+
+TEST(Http2Core, UploadGetsItsCreditAheadOfTheOutputOfAnotherStream) {
+  // Stream 3 uploads more than its window while the client reads the file of stream 1 slowly, which the server read
+  // ahead of the socket (2 MiB, half of maxOutboundBufferBytes): the WINDOW_UPDATE frames that the upload waits for are
+  // sent ahead of it. Behind it, they would come after its 2 MiB, and the upload be answered 408 if reading them takes
+  // longer than streamIdleTimeout.
+  static constexpr std::size_t kUploadSize = 3UL << 20U;
+  static constexpr std::size_t kReadAheadSize = 2UL << 20U;
+  const RawChars content = MakePositionedContent(kSlowDownloadFileSize);
+  test::ScopedTempDir tmpDir;
+  const test::ScopedTempFile file(tmpDir, content);
+  test::TestServer server(SlowDownloadServerConfig(Http2Config{}));
+  SetSlowDownloadRoutes(server, file.filePath().string());
+
+  SlowDownload download(server.port());
+  Http2Connection& client = download.h2.client;
+  download.h2.queueRequest(1, http::Method::GET, "/file", true);
+  download.h2.sendRequest(3, http::Method::POST, "/upload", false);
+  download.waitForTheSocketToFill();
+
+  const std::string piece(16UL << 10U, 'u');
+  std::size_t nbSent = 0;
+  std::size_t nbReceivedBeforeCredit = 0;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+  while (nbSent < kUploadSize && std::chrono::steady_clock::now() < deadline) {
+    const Http2Stream* pStream = client.getStream(3);
+    ASSERT_NE(pStream, nullptr) << "stream 3 answered " << download.responses[3].status;
+    if (std::cmp_less(std::min(pStream->sendWindow(), client.connectionSendWindow()), piece.size())) {
+      // The whole credit is used: wait for more.
+      ASSERT_TRUE(download.read(1));
+      continue;
+    }
+    if (nbReceivedBeforeCredit == 0 && nbSent >= Http2Config{}.initialWindowSize) {
+      nbReceivedBeforeCredit = download.h2.nbReceivedBytes;
+    }
+    nbSent += piece.size();
+    ASSERT_EQ(client.sendData(3, std::as_bytes(std::span<const char>(piece)), nbSent == kUploadSize),
+              ErrorCode::NoError);
+    download.h2.writePending();
+  }
+  // What the kernel buffers held, and 2 DATA frames at most.
+  EXPECT_GT(nbReceivedBeforeCredit, 0U);
+  EXPECT_LT(nbReceivedBeforeCredit, (kReadAheadSize * 3U) / 4U);
+
+  download.readUntilEnded({1, 3});
+  EXPECT_FALSE(download.goAwayReceived) << ErrorCodeName(download.goAwayErrorCode);
+  EXPECT_EQ(download.responses[3].status, "200");
+  EXPECT_EQ(download.responses[3].body, std::to_string(kUploadSize));
+  EXPECT_EQ(download.responses[1].status, "200");
+  EXPECT_TRUE(download.responses[1].ended);
+  EXPECT_TRUE(download.responses[1].body == std::string_view(content));
 }
 
 // A connection closed by the server, once the stream completing maxStreamsPerConnection or the streams open at a drain
@@ -3715,6 +3768,54 @@ TEST(TlsHttp2Client, BodiesEchoedWithDefaultWindowsAndWindowUpdates) {
   // along with the DATA frames of the responses.
   static constexpr std::size_t kSizes[]{65535, 40000, 16384, 16385, 9};
   ExpectBodiesEchoedOverTls(kSizes, 65535);
+}
+
+TEST(TlsHttp2Client, UploadGetsItsCreditWhileATlsRecordWaitsForTheSocket) {
+  // The server sends the credit of an upload while a large response waits for the socket. OpenSSL then holds a record
+  // already encrypted, whose bytes the next write must start with: the WINDOW_UPDATE frames go behind them (they would
+  // corrupt the response otherwise, the bytes of the record being reported as written in their place).
+  const RawChars content = MakePositionedContent(3UL << 20U);
+  static constexpr uint32_t kWindowSize = 16U << 20U;
+  for (const auto ktlsMode : {TLSConfig::KtlsMode::Disabled, TLSConfig::KtlsMode::Opportunistic}) {
+    test::TlsHttp2TestServer server;
+    server.server.postConfigUpdate(
+        [ktlsMode](HttpServerConfig& cfg) { cfg.withTlsKtlsMode(ktlsMode).withSocketSendBufferBytes(64U << 10U); });
+    server.setDefault([&content](const HttpRequestView& req) {
+      return req.method() == http::Method::GET ? req.makeResponse(std::string_view(content))
+                                               : req.makeResponse(std::to_string(req.body().size()));
+    });
+    test::TlsHttp2Client client(server.port(),
+                                Http2Config{}.withInitialWindowSize(kWindowSize).withConnectionWindowSize(kWindowSize));
+    ASSERT_TRUE(client.isConnected());
+
+    const uint32_t uploadId = client.openRequestStream("POST", "/upload");
+    ASSERT_NE(uploadId, 0U);
+    const uint32_t downloadId = client.sendAsyncRequest("GET", "/download");
+    ASSERT_NE(downloadId, 0U);
+    // Without any read of the client, the server fills the socket with the start of the response.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    for (int64_t nbQueued = 0; std::chrono::steady_clock::now() < deadline;) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{20});
+      const int64_t nbQueuedNow = ReceiveQueueBytes(client.fd());
+      if (nbQueuedNow > 0 && nbQueuedNow == nbQueued) {
+        break;
+      }
+      nbQueued = nbQueuedNow;
+    }
+
+    // More than half of the windows of the server (1 MiB): it gives back their credit.
+    const std::string upload(768UL << 10U, 'u');
+    ASSERT_TRUE(client.sendTunnelData(uploadId, std::as_bytes(std::span(upload)), true));
+
+    const auto download = client.waitAndGetResponse(downloadId, std::chrono::seconds{10});
+    ASSERT_TRUE(download.has_value());
+    EXPECT_EQ(download->statusCode, 200);
+    EXPECT_TRUE(download->body == std::string_view(content));
+    const auto uploaded = client.waitAndGetResponse(uploadId, std::chrono::seconds{10});
+    ASSERT_TRUE(uploaded.has_value());
+    EXPECT_EQ(uploaded->statusCode, 200);
+    EXPECT_EQ(uploaded->body, std::to_string(upload.size()));
+  }
 }
 
 TEST(TlsHttp2Client, LargeBodiesEchoed) {
