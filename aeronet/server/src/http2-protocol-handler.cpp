@@ -145,7 +145,7 @@ ProtocolProcessResult Http2ProtocolHandler::processInput(std::span<const std::by
 
   // If the client granted more flow control (WINDOW_UPDATE), try to continue any pending sends.
   // Only do this when we don't already have pending output to avoid unbounded buffering.
-  if (_nbPendingSends != 0 && !_connection.hasPendingOutput()) {
+  if (!_pendingSends.empty() && !_connection.hasPendingOutput()) {
     flushPendingSends();
     if (result.action == Http2Connection::ProcessResult::Action::Continue && _connection.hasPendingOutput()) {
       result.action = Http2Connection::ProcessResult::Action::OutputReady;
@@ -615,7 +615,7 @@ void Http2ProtocolHandler::onStreamClosed(uint32_t streamId) {
 
       _tunnelBridge->closeTunnel(upstreamFd);
     }
-    releasePendingSend(it->second);
+    releasePendingSend(streamId, it->second);
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
     orphanAsyncTask(it->second);
 #endif
@@ -659,17 +659,22 @@ void Http2ProtocolHandler::onWindowUpdate(uint32_t streamId, [[maybe_unused]] ui
 }
 
 template <class PendingSend>
-void Http2ProtocolHandler::deferSend(StreamState& state, PendingSend&& pendingSend) {
+void Http2ProtocolHandler::deferSend(uint32_t streamId, PendingSend&& pendingSend) {
+  StreamState& state = _streams[streamId];
   assert(!state.hasPendingSend());
-  state.pending = _pendingWorkPool.allocateAndConstructPoolPtr(std::forward<PendingSend>(pendingSend));
-  ++_nbPendingSends;
+  auto pendingWork = _pendingWorkPool.allocateAndConstructPoolPtr(std::forward<PendingSend>(pendingSend));
+  _pendingSends.push_back(streamId);
+  state.pending = std::move(pendingWork);
 }
 
-void Http2ProtocolHandler::releasePendingSend(const StreamState& state) noexcept {
-  if (state.fileSend() != nullptr) {
-    --_nbPendingSends;
-  } else if (const PendingStreamingSend* pending = state.streamingSend(); pending != nullptr) {
-    --_nbPendingSends;
+void Http2ProtocolHandler::releasePendingSend(uint32_t streamId, const StreamState& state) noexcept {
+  if (!state.hasPendingSend()) {
+    return;
+  }
+  const auto idIt = std::ranges::find(_pendingSends, streamId);
+  assert(idIt != _pendingSends.end());
+  _pendingSends.erase(idIt);
+  if (const PendingStreamingSend* pending = state.streamingSend(); pending != nullptr) {
     const std::size_t retained = pending->body.size() + pending->trailersData.size();
     assert(retained <= _deferredOutputBytes);
     _deferredOutputBytes -= retained;
@@ -748,7 +753,7 @@ ErrorCode Http2ProtocolHandler::sendFileBody(uint32_t streamId, FilePayload file
   static constexpr bool kEndStreamAfterBody = true;
   const ErrorCode err = sendPendingFileBody(streamId, filePayload, kEndStreamAfterBody, fileReadBudget(1));
   if (err == ErrorCode::NoError && filePayload.length != 0) {
-    deferSend(_streams[streamId], PendingFileSend{std::move(filePayload)});
+    deferSend(streamId, PendingFileSend{std::move(filePayload)});
   }
   return err;
 }
@@ -813,62 +818,59 @@ bool Http2ProtocolHandler::outputBlocksInput() const noexcept {
 
 void Http2ProtocolHandler::onOutputWritten(std::size_t bytesWritten) {
   assert(bytesWritten != 0);
-  _connection.onOutputWritten(bytesWritten);
   _lastOutputWrite = _pCtx->connections.now;
-  if (_nbPendingSends != 0 && !_connection.hasPendingOutput()) {
+  if (_connection.outputHoldsData()) {
+    _lastDataWrite = _lastOutputWrite;
+  }
+  _connection.onOutputWritten(bytesWritten);
+  if (!_pendingSends.empty() && !_connection.hasPendingOutput()) {
     flushPendingSends();
   }
 }
 
-bool Http2ProtocolHandler::hasSendCredit(uint32_t streamId) noexcept {
-  const Http2Stream* pStream = _connection.getStream(streamId);
-  // A stream with a pending send is open (see flushPendingSends()).
-  assert(pStream != nullptr);
-  return _connection.connectionSendWindow() > 0 && pStream->sendWindow() > 0;
-}
-
 void Http2ProtocolHandler::flushPendingSends() {
-  // Only the streams up to the last one with a pending send are visited: the scan stops once all of them were. Erasing
-  // an entry while iterating moves another one to its place only if it was not visited yet, so each entry is visited
-  // once.
-  std::size_t nbToVisit = _nbPendingSends;
+  const auto nbPendingSends = _pendingSends.size();
   // The file sends share the read-ahead room (the streaming sends counted among them, which only lowers their share).
-  const std::size_t fileReadShare = fileReadBudget(_nbPendingSends);
-  for (auto it = _streams.begin(); nbToVisit != 0;) {
-    assert(it != _streams.end());
+  const std::size_t fileReadShare = fileReadBudget(nbPendingSends);
+  // Each stream sends as much as the credit left by the previous ones allows. When the credit of the connection does
+  // not suffice for all of them, the next flush starts with the first one that the previous ones left without enough:
+  // each gets its turn, whatever the others could send. A flush that sends nothing keeps the order (one also follows
+  // the write of the output that used all the credit).
+  auto nextFirstPos = nbPendingSends;
+  bool creditUsed = false;
+  for (decltype(_pendingSends)::size_type pos = 0; pos < _pendingSends.size();) {
+    const uint32_t streamId = _pendingSends[pos];
+    const auto it = _streams.find(streamId);
+    // The streams closed or reset meanwhile forgot their pending send (see releasePendingSend()).
+    assert(it != _streams.end() && _connection.getStream(streamId) != nullptr);
     StreamState& state = it->second;
-    if (!state.hasPendingSend()) {
-      ++it;
-      continue;
-    }
-    --nbToVisit;
-    const uint32_t streamId = it->first;
 
-    // onStreamReset / onStreamClosed erase from _streams before flush runs,
-    // so all entries here have a live stream.
-    assert(_connection.getStream(streamId) != nullptr && "pending send references a dead stream");
-
-    bool sent;
-    bool progressed;
-    if (PendingFileSend* pFileSend = state.fileSend(); pFileSend != nullptr) {
-      // File + trailers is unreachable via the public HttpResponse API (trailerAddLine
-      // requires an in-memory body, which file() clears), so endStreamAfterBody is always true.
-      constexpr bool endStreamAfterBody = true;
-      const std::size_t lengthBefore = pFileSend->filePayload.length;
-      const ErrorCode err = sendPendingFileBody(streamId, pFileSend->filePayload, endStreamAfterBody, fileReadShare);
-      if (err != ErrorCode::NoError) [[unlikely]] {
-        --_nbPendingSends;
-        it = _streams.erase(it);
-        _connection.sendRstStream(streamId, err);
-        continue;
+    bool sent = false;
+    bool progressed = false;
+    // Without credit left on the connection, nothing can be sent on this stream, nor on the next ones.
+    if (_connection.connectionSendWindow() > 0) {
+      if (PendingFileSend* pFileSend = state.fileSend(); pFileSend != nullptr) {
+        // File + trailers is unreachable via the public HttpResponse API (trailerAddLine
+        // requires an in-memory body, which file() clears), so endStreamAfterBody is always true.
+        constexpr bool endStreamAfterBody = true;
+        const std::size_t lengthBefore = pFileSend->filePayload.length;
+        const ErrorCode err = sendPendingFileBody(streamId, pFileSend->filePayload, endStreamAfterBody, fileReadShare);
+        if (err != ErrorCode::NoError) [[unlikely]] {
+          _pendingSends.erase(_pendingSends.begin() + pos);
+          _streams.erase(it);
+          _connection.sendRstStream(streamId, err);
+          continue;
+        }
+        sent = pFileSend->filePayload.length == 0;
+        progressed = pFileSend->filePayload.length != lengthBefore;
+      } else {
+        PendingStreamingSend& pending = *state.streamingSend();
+        const std::size_t sizeBefore = pending.body.size();
+        // Its trailers never wait without body: they are sent with its end.
+        assert(sizeBefore != 0);
+        sent = sendPendingStreamingBody(streamId, pending);
+        progressed = pending.body.size() != sizeBefore;
       }
-      sent = pFileSend->filePayload.length == 0;
-      progressed = pFileSend->filePayload.length != lengthBefore;
-    } else {
-      PendingStreamingSend& pending = *state.streamingSend();
-      const std::size_t sizeBefore = pending.body.size();
-      sent = sendPendingStreamingBody(streamId, pending);
-      progressed = pending.body.size() != sizeBefore;
     }
     if (!sent) {
       // A flush follows any input, a PING for instance: only the bytes sent on the stream restart its idle time, or the
@@ -878,12 +880,18 @@ void Http2ProtocolHandler::flushPendingSends() {
         state.deadline = streamIdleDeadline();
       }
       state.waitsForOutput = progressed;
-      ++it;
+      if (creditUsed && nextFirstPos == nbPendingSends && _connection.connectionSendWindow() <= 0 &&
+          _connection.getStream(streamId)->sendWindow() > 0) {
+        nextFirstPos = pos;
+      }
+      creditUsed = creditUsed || progressed;
+      ++pos;
       continue;
     }
 
+    creditUsed = true;
+    _pendingSends.erase(_pendingSends.begin() + pos);
     state.pending.reset();
-    --_nbPendingSends;
 
     // Every call site that leaves a pending send (dispatchRequest, onAsyncTaskCompleted, handleStreamingRequest)
     // immediately follows up with releaseStreamAfterResponse(it), so it->second.hasRequest() is impossible.
@@ -893,7 +901,11 @@ void Http2ProtocolHandler::flushPendingSends() {
 
     // The deferred body completed outside frame processing (from onOutputWritten): the stream has no other active
     // state, finalize its connection-level lifecycle (active-stream accounting + retention).
-    it = closeAnsweredStream(it);
+    closeAnsweredStream(it);
+  }
+  // No stream is forgotten once the credit of the connection is used up, thus after the position found.
+  if (nextFirstPos != nbPendingSends) {
+    std::ranges::rotate(_pendingSends, _pendingSends.begin() + nextFirstPos);
   }
 }
 
@@ -1034,11 +1046,11 @@ void Http2ProtocolHandler::handleStreamingRequest(StreamsMap::iterator it, const
     const std::string_view pendingBody = pendingBuffer;
     RawChars pendingTrailers = transport.extractPendingTrailers();
     _deferredOutputBytes += pendingBody.size() + pendingTrailers.size();
-    deferSend(state, PendingStreamingSend{
-                         .storage = HttpMessageData(std::move(pendingBuffer)),
-                         .body = pendingBody,
-                         .trailersData = std::move(pendingTrailers),
-                     });
+    deferSend(streamId, PendingStreamingSend{
+                            .storage = HttpMessageData(std::move(pendingBuffer)),
+                            .body = pendingBody,
+                            .trailersData = std::move(pendingTrailers),
+                        });
   }
 
   // The status sent, set by the handler or changed by the response middleware.
@@ -1468,7 +1480,7 @@ Http2ProtocolHandler::SendResult Http2ProtocolHandler::sendResponse(HttpRequestV
     _deferredOutputBytes += bodyView.size() + pendingSend.trailersData.size();
     [[maybe_unused]] const bool sent = sendPendingStreamingBody(streamId, pendingSend);
     assert(!sent && "a body exceeding the flow-control windows cannot be sent at once");
-    deferSend(_streams[streamId], std::move(pendingSend));
+    deferSend(streamId, std::move(pendingSend));
     return {ErrorCode::NoError, status};  // trailers (if any) ride with the pending send
   }
 
@@ -1677,21 +1689,24 @@ bool Http2ProtocolHandler::onSweep(std::chrono::steady_clock::time_point now, bo
     }
     const uint32_t streamId = it->first;
     if (streamState.hasPendingSend()) {
-      // A response waiting for the output, as it holds frames of the stream or as the stream has credit (granted since
-      // the last flush, which only runs once the output is written), progresses as the client reads the output: its
-      // wait restarts from the last write. A slow but steady reader keeps it, even when the output read ahead of the
-      // socket (see fileReadBudget()) takes longer than streamIdleTimeout to write.
-      const auto outputDeadline = DeadlineAfter(_lastOutputWrite, _pCtx->config.http2.streamIdleTimeout);
-      if (now <= outputDeadline && _connection.hasPendingOutput() &&
-          (streamState.waitsForOutput || hasSendCredit(streamId))) {
-        streamState.deadline = outputDeadline;
-        ++it;
-        continue;
+      // A response whose frames wait in the output progresses as the client reads it. So does a response with credit of
+      // its own: it waits for the output (a flush only starts once it is written) or for its turn with the credit of
+      // the connection, used by the other streams. The wait of both restarts from the last write of DATA, whatever its
+      // stream: a slow but steady reader keeps them, even when the output read ahead of the socket (see
+      // fileReadBudget()), or the turns of the others, take longer than streamIdleTimeout.
+      const Http2Stream* pStream = _connection.getStream(streamId);
+      assert(pStream != nullptr);  // a stream with a pending send is open (see flushPendingSends())
+      if (streamState.waitsForOutput || pStream->sendWindow() > 0) {
+        streamState.deadline = DeadlineAfter(_lastDataWrite, _pCtx->config.http2.streamIdleTimeout);
+        if (now <= streamState.deadline) {
+          ++it;
+          continue;
+        }
       }
       // The rest of the response waited for the client without progress for streamIdleTimeout: its memory is released.
       log::debug("HTTP/2 stream {} reset: its response made no progress for streamIdleTimeout", streamId);
       _pCtx->telemetry.counterAdd("aeronet.http2.streams.closed_for_idle_timeout");
-      releasePendingSend(streamState);
+      releasePendingSend(streamId, streamState);
       it = _streams.erase(it);
       _connection.sendRstStream(streamId, ErrorCode::Cancel);
       continue;

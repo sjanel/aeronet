@@ -109,9 +109,9 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// before its end, the pending sends refilling it each time it is.
   [[nodiscard]] bool outputBlocksInput() const noexcept override;
 
-  /// Records the write as progress of the client: of the responses waiting for the output (see
-  /// StreamState::waitsForOutput), and of the connection for its PING keepalive. Resumes the pending sends once the
-  /// output is written.
+  /// Records the write as progress of the client: of the connection for its PING keepalive and, if the output holds
+  /// DATA, of the responses waiting for the output or for their turn with the credit of the connection (see onSweep()).
+  /// Resumes the pending sends once the output is written.
   void onOutputWritten(std::size_t bytesWritten) override;
 
   void discardPendingOutput() noexcept override { _connection.discardPendingOutput(); }
@@ -131,8 +131,8 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
     }
 #endif
     _streams.clear();
+    _pendingSends.clear();
     _deferredOutputBytes = 0;
-    _nbPendingSends = 0;
 
     // Detach callbacks to avoid generating new outbound frames while the transport is closing.
     _connection.setEventSink(nullptr);
@@ -359,10 +359,10 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
 
   /// Keeps the rest of the response body of a stream, sent as flow-control credit is granted (see flushPendingSends()).
   template <class PendingSend>
-  void deferSend(StreamState& state, PendingSend&& pendingSend);
+  void deferSend(uint32_t streamId, PendingSend&& pendingSend);
 
   /// Forgets the pending send of a stream about to be erased, if any.
-  void releasePendingSend(const StreamState& state) noexcept;
+  void releasePendingSend(uint32_t streamId, const StreamState& state) noexcept;
 
   [[nodiscard]] bool responseExceedsPendingLimits(uint32_t streamId, const HttpResponse& response, bool isHeadMethod);
 
@@ -390,12 +390,9 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// Shared by the DATA-END_STREAM path and the trailing-HEADERS (trailers) path.
   void finalizeRequestBodyAndDispatch(StreamsMap::iterator it);
 
-  /// Continue the pending sends of the streams, as far as the flow-control windows allow.
+  /// Continue the pending sends of the streams, as far as the flow-control windows allow. They take turns with the
+  /// credit of the connection when it does not suffice for all of them.
   void flushPendingSends();
-
-  /// Whether the flow-control windows of the connection and of the stream (known to the connection) allow sending DATA
-  /// on it.
-  [[nodiscard]] bool hasSendCredit(uint32_t streamId) noexcept;
 
   /// The most bytes of their file that each of 'nbFileSends' file sends may read now (see the definition).
   [[nodiscard]] std::size_t fileReadBudget(std::size_t nbFileSends) const noexcept;
@@ -493,11 +490,17 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// _pendingStreamingSends, _pendingAsyncTasks, and _tunnelStreams).
   StreamsMap _streams;
 
+  // The streams with a pending send (see StreamState::hasPendingSend()), in the order in which the next flush serves
+  // them.
+  vector<uint32_t> _pendingSends;
+
   // Bytes owned by flow-control-deferred in-memory response bodies and trailers across all streams.
   std::size_t _deferredOutputBytes{0};
 
-  // The time of the event loop iteration of the last write of the output (see onOutputWritten()).
+  // The time of the event loop iteration of the last write of the output, and of the last one of an output holding DATA
+  // (see onOutputWritten()).
   std::chrono::steady_clock::time_point _lastOutputWrite;
+  std::chrono::steady_clock::time_point _lastDataWrite;
 
   ::aeronet::internal::ServerContext* _pCtx;
   // Connection owning this handler.
@@ -510,9 +513,6 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   std::unique_ptr<ITunnelBridge> _tunnelBridge;
 
   NativeHandle _fd;
-
-  // Number of streams with a pending send (see StreamState::hasPendingSend()): the flushes look for them only if any.
-  uint32_t _nbPendingSends{0};
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   // Async tasks of closed streams whose deferred work is still running: destroyed when it completes.

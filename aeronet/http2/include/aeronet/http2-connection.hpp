@@ -168,6 +168,10 @@ class Http2Connection {
     return _outputBlocksSize + _outputBuffer.size() - _outputWritePos;
   }
 
+  /// Whether DATA bytes were queued since the output was last empty: they are part of the pending output, or of what
+  /// was written of it.
+  [[nodiscard]] bool outputHoldsData() const noexcept { return _outputHoldsData; }
+
   /// Notify that output was successfully written to the transport.
   /// @param bytesWritten Number of bytes written
   void onOutputWritten(std::size_t bytesWritten);
@@ -617,7 +621,7 @@ class Http2Connection {
   std::chrono::steady_clock::time_point _settingsAckDeadline;
   std::chrono::steady_clock::time_point _pingAckDeadline;
 
-  uint32_t _headerBlockStreamId{0};
+  uint32_t _headerBlockStreamId{0};  // the stream whose field block waits for a CONTINUATION frame, 0 if none
   uint32_t _activeStreamCount{0};
   uint32_t _lastPeerStreamId{0};
   uint32_t _lastLocalStreamId{0};
@@ -667,8 +671,9 @@ class Http2Connection {
   bool _settingsSent{false};
   bool _settingsAcked{false};
   bool _isServer;
-  bool _expectingContinuation{false};
   bool _headerBlockEndStream{false};
+  // See outputHoldsData()
+  bool _outputHoldsData{false};
   ClosedStreamsPruning _closedStreamsPruning{ClosedStreamsPruning::Immediate};
 };
 
