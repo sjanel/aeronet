@@ -533,7 +533,7 @@ uint32_t TlsHttp2Client::connect(std::string_view authority,
 }
 
 uint32_t TlsHttp2Client::sendConnect(std::string_view authority,
-                                     const std::vector<std::pair<std::string, std::string>>& headers) {
+                                     const std::vector<std::pair<std::string, std::string>>& headers, bool endStream) {
   if (!_connected) {
     log::warn("HTTP/2 client not connected");
     return 0;
@@ -552,7 +552,7 @@ uint32_t TlsHttp2Client::sendConnect(std::string_view authority,
     hdrs.append(MakeHttp1HeaderLine(lname, value));
   }
 
-  auto err = _http2Connection->sendHeaders(streamId, http::StatusCode{}, HeadersView(hdrs), false);
+  auto err = _http2Connection->sendHeaders(streamId, http::StatusCode{}, HeadersView(hdrs), endStream);
   if (err != http2::ErrorCode::NoError) {
     log::error("Failed to send CONNECT HEADERS: {}", http2::ErrorCodeName(err));
     return 0;

@@ -46,6 +46,21 @@ constexpr std::size_t kTunnelFloodBytes = 64UL << 20U;
 constexpr std::size_t kTunnelBufferedBound = 48UL << 20U;
 constexpr int kTestEndBufferSize = 256 * 1024;
 
+// Reads the non-blocking socket 'fd' into 'input' until the end of its input, for at most 'timeout'. Returns whether
+// it ended.
+bool ReadUntilEnd(NativeHandle fd, std::string& input, std::chrono::milliseconds timeout) {
+  for (const auto deadline = std::chrono::steady_clock::now() + timeout; std::chrono::steady_clock::now() < deadline;) {
+    const int64_t nbReceived = test::RecvAppend(fd, input, 1024);
+    if (nbReceived == 0) {
+      return true;
+    }
+    if (nbReceived < 0) {
+      std::this_thread::sleep_for(1ms);
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 TEST(Http2ConnectTest, BasicTunneling) {
@@ -68,6 +83,32 @@ TEST(Http2ConnectTest, BasicTunneling) {
   client.receiveTunnelData(received, streamId);
   std::string_view receivedStr(received.data(), received.size());
   EXPECT_EQ(receivedStr, payload);
+}
+
+// A client with nothing to send ends the stream with its CONNECT HEADERS (RFC 9113 §8.5: END_STREAM is the TCP FIN):
+// the target reads the end of its input, and may still answer.
+TEST(Http2ConnectTest, ConnectEndingTheStreamHalfClosesTheTarget) {
+  test::TlsHttp2TestServer ts;
+  AllowConnectHost(ts, "127.0.0.1");
+  test::TlsHttp2Client client(ts.port());
+  ASSERT_TRUE(client.isConnected());
+
+  constexpr std::string_view kReply = "sent-after-the-end-of-the-client";
+  uint32_t streamId = 0;
+  {
+    test::LoopbackPeer upstream;
+    streamId = client.sendConnect("127.0.0.1:" + std::to_string(upstream.port()), {}, /*endStream=*/true);
+    ASSERT_GT(streamId, 0U);
+    const NativeHandle upstreamFd = upstream.accept();
+    std::string upstreamInput;
+    EXPECT_TRUE(ReadUntilEnd(upstreamFd, upstreamInput, 3s));
+    EXPECT_TRUE(upstreamInput.empty());
+    test::sendAll(upstreamFd, kReply);
+  }  // the target closes: the stream ends
+
+  const auto response = client.waitAndGetResponse(streamId, 5s).value_or(test::TlsHttp2Client::Response{});
+  EXPECT_EQ(response.statusCode, 200);
+  EXPECT_EQ(response.body, kReply);
 }
 
 TEST(Http2ConnectTest, DnsFailureReturns502) {
@@ -392,15 +433,7 @@ TEST(Http2ConnectTest, LingeringCloseClosesTheTunnelsOfTheConnection) {
 
     // The client keeps its connection open: the upstream is closed all the same.
     std::string upstreamInput;
-    int64_t nbReceived = -1;
-    for (const auto deadline = std::chrono::steady_clock::now() + 3s;
-         nbReceived != 0 && std::chrono::steady_clock::now() < deadline;) {
-      nbReceived = test::RecvAppend(upstreamFd, upstreamInput, 1024);
-      if (nbReceived < 0) {
-        std::this_thread::sleep_for(1ms);
-      }
-    }
-    EXPECT_EQ(nbReceived, 0);
+    EXPECT_TRUE(ReadUntilEnd(upstreamFd, upstreamInput, 3s));
     EXPECT_TRUE(upstreamInput.empty());
   }
   // The client closed its connection: the lingering close ends.

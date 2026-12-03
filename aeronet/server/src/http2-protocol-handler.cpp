@@ -450,10 +450,9 @@ void Http2ProtocolHandler::onData(uint32_t streamId, std::span<const std::byte> 
 
   // A CONNECT waiting for its target resolution or connection: keep the data until the tunnel is established. Its
   // receive window is held meanwhile (see handleConnectRequest()), which bounds this buffer by the initial stream
-  // window.
+  // window. The end of the client side, if any, is forwarded then too (see onTunnelResolved()).
   if (state.tunnelPending) {
     state.request->bodyBuffer.append(reinterpret_cast<const char*>(data.data()), data.size());
-    state.tunnelPendingEndStream = state.tunnelPendingEndStream || endStream;
     return;
   }
 
@@ -1076,8 +1075,12 @@ void Http2ProtocolHandler::dispatchRequest(StreamsMap::iterator it) {
     handleConnectRequest(streamId, req);
     it = _streams.find(streamId);
     if (it->second.tunnelUpstreamFd != kInvalidHandle) {
-      // A successful CONNECT remains active until both sides of the tunnel close.
+      // A successful CONNECT remains active until both sides of the tunnel close. A client with nothing to send ended
+      // its side with its HEADERS: the upstream gets the end of its input, and may still answer.
       recycleRequest(it->second.request);
+      if (tunnelClientEnded(streamId)) {
+        _tunnelBridge->shutdownTunnelWrite(it->second.tunnelUpstreamFd);
+      }
     } else if (!it->second.tunnelPending) {
       releaseStreamAfterResponse(it);
     }
@@ -1279,11 +1282,12 @@ void Http2ProtocolHandler::onTunnelResolved(uint32_t streamId, NativeHandle upst
   establishTunnel(streamId, upstreamFd);
   log::debug("HTTP/2 CONNECT tunnel established on stream {} → {}", streamId, it->second.request->request.authority());
 
-  // Forward what the client sent while the target was resolved, then drop the request.
+  // Forward what the client sent while the target was resolved, then drop the request. A failed write closes the
+  // upstream, and the stream with it if the client ended its side: whether it did is known before.
   it = _streams.find(streamId);
   StreamState& state = it->second;
   const RawChars earlyData = std::move(state.request->bodyBuffer);
-  const bool clientEnded = state.tunnelPendingEndStream;
+  const bool clientEnded = tunnelClientEnded(streamId);
   recycleRequest(state.request);
   // The receive window, held while resolving, stays held while the upstream has not written these bytes (see
   // onTunnelUpstreamDrained()).
@@ -1294,6 +1298,15 @@ void Http2ProtocolHandler::onTunnelResolved(uint32_t streamId, NativeHandle upst
   if (clientEnded) {
     _tunnelBridge->shutdownTunnelWrite(upstreamFd);
   }
+}
+
+bool Http2ProtocolHandler::tunnelClientEnded(uint32_t streamId) {
+  // The server ends its side of a tunnel only when its upstream closes, which closes the tunnel: a tunnel stream on
+  // which the client can no longer send was ended by the client, with END_STREAM on a DATA frame, or on its HEADERS
+  // when it had nothing to send (RFC 9113 §8.5: END_STREAM is the TCP FIN).
+  const Http2Stream* pStream = _connection.getStream(streamId);
+  assert(pStream != nullptr);
+  return !pStream->canReceive();
 }
 
 void Http2ProtocolHandler::failPendingTunnel(uint32_t streamId, http::StatusCode statusCode, std::string_view reason) {

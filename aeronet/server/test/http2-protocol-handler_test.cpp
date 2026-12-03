@@ -1443,6 +1443,56 @@ TEST(Http2ProtocolHandler, ConnectTunnelClientEndStreamHalfClosesTunnel) {
   EXPECT_EQ(loop.handler.connection().activeStreamCount(), 0U);
 }
 
+// A client with nothing to send ends the stream with its CONNECT HEADERS (RFC 9113 §8.5: END_STREAM is the TCP FIN):
+// the upstream gets the end of its input once the tunnel is established, and may still answer.
+TEST(Http2ProtocolHandler, ConnectEndingTheStreamHalfClosesTheUpstream) {
+  Router router;
+  router.setDefault([](const HttpRequestView&) { return HttpResponse(200); });
+  constexpr NativeHandle kFakeUpstreamFd = 42;
+
+  for (const bool resolveInBackground : {false, true}) {
+    SCOPED_TRACE(resolveInBackground ? "pending tunnel" : "established tunnel");
+    Http2ProtocolLoopback loop(router, WithTunnelBridge{});
+    loop.connect();
+
+    vector<NativeHandle> shutdownFds;
+    MockTunnelBridge& bridge = *loop.tunnelBridge;
+    bridge.resolveInBackground = resolveInBackground;
+    bridge.onSetup = [](uint32_t, std::string_view, uint16_t) -> NativeHandle { return kFakeUpstreamFd; };
+    bridge.onShutdownWrite = [&](NativeHandle upstreamFd) { shutdownFds.push_back(upstreamFd); };
+
+    RawChars conn;
+    conn.append(MakeHttp1HeaderLine(":method", "CONNECT"));
+    conn.append(MakeHttp1HeaderLine(":authority", "example.com:443"));
+    ASSERT_EQ(loop.client.sendHeaders(1, http::StatusCode{}, HeadersView(conn), true), ErrorCode::NoError);
+    loop.pumpClientToServer();
+    if (resolveInBackground) {
+      // Nothing to half-close before the tunnel is established.
+      ASSERT_TRUE(loop.handler.isTunnelPending(1));
+      EXPECT_TRUE(shutdownFds.empty());
+      loop.handler.onTunnelResolved(1, kFakeUpstreamFd);
+    }
+    loop.pumpServerToClient();
+
+    ASSERT_TRUE(loop.handler.isTunnelStream(1));
+    ASSERT_FALSE(loop.clientHeaders.empty());
+    EXPECT_EQ(GetHeaderValue(loop.clientHeaders.back(), ":status"), "200");
+    EXPECT_FALSE(loop.clientHeaders.back().endStream);
+    EXPECT_EQ(shutdownFds, vector<NativeHandle>{kFakeUpstreamFd});
+
+    // The upstream still answers, until it closes.
+    constexpr std::string_view kReply = "reply-after-the-client-end";
+    ASSERT_EQ(loop.handler.injectTunnelData(1, std::as_bytes(std::span<const char>(kReply.data(), kReply.size()))),
+              ErrorCode::NoError);
+    loop.handler.closeTunnelByUpstreamFd(kFakeUpstreamFd);
+    loop.pumpServerToClient();
+    ASSERT_EQ(loop.clientData.size(), 2U);
+    EXPECT_EQ(loop.clientData.front().data, kReply);
+    EXPECT_TRUE(loop.clientData.back().endStream);
+    EXPECT_EQ(loop.handler.connection().activeStreamCount(), 0U);
+  }
+}
+
 TEST(Http2ProtocolHandler, ConnectTunnelClosedByUpstreamSendsEndStream) {
   Router router;
   router.setDefault([](const HttpRequestView&) { return HttpResponse(200); });
@@ -8542,9 +8592,10 @@ TEST(Http2ProtocolHandler, ResponseCutByTheCreditOfTheConnectionIsServedFirstNex
     loop.pumpClientToServer();
     loop.pumpServerToClient();
   }
-  EXPECT_GE(loop.receivedData(1).size(), kConnectionWindowSize + (3U * kCredit));
+  EXPECT_GE(loop.receivedData(1).size(), kConnectionWindowSize + (static_cast<std::size_t>(3U * kCredit)));
   EXPECT_GE(loop.receivedData(3).size(), 3U * kCredit);
-  EXPECT_EQ(loop.receivedData(1).size() + loop.receivedData(3).size(), kConnectionWindowSize + (8U * (kCredit + 1U)));
+  EXPECT_EQ(loop.receivedData(1).size() + loop.receivedData(3).size(),
+            kConnectionWindowSize + (static_cast<std::size_t>(8U * (kCredit + 1U))));
 }
 
 // So is a response cut by the end of another one: the last bytes of the responses that complete use credit too.
@@ -8603,8 +8654,9 @@ TEST(Http2ProtocolHandler, ResponsesWaitingForTheirTurnAreKeptWhileTheOthersProg
                  [&body](const HttpRequestView&) { return HttpResponse(200, std::string(body)); });
 
   Http2ProtocolLoopback loop(router, 16U << 20U, Http2ProtocolLoopback::kDefaultBufferBytes, kLargeStreamWindowSize);
-  static constexpr std::string_view kPaths[]{"/string", "/string", "/string", "/string",
-                                             "/string", "/string", "/string", "/string"};
+  static constexpr std::string_view kPaths[]{
+      "/string", "/string", "/string", "/string", "/string", "/string", "/string", "/string",
+  };
   StartResponsesWithoutConnectionCredit(loop, kPaths);
 
   // A credit every 10 s: 80 s between two turns.

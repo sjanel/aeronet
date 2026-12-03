@@ -306,10 +306,8 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
     PoolPtr<PendingWork> pending;
     NativeHandle tunnelUpstreamFd{kInvalidHandle};  ///< Valid if this is a CONNECT tunnel stream
     /// True while the target host name of the CONNECT request is resolved, or the connection to the target in progress.
-    /// The DATA received meanwhile is kept in request.bodyBuffer, and tunnelPendingEndStream tells whether the client
-    /// already ended its side.
+    /// The DATA received meanwhile is kept in request.bodyBuffer.
     bool tunnelPending{false};
-    bool tunnelPendingEndStream{false};
     /// True while the pending send of the stream waits for the output of the connection to be written: the last flush
     /// of the pending sends (or the response) queued frames of the stream, and the next one only runs once the whole
     /// output is written (see flushPendingSends()). The writes of the output are then the progress of the stream (see
@@ -440,6 +438,9 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
 
   // Answer 200 to the CONNECT request of the stream, which tunnels with upstreamFd from now on.
   void establishTunnel(uint32_t streamId, NativeHandle upstreamFd);
+
+  // Whether the client of the established tunnel of the stream ended its side (END_STREAM).
+  [[nodiscard]] bool tunnelClientEnded(uint32_t streamId);
 
   /// Emit metrics, account the request in the server statistics and end its trace span.
   void onRequestCompleted(HttpRequestView& request, http::StatusCode status);
