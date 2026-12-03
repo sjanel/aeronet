@@ -4547,6 +4547,46 @@ TEST(Http2ProtocolHandler, ConnectionWindowUpdateNotifiesEachTunnelOnce) {
   EXPECT_EQ(notified.size(), 1U);
 }
 
+// An increase of SETTINGS_INITIAL_WINDOW_SIZE is credit for every stream (RFC 9113 §6.9.2): the relay of each tunnel,
+// which may wait for credit on its stream, is resumed as for a WINDOW_UPDATE, once its window grew.
+TEST(Http2ProtocolHandler, InitialWindowSizeIncreaseNotifiesEachTunnel) {
+  Router router;
+  Http2ProtocolLoopback loop(router, WithTunnelBridge{});
+  loop.connect();
+
+  constexpr NativeHandle kUpstreamFd1 = 101;
+  constexpr NativeHandle kUpstreamFd3 = 103;
+  MockTunnelBridge& bridge = *loop.tunnelBridge;
+  bridge.onSetup = [](uint32_t streamId, std::string_view, uint16_t) -> NativeHandle {
+    return streamId == 1 ? kUpstreamFd1 : kUpstreamFd3;
+  };
+  for (const uint32_t streamId : {1U, 3U}) {
+    RawChars connect;
+    connect.append(MakeHttp1HeaderLine(":method", "CONNECT"));
+    connect.append(MakeHttp1HeaderLine(":authority", "example.com:443"));
+    ASSERT_EQ(loop.client.sendHeaders(streamId, http::StatusCode{}, HeadersView(connect), false), ErrorCode::NoError);
+  }
+  loop.pumpClientToServer();
+  loop.pumpServerToClient();
+  ASSERT_EQ(loop.handler.tunnelUpstreams().size(), 2U);
+
+  vector<NativeHandle> notified;
+  bridge.onWindowUpdate = [&notified, &loop](NativeHandle upstreamFd) {
+    notified.push_back(upstreamFd);
+    for (const uint32_t streamId : {1U, 3U}) {
+      EXPECT_EQ(loop.handler.connection().getStream(streamId)->sendWindow(),
+                static_cast<int32_t>(kDefaultInitialWindowSize));
+    }
+  };
+  // No credit for the streams anymore: nothing to resume.
+  loop.feedHandler(InitialWindowSizeSettings(0));
+  EXPECT_TRUE(notified.empty());
+
+  loop.feedHandler(InitialWindowSizeSettings(kDefaultInitialWindowSize));
+  std::ranges::sort(notified);
+  EXPECT_EQ(notified, (vector<NativeHandle>{kUpstreamFd1, kUpstreamFd3}));
+}
+
 // ============== Multiple Concurrent Streams Tests ==============
 
 TEST(Http2ProtocolHandler, MultipleConcurrentRequestsOnDifferentStreams) {

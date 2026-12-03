@@ -1639,6 +1639,7 @@ Http2Connection::ProcessResult Http2Connection::handleSettingsFrame(FrameHeader 
 
   // A single pass over the streams, regardless of the number of occurrences in the frame. A closed stream, retained for
   // its late frames, has no window anymore (RFC 9113 §6.9.2): whatever credit the peer granted on it cannot overflow.
+  uint32_t windowIncrease = 0;
   if (newInitialWindowSize != kUnsetWindowSizeValue) {
     for (auto& [id, stream] : _streams) {
       if (stream.isClosed()) {
@@ -1649,6 +1650,9 @@ Http2Connection::ProcessResult Http2Connection::handleSettingsFrame(FrameHeader 
         return connectionError(err, ErrorMsg::WindowSizeUpdateOverflow);
       }
     }
+    if (newInitialWindowSize > _peerSettings.initialWindowSize) {
+      windowIncrease = newInitialWindowSize - _peerSettings.initialWindowSize;
+    }
     _peerSettings.initialWindowSize = newInitialWindowSize;
   }
 
@@ -1656,6 +1660,12 @@ Http2Connection::ProcessResult Http2Connection::handleSettingsFrame(FrameHeader 
 
   if (_state == ConnectionState::AwaitingSettings) {
     _state = ConnectionState::Open;
+  }
+
+  // An increase is credit granted to every stream, like a WINDOW_UPDATE of the connection: the sink resumes the sends
+  // waiting for it. Notified once the streams are updated, as its callback may finalize some.
+  if (windowIncrease != 0 && _pSink != nullptr) {
+    _pSink->onWindowUpdate(0, windowIncrease);
   }
 
   return ProcessResult{ProcessResult::Action::OutputReady};

@@ -2936,6 +2936,54 @@ TEST(Http2Connection, SettingsInitialWindowSizeDecreaseCanMakeStreamWindowNegati
   EXPECT_TRUE(conn.isOpen());
 }
 
+// An increase of SETTINGS_INITIAL_WINDOW_SIZE is credit granted to every stream (RFC 9113 §6.9.2): the sink is notified
+// as for a WINDOW_UPDATE of the connection, once per frame whatever the number of streams, so that the sends waiting
+// for credit resume. A decrease, the same value or other settings grant nothing.
+TEST(Http2Connection, SettingsInitialWindowSizeIncreaseIsNotifiedAsCreditForEveryStream) {
+  struct WindowUpdate {
+    uint32_t streamId;
+    uint32_t increment;
+  };
+
+  Http2Config config;
+  Http2Connection conn(config, true);
+  RecordingEventSink connSink(conn);
+  AdvanceToOpenAndDrainSettingsAck(conn);
+  vector<WindowUpdate> windowUpdates;
+  connSink.onWindowUpdateFn = [&windowUpdates](uint32_t streamId, uint32_t increment) {
+    windowUpdates.emplace_back(streamId, increment);
+  };
+  ASSERT_EQ(conn.sendHeaders(1, http::StatusCodeOK, HeadersView{}, false), ErrorCode::NoError);
+  ASSERT_EQ(conn.sendHeaders(3, http::StatusCodeOK, HeadersView{}, false), ErrorCode::NoError);
+
+  const auto feedSettings = [&conn](std::span<const SettingsEntry> entries) {
+    RawBytes settings;
+    WriteSettingsFrame(settings, entries);
+    FeedConnection(conn, settings);
+    (void)DrainPendingOutput(conn);
+  };
+  const SettingsEntry decrease[]{{SettingsParameter::InitialWindowSize, 1000U}};
+  feedSettings(decrease);
+  feedSettings(decrease);
+  const SettingsEntry otherSetting[]{{SettingsParameter::MaxConcurrentStreams, 10U}};
+  feedSettings(otherSetting);
+  EXPECT_TRUE(windowUpdates.empty());
+
+  // The last value of the frame applies.
+  const SettingsEntry increases[]{
+      {SettingsParameter::InitialWindowSize, 5000U},
+      {SettingsParameter::InitialWindowSize, 70000U},
+  };
+  feedSettings(increases);
+  ASSERT_EQ(windowUpdates.size(), 1U);
+  EXPECT_EQ(windowUpdates[0].streamId, 0U);
+  EXPECT_EQ(windowUpdates[0].increment, 69000U);
+  for (const uint32_t streamId : {1U, 3U}) {
+    ASSERT_NE(conn.getStream(streamId), nullptr);
+    EXPECT_EQ(conn.getStream(streamId)->sendWindow(), 70000) << streamId;
+  }
+}
+
 TEST(Http2Connection, SettingsInitialWindowSizeStreamWindowOverflow) {
   Http2Config config;
   Http2Connection conn(config, true);

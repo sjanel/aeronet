@@ -634,8 +634,9 @@ void Http2ProtocolHandler::requestCloseIfGoAwayCompleted() {
 
 void Http2ProtocolHandler::onWindowUpdate(uint32_t streamId, [[maybe_unused]] uint32_t increment) {
   if (streamId == 0) {
-    // Connection-level window update: notify all tunnel streams. A notification may close its tunnel (its upstream
-    // ended), erasing it from _tunnelUpstreams: they are notified from a copy of their upstream fds.
+    // Credit for every stream (a WINDOW_UPDATE of the connection, or a SETTINGS_INITIAL_WINDOW_SIZE increase): notify
+    // all tunnel streams. A notification may close its tunnel (its upstream ended), erasing it from _tunnelUpstreams:
+    // they are notified from a copy of their upstream fds.
     if (_tunnelUpstreams.empty()) {
       return;
     }

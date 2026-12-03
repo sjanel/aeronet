@@ -33,6 +33,8 @@ class EventSink {
 
   virtual void onGoAway(uint32_t lastStreamId, ErrorCode errorCode, std::string_view debugData) = 0;
 
+  /// Flow-control credit was granted: to the stream 'streamId' by a WINDOW_UPDATE, or to every stream (streamId 0) by a
+  /// WINDOW_UPDATE of the connection or an increase of SETTINGS_INITIAL_WINDOW_SIZE (RFC 9113 §6.9.2).
   virtual void onWindowUpdate(uint32_t streamId, uint32_t increment) = 0;
 };
 

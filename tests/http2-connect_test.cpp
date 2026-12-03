@@ -14,8 +14,10 @@
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/http2-config.hpp"
 #include "aeronet/http2-frame-types.hpp"
+#include "aeronet/http2-frame.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/native-handle.hpp"
+#include "aeronet/raw-bytes.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/test_echo_server.hpp"
 #include "aeronet/test_server_fixture.hpp"
@@ -109,6 +111,44 @@ TEST(Http2ConnectTest, ConnectEndingTheStreamHalfClosesTheTarget) {
   const auto response = client.waitAndGetResponse(streamId, 5s).value_or(test::TlsHttp2Client::Response{});
   EXPECT_EQ(response.statusCode, 200);
   EXPECT_EQ(response.body, kReply);
+}
+
+// An increase of SETTINGS_INITIAL_WINDOW_SIZE is credit for every stream (RFC 9113 §6.9.2): the bytes of the target
+// that waited for credit on the stream of their tunnel are relayed.
+TEST(Http2ConnectTest, InitialWindowSizeIncreaseResumesTheTunnel) {
+  test::TlsHttp2TestServer ts;
+  AllowConnectHost(ts, "127.0.0.1");
+  test::TlsHttp2Client client(ts.port());
+  ASSERT_TRUE(client.isConnected());
+
+  // Settings that the HTTP/2 connection of the client does not know: its streams keep their receive window, so that it
+  // grants no credit of its own.
+  const auto writeInitialWindowSize = [&client](uint32_t initialWindowSize) {
+    RawBytes settings;
+    const http2::SettingsEntry entries[]{{http2::SettingsParameter::InitialWindowSize, initialWindowSize}};
+    http2::WriteSettingsFrame(settings, entries);
+    return client.writeAll(settings);
+  };
+  // The tunnel opened next has no credit.
+  ASSERT_TRUE(writeInitialWindowSize(0));
+
+  test::LoopbackPeer upstream;
+  const uint32_t streamId = client.connect("127.0.0.1:" + std::to_string(upstream.port()));
+  ASSERT_GT(streamId, 0U);
+  const NativeHandle upstreamFd = upstream.accept();
+  constexpr std::string_view kReply = "sent-without-credit";
+  test::sendAll(upstreamFd, kReply);
+
+  RawChars received;
+  client.receiveTunnelData(received, streamId, 200ms);
+  EXPECT_TRUE(received.empty());
+
+  ASSERT_TRUE(writeInitialWindowSize(http2::kDefaultInitialWindowSize));
+  for (const auto deadline = std::chrono::steady_clock::now() + 5s;
+       received.size() < kReply.size() && std::chrono::steady_clock::now() < deadline;) {
+    client.receiveTunnelData(received, streamId, 100ms);
+  }
+  EXPECT_EQ(std::string_view(received.data(), received.size()), kReply);
 }
 
 TEST(Http2ConnectTest, DnsFailureReturns502) {
