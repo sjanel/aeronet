@@ -117,11 +117,9 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   void discardPendingOutput() noexcept override { _connection.discardPendingOutput(); }
 
   void onTransportClosing() override {
-    // Close all active tunnel upstream connections before clearing state.
-    for (const auto& [streamId, state] : _streams) {
-      if (state.tunnelUpstreamFd != kInvalidHandle) {
-        _tunnelBridge->closeTunnel(state.tunnelUpstreamFd);
-      }
+    // The connection fails, its tunnels with it (RFC 9113 §8.5): their upstreams are closed before clearing state.
+    for (const auto& [upstreamFd, streamId] : _tunnelUpstreams) {
+      [[maybe_unused]] const bool closed = _tunnelBridge->closeTunnel(upstreamFd, /*streamFailed=*/true);
     }
     _tunnelUpstreams.clear();
 
@@ -145,7 +143,10 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// @return false when a timer of the connection expired: it should be closed.
   [[nodiscard]] bool onSweep(std::chrono::steady_clock::time_point now, bool draining) override;
 
-  [[nodiscard]] bool hasRequestsInProgress() const noexcept override { return _connection.activeStreamCount() != 0; }
+  /// An open stream, or the upstream of a tunnel writing the last bytes of its client after its stream closed.
+  [[nodiscard]] bool hasRequestsInProgress() const noexcept override {
+    return _connection.activeStreamCount() != 0 || !_tunnelUpstreams.empty();
+  }
 
   /// Sends a graceful GOAWAY (NO_ERROR) naming the last stream processed: the client knows that the requests it sent
   /// meanwhile were not, and may send them again on another connection, whatever their method (RFC 9113 §8.7).
@@ -165,8 +166,14 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
     return _connection.sendData(streamId, data, /*endStream=*/false);
   }
 
-  /// Notify the handler that a tunnel upstream fd was closed externally (e.g., upstream EOF).
-  /// Sends an empty DATA frame with END_STREAM to gracefully close the tunnel stream.
+  /// The upstream of a tunnel ended its side (TCP FIN), its bytes all relayed: ends its stream with an empty DATA frame
+  /// with END_STREAM (RFC 9113 §8.5). The client may still send, until it ends its side too.
+  /// @return Whether the tunnel ended on both sides (the client ended its side before): its stream is then closed, and
+  ///         finalized once its upstream closes (see closeTunnelByUpstreamFd())
+  [[nodiscard]] bool endTunnelStream(uint32_t streamId);
+
+  /// Notify the handler that a tunnel upstream fd closes. Its stream, if not closed by the end of both sides of its
+  /// tunnel, fails with RST_STREAM CONNECT_ERROR (RFC 9113 §8.5: a reset, a failed read or write of the upstream).
   void closeTunnelByUpstreamFd(NativeHandle upstreamFd);
 
   /// Tell whether the CONNECT request of the stream waits for the resolution of its target host name, or for the
@@ -343,6 +350,12 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// without GOAWAY.
   void initiateGoAway(ErrorMsg msg);
 
+  /// Whether a GOAWAY was sent or received, and the connection has no stream open, nor tunnel upstream: the upstream of
+  /// a tunnel ended on both sides may still write the last bytes of its client (see ITunnelBridge::closeTunnel()).
+  [[nodiscard]] bool goAwayCompleted() const noexcept {
+    return _connection.goAwayCompleted() && _tunnelUpstreams.empty();
+  }
+
   /// Once the streams served after a GOAWAY of the connection are closed, the connection closes when its output is
   /// written.
   void requestCloseIfGoAwayCompleted();
@@ -507,7 +520,8 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   // Connection owning this handler.
   ::aeronet::ConnectionState* _pConnectionState;
 
-  // Reverse tunnel map: upstream fd → stream ID (needed for closeTunnelByUpstreamFd).
+  // Reverse tunnel map: upstream fd → stream ID (needed for closeTunnelByUpstreamFd). An upstream stays until it
+  // closes: the one of a tunnel ended on both sides may outlive its stream (see ITunnelBridge::closeTunnel()).
   TunnelUpstreamsMap _tunnelUpstreams;  // upstreamFd → streamId
 
   // Null until the first CONNECT request (unless given at construction).

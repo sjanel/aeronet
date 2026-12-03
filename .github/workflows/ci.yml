@@ -432,6 +432,8 @@ jobs:
 
       - name: Build examples
         run: |
+          # clang-tidy runs with each compilation: '-k 0' lets Ninja build everything that does not depend on a failed
+          # step, so that one run reports every warning. The step still fails if any of them failed.
           cmake --build ${BUILD_DIR} --parallel --target \
           aeronet_client \
           aeronet_html \
@@ -450,7 +452,8 @@ jobs:
           aeronet-tls-session-tickets \
           aeronet-websocket-client \
           aeronet-websocket-echo \
-          aeronet-clang-tidy-headers
+          aeronet-clang-tidy-headers \
+          -- -k 0
 
       - name: Generate TLS certificate for ktls example
         run: |

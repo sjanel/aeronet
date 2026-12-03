@@ -432,6 +432,27 @@ TEST_F(HttpConnectDefaultConfig, ClientNotReadingStopsReadingTheUpstream) {
   EXPECT_EQ(test::ReceiveAndDiscard(slowClient.fd(), written, 30s), written);
 }
 
+// A target ending its side (TCP FIN) after its last bytes half-closes the connection of the client: the client reads
+// these bytes, then the end of its input, and may still send to the target.
+TEST_F(HttpConnectDefaultConfig, TargetEndingItsSideHalfClosesTheClient) {
+  test::LoopbackPeer upstream;
+  AllowConnectHost(ts, "127.0.0.1");
+  test::sendAll(fd, "CONNECT 127.0.0.1:" + std::to_string(upstream.port()) + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+  ASSERT_TRUE(RecvConnectResponseHead(fd, 5000ms).starts_with("HTTP/1.1 200"));
+  const NativeHandle upstreamFd = upstream.accept();
+
+  constexpr std::string_view kReply = "sent-before-the-end-of-the-target";
+  test::sendAll(upstreamFd, kReply);
+  ASSERT_TRUE(ShutdownWrite(upstreamFd));
+  const test::ReceivedUntilEnd received = test::RecvUntilEnd(fd, 5s);
+  EXPECT_EQ(received.end, test::ReceivedUntilEnd::End::Closed);
+  EXPECT_EQ(received.data, kReply);
+
+  constexpr std::string_view kLate = "sent-after-the-end-of-the-target";
+  test::sendAll(fd, kLate);
+  EXPECT_EQ(test::recvWithTimeout(upstreamFd, 2000ms, kLate.size()), kLate);
+}
+
 TEST_F(HttpConnectDefaultConfig, UpstreamNotReadingStopsReadingTheClient) {
   test::LoopbackPeer upstream(kTestEndBufferSize);
   AllowConnectHost(ts, "127.0.0.1");

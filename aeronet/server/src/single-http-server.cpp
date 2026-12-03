@@ -635,7 +635,7 @@ SingleHttpServer::CloseStatus SingleHttpServer::handleReadableClient(ConnectionI
 
   // A tunnel endpoint relays raw bytes to its peer.
   if (pCnx->isTunneling() || pCnx->tunnelPending) {
-    return _ctx.tunnels->handleReadable(cnxIt);
+    return _ctx.tunnels->handleReadable(cnxIt, stopOnShortRead);
   }
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
@@ -744,7 +744,7 @@ SingleHttpServer::CloseStatus SingleHttpServer::handleReadableClient(ConnectionI
     cnxIt = connections.iterator(fd);
     pCnx = connections.pConnectionState(fd);
     if (pCnx->isTunneling()) {
-      return _ctx.tunnels->relayInput(cnxIt);
+      return _ctx.tunnels->relayInput(cnxIt, stopOnShortRead);
     }
 
     // A drained read left nothing to read, and later data raises a new event: no need to defer the connection.
