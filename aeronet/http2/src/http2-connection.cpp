@@ -311,8 +311,10 @@ Http2Connection::Http2Connection(const Http2Config& config, bool isServer, traci
       _connectionSendWindow(static_cast<int32_t>(kDefaultInitialWindowSize)),
       _connectionRecvWindow(static_cast<int32_t>(config.connectionWindowSize)),
       // The tables of both endpoints start with the initial size (RFC 9113 §4.3.1), and headerTableSize caps both of
-      // ours. A smaller encoder table needs no signaling: its entries are the newest ones of the table of the peer.
-      _hpackEncoder(std::min(config.headerTableSize, kDefaultHeaderTableSize)),
+      // ours. The decoder of the peer compares the size it advertises with the last size signaled, the initial one
+      // until then: when it is smaller, it expects a size update in the next header block (RFC 7541 §4.2), which the
+      // encoder only sends if its own table changes. Like nghttp2, signal a smaller encoder table, so that both agree.
+      _hpackEncoder(std::min(config.headerTableSize, kDefaultHeaderTableSize), kDefaultHeaderTableSize),
       // Until the peer acknowledges our SETTINGS, its encoder may still use the initial table size: a smaller
       // headerTableSize is applied on the acknowledgement.
       _hpackDecoder(std::max(config.headerTableSize, kDefaultHeaderTableSize), config.maxHeaderListSize,

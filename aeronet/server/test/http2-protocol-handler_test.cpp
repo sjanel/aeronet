@@ -3156,7 +3156,7 @@ namespace {
 // A HEADERS frame of fields encoded by hand, as Http2Connection drops the connection-specific ones. Literals without
 // indexing leave the HPACK dynamic tables of the connection untouched.
 [[nodiscard]] RawBytes MakeRawHeadersFrame(uint32_t streamId, HeadersView fields, bool endStream) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   RawBytes block;
   for (const auto [name, value] : fields) {
     encoder.encode(block, name, value, HpackEncoder::IndexingMode::WithoutIndexing);
