@@ -642,7 +642,8 @@ class Http2Connection {
   uint32_t _lastPeerStreamId{0};
   uint32_t _lastLocalStreamId{0};
 
-  // Security hardening: PRIORITY frames since the last stream opened by the peer (flood mitigation)
+  // Security hardening: PRIORITY frames since the last stream opened by the client, this endpoint or the peer (flood
+  // mitigation, see kMaxPriorityFrames)
   uint32_t _priorityFrameCount{0};
 
   // Security hardening: the streams opened by the peer, and those of them ended by a reset (see

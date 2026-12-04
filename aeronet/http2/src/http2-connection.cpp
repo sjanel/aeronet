@@ -59,10 +59,10 @@ constexpr int32_t ReplenishThreshold(uint32_t windowSize) noexcept { return stat
 // CONTINUATION frames to prevent unbounded memory growth from a CONTINUATION flood attack.
 constexpr std::size_t kMaxHeaderBlockAccumulationSize = 256UL * 1024;
 
-// Security hardening: cap the PRIORITY frames received since the last stream opened by the peer, to prevent an attacker
-// from flooding cheap PRIORITY frames that starve real request processing: each one on a known stream walks its
-// dependency chain (see recordPriority()). ENHANCE_YOUR_CALM is sent when exceeded. A client reprioritizing its streams
-// now and then on a long-lived connection never reaches it.
+// Security hardening: cap the PRIORITY frames received since the last stream opened by the client (the server does not
+// push), to prevent an attacker from flooding cheap PRIORITY frames that starve real request processing: each one on a
+// known stream walks its dependency chain (see recordPriority()). ENHANCE_YOUR_CALM is sent when exceeded. A peer
+// reprioritizing streams now and then on a long-lived connection never reaches it.
 constexpr uint32_t kMaxPriorityFrames = 10000U;
 
 // Security hardening ("Empty Frames Flood", CVE-2019-9518): a DATA frame carrying no data, or a HEADERS or CONTINUATION
@@ -852,6 +852,7 @@ ErrorCode Http2Connection::prepareSendHeaders(uint32_t streamId, bool endStream)
     recordStreamOpened(true);
     if (!isPeerStream(streamId)) {
       _lastLocalStreamId = std::max(_lastLocalStreamId, streamId);
+      _priorityFrameCount = 0;
     }
   }
   Http2Stream* pStream = &it->second;

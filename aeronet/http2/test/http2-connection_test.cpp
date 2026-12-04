@@ -5743,34 +5743,47 @@ TEST(Http2Connection, PriorityFrameFloodOnIdleStreamsIsEnhanceYourCalm) {
   }
 }
 
-// The cap counts the PRIORITY frames on non-existent streams since the last stream the client opened: a long-lived
-// connection whose client now and then reprioritizes its forgotten streams never reaches it, only a flood between two
-// requests does.
+// The cap counts the PRIORITY frames on non-existent streams since the last stream the client opened, on both
+// endpoints: a long-lived connection whose peer now and then reprioritizes forgotten streams never reaches it (a pooled
+// connection of a client for instance), only a flood between two requests does.
 TEST(Http2Connection, PriorityFramesOnUnknownStreamsAreCountedSinceTheLastOpenedStream) {
   static constexpr uint32_t kMaxPriorityFrames = 10000;
-  Http2Config config;
-  Http2Connection conn(config, true);
-  RecordingEventSink connSink(conn);
-  AdvanceToOpenAndDrainSettingsAck(conn);
+  for (const bool isServer : {true, false}) {
+    SCOPED_TRACE(isServer ? "server" : "client");
+    Http2Config config;
+    Http2Connection conn(config, isServer);
+    RecordingEventSink connSink(conn);
+    if (isServer) {
+      AdvanceToOpenAndDrainSettingsAck(conn);
+    } else {
+      AdvanceClientToOpen(conn);
+    }
 
-  // PRIORITY frames on idle streams, above the ones the client opens below.
-  RawBytes priorities;
-  for (uint32_t idx = 0; idx < kMaxPriorityFrames; ++idx) {
-    WritePriorityFrame(priorities, 1001U + (2U * idx), 0, 16, false);
-  }
-  for (const uint32_t streamId : {1U, 3U, 5U}) {
+    // PRIORITY frames on idle streams, above the ones the client opens below.
+    RawBytes priorities;
+    for (uint32_t idx = 0; idx < kMaxPriorityFrames; ++idx) {
+      WritePriorityFrame(priorities, 1001U + (2U * idx), 0, 16, false);
+    }
+    for (const uint32_t streamId : {1U, 3U, 5U}) {
+      FeedConnection(conn, priorities);
+      ASSERT_TRUE(conn.isOpen());
+      if (isServer) {
+        OpenClientStream(conn, streamId);
+      } else {
+        ASSERT_EQ(conn.sendRequestHeaders(streamId, http::Method::GET, true, "/", "example.com", HeadersView{}, true),
+                  ErrorCode::NoError);
+        (void)DrainPendingOutput(conn);
+      }
+    }
     FeedConnection(conn, priorities);
     ASSERT_TRUE(conn.isOpen());
-    OpenClientStream(conn, streamId);
-  }
-  FeedConnection(conn, priorities);
-  ASSERT_TRUE(conn.isOpen());
 
-  RawBytes oneMore;
-  WritePriorityFrame(oneMore, 999, 0, 16, false);
-  const auto res = conn.processInput(oneMore);
-  EXPECT_EQ(res.action, Http2Connection::ProcessResult::Action::Error);
-  EXPECT_EQ(res.errorCode, ErrorCode::EnhanceYourCalm);
+    RawBytes oneMore;
+    WritePriorityFrame(oneMore, 999, 0, 16, false);
+    const auto res = conn.processInput(oneMore);
+    EXPECT_EQ(res.action, Http2Connection::ProcessResult::Action::Error);
+    EXPECT_EQ(res.errorCode, ErrorCode::EnhanceYourCalm);
+  }
 }
 
 // ============================
