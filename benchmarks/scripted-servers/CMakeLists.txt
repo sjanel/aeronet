@@ -49,8 +49,8 @@ if(AERONET_BENCH_ENABLE_PISTACHE)
   FetchContent_Declare(
     pistache
     GIT_REPOSITORY https://github.com/pistacheio/pistache.git
-    GIT_TAG        ddffda861aa49012dcda28f1362d0339e718cd52
-    GIT_SHALLOW    FALSE
+    GIT_TAG        v0.4.26
+    GIT_SHALLOW    TRUE
   )
   
   # Configure Pistache build options - disable SSL for simple HTTP benchmarking
@@ -117,7 +117,7 @@ if(AERONET_BENCH_ENABLE_CROW)
   FetchContent_Declare(
     asio
     GIT_REPOSITORY https://github.com/chriskohlhoff/asio.git
-    GIT_TAG        asio-1-32-0
+    GIT_TAG        asio-1-39-0
     GIT_SHALLOW    TRUE
   )
   FetchContent_MakeAvailable(asio)
@@ -129,7 +129,7 @@ if(AERONET_BENCH_ENABLE_CROW)
   FetchContent_Declare(
     Crow
     GIT_REPOSITORY https://github.com/CrowCpp/Crow.git
-    GIT_TAG        v1.3.3
+    GIT_TAG        v1.3.5
     GIT_SHALLOW    TRUE
   )
   
@@ -164,7 +164,7 @@ if(AERONET_BENCH_ENABLE_BEAST)
     include(FetchContent)
     FetchContent_Declare(
       boost_beast
-      URL https://github.com/boostorg/beast/archive/refs/tags/boost-1.91.0.tar.gz
+      URL https://github.com/boostorg/beast/archive/refs/tags/boost-1.92.0.tar.gz
       DOWNLOAD_EXTRACT_TIMESTAMP TRUE
       # We only need the headers: point SOURCE_SUBDIR at a non-existent dir so
       # FetchContent_MakeAvailable populates the archive without add_subdirectory().
@@ -222,7 +222,7 @@ if(AERONET_BENCH_ENABLE_BEAST)
       set(boost_dep_name boost_${boost_module_id})
       FetchContent_Declare(
         ${boost_dep_name}
-        URL https://github.com/boostorg/${boost_module}/archive/refs/tags/boost-1.91.0.tar.gz
+        URL https://github.com/boostorg/${boost_module}/archive/refs/tags/boost-1.92.0.tar.gz
         DOWNLOAD_EXTRACT_TIMESTAMP TRUE
         # Headers only: SOURCE_SUBDIR points at a non-existent dir so
         # FetchContent_MakeAvailable skips add_subdirectory() on the Boost module.
