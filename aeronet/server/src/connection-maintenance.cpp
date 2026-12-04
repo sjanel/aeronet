@@ -461,7 +461,13 @@ void ConnectionMaintenance::sweepIdleConnections() {
 #endif
     // The timers of the protocol handler (HTTP/2 stream deadlines, PING keepalive, GOAWAY of a drain).
     if (state.protocolHandler) {
+      const NativeHandle fd = cnxIt->fd();
       const bool keep = state.protocolHandler->onSweep(now, ctx.lifecycle.isDraining());
+      if (!keep) {
+        // The connection failed, the tunnels of its streams with it: releasing the connections to their targets may
+        // have moved the entries of the connection storage (Windows).
+        cnxIt = connections.iterator(fd);
+      }
       // The output it queued (408 responses, PING and GOAWAY frames): the connection may receive no event to send it.
       if (state.protocolHandler->hasPendingOutput() && !state.waitingWritable) {
         ctx.io.flushOutbound(cnxIt);

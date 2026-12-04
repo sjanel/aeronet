@@ -1290,6 +1290,61 @@ TEST(Http2Core, ConnectionClosedByTheServerLingersUntilItsClientReadTheWholeOutp
   }
 }
 
+TEST(Http2Core, ConnectionErrorEndsTheOutputWithItsGoAway) {
+  // A response waits for flow-control credit when its client fails the connection, in the same write as the credit
+  // that it grants. The GOAWAY of the connection error is the last frame of the server, which closes the connection
+  // once it is written (RFC 9113 §5.4.1): the whole file was sent behind it.
+  const RawChars content = MakePositionedContent(kSlowDownloadFileSize);
+  test::ScopedTempDir tmpDir;
+  const test::ScopedTempFile file(tmpDir, content);
+  test::TestServer server(
+      HttpServerConfig{}.withHttp2(Http2Config{}.withEnableH2c(true)).withPollInterval(std::chrono::milliseconds{5}));
+  SetSlowDownloadRoutes(server, file.filePath().string());
+
+  // The client never processes the frames of the server: it grants no credit but the initial window of the stream.
+  static constexpr uint32_t kStreamWindow = 1000;
+  ManualH2cClient h2(server.port(), Http2Config{}.withInitialWindowSize(kStreamWindow));
+  h2.sendRequest(1, http::Method::GET, "/file", true);
+  const NativeHandle fd = h2.cnx.fd();
+  std::string received;
+  const auto nbDataBytes = [&received] {
+    std::size_t nbBytes = 0;
+    for (const ParsedFrame& frame : ParseFrames(std::as_bytes(std::span<const char>(received)))) {
+      if (frame.header.type() == FrameType::Data) {
+        nbBytes += frame.payload.size();
+      }
+    }
+    return nbBytes;
+  };
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+  while (nbDataBytes() < kStreamWindow && std::chrono::steady_clock::now() < deadline) {
+    received += test::recvWithTimeout(fd, std::chrono::milliseconds{10}, 1);
+  }
+  ASSERT_EQ(nbDataBytes(), kStreamWindow);
+
+  RawBytes frames;
+  WriteWindowUpdateFrame(frames, 0, 1U << 30U);
+  WriteWindowUpdateFrame(frames, 1, 1U << 30U);
+  // DATA on stream 0: PROTOCOL_ERROR (RFC 9113 §6.1).
+  static constexpr std::byte kPayload[]{std::byte{'b'}, std::byte{'a'}, std::byte{'d'}};
+  WriteFrame(frames, FrameType::Data, 0, 0, static_cast<uint32_t>(std::size(kPayload)));
+  frames.append(kPayload);
+  test::sendAll(fd, std::string_view(reinterpret_cast<const char*>(frames.data()), frames.size()));
+
+  const test::ReceivedUntilEnd rest = test::RecvUntilEnd(fd, std::chrono::seconds{2});
+  EXPECT_EQ(rest.end, test::ReceivedUntilEnd::End::Closed);
+  received += rest.data;
+  const auto parsedFrames = ParseFrames(std::as_bytes(std::span<const char>(received)));
+  const auto goAwayIt = std::ranges::find_if(
+      parsedFrames, [](const ParsedFrame& frame) { return frame.header.type() == FrameType::GoAway; });
+  ASSERT_NE(goAwayIt, parsedFrames.end());
+  EXPECT_EQ(nbDataBytes(), kStreamWindow) << "the response was sent behind the GOAWAY";
+  EXPECT_EQ(std::distance(goAwayIt, parsedFrames.end()), 1) << "frames sent behind the GOAWAY";
+  GoAwayFrame goAway{};
+  ASSERT_EQ(ParseGoAwayFrame(goAwayIt->payload, goAway), FrameParseResult::Ok);
+  EXPECT_EQ(goAway.errorCode, ErrorCode::ProtocolError);
+}
+
 // The output left once the streams of a connection ended (the end of a buffered response, for which the client gave all
 // the credit at once) waits for its client as over HTTP/1.1, bounded by keepAliveTimeout: its client sends nothing
 // while it reads. These tests are the ones of HttpKeepAlive in http-additional_test.cpp, Linux only for the same
@@ -1412,6 +1467,41 @@ TEST(Http2Core, StalledReaderOfTheEndOfTheOutputIsClosedAfterKeepAliveTimeout) {
         << "connection kept through 10 keepAliveTimeouts without reading: the whole response came afterwards";
     EXPECT_NE(received.end, test::ReceivedUntilEnd::End::TimedOut);
   }
+}
+
+TEST(Http2Core, FailedConnectionWhoseClientDoesNotReadIsClosedAfterKeepAliveTimeout) {
+  // The GOAWAY of a connection error waits behind the output that its client does not read. No timer of HTTP/2 runs on
+  // the failed connection, and its streams, ended, do not keep it out of keepAliveTimeout: it closes then, the GOAWAY
+  // unsent. Its streams kept it open before, the response waiting for the output having credit for the whole file.
+  static constexpr std::chrono::milliseconds kKeepAliveTimeout{200};
+  const RawChars content = MakePositionedContent(kSlowDownloadFileSize);
+  test::ScopedTempDir tmpDir;
+  const test::ScopedTempFile file(tmpDir, content);
+  test::TestServer server(HttpServerConfig{}
+                              .withHttp2(Http2Config{}.withEnableH2c(true))
+                              .withKeepAliveTimeout(kKeepAliveTimeout)
+                              .withSocketSendBufferBytes(4096));
+  SetSlowDownloadRoutes(server, file.filePath().string());
+
+  SlowDownload download(server.port(), 1);
+  download.h2.sendRequest(1, http::Method::GET, "/file", true);
+  // DATA on stream 0: PROTOCOL_ERROR (RFC 9113 §6.1). The server reads it while its output waits for the socket.
+  RawBytes frames;
+  static constexpr std::byte kPayload[]{std::byte{'b'}, std::byte{'a'}, std::byte{'d'}};
+  WriteFrame(frames, FrameType::Data, 0, 0, static_cast<uint32_t>(std::size(kPayload)));
+  frames.append(kPayload);
+  const NativeHandle fd = download.h2.cnx.fd();
+  test::sendAll(fd, std::string_view(reinterpret_cast<const char*>(frames.data()), frames.size()));
+  std::this_thread::sleep_for(10 * kKeepAliveTimeout);
+
+  // Kept open, the rest of the output, with the GOAWAY, would come quickly.
+  test::SetReceiveBufferSize(fd, 65536);
+  const test::ReceivedUntilEnd received = test::RecvUntilEnd(fd, std::chrono::seconds{1});
+  EXPECT_NE(received.end, test::ReceivedUntilEnd::End::TimedOut);
+  const auto parsedFrames = ParseFrames(std::as_bytes(std::span<const char>(received.data)));
+  EXPECT_TRUE(std::ranges::none_of(parsedFrames, [](const ParsedFrame& frame) {
+    return frame.header.type() == FrameType::GoAway;
+  })) << "connection kept through 10 keepAliveTimeouts without reading: its GOAWAY came afterwards";
 }
 
 #endif  // AERONET_LINUX

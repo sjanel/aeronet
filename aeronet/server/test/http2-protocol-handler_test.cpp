@@ -3866,6 +3866,185 @@ TEST(Http2ProtocolHandler, GoAwayFromClientReturnsCloseAction) {
   EXPECT_EQ(res.action, ProtocolProcessResult::Action::Close);
 }
 
+namespace {
+
+// Appends a frame that fails the connection: DATA on stream 0 (RFC 9113 §6.1).
+void AppendConnectionError(RawBytes& input) {
+  static constexpr std::byte kPayload[]{std::byte{'b'}, std::byte{'a'}, std::byte{'d'}};
+  WriteFrame(input, FrameType::Data, 0, 0, static_cast<uint32_t>(std::size(kPayload)));
+  input.append(kPayload);
+}
+
+// The number of bytes of `output` after its GOAWAY frame, the last one of a connection that failed (RFC 9113 §5.4.1).
+[[nodiscard]] std::size_t BytesAfterGoAway(std::span<const std::byte> output) {
+  while (!output.empty()) {
+    const FrameHeader header = ParseFrameHeader(output);
+    output = output.subspan(FrameHeader::kSize + header.length());
+    if (header.type() == FrameType::GoAway) {
+      return output.size();
+    }
+  }
+  ADD_FAILURE() << "no GOAWAY in the output";
+  return 0;
+}
+
+// The response of a request waiting for flow-control credit: the client grants 1000 bytes of credit per stream.
+constexpr uint32_t kSmallClientStreamWindow = 1000;
+constexpr std::size_t kResponseOverTheStreamWindow = 64UL << 10U;
+
+// Sends a request on stream 1 whose response waits for the credit of the client, which received the first
+// kSmallClientStreamWindow bytes of its body.
+void RequestResponseWaitingForCredit(Http2ProtocolLoopback& loop) {
+  loop.connect();
+  const RawChars headers = MakeGetHeaders("/");
+  ASSERT_EQ(loop.client.sendHeaders(1, http::StatusCode{}, HeadersView(headers), true), ErrorCode::NoError);
+  loop.pumpClientToServer();
+  loop.pumpServerToClient();
+  ASSERT_EQ(loop.receivedData(1).size(), kSmallClientStreamWindow);
+}
+
+}  // namespace
+
+// The GOAWAY of a connection error is the last frame of the connection, closed once it is written (RFC 9113 §5.4.1):
+// its streams end there. A response waiting for flow-control credit is not sent behind it, even when the client granted
+// the credit in the same input as the frame in error, nor is a PING of the keepalive.
+TEST(Http2ProtocolHandler, ConnectionErrorEndsTheResponsesWaitingForCredit) {
+  Router router;
+  router.setDefault(
+      [](const HttpRequestView&) { return HttpResponse(200, std::string(kResponseOverTheStreamWindow, 'x')); });
+  Http2ProtocolLoopback loop(router, Http2ProtocolLoopback::kDefaultBufferBytes,
+                             Http2ProtocolLoopback::kDefaultBufferBytes, kSmallClientStreamWindow);
+  RequestResponseWaitingForCredit(loop);
+
+  RawBytes input;
+  WriteWindowUpdateFrame(input, 0, 1U << 20U);
+  WriteWindowUpdateFrame(input, 1, 1U << 20U);
+  AppendConnectionError(input);
+  EXPECT_EQ(loop.handler.processInput(input).action, ProtocolProcessResult::Action::CloseImmediate);
+  // Not kept open by its streams: a client that never reads the GOAWAY is closed after keepAliveTimeout.
+  EXPECT_FALSE(loop.handler.hasRequestsInProgress());
+  EXPECT_EQ(BytesAfterGoAway(DrainPendingOutput(loop.handler, 128)), 0U);
+
+  // No timer runs on the failed connection, whose output may wait for its client.
+  loop.advanceTime(Http2Config{}.pingInterval * 2);
+  EXPECT_TRUE(loop.handler.onSweep(loop.ctx.connections.now, false));
+  EXPECT_FALSE(loop.handler.hasPendingOutput());
+}
+
+// A timer failing the connection ends its streams too: here the PING keepalive of a silent client, while a response
+// with credit waits for the output to be written.
+TEST(Http2ProtocolHandler, ConnectionTimeoutEndsTheResponsesWaitingForTheOutput) {
+  Router router;
+  router.setDefault(
+      [](const HttpRequestView&) { return HttpResponse(200, std::string(kResponseOverTheStreamWindow, 'x')); });
+  Http2ProtocolLoopback loop(router, Http2ProtocolLoopback::kDefaultBufferBytes,
+                             Http2ProtocolLoopback::kDefaultBufferBytes, kSmallClientStreamWindow);
+  RequestResponseWaitingForCredit(loop);
+
+  // The client grants the credit along with a PING: the response waits for the acknowledgement to be written.
+  RawBytes input;
+  WritePingFrame(input, PingFrame{});
+  WriteWindowUpdateFrame(input, 0, 1U << 20U);
+  WriteWindowUpdateFrame(input, 1, 1U << 20U);
+  loop.feedHandler(input);
+  ASSERT_TRUE(loop.handler.hasPendingOutput());
+
+  // The client then reads nothing: the server pings it, then closes the connection without its acknowledgement.
+  const Http2Config& config = loop.serverConfig.http2;
+  loop.advanceTime(config.pingInterval);
+  ASSERT_TRUE(loop.handler.onSweep(loop.ctx.connections.now, false));
+  loop.advanceTime(config.pingTimeout + std::chrono::milliseconds{1});
+  ASSERT_FALSE(loop.handler.onSweep(loop.ctx.connections.now, false));
+  EXPECT_FALSE(loop.handler.hasRequestsInProgress());
+  EXPECT_EQ(BytesAfterGoAway(DrainPendingOutput(loop.handler, 128)), 0U);
+
+  // Its expired timers do not fail it again.
+  loop.advanceTime(config.pingTimeout * 2);
+  EXPECT_TRUE(loop.handler.onSweep(loop.ctx.connections.now, false));
+  EXPECT_FALSE(loop.handler.hasPendingOutput());
+}
+
+// The tunnels of the streams fail with their connection (RFC 9113 §8.5): their upstreams are reset, and the targets
+// still resolved or connected are abandoned. None relays bytes behind the GOAWAY.
+TEST(Http2ProtocolHandler, ConnectionErrorFailsTheTunnels) {
+  Router router;
+  Http2ProtocolLoopback loop(router, WithTunnelBridge{});
+  loop.connect();
+
+  static constexpr NativeHandle kUpstreamFd = 42;
+  MockTunnelBridge& bridge = *loop.tunnelBridge;
+  bridge.onSetup = [](uint32_t, std::string_view, uint16_t) { return kUpstreamFd; };
+  vector<std::pair<NativeHandle, bool>> closedUpstreams;
+  bridge.onClose = [&closedUpstreams](NativeHandle upstreamFd, bool streamFailed) {
+    closedUpstreams.emplace_back(upstreamFd, streamFailed);
+  };
+  const auto sendConnect = [&loop](uint32_t streamId) {
+    RawChars connect;
+    connect.append(MakeHttp1HeaderLine(":method", "CONNECT"));
+    connect.append(MakeHttp1HeaderLine(":authority", "example.com:443"));
+    ASSERT_EQ(loop.client.sendHeaders(streamId, http::StatusCode{}, HeadersView(connect), false), ErrorCode::NoError);
+    loop.pumpClientToServer();
+    loop.pumpServerToClient();
+  };
+  sendConnect(1);
+  bridge.resolveInBackground = true;
+  sendConnect(3);
+  ASSERT_TRUE(loop.handler.isTunnelStream(1));
+
+  RawBytes input;
+  AppendConnectionError(input);
+  EXPECT_EQ(loop.handler.processInput(input).action, ProtocolProcessResult::Action::CloseImmediate);
+
+  EXPECT_FALSE(loop.handler.isTunnelStream(1));
+  ASSERT_EQ(closedUpstreams.size(), 1U);
+  EXPECT_EQ(closedUpstreams.front(), std::make_pair(kUpstreamFd, true));
+  EXPECT_EQ(bridge.abandonedStreams, vector<uint32_t>{3});
+  EXPECT_FALSE(loop.handler.hasRequestsInProgress());
+}
+
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+// The deferred work of a stream may complete after its connection failed: its response is not sent behind the GOAWAY.
+TEST(Http2ProtocolHandler, ConnectionErrorAbandonsTheDeferredWorkOfItsStreams) {
+  using namespace std::chrono_literals;
+  static std::atomic<bool> releaseWork;
+  releaseWork.store(false, std::memory_order_relaxed);
+
+  Router router;
+  router.setDefault([](HttpRequestView& req) -> RequestTask<HttpResponse> {
+    const int result = co_await req.deferWork([] {
+      while (!releaseWork.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(1ms);
+      }
+      return 1;
+    });
+    co_return HttpResponse(200, std::to_string(result));
+  });
+  Http2ProtocolLoopback loop(router);
+  AsyncResumeRecorder resumes(loop);
+  loop.connect();
+
+  const RawChars headers = MakeGetHeaders("/");
+  ASSERT_EQ(loop.client.sendHeaders(1, http::StatusCode{}, HeadersView(headers), true), ErrorCode::NoError);
+  loop.pumpClientToServer();
+
+  RawBytes input;
+  AppendConnectionError(input);
+  EXPECT_EQ(loop.handler.processInput(input).action, ProtocolProcessResult::Action::CloseImmediate);
+  // Its coroutine is kept until the work completes.
+  EXPECT_TRUE(loop.handler.hasAsyncWorkInFlight());
+
+  releaseWork.store(true, std::memory_order_release);
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (resumes.nbPosts() == 0) {
+    ASSERT_LT(std::chrono::steady_clock::now(), deadline) << "async callback did not fire in time";
+    std::this_thread::sleep_for(1ms);
+  }
+  EXPECT_FALSE(loop.handler.resumeAsyncTaskByHandle(resumes.handle()));
+  EXPECT_FALSE(loop.handler.hasAsyncWorkInFlight());
+  EXPECT_EQ(BytesAfterGoAway(DrainPendingOutput(loop.handler, 128)), 0U);
+}
+#endif
+
 // ============== Path Decoding Failure Tests ==============
 
 TEST(Http2ProtocolHandler, InvalidPercentEncodingInPathReturns400) {

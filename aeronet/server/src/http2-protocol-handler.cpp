@@ -167,6 +167,8 @@ ProtocolProcessResult Http2ProtocolHandler::processInput(std::span<const std::by
       // A connection error caused by the input of the peer: not logged above debug level, as any client can cause it.
       log::debug("HTTP/2 protocol error: {} ({})", ErrorCodeName(result.errorCode),
                  ConvertProcessResultErrorMsgToSv(result.errorMsg));
+      // Its GOAWAY is the last frame: the streams end here, before its write could resume their pending sends.
+      onTransportClosing();
       break;
     case Http2Connection::ProcessResult::Action::GoAway:
       if (result.errorCode != ErrorCode::NoError || goAwayCompleted()) {
@@ -579,6 +581,29 @@ void Http2ProtocolHandler::requestCloseIfGoAwayCompleted() {
   if (goAwayCompleted()) {
     _pConnectionState->requestDrainAndClose();
   }
+}
+
+void Http2ProtocolHandler::onTransportClosing() {
+  // Also the upstreams whose stream closed, which still write the last bytes of their client.
+  for (const auto& [upstreamFd, streamId] : _tunnelUpstreams) {
+    [[maybe_unused]] const bool closed = _tunnelBridge->closeTunnel(upstreamFd, /*streamFailed=*/true);
+  }
+  _tunnelUpstreams.clear();
+
+  for (auto& [streamId, state] : _streams) {
+    if (state.tunnelPending) {
+      _tunnelBridge->abandonTunnel(streamId);
+    }
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+    orphanAsyncTask(state);
+#endif
+  }
+  _streams.clear();
+  _pendingSends.clear();
+  _deferredOutputBytes = 0;
+
+  // The connection reports nothing more about its streams.
+  _connection.setEventSink(nullptr);
 }
 
 void Http2ProtocolHandler::onWindowUpdate(uint32_t streamId, [[maybe_unused]] uint32_t increment) {
@@ -1744,6 +1769,8 @@ bool Http2ProtocolHandler::onSweep(std::chrono::steady_clock::time_point now, bo
   if (result.action == Http2Connection::ProcessResult::Action::Error) [[unlikely]] {
     log::debug("HTTP/2 connection fd # {} closed: {}", _fd, ConvertProcessResultErrorMsgToSv(result.errorMsg));
     _pCtx->telemetry.counterAdd(TimeoutCounterName(result.errorMsg));
+    // The write of its GOAWAY must not resume the pending sends.
+    onTransportClosing();
     return false;
   }
   return true;

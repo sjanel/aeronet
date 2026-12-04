@@ -4358,8 +4358,8 @@ TEST(Http2Connection, UnacknowledgedSettingsTimeOut) {
   const auto output = DrainPendingOutput(conn);
   EXPECT_EQ(ParseSingleGoAway(output).errorCode, ErrorCode::SettingsTimeout);
 
-  // A later sweep on the closed connection sends nothing more.
-  EXPECT_EQ(conn.checkTimeouts(start + 1200ms, start).action, Action::Error);
+  // A later sweep on the closed connection runs no timer: the error is reported once, and nothing follows the GOAWAY.
+  EXPECT_EQ(conn.checkTimeouts(start + 1200ms, start).action, Action::Continue);
   EXPECT_FALSE(conn.hasPendingOutput());
 
   // Acknowledged, once their wait started or before, they never time out.

@@ -685,6 +685,11 @@ void Http2Connection::writeGoAway(ErrorCode errorCode, ErrorMsg msg) {
 Http2Connection::ProcessResult Http2Connection::checkTimeouts(std::chrono::steady_clock::time_point now,
                                                               std::chrono::steady_clock::time_point lastActivity) {
   using TimePoint = std::chrono::steady_clock::time_point;
+  if (_state == ConnectionState::Closed) {
+    // Its GOAWAY is the last frame of the connection (RFC 9113 §5.4.1): it awaits nothing from the peer, and sends no
+    // PING. It closes once the GOAWAY is written.
+    return ProcessResult{ProcessResult::Action::Continue};
+  }
   if (_settingsSent && !_settingsAcked) {
     if (_settingsAckDeadline == TimePoint{}) {
       // The first check since the SETTINGS were sent starts their wait: no clock read to send them.
