@@ -79,6 +79,16 @@ AeronetAddUnitTest(
     aeronet_basic_test_support
 )
 
+if(WIN32)
+    # The loopback TCP socket pair standing for eventfd / pipes on Windows
+    AeronetAddUnitTest(
+        local-socket-pair_test
+        test/local-socket-pair_test.cpp
+        LIBRARIES
+        aeronet_sys
+    )
+endif()
+
 # The remaining sys tests use Linux-specific APIs (epoll, eventfd, timerfd,
 # accept4, zerocopy, AF_UNIX socketpair) or dlsym/RTLD_NEXT overrides.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

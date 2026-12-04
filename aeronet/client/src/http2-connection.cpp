@@ -644,8 +644,11 @@ HttpClientResult ClientConnection::exchangeForHttp2(HttpClient& client, Transpor
          engine.failure() == http2::internal::Http2ClientEngine::Failure::None && !engine.responseComplete()) {
     const std::size_t window = engine.sendWindow(streamId);
     if (window == 0) {
-      // Flow-control stall: pump the connection until the server grants more window.
-      ioRes = engine.readAndProcess(client, transport, fd, ioDeadline, /*awaitInput=*/false);
+      // Flow-control stall: pump the connection until the server grants more window. The frames that its frames call
+      // for (SETTINGS and PING ACKs, WINDOW_UPDATE for the DATA of an early response) go out first: its credit may wait
+      // for them, like the one of a server window below 65535, which applies once the SETTINGS are acknowledged.
+      ioRes = conn.hasPendingOutput() ? engine.flushOutput(client, transport, fd, ioDeadline, requestSent)
+                                      : engine.readAndProcess(client, transport, fd, ioDeadline, /*awaitInput=*/false);
       continue;
     }
     const std::size_t chunkSize = std::min({

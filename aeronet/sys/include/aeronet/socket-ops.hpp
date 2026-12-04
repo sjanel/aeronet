@@ -139,9 +139,9 @@ bool SetAbortiveClose(NativeHandle fd) noexcept;
 int64_t ReadOffset(NativeHandle fd, void* buffer, std::size_t len, std::size_t offset) noexcept;
 
 #ifdef AERONET_WINDOWS
-// Create a connected non-blocking loopback TCP socket pair.
+// Create a connected non-blocking loopback TCP socket pair, whose ends close abortively (no TIME_WAIT left behind).
 // On success, readFd receives the "read" end and writeFd the "write" end.
-// Throws std::runtime_error on failure.
+// Retries a few times when a step fails, then throws std::system_error.
 void CreateLocalSocketPair(NativeHandle& readFd, NativeHandle& writeFd);
 #endif
 
