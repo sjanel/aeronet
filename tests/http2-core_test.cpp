@@ -3354,7 +3354,7 @@ TEST(Http2Streaming, ExplicitContentLength) {
 
 // NOTE: writer.file() over HTTP/2 streaming relies on deferred PendingFileSend
 // flushing which requires event-loop output-drain callbacks. This is tested
-// at the unit-test level (http2-protocol-handler_test) rather than here.
+// at the unit-test level (http2-protocol-handler-streaming_test) rather than here.
 
 // ============================================================================
 // Mixed handler types on same server

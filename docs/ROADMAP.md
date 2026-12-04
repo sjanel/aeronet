@@ -693,7 +693,7 @@ Rules for a reduction pass
 
 | Test file | Lines in clusters | What to merge |
 | --- | --- | --- |
-| `http2-protocol-handler_test.cpp` | 1633 | `StreamingHandler*` single-request variants, file payloads (`LargeFilePayloadFlowControlledSending`, `FilePayloadExactlyFillsInitialWindow`), CORS (`*WithCorsApplied`, `*MiddlewareShortCircuitWithCors`, `CorsPreflight*`), `Options*` / `TraceReturns405InHttp2`, `PerRouteMaxHeaderBytes*` and `PerRouteMaxBodyBytes*` pairs, `RequestTrailers*Rejected`, `*Http2Disable*Returns404`. Keep the `AsyncHandler*DeferWork*` tests, which have many unique edges. |
+| `http2-protocol-handler*_test.cpp` | not measured since the split | One test per handler kind (normal, streaming, async) of the same route feature, now in the theme files: `*WithCorsApplied` / `CorsAppliedOnNormalRequestResponse`, `*MiddlewareShortCircuitWithCors`, `*RequestMiddlewareShortCircuit`, `*Http2DisableReturns404`. Keep the `AsyncHandler*DeferWork*` tests, which have many unique edges. |
 | `tests/http-core_test.cpp` | 664 | `HttpResponseWriterFailures` (`FileAfterWriteBody`, `WriteBodyWithFileActive`, `ContentLength*`, `ModifyAfterHeadersSent`), `HttpStreaming.SendFile*`, `HttpCorsDetailed.Preflight*`, `HttpCorsIntegration.Streaming*`, `HttpStreamingHeadContentLength.*`, `HttpHeaderTimeout.Emits408*`, `HttpRateLimit.*` pairs. |
 | `router_test.cpp` | 576 | `CatchAll*`, `Overwrite*`, `AllowedMethods*`, `ConstraintUnconstrainedFallback*`, patterns that must throw (`*Throws`, `*Disallowed`). |
 | `http-client-core_test.cpp` | 537 | `FollowsRedirect`, `FollowsMovedPermanently`, `FollowsTemporaryRedirect`, `FollowsPermanentRedirect`, `StatusRetry*`, `HttpClientTrailerE2ETest.*`. |
@@ -732,7 +732,6 @@ Other kinds of duplication:
 
 ### Repeated boilerplate
 
-- `http2-protocol-handler_test.cpp`: 168 `Http2ProtocolLoopback` setups, 222 `pumpClientToServer()` calls, 38 identical default routes and 22 hand-built pseudo-header blocks. A helper that sends a list of pseudo-headers and pumps both ways would shorten most tests.
 - `RequestOptions` + `requestOrThrow` + `parseResponseOrThrow` (74 uses in `http-core_test`, 20 in `http-routing_test`): one helper returning the parsed response.
 - `ClientConnection` + `sendAll` + `recvUntilClosed` (86 connections in `http-core_test`, 77 in `http-additional_test`, 33 in `http-errors_test`): `test::sendAndCollect` when the socket is not used afterwards. The first pass only rewrote the 30 exact matches.
 - `StaticFileHandlerTest`: the sequence of `buildReqWithHeaders`, `setHead` and handler call, in each test.
@@ -773,4 +772,4 @@ Tuned to real timing, to leave alone without deterministic hooks: `ZerocopyMode.
 - **Duration budget in CI**: from the gtest JSON output (`GTEST_OUTPUT`), warn when a binary exceeds 10 s in Debug.
 - **Test isolation**: the binaries sharing one server leak config and routes between tests (71 config updates on the shared server of `http-core_test` alone), so `--gtest_shuffle` and `--gtest_repeat` fail spuriously. `ScopedConfigUpdate`, or a reset of config and routes in a fixture `SetUp`, would remove the dependency on test order.
 - **Sharding**: once isolated, the largest binaries can run in several processes (`GTEST_TOTAL_SHARDS`): the longest binary sets the wall time under `ctest -j`.
-- **Split the largest files by theme**: `http2-protocol-handler_test.cpp` (7047 lines), `tests/http-core_test.cpp` (6559), `http-response_test.cpp` (5914), `http-client-core_test.cpp` (5221), `http2-connection_test.cpp` (4521). Each file is one translation unit recompiled at each edit.
+- **Split the largest files by theme**, as done for `http2-protocol-handler_test.cpp`: `tests/http-core_test.cpp` (6559), `http-response_test.cpp` (5914), `http-client-core_test.cpp` (5221), `http2-connection_test.cpp` (4521). Each file is one translation unit recompiled at each edit.

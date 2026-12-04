@@ -286,7 +286,6 @@ TelemetryContext::TelemetryContext(const TelemetryConfig& cfg) {
     viewRegistry->AddView(std::move(instrumentSelector), std::move(meterSelector), std::move(view));
   }
 
-  // Create MeterProvider - keep it in this instance, NO global singleton
   ctx._meterProvider =
       std::make_unique<opentelemetry::sdk::metrics::MeterProvider>(std::move(viewRegistry), telemetryResource);
 

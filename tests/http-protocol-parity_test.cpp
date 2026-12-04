@@ -1016,7 +1016,7 @@ TEST_P(ProtocolParity, MultiRangeOfLargeFile) {
 // A streamed file without bytes to send (HEAD request, empty file or slice) completes its response: over HTTP/2 its
 // HEADERS end the stream, which is closed. One connection answers more requests than the HTTP/2 concurrency limit (100
 // streams by default). The HTTP/2 framing: StreamingHandlerFileWithoutBodyEndsTheStreamOnItsHeaders in
-// http2-protocol-handler_test.cpp.
+// http2-protocol-handler-streaming_test.cpp.
 TEST_P(ProtocolParity, StreamedFileWithoutBytesCompletesTheResponse) {
   static constexpr std::string_view kContent = "file-content";
   test::ScopedTempDir tmpDir;

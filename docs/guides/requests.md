@@ -78,7 +78,7 @@ The path is decoded once too. A request target with an invalid escape, a decoded
 
 Other escapes are decoded to their byte, control characters included: `%0D%0A` gives a CR LF in `path()` or in a query value (a multi-line form field sent with `GET`, for instance). Re-encode a decoded value before copying it into a URL, a header or a request to another server. aeronet does so for the `Location` of its own redirects (trailing slash, HTTPS, static directories), and a response header value holding CR or LF throws `std::invalid_argument` (see [Header values](#header-values)).
 
-Tests: `EncodedSlashInPathIsRejected` in [http-request-view_test.cpp](../../aeronet/http/test/http-request-view_test.cpp), `EncodedSlashInPath400` in [http-core_test.cpp](../../tests/http-core_test.cpp) and `EncodedSlashInPathReturns400` (HTTP/2) in [http2-protocol-handler_test.cpp](../../aeronet/server/test/http2-protocol-handler_test.cpp).
+Tests: `EncodedSlashInPathIsRejected` in [http-request-view_test.cpp](../../aeronet/http/test/http-request-view_test.cpp), `EncodedSlashInPath400` in [http-core_test.cpp](../../tests/http-core_test.cpp) and `EncodedSlashInPathReturns400` (HTTP/2) in [http2-protocol-handler-request_test.cpp](../../aeronet/server/test/http2-protocol-handler-request_test.cpp).
 
 ### Request target forms
 
@@ -99,7 +99,7 @@ The `Host` header field must be `uri-host [ ":" port ]` (RFC 9110 §7.2), as mus
 
 Any other value, like `a b/c@d`, `evil.example/x` or `user@host`, is rejected with `400 Bad Request` before routing (RFC 9112 §3.2), so that handlers, the [HTTP to HTTPS redirect](../protocols/tls.md#http-to-https-redirect) and the WebSocket origin check can build URLs from it as is. The value is kept unchanged: its case is preserved and its `%` escapes are not decoded. An empty `Host`, which a client sends for a target URI without authority, is accepted. A host name with non-ASCII characters must be sent in its ASCII form (punycode).
 
-Tests: `InvalidHostHeaderFieldIsRejected` and `ValidHostHeaderFieldIsKeptAsIs` in [http-request-view_test.cpp](../../aeronet/http/test/http-request-view_test.cpp), `InvalidAuthorityOrHostReturns400` in [http2-protocol-handler_test.cpp](../../aeronet/server/test/http2-protocol-handler_test.cpp), the syntax itself in [uri-host_test.cpp](../../aeronet/objects/test/uri-host_test.cpp).
+Tests: `InvalidHostHeaderFieldIsRejected` and `ValidHostHeaderFieldIsKeptAsIs` in [http-request-view_test.cpp](../../aeronet/http/test/http-request-view_test.cpp), `InvalidAuthorityOrHostReturns400` in [http2-protocol-handler-request_test.cpp](../../aeronet/server/test/http2-protocol-handler-request_test.cpp), the syntax itself in [uri-host_test.cpp](../../aeronet/objects/test/uri-host_test.cpp).
 
 ## Lifetime of request data
 

@@ -799,7 +799,7 @@ bool SingleHttpServer::processConnectionInput(ConnectionIt cnxIt) {
   if (config.http2.enable && config.http2.enableH2c && !state.transport.isTls()) {
     std::string_view bufView(state.inBuffer);
     // Check if buffer starts with "PRI " (first 4 chars of HTTP/2 preface)
-    if (bufView.starts_with("PRI ")) {
+    if (bufView.starts_with(http2::kConnectionPreface.substr(0, 4U))) {
       // The preface, or its beginning: wait for the rest of it. Other bytes are an HTTP/1.1 request, answered at once
       // (RFC 9113 §3.4), whatever its length.
       if (http2::kConnectionPreface.starts_with(bufView.substr(0, http2::kConnectionPreface.size()))) {
