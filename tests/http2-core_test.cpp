@@ -1504,6 +1504,159 @@ TEST(Http2Core, FailedConnectionWhoseClientDoesNotReadIsClosedAfterKeepAliveTime
   })) << "connection kept through 10 keepAliveTimeouts without reading: its GOAWAY came afterwards";
 }
 
+TEST(Http2Core, TunnelRelayFollowsItsStreamMovedByTheEndOfAnotherResponse) {
+  // The relay of the bytes of a target writes the output of the connection after each round: a response waiting for
+  // that output completes then, and its stream closing prunes the oldest closed one, which moves entries of the stream
+  // map. The stream ids below chain the tunnel stream behind stream 1 in the 32 slots of the map: pruning stream 1
+  // moves it. Rounds of 28 KiB (maxOutboundBufferBytes: reads of 4, 8 and 16 KiB, then of 32 KiB, within
+  // maxPerEventReadBytes) loop within the readable event of the target: the first one leaves 4 KiB of credit to the
+  // tunnel stream, the second one uses them. The third one must find no credit left, not the credit of its old place.
+  //
+  // The events come in the order of the test: the event loop is held by a handler meanwhile, and no maintenance retries
+  // the writes of the output (Linux: epoll reports the events in the order they occurred).
+  static constexpr uint32_t kTunnelStreamId = 111;
+  static constexpr uint32_t kFileStreamId = 113;
+  static constexpr uint32_t kBodyStreamId = 115;
+  static constexpr uint32_t kInitialWindowSize = 1024;
+  static constexpr uint32_t kTunnelWindowSize = 32U << 10U;
+  static constexpr uint32_t kLargeWindowSize = 1U << 30U;
+
+  std::atomic<bool> loopHeld{false};
+  std::atomic<bool> loopReleased{false};
+  // Twice the initial window: the rest waits for credit.
+  const std::string body(2UL * kInitialWindowSize, 'b');
+  const RawChars content = MakePositionedContent(kSlowDownloadFileSize);
+  const RawChars targetBytes = MakePositionedContent(60UL << 10U);
+  test::ScopedTempDir tmpDir;
+  const test::ScopedTempFile file(tmpDir, content);
+  test::TestServer server(HttpServerConfig{}
+                              .withHttp2(Http2Config{}.withEnableH2c(true))
+                              .withConnectAllowlist({"127.0.0.1"})
+                              .withMaxOutboundBufferBytes(28U << 10U)
+                              .withMinReadChunkBytes(4096)
+                              .withMaxPerEventReadBytes(128UL << 10U)
+                              .withSocketSendBufferBytes(64U << 10U)
+                              .withPollInterval(std::chrono::seconds{10}));
+  SetSlowDownloadRoutes(server, file.filePath().string());
+  SetBodyRoute(server, body);
+  server.router().setPath(http::Method::GET, "/small",
+                          [](const HttpRequestView& req) { return req.makeResponse("small"); });
+  server.router().setPath(http::Method::GET, "/hold", [&loopHeld, &loopReleased](const HttpRequestView& req) {
+    loopHeld.store(true);
+    for (const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+         !loopReleased.load() && std::chrono::steady_clock::now() < deadline;) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    return req.makeResponse("released");
+  });
+
+  ManualH2cClient h2(server.port(),
+                     Http2Config{}.withInitialWindowSize(kInitialWindowSize).withConnectionWindowSize(kLargeWindowSize),
+                     SlowDownload::kReceiveBufferSize);
+  std::map<uint32_t, SlowDownload::Response> responses;
+  ErrorCode tunnelResetCode = ErrorCode::NoError;
+  bool tunnelReset = false;
+  h2.sink.onHeadersDecodedFn = [&responses](uint32_t streamId, const SvToSvMap& headers, bool endStream) {
+    SlowDownload::Response& response = responses[streamId];
+    if (const auto it = headers.find(":status"); it != headers.end()) {
+      response.status.assign(it->second);
+    }
+    response.ended |= endStream;
+  };
+  h2.sink.onDataFn = [&responses](uint32_t streamId, std::span<const std::byte> data, bool endStream) {
+    SlowDownload::Response& response = responses[streamId];
+    response.body.append(reinterpret_cast<const char*>(data.data()), data.size());
+    response.ended |= endStream;
+  };
+  h2.sink.onStreamResetFn = [&](uint32_t streamId, ErrorCode errorCode) {
+    if (streamId == kTunnelStreamId) {
+      tunnelReset = true;
+      tunnelResetCode = errorCode;
+    }
+  };
+  const auto receiveUntil = [&h2](const auto& done) {
+    for (const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+         !done() && std::chrono::steady_clock::now() < deadline;) {
+      h2.receive(std::chrono::milliseconds{20});
+    }
+  };
+  const NativeHandle fd = h2.cnx.fd();
+
+  // 16 closed streams, the most retained: the next one closing prunes stream 1.
+  for (uint32_t streamId = 1; streamId <= 31; streamId += 2) {
+    h2.queueRequest(streamId, http::Method::GET, "/small", true);
+  }
+  h2.writePending();
+  receiveUntil([&responses] { return responses[31].ended; });
+  ASSERT_TRUE(responses[31].ended);
+
+  test::LoopbackPeer target;
+  RawChars connectHeaders;
+  connectHeaders.append(MakeHttp1HeaderLine(":method", "CONNECT"));
+  connectHeaders.append(MakeHttp1HeaderLine(":authority", Format("127.0.0.1:{}", target.port())));
+  ASSERT_EQ(h2.client.sendHeaders(kTunnelStreamId, http::StatusCode{}, HeadersView(connectHeaders), false),
+            ErrorCode::NoError);
+  h2.client.sendWindowUpdate(kTunnelStreamId, kTunnelWindowSize - kInitialWindowSize);
+  h2.writePending();
+  const NativeHandle targetFd = target.accept();
+  receiveUntil([&responses] { return !responses[kTunnelStreamId].status.empty(); });
+  ASSERT_EQ(responses[kTunnelStreamId].status, "200");
+
+  // A download filling the socket: the output of the server waits for it, holding at most a read of the file.
+  h2.queueRequest(kFileStreamId, http::Method::GET, "/file", true);
+  h2.client.sendWindowUpdate(kFileStreamId, kLargeWindowSize - kInitialWindowSize);
+  h2.writePending();
+  int64_t queued = 0;
+  for (const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+       (queued == 0 || ReceiveQueueBytes(fd) != queued) && std::chrono::steady_clock::now() < deadline;) {
+    queued = ReceiveQueueBytes(fd);
+    std::this_thread::sleep_for(std::chrono::milliseconds{50});
+  }
+  ASSERT_GT(queued, 0);
+
+  // A response waiting for that output only: its stream gets the credit of the rest of its body.
+  h2.queueRequest(kBodyStreamId, http::Method::GET, "/body", true);
+  h2.client.sendWindowUpdate(kBodyStreamId, kInitialWindowSize);
+  h2.writePending();
+
+  // Read after these frames, written before it connected: the event loop stays in this handler until released.
+  test::ClientConnection holdCnx(server.port());
+  test::sendAll(holdCnx.fd(), "GET /hold HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  for (const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+       !loopHeld.load() && std::chrono::steady_clock::now() < deadline;) {
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+  }
+  ASSERT_TRUE(loopHeld.load());
+
+  // The target sends its bytes and ends its side, then the client reads all that it was sent: the readable event of the
+  // target comes first, and its relay writes the output, which completes the response waiting for it.
+  test::sendAll(targetFd, std::string_view(targetBytes));
+  ASSERT_TRUE(ShutdownWrite(targetFd));
+  std::this_thread::sleep_for(std::chrono::milliseconds{50});
+  for (auto quietSince = std::chrono::steady_clock::now();
+       std::chrono::steady_clock::now() - quietSince < std::chrono::milliseconds{50};) {
+    if (ReceiveQueueBytes(fd) > 0) {
+      ASSERT_TRUE(h2.receiveAtMost(1UL << 20U));
+      quietSince = std::chrono::steady_clock::now();
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+  }
+  loopReleased.store(true);
+
+  // The relay stops at the end of the credit of the tunnel stream, until the client grants more.
+  receiveUntil([&] { return tunnelReset || responses[kTunnelStreamId].body.size() >= kTunnelWindowSize; });
+  ASSERT_FALSE(tunnelReset) << ErrorCodeName(tunnelResetCode);
+  EXPECT_TRUE(responses[kBodyStreamId].ended);
+  h2.client.sendWindowUpdate(kTunnelStreamId, static_cast<uint32_t>(targetBytes.size()));
+  h2.writePending();
+  receiveUntil([&] { return tunnelReset || responses[kTunnelStreamId].ended; });
+
+  EXPECT_FALSE(tunnelReset) << ErrorCodeName(tunnelResetCode);
+  EXPECT_TRUE(responses[kTunnelStreamId].ended);
+  EXPECT_EQ(responses[kTunnelStreamId].body, std::string_view(targetBytes));
+}
+
 #endif  // AERONET_LINUX
 
 TEST(Http2Core, PingKeepAliveClosesTheConnectionOfADeadPeer) {

@@ -34,7 +34,7 @@
 #include "pending-tunnel.hpp"
 
 #ifdef AERONET_ENABLE_HTTP2
-#include "aeronet/http2-error-code-name.hpp"
+#include "aeronet/http2-connection.hpp"
 #include "aeronet/http2-frame-types.hpp"
 #include "aeronet/http2-protocol-handler.hpp"
 #include "aeronet/http2-stream.hpp"
@@ -865,8 +865,9 @@ CloseStatus TunnelManager::relayToStream(ConnectionIt cnxIt, bool stopOnShortRea
     return CloseStatus::Close;
   }
 
-  auto* stream = pH2Handler->connection().getStream(state.peerStreamId);
-  if (stream == nullptr || !stream->canSend()) {
+  const uint32_t streamId = state.peerStreamId;
+  http2::Http2Connection& h2Connection = pH2Handler->connection();
+  if (const http2::Http2Stream* pStream = h2Connection.getStream(streamId); pStream == nullptr || !pStream->canSend()) {
     // Its end was relayed: it is only written to, until its tunnel ends on both sides (see closeUpstream()).
     return CloseStatus::Keep;
   }
@@ -878,7 +879,7 @@ CloseStatus TunnelManager::relayToStream(ConnectionIt cnxIt, bool stopOnShortRea
     // Backpressure: the flow-control windows are granted by the client, which may keep granting credit without
     // reading. While its connection has a whole output buffer to write, the upstream bytes stay in the socket (see
     // resumeRelaysTowards()).
-    if (pH2Handler->connection().pendingOutputSize() >= _ctx.config.maxOutboundBufferBytes) {
+    if (h2Connection.pendingOutputSize() >= _ctx.config.maxOutboundBufferBytes) {
       peerState.relayPausedByBacklog = true;
       return CloseStatus::Keep;
     }
@@ -896,17 +897,19 @@ CloseStatus TunnelManager::relayToStream(ConnectionIt cnxIt, bool stopOnShortRea
       // The target ended its side, its bytes all relayed: so does the stream (RFC 9113 §8.5: END_STREAM is the TCP
       // FIN). Its client may still send, the upstream staying open until the client ends its side too. The tunnel ended
       // then once the upstream wrote the last bytes of its client, and the end of its input (see handleWritable()).
-      const bool tunnelEnded = pH2Handler->endTunnelStream(state.peerStreamId);
+      const bool tunnelEnded = pH2Handler->endTunnelStream(streamId);
       _ctx.io.flushOutbound(peerIt);
       return tunnelEnded && state.tunnelOrFileBuffer.empty() && !state.shutdownWritePending ? CloseStatus::Close
                                                                                             : CloseStatus::Keep;
     }
 
-    // Determine how much we can inject based on HTTP/2 flow control windows.
-    int32_t streamWin = stream->sendWindow();
-    int32_t connWin = pH2Handler->connection().connectionSendWindow();
-    int32_t win = std::min(streamWin, connWin);
-
+    // Looked up at each round: the writes of the previous one may have completed responses waiting for the output,
+    // whose streams, once closed, prune the oldest closed ones, moving the entries of the stream map (see
+    // Http2Connection::pruneClosedStreams()). Its client is not read meanwhile, and only this function ends the side of
+    // the server: it can still send.
+    const http2::Http2Stream* pStream = h2Connection.getStream(streamId);
+    assert(pStream != nullptr && pStream->canSend());
+    const int32_t win = std::min(pStream->sendWindow(), h2Connection.connectionSendWindow());
     if (win <= 0) {
       // Wait for WINDOW_UPDATE. The windowUpdate callback will re-invoke this function.
       return CloseStatus::Keep;
@@ -914,16 +917,11 @@ CloseStatus TunnelManager::relayToStream(ConnectionIt cnxIt, bool stopOnShortRea
 
     const auto injectSize = std::min(state.inBuffer.size(), static_cast<RawChars::size_type>(win));
 
-    // Inject data as HTTP/2 DATA frame(s) on the tunnel stream.
+    // Inject data as HTTP/2 DATA frame(s) on the tunnel stream, within both windows.
     const auto data = std::as_bytes(std::span<const char>(state.inBuffer.data(), injectSize));
-    const auto err = pH2Handler->injectTunnelData(state.peerStreamId, data);
-
+    [[maybe_unused]] const http2::ErrorCode err = pH2Handler->injectTunnelData(streamId, data);
+    assert(err == http2::ErrorCode::NoError);
     state.inBuffer.erase_front(injectSize);
-
-    if (err != http2::ErrorCode::NoError) [[unlikely]] {
-      log::warn("HTTP/2 CONNECT stream {} inject failed: {}", state.peerStreamId, http2::ErrorCodeName(err));
-      return CloseStatus::Close;
-    }
 
     // Flush the HTTP/2 handler's output through the client connection.
     if (pH2Handler->hasPendingOutput()) {
