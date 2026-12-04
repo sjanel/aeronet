@@ -48,6 +48,8 @@ namespace {
 
 constexpr std::size_t kConnectionPrefaceLength = kConnectionPreface.size();
 constexpr std::size_t kClosedStreamsMaxRetained = 16;
+// The ranges of stream ids skipped by the client that are remembered (see Http2Connection::recordSkippedStreamIds()).
+constexpr std::size_t kSkippedStreamIdRangesMaxRetained = 16;
 
 // The receive window at or below which its credit is given back: half of its configured size. Unsigned, to be a
 // shift: GCC compiles a signed division by 2 into an idiv in the blocks it optimizes for size.
@@ -810,9 +812,24 @@ void Http2Connection::pruneClosedStreams() {
     const auto it = _streams.find(*pos);
     assert(it != _streams.end() && it->second.isClosed());
     _streams.erase(it);
-    _maxPrunedStreamId = std::max(_maxPrunedStreamId, *pos);
   }
   _closedStreamsFifo.erase(_closedStreamsFifo.begin(), pruneEnd);
+}
+
+bool Http2Connection::wasPruned(uint32_t streamId) const noexcept {
+  return (streamId & 1U) != 0 && streamId <= (_isServer ? _lastPeerStreamId : _lastLocalStreamId) &&
+         std::ranges::none_of(_skippedStreamIds, [streamId](SkippedStreamIds skipped) {
+           return skipped.after < streamId && streamId < skipped.before;
+         });
+}
+
+void Http2Connection::recordSkippedStreamIds(uint32_t streamId) {
+  // Bounded for a client that keeps skipping ids: its oldest range is forgotten, its ids being then taken for those of
+  // pruned streams, whose frames are ignored.
+  if (_skippedStreamIds.size() == kSkippedStreamIdRangesMaxRetained) {
+    _skippedStreamIds.erase(_skippedStreamIds.begin());
+  }
+  _skippedStreamIds.emplace_back(_lastPeerStreamId, streamId);
 }
 
 // ============================
@@ -1421,6 +1438,9 @@ Http2Connection::ProcessResult Http2Connection::handleHeadersFrame(FrameHeader h
 
     ++_activeStreamCount;
     recordStreamOpened(false);
+    if (streamId - _lastPeerStreamId > 2U) [[unlikely]] {
+      recordSkippedStreamIds(streamId);
+    }
     _lastPeerStreamId = streamId;
     _priorityFrameCount = 0;
 

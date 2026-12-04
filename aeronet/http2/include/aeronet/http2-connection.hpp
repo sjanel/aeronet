@@ -357,6 +357,13 @@ class Http2Connection {
     Pending,     // a stream was closed while the frame is processed: pruned once it is done
   };
 
+  // The stream ids that the client skipped when it opened a stream (implicitly closed, RFC 9113 §5.1.1): those between
+  // 'after', the last stream it opened before (0 if none), and 'before', the stream it opened, both excluded.
+  struct SkippedStreamIds {
+    uint32_t after;
+    uint32_t before;
+  };
+
   // A payload sent as frames without copy, its memory being owned by the block. It is sent after the bytes of the
   // output buffer before its buffer offset: the output buffer keeps accumulating the next frames after it.
   class OutputBlock {
@@ -491,12 +498,12 @@ class Http2Connection {
     return streamId > _lastLocalStreamId;
   }
 
-  // Whether a stream absent from _streams was opened, then pruned (see pruneClosedStreams()). All the streams are
-  // opened by the client (the server does not push), so all the opened ones above the highest pruned id are in
-  // _streams.
-  [[nodiscard]] bool wasPruned(uint32_t streamId) const noexcept {
-    return (streamId & 1U) != 0 && streamId <= _maxPrunedStreamId;
-  }
+  // Whether a stream absent from _streams was opened, then pruned (see pruneClosedStreams()): a stream of the client
+  // (the server does not push) up to the last one it opened, unless it skipped it (see _skippedStreamIds).
+  [[nodiscard]] bool wasPruned(uint32_t streamId) const noexcept;
+
+  // Remember the stream ids that the client skipped by opening 'streamId' after _lastPeerStreamId.
+  void recordSkippedStreamIds(uint32_t streamId);
 
   /// Give back the connection-level credit once half of it was consumed (see handleDataFrame()).
   void replenishConnectionRecvWindow();
@@ -614,11 +621,15 @@ class Http2Connection {
 
   Http2Config _localSettings;
   PeerSettings _peerSettings;
+  uint32_t _activeStreamCount{0};  // after _peerSettings, in the room left before the 8-byte aligned fields
 
   // Stream management
   StreamsMap _streams;
   // The closed streams retained in _streams for their late frames, oldest first (see pruneClosedStreams()).
   vector<uint32_t> _closedStreamsFifo;
+  // The stream ids that the client skipped, oldest first: its last ranges only (see recordSkippedStreamIds()). Empty
+  // for most clients, which open their streams in sequence, like this endpoint as a client.
+  vector<SkippedStreamIds> _skippedStreamIds;
 
   // Timers (see checkTimeouts()), the epoch when not running. The SETTINGS one is started by the first check after the
   // SETTINGS were sent, and no longer checked once they are acknowledged. The field block one by the first check after
@@ -628,10 +639,8 @@ class Http2Connection {
   std::chrono::steady_clock::time_point _headerBlockDeadline;
 
   uint32_t _headerBlockStreamId{0};  // the stream whose field block waits for a CONTINUATION frame, 0 if none
-  uint32_t _activeStreamCount{0};
   uint32_t _lastPeerStreamId{0};
   uint32_t _lastLocalStreamId{0};
-  uint32_t _maxPrunedStreamId{0};
 
   // Security hardening: PRIORITY frames since the last stream opened by the peer (flood mitigation)
   uint32_t _priorityFrameCount{0};

@@ -314,6 +314,7 @@ GoAwayFrame ParseSingleGoAway(vector<std::byte>&& output) = delete;
 }
 
 constexpr auto kClosedStreamsMaxRetainedForTest = 16U;
+constexpr auto kSkippedStreamIdRangesMaxRetainedForTest = 16U;
 
 // ============================
 // Connection State Tests
@@ -4070,6 +4071,84 @@ TEST(Http2Connection, ContinuationOfAStreamPrunedMeanwhileIsDecoded) {
   FeedConnection(conn, HeadersFrame(streamId + 2, next, FrameFlags::HeadersEndHeaders | FrameFlags::HeadersEndStream));
   EXPECT_EQ(recorder.streams.back(), streamId + 2);
   EXPECT_EQ(recorder.values, "first");
+}
+
+namespace {
+
+// The result of a request of the client (kStaticGetRequest) on `streamId`, on a server where the client opened the
+// streams `openedStreamIds` in this order, each reset by the server: all but the last kClosedStreamsMaxRetainedForTest
+// are pruned. A request that is ignored leaves the connection open, without output.
+Http2Connection::ProcessResult RequestAfterResetStreams(std::span<const uint32_t> openedStreamIds, uint32_t streamId) {
+  Http2Config config;
+  Http2Connection conn(config, true);
+  RecordingEventSink connSink(conn);
+  AdvanceToOpenAndDrainSettingsAck(conn);
+  for (const uint32_t openedStreamId : openedStreamIds) {
+    OpenClientStream(conn, openedStreamId);
+    conn.sendRstStream(openedStreamId, ErrorCode::Cancel);
+  }
+  (void)DrainPendingOutput(conn);
+  EXPECT_EQ(conn.getStream(openedStreamIds.front()), nullptr);
+
+  const auto res = conn.processInput(StaticGetRequestFrame(streamId));
+  if (res.action != Http2Connection::ProcessResult::Action::Error) {
+    EXPECT_TRUE(conn.isOpen());
+    EXPECT_FALSE(conn.hasPendingOutput());
+  }
+  return res;
+}
+
+void ExpectStreamIdNotIncreasing(const Http2Connection::ProcessResult& res) {
+  EXPECT_EQ(res.action, Http2Connection::ProcessResult::Action::Error);
+  EXPECT_EQ(res.errorCode, ErrorCode::ProtocolError);
+  EXPECT_EQ(res.errorMsg, ErrorMsg::StreamIdNotIncreasing);
+}
+
+}  // namespace
+
+// A stream id that the client skipped is closed (RFC 9113 §5.1.1): a request on it has a stream id that does not
+// increase, a connection error, even once the streams opened above it are closed and forgotten (pruned), whose late
+// field blocks are ignored. Here the client skips 1 and 3 with its first stream, then 9 and 11.
+TEST(Http2Connection, StreamIdsSkippedByTheClientStayClosedOnceTheStreamsAboveArePruned) {
+  // 5, 7, 13, 15, then kClosedStreamsMaxRetainedForTest streams, retained: the first four are pruned.
+  vector<uint32_t> openedStreamIds{5, 7};
+  for (uint32_t streamId = 13; openedStreamIds.size() < kClosedStreamsMaxRetainedForTest + 4U; streamId += 2) {
+    openedStreamIds.push_back(streamId);
+  }
+
+  for (const uint32_t skippedStreamId : {1U, 3U, 9U, 11U}) {
+    SCOPED_TRACE(skippedStreamId);
+    ExpectStreamIdNotIncreasing(RequestAfterResetStreams(openedStreamIds, skippedStreamId));
+  }
+  for (const uint32_t prunedStreamId : {5U, 15U}) {
+    SCOPED_TRACE(prunedStreamId);
+    EXPECT_EQ(RequestAfterResetStreams(openedStreamIds, prunedStreamId).action,
+              Http2Connection::ProcessResult::Action::Continue);
+  }
+}
+
+// The ranges of stream ids that the client skipped are bounded: only the last kSkippedStreamIdRangesMaxRetainedForTest
+// are remembered, the ids of an older one being then taken for those of pruned streams (a request on them is ignored).
+TEST(Http2Connection, OnlyTheLatestRangesOfStreamIdsSkippedByTheClientAreRemembered) {
+  // The client skips one id with each of its first streams (1 with 3, 5 with 7...), then opens the next ones in
+  // sequence, until all those are pruned.
+  constexpr uint32_t kNbRanges = kSkippedStreamIdRangesMaxRetainedForTest + 1U;
+  const auto skippedStreamId = [](uint32_t range) { return (4U * range) + 1U; };
+  vector<uint32_t> openedStreamIds;
+  for (uint32_t range = 0; range < kNbRanges; ++range) {
+    openedStreamIds.push_back(skippedStreamId(range) + 2U);
+  }
+  for (uint32_t streamId = openedStreamIds.back() + 2U;
+       openedStreamIds.size() < kNbRanges + kClosedStreamsMaxRetainedForTest; streamId += 2) {
+    openedStreamIds.push_back(streamId);
+  }
+
+  EXPECT_EQ(RequestAfterResetStreams(openedStreamIds, skippedStreamId(0)).action,
+            Http2Connection::ProcessResult::Action::Continue);
+  for (const uint32_t range : {1U, kNbRanges - 1U}) {
+    SCOPED_TRACE(range);
+    ExpectStreamIdNotIncreasing(RequestAfterResetStreams(openedStreamIds, skippedStreamId(range)));
+  }
 }
 
 // The streams closed while a frame is processed, from the sink callbacks or by the frame itself, are pruned once it is
