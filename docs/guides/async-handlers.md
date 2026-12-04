@@ -124,7 +124,7 @@ While a handler runs with its whole request received, the server does not read t
 2. The handler is dispatched **once the whole request body is received** (`END_STREAM`): `bodyAwaitable()` and `readBodyAsync()` complete right away, and the per-route body limit is checked before the dispatch.
 3. A stream reset by the client (`RST_STREAM`) or answered by a route timeout does not interrupt the running work: the coroutine is destroyed once its work completes, without being resumed. Until then, it keeps counting against `maxConcurrentStreams`, like an open stream: above this limit, the new streams of the connection are refused with `REFUSED_STREAM`, whatever their route, so that opening then resetting streams cannot start threads without limit.
 
-Tests: `WorkOfResetStreamsCountsAgainstMaxConcurrentStreams`, `TimedOutHandlerIsCountedInTheRequestMetrics` and `LastDeferredResponseAfterGoAwayClosesTheConnectionRightAway` in [http-async_test.cpp](../../tests/http-async_test.cpp), `OrphanedAsyncTasksCountAgainstMaxConcurrentStreams` in [http2-protocol-handler_test.cpp](../../aeronet/server/test/http2-protocol-handler_test.cpp).
+Tests: `WorkOfResetStreamsCountsAgainstMaxConcurrentStreams`, `TimedOutHandlerIsCountedInTheRequestMetrics` and `LastDeferredResponseAfterGoAwayClosesTheConnectionRightAway` in [http-async_test.cpp](../../tests/http-async_test.cpp), `OrphanedAsyncTasksCountAgainstMaxConcurrentStreams` in [http2-protocol-handler-async_test.cpp](../../aeronet/server/test/http2-protocol-handler-async_test.cpp).
 
 ### Summary
 
@@ -534,7 +534,7 @@ A per-route timeout answers `408 Request Timeout` and closes the connection (HTT
 
 Over HTTP/2, when the output of the connection already holds `maxOutboundBufferBytes` (a client that stopped reading), the `408` does not fit: like any response in that case, it is replaced by `503 Service Unavailable`, which ends the stream as well.
 
-Tests: `TimedOutHandlerIsAbandonedWhileItsClientStaysConnected`, `BodyOfTimedOutHandlerStaysValidForItsDeferredWork` and `TimeoutWhileWaitingForBodyReleasesTheCoroutine` in [http-async_test.cpp](../../tests/http-async_test.cpp), `SweepAsyncTimeoutAtPendingOutputLimitSends503` in [http2-protocol-handler_test.cpp](../../aeronet/server/test/http2-protocol-handler_test.cpp).
+Tests: `TimedOutHandlerIsAbandonedWhileItsClientStaysConnected`, `BodyOfTimedOutHandlerStaysValidForItsDeferredWork` and `TimeoutWhileWaitingForBodyReleasesTheCoroutine` in [http-async_test.cpp](../../tests/http-async_test.cpp), `SweepAsyncTimeoutAtPendingOutputLimitSends503` in [http2-protocol-handler-async_test.cpp](../../aeronet/server/test/http2-protocol-handler-async_test.cpp).
 
 ```cpp
 #include <chrono>

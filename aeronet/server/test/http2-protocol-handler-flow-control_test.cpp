@@ -1,0 +1,870 @@
+// Http2ProtocolHandler: the output of the responses - the limits of the pending output, the flow-control windows, the
+// response bodies sent from their storage and the files read ahead of the socket.
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "aeronet/cors-policy.hpp"
+#include "aeronet/file.hpp"
+#include "aeronet/http-method.hpp"
+#include "aeronet/http-request-view.hpp"
+#include "aeronet/http-response-writer.hpp"
+#include "aeronet/http-response.hpp"
+#include "aeronet/http-status-code.hpp"
+#include "aeronet/http2-connection.hpp"
+#include "aeronet/http2-frame-types.hpp"
+#include "aeronet/http2-stream.hpp"
+#include "aeronet/middleware.hpp"
+#include "aeronet/raw-chars.hpp"
+#include "aeronet/request-metrics.hpp"
+#include "aeronet/router.hpp"
+#include "aeronet/sv-buffer.hpp"
+#include "aeronet/temp-file.hpp"
+#include "aeronet/vector.hpp"
+#include "http2-protocol-loopback.hpp"
+
+namespace aeronet::http2 {
+namespace {
+
+// Number of pending output bytes of the handler read from 'storage' itself (not from a copy of it).
+[[nodiscard]] std::size_t PendingBytesReadFrom(const Http2ProtocolHandler& handler, std::string_view storage) {
+  StringViewBuffer fragments;
+  handler.getPendingOutputFragments(fragments);
+  const auto storageBeg = reinterpret_cast<std::uintptr_t>(storage.data());
+  const auto storageEnd = storageBeg + storage.size();
+  std::size_t nbBytes = 0;
+  for (const std::string_view fragment : fragments) {
+    const auto fragmentBeg = reinterpret_cast<std::uintptr_t>(fragment.data());
+    if (storageBeg <= fragmentBeg && fragmentBeg + fragment.size() <= storageEnd) {
+      nbBytes += fragment.size();
+    }
+  }
+  return nbBytes;
+}
+
+}  // namespace
+
+// ============== Limits of the pending output ==============
+
+TEST(Http2ProtocolHandler, FixedResponseOverPerStreamPendingLimitReturnsServiceUnavailable) {
+  Router router;
+  router.setDefault([](const HttpRequestView&) { return HttpResponse(http::StatusCodeOK, std::string(4096, 'x')); });
+
+  Http2ProtocolLoopback loop(router, 64UL * 1024UL, 1024U, 512U);
+  loop.connect();
+  loop.request(1, MakeGetHeaders("/large"));
+
+  EXPECT_EQ(loop.status(1), "503");
+}
+
+TEST(Http2ProtocolHandler, HeaderOnlyResponseOverConnectionLimitReturnsServiceUnavailable) {
+  Router router;
+  router.setDefault([](const HttpRequestView&) {
+    HttpResponse response(http::StatusCodeOK);
+    response.headerAddLine("x-large", std::string(2048, 'h'));
+    return response;
+  });
+
+  Http2ProtocolLoopback loop(router, 1024U);
+  loop.connect();
+  loop.request(1, MakeGetHeaders("/large-header"));
+
+  EXPECT_EQ(loop.status(1), "503");
+}
+
+// The 503 replacing a response over the pending-output limits is the status that the metrics record, and it keeps the
+// CORS headers of its route, without which the page that sent the request could not read it.
+TEST(Http2ProtocolHandler, ServiceUnavailableAtPendingLimitIsRecordedWithItsCorsHeaders) {
+  Router router;
+  CorsPolicy cors(CorsPolicy::Active::On);
+  cors.allowOrigin("https://allowed.example.com");
+  router
+      .setPath(http::Method::GET, "/large",
+               [](const HttpRequestView&) { return HttpResponse(http::StatusCodeOK, std::string(4096, 'x')); })
+      .cors(std::move(cors));
+
+  Http2ProtocolLoopback loop(router, 64UL * 1024UL, 1024U, 512U);
+  http::StatusCode recordedStatus{};
+  loop.ctx.callbacks.metrics = [&recordedStatus](const RequestMetrics& metrics) { recordedStatus = metrics.status; };
+  loop.connect();
+  loop.request(1, MakeGetHeaders("/large", {{"origin", "https://allowed.example.com"}}));
+
+  EXPECT_EQ(loop.status(1), "503");
+  EXPECT_EQ(loop.responseField(1, "access-control-allow-origin"), "https://allowed.example.com");
+  EXPECT_EQ(recordedStatus, http::StatusCodeServiceUnavailable);
+}
+
+TEST(Http2ProtocolHandler, StreamingHeadersOverConnectionLimitResetStream) {
+  Router router;
+  router.setPath(http::Method::GET, "/stream-header-limit",
+                 StreamingHandler{[](const HttpRequestView&, HttpResponseWriter& writer) {
+                   writer.headerAddLine("x-large", std::string(2048, 'h'));
+                   writer.end();
+                 }});
+
+  static constexpr std::size_t kConnectionLimit = 1024;
+  Http2ProtocolLoopback loop(router, kConnectionLimit);
+  loop.connect();
+
+  loop.sendHeaders(1, MakeGetHeaders("/stream-header-limit"));
+  loop.pumpClientToServer();
+  EXPECT_LE(loop.handler.pendingOutputSize(), kConnectionLimit);
+
+  loop.pumpServerToClient();
+  EXPECT_EQ(loop.lastStreamReset(), StreamReset(1U, ErrorCode::EnhanceYourCalm));
+}
+
+// The reset response is recorded as a 500, not as the status of its head.
+TEST(Http2ProtocolHandler, StreamingResponseStopsRetainingAtPendingLimit) {
+  Router router;
+  router.setPath(http::Method::GET, "/stream-limit",
+                 StreamingHandler{[](const HttpRequestView&, HttpResponseWriter& writer) {
+                   writer.status(http::StatusCodeNotFound);
+                   const std::string chunk(800, 's');
+                   EXPECT_TRUE(writer.writeBody(chunk));
+                   EXPECT_FALSE(writer.writeBody(chunk));
+                 }});
+
+  static constexpr std::size_t kConnectionLimit = 2048;
+  Http2ProtocolLoopback loop(router, kConnectionLimit, 1024U, 1U);
+  http::StatusCode recordedStatus{};
+  loop.ctx.callbacks.metrics = [&recordedStatus](const RequestMetrics& metrics) { recordedStatus = metrics.status; };
+  loop.connect();
+
+  loop.sendHeaders(1, MakeGetHeaders("/stream-limit"));
+  loop.pumpClientToServer();
+  EXPECT_LE(loop.handler.pendingOutputSize(), kConnectionLimit);
+
+  loop.pumpServerToClient();
+  EXPECT_EQ(loop.lastStreamReset(), StreamReset(1U, ErrorCode::EnhanceYourCalm));
+  EXPECT_EQ(recordedStatus, http::StatusCodeInternalServerError);
+}
+
+TEST(Http2ProtocolHandler, SlowReaderOutputPlateausAndLeavesInputUnconsumed) {
+  Router router;
+  router.setDefault(
+      [](const HttpRequestView& req) { return req.makeResponse(http::StatusCodeOK, std::string(900, 'p')); });
+
+  static constexpr std::size_t kConnectionLimit = 4096;
+  Http2ProtocolLoopback loop(router, kConnectionLimit, kConnectionLimit, 4096U);
+  loop.connect();
+
+  const RawChars headers = MakeGetHeaders("/plateau");
+  for (uint32_t streamId = 1; streamId < 200; streamId += 2) {
+    loop.sendHeaders(streamId, headers);
+  }
+  const auto requests = DrainPendingOutput(loop.client);
+  ASSERT_FALSE(requests.empty());
+
+  const auto first = loop.handler.processInput(requests);
+  EXPECT_GT(first.bytesConsumed, 0U);
+  EXPECT_LT(first.bytesConsumed, requests.size());
+  EXPECT_GE(loop.handler.pendingOutputSize(), kConnectionLimit);
+  EXPECT_LE(loop.handler.pendingOutputSize(), kConnectionLimit + 1024U);
+
+  const std::size_t plateauBytes = loop.handler.pendingOutputSize();
+  const auto stalled = loop.handler.processInput(std::span<const std::byte>(requests).subspan(first.bytesConsumed));
+  EXPECT_EQ(stalled.bytesConsumed, 0U);
+  EXPECT_EQ(loop.handler.pendingOutputSize(), plateauBytes);
+}
+
+TEST(Http2ProtocolHandler, NewStreamRejectedAtOutboundHighWaterMark) {
+  Router router;
+  router.setDefault([](const HttpRequestView&) { return HttpResponse(http::StatusCodeOK, std::string(8000, 'x')); });
+
+  static constexpr uint32_t kMaxOutboundBufferBytes = 20000;
+  static constexpr uint32_t kMaxStreamPendingBytes = 1U << 20U;
+  static constexpr uint32_t kClientWindow = 0;  // never lets DATA be framed - deferred backlog is permanent
+  // Streams never close under kClientWindow == 0 (no END_STREAM is ever sent), so each iteration below
+  // consumes one concurrent-stream slot permanently. Give ourselves generous headroom above the ~450 or so
+  // streams we actually need, so the client's own concurrent-stream bookkeeping never gets in the way of what
+  // we're testing: the server-side outbound-byte high-water mark.
+  static constexpr uint32_t kServerMaxConcurrentStreams = 5000;
+
+  Http2ProtocolLoopback loop(router, kMaxOutboundBufferBytes, kMaxStreamPendingBytes, kClientWindow,
+                             kServerMaxConcurrentStreams);
+  loop.connect();
+
+  // Deliberately never drain server->client output during this loop.
+  const RawChars hdrs = MakeGetHeaders("/junk");
+  for (uint32_t streamId = 1; streamId < 1201; streamId += 2) {
+    loop.sendHeaders(streamId, hdrs);
+    loop.pumpClientToServer();
+  }
+
+  // Drain everything the server produced in one go and see what the client observed.
+  loop.pumpServerToClient();
+
+  ASSERT_FALSE(loop.streamResets.empty());
+  EXPECT_EQ(loop.streamResets.back().second, ErrorCode::RefusedStream);
+  EXPECT_TRUE(std::ranges::any_of(loop.clientHeaders,
+                                  [](const HeaderEvent& ev) { return GetHeaderValue(ev, ":status") == "503"; }));
+}
+
+// ============== Flow-control windows and response bodies ==============
+
+// A body larger than the peer's 65535-byte initial window cannot be handed over in one go: the tail stays parked in the
+// stream's pending-send slot and resumes as the peer's WINDOW_UPDATEs arrive.
+TEST(Http2ProtocolHandler, BodyLargerThanFlowControlWindowResumesOnWindowUpdate) {
+  static constexpr std::size_t kBodySize = 200000;
+  const std::string body(kBodySize, 'z');
+
+  Router router;
+  router.setPath(http::Method::GET, "/big", [&body](const HttpRequestView&) { return HttpResponse(200, body); });
+
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+
+  loop.sendHeaders(1, MakeGetHeaders("/big"));
+  loop.pumpClientToServer();
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), 1U);
+  loop.pumpServerToClient();
+
+  // Only the first window worth of DATA is out; the handler holds the rest.
+  EXPECT_FALSE(loop.handler.hasPendingOutput());
+  EXPECT_LT(loop.receivedData(1).size(), kBodySize);
+
+  // Each round trip carries the client's automatic WINDOW_UPDATEs and unblocks the next slice.
+  for (int round = 0; round < 64 && loop.receivedData(1).size() < kBodySize; ++round) {
+    loop.roundTrip();
+  }
+
+  EXPECT_EQ(loop.receivedData(1), body);
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), 0U);
+  EXPECT_TRUE(loop.lastDataEndsStream());
+}
+
+// A client lowering its SETTINGS_INITIAL_WINDOW_SIZE while a response is sent makes the window of the stream negative
+// (RFC 9113 §6.9.2): the response waits for enough credit instead of failing the connection, then completes.
+TEST(Http2ProtocolHandler, InitialWindowSizeDecreaseDuringResponseWaitsForCredit) {
+  static constexpr std::size_t kBodySize = 200000;
+  const std::string body = MakePatternedBody(kBodySize);
+
+  Router router;
+  router.setPath(http::Method::GET, "/big", [&body](const HttpRequestView&) { return HttpResponse(200, body); });
+
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+  loop.request(1, MakeGetHeaders("/big"));
+  ASSERT_EQ(loop.receivedData(1).size(), kDefaultInitialWindowSize);
+
+  // The SETTINGS frame reaches the server before the WINDOW_UPDATEs of the client.
+  loop.feedHandler(InitialWindowSizeSettings(0));
+  ASSERT_TRUE(loop.handler.connection().isOpen());
+  ASSERT_NE(loop.handler.connection().getStream(1), nullptr);
+  EXPECT_EQ(loop.handler.connection().getStream(1)->sendWindow(), -static_cast<int32_t>(kDefaultInitialWindowSize));
+
+  // The WINDOW_UPDATEs of the client do not bring the window above 0: nothing more is sent.
+  for (int round = 0; round < 4; ++round) {
+    loop.roundTrip();
+  }
+  ASSERT_NE(loop.handler.connection().getStream(1), nullptr);
+  EXPECT_LT(loop.handler.connection().getStream(1)->sendWindow(), 0);
+  EXPECT_EQ(loop.receivedData(1).size(), kDefaultInitialWindowSize);
+  EXPECT_EQ(loop.client.state(), ConnectionState::Open);
+
+  // Restoring the initial window resumes the response, completed by the next WINDOW_UPDATEs.
+  loop.feedHandler(InitialWindowSizeSettings(kDefaultInitialWindowSize));
+  for (int round = 0; round < 64 && loop.receivedData(1).size() < kBodySize; ++round) {
+    loop.pumpServerToClient();
+    loop.pumpClientToServer();
+  }
+  EXPECT_EQ(loop.receivedData(1), body);
+  EXPECT_TRUE(loop.lastDataEndsStream());
+  EXPECT_TRUE(loop.streamResets.empty());
+  EXPECT_EQ(loop.client.state(), ConnectionState::Open);
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), 0U);
+}
+
+// A captured body is sent from its own storage, like HTTP/1 does: its DATA frames gather their payload from it.
+TEST(Http2ProtocolHandler, CapturedBodyIsSentWithoutCopy) {
+  const std::string body = MakePatternedBody(40000);  // several frames, within the flow-control windows
+
+  Router router;
+  router.setPath(http::Method::GET, "/static",
+                 [&body](const HttpRequestView&) { return HttpResponse(200).bodyStatic(body); });
+  router.setPath(http::Method::GET, "/string",
+                 [&body](const HttpRequestView&) { return HttpResponse(200, std::string(body)); });
+  router.setPath(http::Method::GET, "/vector", [&body](const HttpRequestView&) {
+    return HttpResponse(200).body(std::vector<char>(body.begin(), body.end()));
+  });
+
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+  loop.client.sendWindowUpdate(0, 1U << 20U);  // room for all the bodies
+  loop.pumpClientToServer();
+
+  const std::pair<uint32_t, std::string_view> requests[]{{1U, "/static"}, {3U, "/string"}, {5U, "/vector"}};
+  for (const auto& [streamId, path] : requests) {
+    loop.sendHeaders(streamId, MakeGetHeaders(path));
+    loop.pumpClientToServer();
+    if (path == "/static") {
+      EXPECT_EQ(PendingBytesReadFrom(loop.handler, body), body.size());
+    }
+    loop.pumpServerToClient();
+
+    EXPECT_EQ(loop.receivedData(streamId), body) << path;
+    EXPECT_TRUE(loop.lastDataEndsStream()) << path;
+  }
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), 0U);
+}
+
+// The rest of a captured body exceeding the flow-control windows waits for credit in the storage of the response, not
+// in a copy of it, and its last DATA frames are sent from there.
+TEST(Http2ProtocolHandler, CapturedBodyLargerThanWindowIsSentFromItsStorage) {
+  const std::string body = MakePatternedBody(100000);
+
+  Router router;
+  router.setPath(http::Method::GET, "/static",
+                 [&body](const HttpRequestView&) { return HttpResponse(200).bodyStatic(body); });
+
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+
+  loop.sendHeaders(1, MakeGetHeaders("/static"));
+  loop.pumpClientToServer();
+
+  // The DATA frames of the start of the body, up to the windows, copy their payload: the storage, kept for the rest,
+  // must outlive them.
+  EXPECT_EQ(PendingBytesReadFrom(loop.handler, body), 0U);
+  loop.pumpServerToClient();
+  EXPECT_EQ(loop.receivedData(1).size(), kDefaultInitialWindowSize);
+
+  loop.client.sendWindowUpdate(0, static_cast<uint32_t>(body.size()));
+  loop.client.sendWindowUpdate(1, static_cast<uint32_t>(body.size()));
+  loop.pumpClientToServer();
+  EXPECT_EQ(PendingBytesReadFrom(loop.handler, body), body.size() - kDefaultInitialWindowSize);
+  loop.pumpServerToClient();
+
+  EXPECT_EQ(loop.receivedData(1), body);
+  EXPECT_TRUE(loop.lastDataEndsStream());
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), 0U);
+}
+
+// The trailers of a captured body live in its storage: they are still encoded correctly once it is handed over to the
+// output, or kept for later with the rest of a body exceeding the flow-control windows.
+TEST(Http2ProtocolHandler, CapturedBodyWithTrailersSentNowOrLater) {
+  const std::string smallBody = MakePatternedBody(20000);
+  const std::string largeBody = MakePatternedBody(150000);
+
+  Router router;
+  router.setPath(http::Method::GET, "/small", [&smallBody](const HttpRequestView&) {
+    return HttpResponse(200, std::string(smallBody)).trailerAddLine("x-checksum", "small");
+  });
+  router.setPath(http::Method::GET, "/large", [&largeBody](const HttpRequestView&) {
+    return HttpResponse(200)
+        .body(std::vector<char>(largeBody.begin(), largeBody.end()))
+        .trailerAddLine("x-checksum", "large");
+  });
+
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+
+  const auto trailerValue = [&loop](uint32_t streamId) {
+    for (const HeaderEvent& ev : loop.clientHeaders) {
+      if (ev.streamId == streamId && ev.endStream) {
+        return GetHeaderValue(ev, "x-checksum");
+      }
+    }
+    return std::string{};
+  };
+
+  loop.sendHeaders(1, MakeGetHeaders("/small"));
+  loop.sendHeaders(3, MakeGetHeaders("/large"));
+  loop.pumpClientToServer();
+  for (int round = 0; round < 64 && trailerValue(3).empty(); ++round) {
+    loop.pumpServerToClient();
+    loop.pumpClientToServer();
+  }
+
+  EXPECT_EQ(loop.receivedData(1), smallBody);
+  EXPECT_EQ(trailerValue(1), "small");
+  EXPECT_EQ(loop.receivedData(3), largeBody);
+  EXPECT_EQ(trailerValue(3), "large");
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), 0U);
+}
+
+// A stream reset while the rest of its captured body waits for credit releases the storage of the response.
+TEST(Http2ProtocolHandler, CapturedBodyWaitingForCreditReleasedOnStreamReset) {
+  const std::string body = MakePatternedBody(100000);
+
+  Router router;
+  router.setPath(http::Method::GET, "/string",
+                 [&body](const HttpRequestView&) { return HttpResponse(200, std::string(body)); });
+
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+  loop.request(1, MakeGetHeaders("/string"));
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), 1U);
+
+  loop.client.sendRstStream(1, ErrorCode::Cancel);
+  loop.client.sendWindowUpdate(0, static_cast<uint32_t>(body.size()));
+  loop.pumpClientToServer();
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), 0U);
+  EXPECT_FALSE(loop.handler.hasPendingOutput());
+  EXPECT_EQ(loop.receivedData(1).size(), kDefaultInitialWindowSize);
+}
+
+TEST(Http2ProtocolHandler, DeferredSendsOfSeveralStreamsCompleteWhenSomeAreReset) {
+  test::ScopedTempDir tmpDir;
+  const std::string fileContent(100000, 'F');
+  test::ScopedTempFile tmpFile(tmpDir, fileContent);
+  const std::string body(100000, 'B');
+
+  Router router;
+  SetFileRoute(router, "/file", tmpFile.filePath().string());
+  router.setPath(http::Method::GET, "/body", [&body](const HttpRequestView&) { return HttpResponse(200, body); });
+
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+
+  // Each response is larger than the connection window: they all wait for flow-control credit.
+  const std::pair<uint32_t, std::string_view> requests[]{
+      {1U, "/body"}, {3U, "/file"}, {5U, "/body"}, {7U, "/file"}, {9U, "/file"}, {11U, "/body"},
+  };
+  for (const auto& [streamId, path] : requests) {
+    loop.sendHeaders(streamId, MakeGetHeaders(path));
+  }
+  // Requests still receiving their body: streams without pending send, visited by the flushes among the others.
+  for (uint32_t streamId = 13; streamId < 53; streamId += 2) {
+    loop.sendHeaders(streamId, MakeGetHeaders("/body"), false);
+  }
+  loop.pumpClientToServer();
+
+  // A deferred in-memory body and a deferred file.
+  loop.client.sendRstStream(5, ErrorCode::Cancel);
+  loop.client.sendRstStream(9, ErrorCode::Cancel);
+  loop.pumpClientToServer();
+
+  const auto isComplete = [&loop](uint32_t streamId) {
+    return std::ranges::any_of(loop.clientData,
+                               [streamId](const DataEvent& ev) { return ev.streamId == streamId && ev.endStream; });
+  };
+  for (int round = 0; round < 100 && !(isComplete(1) && isComplete(3) && isComplete(7) && isComplete(11)); ++round) {
+    loop.pumpServerToClient();
+    loop.pumpClientToServer();
+  }
+
+  for (const auto& [streamId, path] : requests) {
+    const std::string received = loop.receivedData(streamId);
+    if (streamId == 5 || streamId == 9) {
+      EXPECT_FALSE(isComplete(streamId)) << streamId;
+      EXPECT_LT(received.size(), body.size()) << streamId;
+    } else {
+      EXPECT_EQ(received, path == "/body" ? body : fileContent) << streamId;
+    }
+  }
+}
+
+TEST(Http2ProtocolHandler, DeferredBodyResumesOnceTheOutputIsWholeWritten) {
+  const std::string body(100000, 'B');
+  Router router;
+  router.setDefault([&body](const HttpRequestView&) { return HttpResponse(200, body); });
+
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+
+  loop.sendHeaders(1, MakeGetHeaders("/body"));
+  loop.pumpClientToServer();  // the start of the body, up to the windows, and the rest deferred
+
+  // Credit for the rest of the body, received while the server output is not written yet: kept for later.
+  loop.client.sendWindowUpdate(0, static_cast<uint32_t>(body.size()));
+  loop.client.sendWindowUpdate(1, static_cast<uint32_t>(body.size()));
+  loop.pumpClientToServer();
+
+  // A partial write does not resume the deferred body either.
+  const std::size_t pendingBefore = loop.handler.pendingOutputSize();
+  StringViewBuffer fragments;
+  loop.handler.getPendingOutputFragments(fragments);
+  ASSERT_FALSE(fragments.empty());
+  vector<std::byte> output{static_cast<std::byte>(fragments.data()[0].front())};
+  loop.handler.onOutputWritten(1);
+  EXPECT_EQ(loop.handler.pendingOutputSize(), pendingBefore - 1U);
+
+  // Writing the rest of the output resumes it.
+  const auto rest = DrainPendingOutput(loop.handler);
+  output.insert(output.end(), rest.begin(), rest.end());
+  Http2ProtocolLoopback::feedConn(loop.client, output);
+  EXPECT_GT(output.size(), pendingBefore);
+
+  EXPECT_EQ(loop.receivedData(1), body);
+  EXPECT_TRUE(loop.lastDataEndsStream());
+}
+
+// ============== Files ==============
+
+TEST(Http2ProtocolHandler, FilePayloadResponseSendsFileData) {
+  test::ScopedTempDir tmpDir;
+  const std::string fileContent(1024, 'A');
+  test::ScopedTempFile tmpFile(tmpDir, fileContent);
+
+  Router router;
+  SetFileRoute(router, "/download", tmpFile.filePath().string());
+
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+  loop.request(1, MakeGetHeaders("/download"));
+
+  EXPECT_EQ(loop.status(1), "200");
+  EXPECT_EQ(loop.receivedData(1), fileContent);
+}
+
+TEST(Http2ProtocolHandler, HeadRequestWithFilePayloadSendsNoBody) {
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmpFile(tmpDir, std::string(256, 'C'));
+
+  Router router;
+  SetFileRoute(router, "/download", tmpFile.filePath().string(), http::Method::HEAD);
+  SetFileRoute(router, "/download", tmpFile.filePath().string());
+
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+  loop.request(1, MakeRequestHeaders("HEAD", "/download"));
+
+  EXPECT_EQ(loop.status(1), "200");
+  EXPECT_TRUE(loop.receivedData(1).empty());
+}
+
+// A file larger than the initial window of the stream, or filling it exactly, is sent as the client gives credit.
+TEST(Http2ProtocolHandler, LargeFilePayloadFlowControlledSending) {
+  test::ScopedTempDir tmpDir;
+  for (const std::size_t fileSize : {std::size_t{100000}, std::size_t{kDefaultInitialWindowSize}}) {
+    SCOPED_TRACE(fileSize);
+    const std::string fileContent(fileSize, 'F');
+    test::ScopedTempFile tmpFile(tmpDir, fileContent);
+
+    Router router;
+    SetFileRoute(router, "/large-file", tmpFile.filePath().string());
+
+    Http2ProtocolLoopback loop(router);
+    loop.connect();
+
+    loop.sendHeaders(1, MakeGetHeaders("/large-file"));
+    loop.pumpClientToServer();
+    // The server sends data, the client its WINDOW_UPDATE frames.
+    for (int round = 0; round < 20; ++round) {
+      loop.pumpServerToClient();
+      loop.pumpClientToServer();
+    }
+
+    EXPECT_EQ(loop.status(1), "200");
+    EXPECT_EQ(loop.receivedData(1), fileContent);
+  }
+}
+
+TEST(Http2ProtocolHandler, LargeFileIsReadInChunksOfSeveralFrames) {
+  test::ScopedTempDir tmpDir;
+  const std::string fileContent = MakePatternedBody(1UL << 20U);
+  test::ScopedTempFile tmpFile(tmpDir, fileContent);
+
+  Router router;
+  SetFileRoute(router, "/file", tmpFile.filePath().string());
+
+  // Flow-control windows larger than the file: it is sent at once.
+  static constexpr uint32_t kWindowSize = 4U << 20U;
+  Http2ProtocolLoopback loop(router, Http2ProtocolLoopback::kDefaultBufferBytes,
+                             Http2ProtocolLoopback::kDefaultBufferBytes, kWindowSize);
+  loop.connect();
+  loop.client.sendWindowUpdate(0, kWindowSize);
+  loop.pumpClientToServer();
+
+  loop.sendHeaders(1, MakeGetHeaders("/file"));
+  loop.pumpClientToServer();
+
+  // Each read of the file (256 KiB) is sent as 16 DATA frames of the maximum frame size, their payloads following each
+  // other in the buffer of the read. Only the payloads of a same read are checked: the buffers of successive reads may
+  // follow each other too (the macOS allocator places large blocks back to back).
+  const std::size_t maxFrameSize = loop.handler.connection().peerSettings().maxFrameSize;
+  const std::size_t nbPayloadsPerRead = (256UL << 10U) / maxFrameSize;
+  StringViewBuffer fragments;
+  loop.handler.getPendingOutputFragments(fragments);
+  std::size_t nbPayloads = 0;
+  const char* pPreviousPayloadEnd = nullptr;
+  for (const std::string_view fragment : fragments) {
+    if (fragment.size() != maxFrameSize) {
+      continue;
+    }
+    if (nbPayloads % nbPayloadsPerRead != 0) {
+      EXPECT_EQ(fragment.data(), pPreviousPayloadEnd) << "payload " << nbPayloads << " is out of its read buffer";
+    }
+    ++nbPayloads;
+    pPreviousPayloadEnd = fragment.data() + fragment.size();
+  }
+  EXPECT_EQ(nbPayloads, fileContent.size() / maxFrameSize);
+
+  loop.pumpServerToClient();
+  EXPECT_EQ(loop.receivedData(1), fileContent);
+  EXPECT_TRUE(loop.lastDataEndsStream());
+}
+
+TEST(Http2ProtocolHandler, FileReadAheadIsBoundedWhateverTheFlowControlCredit) {
+  test::ScopedTempDir tmpDir;
+  const std::string fileContent = MakePatternedContent(3UL << 20U, 'a');
+  test::ScopedTempFile tmpFile(tmpDir, fileContent);
+
+  Router router;
+  SetFileRoute(router, "/file", tmpFile.filePath().string());
+
+  // The client grants credit for more than the whole file, like h2load does (1 GiB).
+  static constexpr uint32_t kMaxOutboundBufferBytes = 1U << 20U;
+  static constexpr std::size_t kReadAheadLimit = kMaxOutboundBufferBytes / 2U;
+  static constexpr uint32_t kWindowSize = 8U << 20U;
+  Http2ProtocolLoopback loop(router, kMaxOutboundBufferBytes, Http2ProtocolLoopback::kDefaultBufferBytes, kWindowSize);
+  loop.connect();
+  loop.client.sendWindowUpdate(0, kWindowSize);
+  loop.pumpClientToServer();
+
+  loop.sendHeaders(1, MakeGetHeaders("/file"));
+  loop.pumpClientToServer();
+
+  // Only half of the output limit of the connection is read ahead of the socket, then the next reads wait for the
+  // output to be written.
+  std::size_t maxPendingOutput = loop.handler.pendingOutputSize();
+  EXPECT_LE(maxPendingOutput, kReadAheadLimit + 1024U);
+  EXPECT_GE(maxPendingOutput, kReadAheadLimit);
+  std::size_t nbWrites = 0;
+  while (loop.handler.hasPendingOutput()) {
+    ASSERT_LT(++nbWrites, 100U);
+    loop.writeServerOutputOnce();
+    maxPendingOutput = std::max(maxPendingOutput, loop.handler.pendingOutputSize());
+  }
+  EXPECT_LE(maxPendingOutput, kReadAheadLimit + 1024U);
+  EXPECT_GE(nbWrites, fileContent.size() / kReadAheadLimit);
+
+  EXPECT_EQ(loop.receivedData(1), fileContent);
+  EXPECT_TRUE(loop.lastDataEndsStream());
+}
+
+TEST(Http2ProtocolHandler, FileSendsShareTheReadAheadRoom) {
+  test::ScopedTempDir tmpDir;
+  const std::string firstContent = MakePatternedContent(1UL << 20U, 'a');
+  const std::string secondContent = MakePatternedContent(1UL << 20U, 'A');
+  test::ScopedTempFile firstFile(tmpDir, firstContent);
+  test::ScopedTempFile secondFile(tmpDir, secondContent);
+
+  Router router;
+  SetFileRoute(router, "/first", firstFile.filePath().string());
+  SetFileRoute(router, "/second", secondFile.filePath().string());
+
+  static constexpr uint32_t kMaxOutboundBufferBytes = 1U << 20U;
+  static constexpr std::size_t kReadAheadLimit = kMaxOutboundBufferBytes / 2U;
+  static constexpr std::size_t kMinFileRead = 16UL << 10U;
+  static constexpr uint32_t kWindowSize = 8U << 20U;
+  Http2ProtocolLoopback loop(router, kMaxOutboundBufferBytes, Http2ProtocolLoopback::kDefaultBufferBytes, kWindowSize);
+  loop.connect();
+  loop.client.sendWindowUpdate(0, kWindowSize);
+  loop.pumpClientToServer();
+
+  loop.sendHeaders(1, MakeGetHeaders("/first"));
+  loop.sendHeaders(3, MakeGetHeaders("/second"));
+  loop.pumpClientToServer();
+
+  // The first file takes the whole read-ahead room: the second one still reads a frame.
+  loop.writeServerOutputOnce();
+  EXPECT_GT(loop.receivedData(1).size(), kReadAheadLimit - 1024U);
+  EXPECT_LE(loop.receivedData(1).size(), kReadAheadLimit);
+  EXPECT_EQ(loop.receivedData(3).size(), kMinFileRead);
+
+  // Once the output is written, both resume, sharing the room.
+  const std::size_t firstBefore = loop.receivedData(1).size();
+  loop.writeServerOutputOnce();
+  EXPECT_EQ(loop.receivedData(1).size() - firstBefore, kReadAheadLimit / 2U);
+  EXPECT_EQ(loop.receivedData(3).size() - kMinFileRead, kReadAheadLimit / 2U);
+
+  std::size_t nbWrites = 0;
+  while (loop.handler.hasPendingOutput()) {
+    ASSERT_LT(++nbWrites, 100U);
+    EXPECT_LE(loop.handler.pendingOutputSize(), kReadAheadLimit + 1024U);
+    loop.writeServerOutputOnce();
+  }
+  EXPECT_EQ(loop.receivedData(1), firstContent);
+  EXPECT_EQ(loop.receivedData(3), secondContent);
+}
+
+TEST(Http2ProtocolHandler, FilePayloadRstDuringDeferredSendCleansUp) {
+  test::ScopedTempDir tmpDir;
+  // File larger than initial window to force deferred file sends.
+  test::ScopedTempFile tmpFile(tmpDir, std::string(128UL * 1024UL, 'F'));
+
+  Router router;
+  SetFileRoute(router, "/file-deferred-rst", tmpFile.filePath().string());
+
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+  // The server starts the file send and defers the rest, the client gets the first part of the file.
+  loop.request(1, MakeGetHeaders("/file-deferred-rst"));
+
+  // The client resets the stream before all the file is sent: the pending file send is dropped with its stream.
+  loop.client.sendRstStream(1, ErrorCode::Cancel);
+  loop.pumpClientToServer();
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), 0U);
+
+  loop.pumpServerToClient();
+  loop.pumpClientToServer();
+}
+
+TEST(Http2ProtocolHandler, ConnectionWindowAloneStallsFileSendWhileStreamWindowRemains) {
+  test::ScopedTempDir tmpDir;
+  // Comfortably bigger than any plausible default connection-level window.
+  test::ScopedTempFile tmpFile(tmpDir, std::string(4'000'000, 'F'));
+
+  Router router;
+  SetFileRoute(router, "/big", tmpFile.filePath().string());
+
+  // Give the client a per-stream initial window far bigger than the (default) connection
+  // window, so it's the connection window - not the per-stream one - that runs dry first.
+  static constexpr uint32_t kHugeStreamWindow = 16U << 20U;  // 16 MiB
+  static constexpr uint32_t kGenerousLimits = 16U << 20U;
+  Http2ProtocolLoopback loop(router, kGenerousLimits, kGenerousLimits, kHugeStreamWindow);
+  loop.connect();
+
+  loop.sendHeaders(1, MakeGetHeaders("/big"));
+  // sendPendingFileBody runs synchronously here and stalls mid-file once the connection window is exhausted.
+  loop.pumpClientToServer();
+
+  Http2Stream* pStream = loop.handler.connection().getStream(1);
+  ASSERT_NE(pStream, nullptr);
+
+  EXPECT_EQ(loop.handler.connection().connectionSendWindow(), 0);
+  EXPECT_GT(pStream->sendWindow(), 0);  // streamWin > 0 while connWin == 0.
+}
+
+TEST(Http2ProtocolHandler, StreamingDeferredSendStallsOnConnectionWindowAloneWhileStreamWindowRemains) {
+  Router router;
+  router.setPath(http::Method::GET, "/stream-huge",
+                 StreamingHandler{[](const HttpRequestView&, HttpResponseWriter& writer) {
+                   writer.status(http::StatusCode{200});
+                   const std::string chunk(65536, 'S');
+                   for (int idx = 0; idx < 100; ++idx) {  // ~6.4 MB total
+                     writer.writeBody(chunk);
+                   }
+                   writer.end();
+                 }});
+
+  // Per-stream window far larger than any connection-level default, so it's the
+  // connection window - not the per-stream one - that runs dry first.
+  static constexpr uint32_t kHugeStreamWindow = 16U << 20U;  // 16 MiB
+  static constexpr uint32_t kGenerousLimits = 32U << 20U;    // avoid tripping outbound/stream-pending caps
+  Http2ProtocolLoopback loop(router, kGenerousLimits, kGenerousLimits, kHugeStreamWindow);
+  loop.connect();
+
+  loop.sendHeaders(1, MakeGetHeaders("/stream-huge"));
+
+  // Handler runs synchronously here: whatever fits in the (still-default) connection
+  // window goes out immediately, the remainder is buffered as a PendingStreamingSend.
+  loop.pumpClientToServer();
+
+  // Draining that queued output is what triggers onOutputWritten() -> flushPendingSends().
+  // By now connWin is already 0 (from the synchronous burst above) while streamWin is still huge,
+  // so the flush's very first window check breaks via the connWin<=0 operand alone.
+  loop.pumpServerToClient();
+
+  Http2Stream* pStream = loop.handler.connection().getStream(1);
+  ASSERT_NE(pStream, nullptr);
+
+  EXPECT_EQ(loop.handler.connection().connectionSendWindow(), 0);
+  EXPECT_GT(pStream->sendWindow(), 0);
+}
+
+TEST(Http2ProtocolHandler, FilePayloadShortReadReturnsInternalErrorAndResetsStream) {
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmpFile(tmpDir, std::string(200000, 'Q'));  // > 65535, forces at least 2 send rounds
+  const std::string filePath = tmpFile.filePath().string();
+
+  Router router;
+  SetFileRoute(router, "/shrinking", filePath);
+
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+  // A synchronous first burst, capped by the 65535-byte stream window: the client queues a WINDOW_UPDATE for stream 1.
+  loop.request(1, MakeGetHeaders("/shrinking"));
+
+  // Shrink the file below what's already been "promised" by pending.length, so the next
+  // readAt() at the current pending.offset lands past the (new) end of file.
+  std::filesystem::resize_file(filePath, 100);
+
+  // Delivers the client's WINDOW_UPDATE -> flushPendingSends() -> sendPendingFileBody()
+  // resumes at pending.offset (~134 KB in), which is now well past EOF -> readCount == 0.
+  loop.roundTrip();
+
+  EXPECT_EQ(loop.lastStreamReset(), StreamReset(1U, ErrorCode::InternalError));
+}
+
+// The file shrinks between the size read by file() and the reads of sendResponse(): the HEADERS frame is already sent,
+// without END_STREAM, and the announced body will never be complete.
+TEST(Http2ProtocolHandler, FilePayloadShortReadDuringFirstSendResetsStream) {
+  for (const auto shrunkSize : {0UL, 100UL}) {
+    SCOPED_TRACE(shrunkSize);
+    test::ScopedTempDir tmpDir;
+    test::ScopedTempFile tmpFile(tmpDir, std::string(1000U, 'Q'));
+
+    Router router;
+    const auto filePath = tmpFile.filePath().string();
+    router.setPath(http::Method::GET, "/shrinking", [&filePath, shrunkSize](const HttpRequestView&) {
+      HttpResponse response = HttpResponse(200).file(File(filePath), "application/octet-stream");
+      std::filesystem::resize_file(filePath, shrunkSize);
+      return response;
+    });
+
+    Http2ProtocolLoopback loop(router);
+    loop.connect();
+    loop.request(1, MakeGetHeaders("/shrinking"));
+
+    ASSERT_EQ(loop.clientHeaders.size(), 1U);
+    EXPECT_EQ(loop.status(1), "200");
+    EXPECT_FALSE(loop.clientHeaders.back().endStream);
+    EXPECT_EQ(loop.receivedData(1).size(), shrunkSize);
+
+    // The client learns that the response is incomplete, instead of waiting for the end of the stream.
+    EXPECT_EQ(loop.streamResets, (StreamResets{{1U, ErrorCode::InternalError}}));
+
+    // The stream does not stay active forever, which would prevent a GOAWAY from completing.
+    EXPECT_EQ(loop.handler.connection().activeStreamCount(), 0U);
+    loop.handler.connection().initiateGoAway();
+    EXPECT_TRUE(loop.handler.connection().goAwayCompleted());
+  }
+}
+
+TEST(Http2ProtocolHandler, MiddlewareShortCircuitFileSendFailureLogsAndReleasesStream) {
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmpFile(tmpDir, std::string(1000, 'M'));
+  const auto filePath = tmpFile.filePath().string();
+
+  Router router;
+  router.addRequestMiddleware([filePath](HttpRequestView&) {
+    File fd(filePath);
+    // Shrink the file out from under the just-opened fd. HttpResponse::file() captures the
+    // length at construction time; the bytes actually available on disk are now smaller, so
+    // the synchronous readAt() inside sendResponse() hits EOF (readCount == 0) immediately.
+    std::filesystem::resize_file(filePath, 10);
+    return MiddlewareResult::ShortCircuit(HttpResponse(200).file(std::move(fd), "application/octet-stream"));
+  });
+
+  bool handlerCalled = false;
+  router.setPath(http::Method::GET, "/test", [&handlerCalled](const HttpRequestView&) {
+    handlerCalled = true;
+    return HttpResponse(200);
+  });
+
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+
+  // The middleware short-circuits -> sendResponse -> short read -> InternalError: the [[unlikely]] log::error branch
+  // of applyRequestMiddleware fires.
+  loop.sendHeaders(1, MakeGetHeaders("/test"));
+  loop.pumpClientToServer();
+
+  EXPECT_FALSE(handlerCalled);  // short-circuited before reaching the route handler
+  loop.pumpServerToClient();    // drain whatever partial output was queued before the failure
+}
+
+}  // namespace aeronet::http2

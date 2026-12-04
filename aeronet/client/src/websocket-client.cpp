@@ -725,9 +725,12 @@ WebSocketConnection& WebSocketClient::addConnection(HttpRequest&& upgradeRequest
 
 void WebSocketClient::removeConnection(uint32_t pos) {
   abortHandshake(*_connections[pos]);
+
   _fds[pos] = _fds.back();
   _fds.pop_back();
+
   std::swap(_connections[pos], _connections.back());
+
   _connections.pop_back();  // closes the connection
   if (pos < _connections.size()) {
     _connections[pos]->_index = pos;
