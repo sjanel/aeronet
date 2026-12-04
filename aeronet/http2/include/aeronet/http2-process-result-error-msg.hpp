@@ -58,6 +58,7 @@ enum class ErrorMsg : uint8_t {
   UnexpectedCONTINUATIONFrame,
   SETTINGSTimeout,
   PINGTimeout,
+  HeaderBlockTimeout,
   MaxStreamsPerConnectionReached,
   ServerDraining,
   IdleTimeout,

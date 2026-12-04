@@ -693,6 +693,15 @@ Http2Connection::ProcessResult Http2Connection::checkTimeouts(std::chrono::stead
       return connectionError(ErrorCode::SettingsTimeout, ErrorMsg::SETTINGSTimeout);
     }
   }
+  if (_headerBlockStreamId != 0) {
+    // The peer may send nothing but the CONTINUATION frames of its field block, which blocks the connection until it
+    // ends. A peer sends it at once: its frames do not restart the wait, a peer trickling them would keep it forever.
+    if (_headerBlockDeadline == TimePoint{}) {
+      _headerBlockDeadline = DeadlineAfter(now, _localSettings.streamIdleTimeout);
+    } else if (now >= _headerBlockDeadline) {
+      return connectionError(ErrorCode::NoError, ErrorMsg::HeaderBlockTimeout);
+    }
+  }
   if (_pingAckDeadline != TimePoint{}) {
     // A peer active since the PING is alive: the PING may wait behind the output queued before it, which the peer
     // reads slowly. Its acknowledgement is awaited from the last activity (only an activity after the PING was sent
@@ -1483,6 +1492,7 @@ Http2Connection::ProcessResult Http2Connection::startFieldBlock(uint32_t streamI
   assert(streamId != 0);
   _headerBlockStreamId = streamId;
   _headerBlockEndStream = endStream;
+  _headerBlockDeadline = {};  // started by the next check (see checkTimeouts())
   _headerBlockBuffer.assign(fragment);
   return ProcessResult{ProcessResult::Action::Continue};
 }

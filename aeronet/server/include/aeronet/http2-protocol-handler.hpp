@@ -138,8 +138,8 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
 
   /// Sends the GOAWAY of a drain first (see initiateGoAway()), then answers 408 + RST_STREAM to the streams whose
   /// per-route request deadline expired, resets the streams that waited for their client longer than
-  /// Http2Config::streamIdleTimeout, then runs the timers of the connection (SETTINGS acknowledgement and PING
-  /// keepalive, see Http2Connection::checkTimeouts(), the writes of the output counting as activity).
+  /// Http2Config::streamIdleTimeout, then runs the timers of the connection (SETTINGS acknowledgement, PING keepalive
+  /// and unfinished field block, see Http2Connection::checkTimeouts(), the writes of the output counting as activity).
   /// @return false when a timer of the connection expired: it should be closed.
   [[nodiscard]] bool onSweep(std::chrono::steady_clock::time_point now, bool draining) override;
 

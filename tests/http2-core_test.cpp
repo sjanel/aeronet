@@ -890,6 +890,42 @@ TEST(Http2Core, UnacknowledgedServerSettingsCloseTheConnection) {
   EXPECT_EQ(goAway.errorCode, ErrorCode::SettingsTimeout);
 }
 
+TEST(Http2Core, UnfinishedHeaderBlockClosesTheConnectionAfterStreamIdleTimeout) {
+  // A HEADERS frame without END_HEADERS starts a field block that only its CONTINUATION frames may follow (RFC 9113
+  // §6.10): a client that never ends it gets a GOAWAY after streamIdleTimeout. Its stream keeps the connection out of
+  // keepAliveTimeout: only the PING keepalive closed it, after pingInterval + pingTimeout of silence.
+  test::TestServer server(
+      HttpServerConfig{}
+          .withHttp2(Http2Config{}.withEnableH2c(true).withStreamIdleTimeout(std::chrono::milliseconds{100}))
+          .withPollInterval(std::chrono::milliseconds{5}));
+  server.router().setPath(http::Method::GET, "/", [](const HttpRequestView& req) { return req.makeResponse("world"); });
+
+  RawBytes frames;
+  const vector<std::byte> preface = MakePreface();
+  frames.append(std::span<const std::byte>(preface));
+  const RawBytes settings = BuildSettingsFrame(Http2Config{});
+  frames.append(std::span<const std::byte>(settings.data(), settings.size()));
+  WriteSettingsAckFrame(frames);
+  static constexpr std::byte kGetRoot[]{std::byte{0x82}, std::byte{0x86}, std::byte{0x84}};  // GET, http, /
+  WriteFrame(frames, FrameType::Headers, ComputeHeaderFrameFlags(true, false), 1,
+             static_cast<uint32_t>(std::size(kGetRoot)));
+  frames.append(kGetRoot);
+  test::ClientConnection cnx(server.port());
+  test::sendAll(cnx.fd(), std::string_view(reinterpret_cast<const char*>(frames.data()), frames.size()));
+
+  const test::ReceivedUntilEnd received = test::RecvUntilEnd(cnx.fd(), std::chrono::seconds{2});
+  EXPECT_EQ(received.end, test::ReceivedUntilEnd::End::Closed);
+  const auto parsedFrames = ParseFrames(std::as_bytes(std::span<const char>(received.data)));
+  const auto goAwayIt = std::ranges::find_if(
+      parsedFrames, [](const ParsedFrame& frame) { return frame.header.type() == FrameType::GoAway; });
+  ASSERT_NE(goAwayIt, parsedFrames.end());
+  GoAwayFrame goAway{};
+  ASSERT_EQ(ParseGoAwayFrame(goAwayIt->payload, goAway), FrameParseResult::Ok);
+  EXPECT_EQ(goAway.errorCode, ErrorCode::NoError);
+  EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(goAway.debugData.data()), goAway.debugData.size()),
+            "Header Block Timeout");
+}
+
 namespace {
 
 // A file downloaded slowly (see SlowDownload): the kernel takes little of the output of the server, which refills it

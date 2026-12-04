@@ -1651,6 +1651,23 @@ std::chrono::steady_clock::time_point Http2ProtocolHandler::streamIdleDeadline()
   return DeadlineAfter(_pCtx->connections.now, _pCtx->config.http2.streamIdleTimeout);
 }
 
+namespace {
+
+// The counter of the connections closed when the timer of Http2Connection::checkTimeouts() reporting 'msg' expired.
+std::string_view TimeoutCounterName(ErrorMsg msg) noexcept {
+  switch (msg) {
+    case ErrorMsg::SETTINGSTimeout:
+      return "aeronet.connections.closed_for_http2_settings_timeout";
+    case ErrorMsg::HeaderBlockTimeout:
+      return "aeronet.connections.closed_for_http2_header_block_timeout";
+    default:
+      assert(msg == ErrorMsg::PINGTimeout);
+      return "aeronet.connections.closed_for_http2_ping_timeout";
+  }
+}
+
+}  // namespace
+
 bool Http2ProtocolHandler::onSweep(std::chrono::steady_clock::time_point now, bool draining) {
   // A drain ends HTTP/2 connections like the HTTP/1.1 ones, once their current requests are answered: a graceful GOAWAY
   // makes their clients open their next streams elsewhere.
@@ -1726,9 +1743,7 @@ bool Http2ProtocolHandler::onSweep(std::chrono::steady_clock::time_point now, bo
       _connection.checkTimeouts(now, std::max(_pConnectionState->lastActivity, _lastOutputWrite));
   if (result.action == Http2Connection::ProcessResult::Action::Error) [[unlikely]] {
     log::debug("HTTP/2 connection fd # {} closed: {}", _fd, ConvertProcessResultErrorMsgToSv(result.errorMsg));
-    _pCtx->telemetry.counterAdd(result.errorMsg == ErrorMsg::SETTINGSTimeout
-                                    ? "aeronet.connections.closed_for_http2_settings_timeout"
-                                    : "aeronet.connections.closed_for_http2_ping_timeout");
+    _pCtx->telemetry.counterAdd(TimeoutCounterName(result.errorMsg));
     return false;
   }
   return true;
