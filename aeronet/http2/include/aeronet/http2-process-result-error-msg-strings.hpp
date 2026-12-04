@@ -114,6 +114,8 @@ constexpr std::string_view ConvertProcessResultErrorMsgToSv(ErrorMsg msg) {
       return "SETTINGS Timeout";
     case ErrorMsg::PINGTimeout:
       return "PING Timeout";
+    case ErrorMsg::HeaderBlockTimeout:
+      return "Header Block Timeout";
     case ErrorMsg::MaxStreamsPerConnectionReached:
       return "Max Streams Per Connection Reached";
     case ErrorMsg::ServerDraining:

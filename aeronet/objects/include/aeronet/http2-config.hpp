@@ -274,7 +274,9 @@ struct Http2Config {
   /// keeps its responses. For a response whose stream has no credit, the frames of other streams do not. PING frames
   /// never do. A connection with open streams is never idle (HttpServerConfig::keepAliveTimeout does not apply to it):
   /// this bounds the time a client keeps the memory of its streams without using it. CONNECT tunnels and streams whose
-  /// handler runs are not concerned.
+  /// handler runs are not concerned. A header block split in CONTINUATION frames must be complete within this time of
+  /// its HEADERS frame, its frames not restarting the wait: the client can send no other frame meanwhile (RFC 9113
+  /// §6.10), and the connection is closed with a GOAWAY otherwise.
   /// Must be positive. std::chrono::milliseconds::max() means no timeout.
   /// Default: 60 seconds.
   std::chrono::milliseconds streamIdleTimeout{std::chrono::seconds{60}};

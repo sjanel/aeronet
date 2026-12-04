@@ -4420,6 +4420,18 @@ TEST(Http2Connection, TimeoutsBeyondTheRangeOfTheClockNeverExpire) {
     EXPECT_EQ(ParseSingleFrame(pingOutput).header.type(), FrameType::Ping);
     EXPECT_EQ(pingConn.checkTimeouts(muchLater, start).action, Action::Continue);
     EXPECT_FALSE(pingConn.hasPendingOutput());
+
+    // A field block is never ended.
+    config = Http2Config{};
+    config.streamIdleTimeout = timeout;
+    Http2Connection blockConn(config, true);
+    RecordingEventSink blockSink(blockConn);
+    AdvanceToOpenAndDrainSettingsAck(blockConn);
+    AcknowledgeSettings(blockConn);
+    FeedConnection(blockConn, HeadersFrame(1, std::span(kStaticGetRequest).first(1), FrameFlags::None));
+    EXPECT_EQ(blockConn.checkTimeouts(start, start).action, Action::Continue);
+    EXPECT_EQ(blockConn.checkTimeouts(muchLater, muchLater).action, Action::Continue);
+    EXPECT_FALSE(blockConn.hasPendingOutput());
   }
 }
 
@@ -4488,6 +4500,51 @@ TEST(Http2Connection, PingAcknowledgementIsAwaitedFromTheLastActivityAfterIt) {
   const auto res = conn.checkTimeouts(start + 4500ms, start + 2500ms);
   EXPECT_EQ(res.action, Action::Error);
   EXPECT_EQ(res.errorMsg, ErrorMsg::PINGTimeout);
+}
+
+// The peer can send nothing but the CONTINUATION frames of a field block until it ends it (RFC 9113 §6.10): the block
+// must be complete within streamIdleTimeout of the first check after its HEADERS frame, its frames not restarting the
+// wait. A connection error NO_ERROR otherwise.
+TEST(Http2Connection, UnfinishedFieldBlockTimesOut) {
+  using namespace std::chrono_literals;
+  using Action = Http2Connection::ProcessResult::Action;
+  Http2Config config;
+  config.streamIdleTimeout = 1s;
+  Http2Connection conn(config, true);
+  RecordingEventSink connSink(conn);
+  vector<uint32_t> streamsDecoded;
+  connSink.onHeadersDecodedFn = [&streamsDecoded](uint32_t streamId, const SvToSvMap&, bool) {
+    streamsDecoded.push_back(streamId);
+  };
+  AdvanceToOpenAndDrainSettingsAck(conn);
+  AcknowledgeSettings(conn);
+  const std::span<const std::byte> request(kStaticGetRequest);
+  const auto start = std::chrono::steady_clock::now();
+
+  // A field block ended in time.
+  FeedConnection(conn, HeadersFrame(1, request.first(1), FrameFlags::HeadersEndStream));
+  EXPECT_EQ(conn.checkTimeouts(start, start).action, Action::Continue);
+  FeedConnection(conn, LastContinuationFrame(1, request.subspan(1)));
+  EXPECT_EQ(streamsDecoded, vector<uint32_t>{1});
+
+  // The next one waits from the first check after its HEADERS frame, beyond the deadline of the previous one.
+  FeedConnection(conn, HeadersFrame(3, request.first(1), FrameFlags::HeadersEndStream));
+  EXPECT_EQ(conn.checkTimeouts(start + 1500ms, start + 1500ms).action, Action::Continue);
+  FeedConnection(conn,
+                 SerializeFrame(FrameHeader(1, FrameType::Continuation, FrameFlags::None, 3), request.subspan(1, 1)));
+  EXPECT_EQ(conn.checkTimeouts(start + 2499ms, start + 2400ms).action, Action::Continue);
+  EXPECT_FALSE(conn.hasPendingOutput());
+  const auto res = conn.checkTimeouts(start + 2500ms, start + 2400ms);
+  EXPECT_EQ(res.action, Action::Error);
+  EXPECT_EQ(res.errorCode, ErrorCode::NoError);
+  EXPECT_EQ(res.errorMsg, ErrorMsg::HeaderBlockTimeout);
+  const auto output = DrainPendingOutput(conn);
+  const GoAwayFrame goAway = ParseSingleGoAway(output);
+  EXPECT_EQ(goAway.errorCode, ErrorCode::NoError);
+  EXPECT_EQ(goAway.lastStreamId, 3U);
+  EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(goAway.debugData.data()), goAway.debugData.size()),
+            "Header Block Timeout");
+  EXPECT_EQ(streamsDecoded, vector<uint32_t>{1});
 }
 
 // A dynamic table size update above our SETTINGS_HEADER_TABLE_SIZE is a connection error (RFC 7541 §6.3): the peer

@@ -133,9 +133,12 @@ class Http2Connection {
   /// - While streams are open, a PING is sent once nothing happened on the connection for Http2Config::pingInterval,
   ///   and must be acknowledged within pingTimeout of its sending, or of the last activity after it (the PING may wait
   ///   behind output that the peer reads slowly). An idle connection is not pinged: its keep-alive timeout applies.
+  /// - A field block split in CONTINUATION frames must be complete within Http2Config::streamIdleTimeout of the first
+  ///   call after its HEADERS frame: a connection error NO_ERROR otherwise. The peer can send no other frame meanwhile
+  ///   (RFC 9113 §6.10), and the block cannot be dropped without losing the HPACK state of the connection.
   /// @param now The current time
   /// @param lastActivity The last time the connection received bytes, or wrote some to the peer
-  /// @return Error when a timeout elapsed (a GOAWAY is queued, with SETTINGS_TIMEOUT or NO_ERROR for a PING): the
+  /// @return Error when a timeout elapsed (a GOAWAY is queued, with SETTINGS_TIMEOUT, or NO_ERROR for the others): the
   ///         connection should be closed. OutputReady when a PING was queued, Continue otherwise.
   [[nodiscard]] ProcessResult checkTimeouts(std::chrono::steady_clock::time_point now,
                                             std::chrono::steady_clock::time_point lastActivity);
@@ -617,9 +620,11 @@ class Http2Connection {
   vector<uint32_t> _closedStreamsFifo;
 
   // Timers (see checkTimeouts()), the epoch when not running. The SETTINGS one is started by the first check after the
-  // SETTINGS were sent, and no longer checked once they are acknowledged.
+  // SETTINGS were sent, and no longer checked once they are acknowledged. The field block one by the first check after
+  // its HEADERS frame, and checked while _headerBlockStreamId is set.
   std::chrono::steady_clock::time_point _settingsAckDeadline;
   std::chrono::steady_clock::time_point _pingAckDeadline;
+  std::chrono::steady_clock::time_point _headerBlockDeadline;
 
   uint32_t _headerBlockStreamId{0};  // the stream whose field block waits for a CONTINUATION frame, 0 if none
   uint32_t _activeStreamCount{0};
