@@ -100,6 +100,12 @@ class Http1ResponseParser {
     return _framing == Framing::Length ? _bodyRemaining : ResponseBodyInfo::kUnknownSize;
   }
 
+  // After NeedMore: the body bytes still to receive of a buffered body of known length (Content-Length), or
+  // ResponseBodyInfo::kUnknownSize (head not parsed yet, chunked or closing-delimited body, streamed body).
+  [[nodiscard]] std::size_t bufferedBodyRemaining() const noexcept {
+    return _state == State::BodyLength && !_streaming ? _bodyRemaining : ResponseBodyInfo::kUnknownSize;
+  }
+
   // Smallest piece of chunk data delivered straight from the receive buffer when streaming. Smaller ones are gathered
   // and delivered together: below this size, a copy costs less than a delivery (one decoder and one sink call), see
   // BM_StreamChunkedBody in benchmarks/internal/http1-response-parse_bench.cpp.
