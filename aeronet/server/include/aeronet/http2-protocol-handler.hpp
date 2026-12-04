@@ -116,25 +116,11 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
 
   void discardPendingOutput() noexcept override { _connection.discardPendingOutput(); }
 
-  void onTransportClosing() override {
-    // The connection fails, its tunnels with it (RFC 9113 §8.5): their upstreams are closed before clearing state.
-    for (const auto& [upstreamFd, streamId] : _tunnelUpstreams) {
-      [[maybe_unused]] const bool closed = _tunnelBridge->closeTunnel(upstreamFd, /*streamFailed=*/true);
-    }
-    _tunnelUpstreams.clear();
-
-#ifdef AERONET_ENABLE_ASYNC_HANDLERS
-    for (auto& [streamId, state] : _streams) {
-      orphanAsyncTask(state);
-    }
-#endif
-    _streams.clear();
-    _pendingSends.clear();
-    _deferredOutputBytes = 0;
-
-    // Detach callbacks to avoid generating new outbound frames while the transport is closing.
-    _connection.setEventSink(nullptr);
-  }
+  /// Ends every stream without another frame, as the connection fails: its transport closes, or its GOAWAY for a
+  /// connection error is its last frame (RFC 9113 §5.4.1). The tunnels fail (RFC 9113 §8.5), the targets still being
+  /// resolved or connected are abandoned, the rest of the responses is dropped, and the deferred work of the streams
+  /// is released once it completes, without answer.
+  void onTransportClosing() override;
 
   /// Sends the GOAWAY of a drain first (see initiateGoAway()), then answers 408 + RST_STREAM to the streams whose
   /// per-route request deadline expired, resets the streams that waited for their client longer than
@@ -143,9 +129,12 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// @return false when a timer of the connection expired: it should be closed.
   [[nodiscard]] bool onSweep(std::chrono::steady_clock::time_point now, bool draining) override;
 
-  /// An open stream, or the upstream of a tunnel writing the last bytes of its client after its stream closed.
+  /// An open stream, or the upstream of a tunnel writing the last bytes of its client after its stream closed. None
+  /// once the connection failed (see onTransportClosing()): its output, waiting for its client, is bounded by
+  /// keepAliveTimeout.
   [[nodiscard]] bool hasRequestsInProgress() const noexcept override {
-    return _connection.activeStreamCount() != 0 || !_tunnelUpstreams.empty();
+    return (_connection.activeStreamCount() != 0 && _connection.state() != ConnectionState::Closed) ||
+           !_tunnelUpstreams.empty();
   }
 
   /// Sends a graceful GOAWAY (NO_ERROR) naming the last stream processed: the client knows that the requests it sent

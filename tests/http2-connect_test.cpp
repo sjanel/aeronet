@@ -659,6 +659,31 @@ TEST(Http2ConnectTest, LingeringCloseClosesTheTunnelsOfTheConnection) {
   EXPECT_TRUE(test::DrainEndsWithin(ts.server.server, 3s));
 }
 
+// A connection failing on a timer fails the tunnels of its streams too (RFC 9113 §8.5): here its client stops
+// acknowledging the PING frames of the server. The connections to their targets are reset, released by the maintenance
+// of the server while it walks the connections.
+TEST(Http2ConnectTest, ConnectionTimeoutResetsTheTargetsOfItsTunnels) {
+  test::TlsHttp2TestServer ts;
+  AllowConnectHost(ts, "127.0.0.1");
+  ts.server.postConfigUpdate([](HttpServerConfig& cfg) {
+    cfg.withPollInterval(5ms);
+    cfg.http2.withPingInterval(50ms).withPingTimeout(200ms);
+  });
+  // The barrier of the maintenance timer, which follows the new poll interval after the update.
+  ts.server.postConfigUpdate([](HttpServerConfig&) {});
+  test::LoopbackPeer upstream;
+  test::TlsHttp2Client client(ts.port());
+  ASSERT_TRUE(client.isConnected());
+  const uint32_t streamId = client.connect("127.0.0.1:" + std::to_string(upstream.port()));
+  ASSERT_GT(streamId, 0U);
+  const NativeHandle upstreamFd = upstream.accept();
+
+  // The client reads nothing more: the PING of the server is never acknowledged.
+  std::string upstreamInput;
+  EXPECT_EQ(ReadUntilEnd(upstreamFd, upstreamInput, 3s), InputEnd::Reset);
+  EXPECT_TRUE(upstreamInput.empty());
+}
+
 #ifdef AERONET_POSIX
 TEST(Http2ConnectTest, UnresolvedTargetIsAnswered504AfterKeepAliveTimeout) {
   test::TlsHttp2TestServer ts;

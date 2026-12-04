@@ -136,6 +136,7 @@ class Http2Connection {
   /// - A field block split in CONTINUATION frames must be complete within Http2Config::streamIdleTimeout of the first
   ///   call after its HEADERS frame: a connection error NO_ERROR otherwise. The peer can send no other frame meanwhile
   ///   (RFC 9113 §6.10), and the block cannot be dropped without losing the HPACK state of the connection.
+  /// - None once a connection error closed the connection: its GOAWAY is its last frame (RFC 9113 §5.4.1).
   /// @param now The current time
   /// @param lastActivity The last time the connection received bytes, or wrote some to the peer
   /// @return Error when a timeout elapsed (a GOAWAY is queued, with SETTINGS_TIMEOUT, or NO_ERROR for the others): the
