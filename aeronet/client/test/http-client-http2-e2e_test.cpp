@@ -1187,6 +1187,28 @@ TEST(HttpClientHttp2E2ETest, PostEchoLargeBodyExercisesSendFlowControl) {
   EXPECT_EQ(resp.bodyInMemory(), payload);
 }
 
+// A server window below 65535 applies once the client has acknowledged the SETTINGS: until then, the server only grants
+// credit up to it, below the bytes the client already sent with the default window. The upload, stalled on flow
+// control, must send the SETTINGS ACK it owes, else it waits until the server closes the connection with
+// SETTINGS_TIMEOUT.
+TEST(HttpClientHttp2E2ETest, UploadStalledOnFlowControlAcknowledgesTheSettings) {
+  test::TestServer smallWindowServer(HttpServerConfig{}
+                                         .withPort(0)
+                                         .withPollInterval(std::chrono::milliseconds{5})
+                                         .withHttp2(Http2Config{}.withInitialWindowSize(16384)));
+  smallWindowServer.router().setPath(http::Method::POST, "/echo", [](const HttpRequestView& req) {
+    return req.makeResponse(http::StatusCodeOK, req.body(), "application/octet-stream");
+  });
+
+  const std::string payload = MakeLargeBody();
+  HttpClient client = MakeHttp2Client();
+  auto result = client.post("http://127.0.0.1:" + std::to_string(smallWindowServer.port()) + "/echo", payload,
+                            "application/octet-stream");
+  ASSERT_TRUE(result.has_value()) << "exchange failed with error " << static_cast<int>(result.error());
+  EXPECT_EQ(result->status(), 200);
+  EXPECT_EQ(result->bodyInMemory(), payload);
+}
+
 // --- Request file bodies ---------------------------------------------------
 // Over HTTP/2 a file body cannot be sent with sendfile(2): the payload must be split into DATA frames
 // (flow control + max frame size), so the engine reads the file in bounded chunks and frames them,

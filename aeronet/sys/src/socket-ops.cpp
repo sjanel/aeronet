@@ -10,8 +10,6 @@
 #ifdef AERONET_WINDOWS
 #include <io.h>
 #include <ws2tcpip.h>
-
-#include <stdexcept>
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -30,7 +28,11 @@
 #include "aeronet/memory-utils-sv.hpp"
 #include "aeronet/native-handle.hpp"
 #ifdef AERONET_WINDOWS
+#include "aeronet/base-fd.hpp"
+#include "aeronet/errno-throw.hpp"
+#include "aeronet/log.hpp"
 #include "aeronet/saturate-cast.hpp"
+#include "aeronet/system-error-message.hpp"
 #endif
 #include "aeronet/system-error.hpp"
 
@@ -400,56 +402,78 @@ int64_t ReadOffset(NativeHandle fd, void* buffer, std::size_t len, std::size_t o
 }
 
 #ifdef AERONET_WINDOWS
-void CreateLocalSocketPair(NativeHandle& readFd, NativeHandle& writeFd) {
-  EnsureWinsockInitialized();
+namespace {
 
-  SOCKET listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  if (listener == INVALID_SOCKET) {
-    throw std::runtime_error("CreateLocalSocketPair: socket() failed for listener");
+// The step that failed in an attempt of CreateLocalSocketPair, with its socket error code. An empty step is a success.
+struct LocalSocketPairFailure {
+  int err{};
+  std::string_view step;
+};
+
+LocalSocketPairFailure TryCreateLocalSocketPair(NativeHandle& readFd, NativeHandle& writeFd) {
+  BaseFd listener(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+  if (!listener) {
+    return {LastSystemError(), "listener socket()"};
   }
 
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
   addr.sin_port = 0;
-
-  if (::bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR ||
-      ::listen(listener, 1) == SOCKET_ERROR) {
-    ::closesocket(listener);
-    throw std::runtime_error("CreateLocalSocketPair: bind/listen failed");
-  }
-
   socklen_t addrLen = sizeof(addr);
-  ::getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &addrLen);
-
-  SOCKET connector = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  if (connector == INVALID_SOCKET) {
-    ::closesocket(listener);
-    throw std::runtime_error("CreateLocalSocketPair: socket() failed for connector");
+  if (::bind(listener.fd(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR ||
+      ::listen(listener.fd(), 1) == SOCKET_ERROR ||
+      ::getsockname(listener.fd(), reinterpret_cast<sockaddr*>(&addr), &addrLen) == SOCKET_ERROR) {
+    return {LastSystemError(), "listener bind/listen"};
   }
 
-  if (::connect(connector, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
-    ::closesocket(connector);
-    ::closesocket(listener);
-    throw std::runtime_error("CreateLocalSocketPair: connect failed");
+  BaseFd connector(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+  if (!connector) {
+    return {LastSystemError(), "connector socket()"};
+  }
+  if (::connect(connector.fd(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
+    return {LastSystemError(), "connect"};
   }
 
-  SOCKET accepted = ::accept(listener, nullptr, nullptr);
-  ::closesocket(listener);
-
-  if (accepted == INVALID_SOCKET) {
-    ::closesocket(connector);
-    throw std::runtime_error("CreateLocalSocketPair: accept failed");
+  BaseFd accepted(::accept(listener.fd(), nullptr, nullptr));
+  if (!accepted) {
+    return {LastSystemError(), "accept"};
   }
 
-  SetNonBlocking(accepted);
-  SetNonBlocking(connector);
+  // Both ends close abortively: a closed pair leaves no connection in TIME_WAIT, which would hold an ephemeral port of
+  // the loopback for minutes (servers started and stopped in a loop ran out of them).
+  if (!SetNonBlocking(accepted.fd()) || !SetNonBlocking(connector.fd()) || !SetTcpNoDelay(accepted.fd()) ||
+      !SetTcpNoDelay(connector.fd()) || !SetAbortiveClose(accepted.fd()) || !SetAbortiveClose(connector.fd())) {
+    return {LastSystemError(), "socket options"};
+  }
 
-  SetTcpNoDelay(accepted);
-  SetTcpNoDelay(connector);
+  readFd = accepted.release();
+  writeFd = connector.release();
+  return {};
+}
 
-  readFd = accepted;
-  writeFd = connector;
+}  // namespace
+
+void CreateLocalSocketPair(NativeHandle& readFd, NativeHandle& writeFd) {
+  EnsureWinsockInitialized();
+
+  // A step can fail for a moment on a busy machine, when other sockets hold all the ephemeral ports of the loopback
+  // (closed connections in TIME_WAIT): they are freed continuously, so wait a little and try again with new ports.
+  static constexpr int kMaxAttempts = 6;
+  DWORD pauseMs = 2;
+  for (int attempt = 1;; ++attempt) {
+    const LocalSocketPairFailure failure = TryCreateLocalSocketPair(readFd, writeFd);
+    if (failure.step.empty()) {
+      return;
+    }
+    if (attempt == kMaxAttempts) {
+      ThrowSystemError(failure.err, "CreateLocalSocketPair: {} failed after {} attempts", failure.step, kMaxAttempts);
+    }
+    log::warn("CreateLocalSocketPair: {} failed (attempt {}/{}), retrying in {} ms: error {}: {}", failure.step,
+              attempt, kMaxAttempts, pauseMs, failure.err, SystemErrorMessage(failure.err));
+    ::Sleep(pauseMs);
+    pauseMs *= 2;
+  }
 }
 #endif
 
