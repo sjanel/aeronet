@@ -324,8 +324,12 @@ class HpackDecoder {
 /// The encoder maintains state (dynamic table) that persists across header blocks.
 class HpackEncoder {
  public:
-  /// Create an encoder with the specified maximum dynamic table size.
-  explicit HpackEncoder(uint32_t maxDynamicTableSize = 4096) noexcept : _dynamicTable(maxDynamicTableSize) {}
+  /// Create an encoder with the specified maximum dynamic table size, signaled at the beginning of the first header
+  /// block if it differs from the size the decoder starts with (the initial 4096 bytes in HTTP/2).
+  HpackEncoder(uint32_t maxDynamicTableSize, uint32_t decoderTableSize) noexcept
+      : _dynamicTable(maxDynamicTableSize),
+        _smallestPendingTableSize(maxDynamicTableSize == decoderTableSize ? kNoPendingTableSize : maxDynamicTableSize),
+        _lastPendingTableSize(maxDynamicTableSize == decoderTableSize ? 0 : maxDynamicTableSize) {}
 
   /// Encoding options for a header field.
   enum class IndexingMode : std::uint8_t {

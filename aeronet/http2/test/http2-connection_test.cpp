@@ -1822,7 +1822,7 @@ TEST(Http2Connection, ResponseHeadersIncludeDateWhenBodyFollows) {
     ASSERT_TRUE(wire.decodeSuccess) << "Failed to HPACK-decode server HEADERS";
 
     // Compare the raw HPACK header block against a locally generated expected block.
-    HpackEncoder expectedEncoder(4096);
+    HpackEncoder expectedEncoder(4096, 4096);
     RawBytes expectedBlock;
     expectedEncoder.encode(expectedBlock, ":status", "200");
     expectedEncoder.encode(expectedBlock, http::ContentType, "text/plain");
@@ -2936,6 +2936,54 @@ TEST(Http2Connection, SettingsInitialWindowSizeDecreaseCanMakeStreamWindowNegati
   EXPECT_TRUE(conn.isOpen());
 }
 
+// An increase of SETTINGS_INITIAL_WINDOW_SIZE is credit granted to every stream (RFC 9113 §6.9.2): the sink is notified
+// as for a WINDOW_UPDATE of the connection, once per frame whatever the number of streams, so that the sends waiting
+// for credit resume. A decrease, the same value or other settings grant nothing.
+TEST(Http2Connection, SettingsInitialWindowSizeIncreaseIsNotifiedAsCreditForEveryStream) {
+  struct WindowUpdate {
+    uint32_t streamId;
+    uint32_t increment;
+  };
+
+  Http2Config config;
+  Http2Connection conn(config, true);
+  RecordingEventSink connSink(conn);
+  AdvanceToOpenAndDrainSettingsAck(conn);
+  vector<WindowUpdate> windowUpdates;
+  connSink.onWindowUpdateFn = [&windowUpdates](uint32_t streamId, uint32_t increment) {
+    windowUpdates.emplace_back(streamId, increment);
+  };
+  ASSERT_EQ(conn.sendHeaders(1, http::StatusCodeOK, HeadersView{}, false), ErrorCode::NoError);
+  ASSERT_EQ(conn.sendHeaders(3, http::StatusCodeOK, HeadersView{}, false), ErrorCode::NoError);
+
+  const auto feedSettings = [&conn](std::span<const SettingsEntry> entries) {
+    RawBytes settings;
+    WriteSettingsFrame(settings, entries);
+    FeedConnection(conn, settings);
+    (void)DrainPendingOutput(conn);
+  };
+  const SettingsEntry decrease[]{{SettingsParameter::InitialWindowSize, 1000U}};
+  feedSettings(decrease);
+  feedSettings(decrease);
+  const SettingsEntry otherSetting[]{{SettingsParameter::MaxConcurrentStreams, 10U}};
+  feedSettings(otherSetting);
+  EXPECT_TRUE(windowUpdates.empty());
+
+  // The last value of the frame applies.
+  const SettingsEntry increases[]{
+      {SettingsParameter::InitialWindowSize, 5000U},
+      {SettingsParameter::InitialWindowSize, 70000U},
+  };
+  feedSettings(increases);
+  ASSERT_EQ(windowUpdates.size(), 1U);
+  EXPECT_EQ(windowUpdates[0].streamId, 0U);
+  EXPECT_EQ(windowUpdates[0].increment, 69000U);
+  for (const uint32_t streamId : {1U, 3U}) {
+    ASSERT_NE(conn.getStream(streamId), nullptr);
+    EXPECT_EQ(conn.getStream(streamId)->sendWindow(), 70000) << streamId;
+  }
+}
+
 TEST(Http2Connection, SettingsInitialWindowSizeStreamWindowOverflow) {
   Http2Config config;
   Http2Connection conn(config, true);
@@ -3558,7 +3606,7 @@ TEST(Http2Connection, PeerInitialWindowOnlyControlsNewStreamSendWindow) {
   (void)DrainPendingOutput(conn);
   ASSERT_EQ(conn.state(), ConnectionState::Open);
 
-  HpackEncoder encoder(config.headerTableSize);
+  HpackEncoder encoder(config.headerTableSize, config.headerTableSize);
   RawBytes headerBlock;
   encoder.encode(headerBlock, ":method", "POST");
   encoder.encode(headerBlock, ":scheme", "https");
@@ -3692,7 +3740,7 @@ TEST(Http2Connection, FramesOnAStreamThisEndpointResetAreIgnored) {
   connSink.onStreamResetFn = [&](uint32_t, ErrorCode) { ++resets; };
 
   // A request with a body to come, reset by this endpoint.
-  HpackEncoder encoder(config.headerTableSize);
+  HpackEncoder encoder(config.headerTableSize, config.headerTableSize);
   const RawBytes request = EncodeFieldBlock(
       encoder, {{":method", "POST"}, {":scheme", "https"}, {":authority", "example.com"}, {":path", "/upload"}});
   FeedConnection(conn, HeadersFrame(1, request, FrameFlags::HeadersEndHeaders));
@@ -3768,7 +3816,7 @@ TEST(Http2Connection, FramesOnAStreamClosedByBothEndpointsAreIgnored) {
   connSink.onStreamClosedFn = [&](uint32_t) { ++closes; };
 
   // A complete request, answered.
-  HpackEncoder encoder(config.headerTableSize);
+  HpackEncoder encoder(config.headerTableSize, config.headerTableSize);
   const RawBytes request = EncodeFieldBlock(
       encoder, {{":method", "GET"}, {":scheme", "https"}, {":authority", "example.com"}, {":path", "/"}});
   FeedConnection(conn, HeadersFrame(1, request, FrameFlags::HeadersEndHeaders | FrameFlags::HeadersEndStream));
@@ -3844,7 +3892,7 @@ TEST(Http2Connection, UndecodableFieldBlockOnAResetStreamIsAConnectionError) {
   Http2Connection conn(config, true);
   RecordingEventSink connSink(conn);
   AdvanceToOpenAndDrainSettingsAck(conn);
-  HpackEncoder encoder(config.headerTableSize);
+  HpackEncoder encoder(config.headerTableSize, config.headerTableSize);
   const RawBytes request = EncodeFieldBlock(
       encoder, {{":method", "GET"}, {":scheme", "https"}, {":authority", "example.com"}, {":path", "/"}});
   FeedConnection(conn, HeadersFrame(1, request, FrameFlags::HeadersEndHeaders));
@@ -3889,7 +3937,7 @@ TEST(Http2Connection, FieldBlockOnAHalfClosedRemoteStreamIsDecodedBeforeTheReset
   };
 
   // Complete requests: their streams are half-closed (remote).
-  HpackEncoder encoder(config.headerTableSize);
+  HpackEncoder encoder(config.headerTableSize, config.headerTableSize);
   for (const uint32_t streamId : {1U, 3U}) {
     const RawBytes request = EncodeFieldBlock(
         encoder, {{":method", "GET"}, {":scheme", "https"}, {":authority", "example.com"}, {":path", "/"}});
@@ -3933,7 +3981,7 @@ TEST(Http2Connection, UndecodableFieldBlockOnAHalfClosedRemoteStreamIsAConnectio
   Http2Connection conn(config, true);
   RecordingEventSink connSink(conn);
   AdvanceToOpenAndDrainSettingsAck(conn);
-  HpackEncoder encoder(config.headerTableSize);
+  HpackEncoder encoder(config.headerTableSize, config.headerTableSize);
   const RawBytes request = EncodeFieldBlock(
       encoder, {{":method", "GET"}, {":scheme", "https"}, {":authority", "example.com"}, {":path", "/"}});
   FeedConnection(conn, HeadersFrame(1, request, FrameFlags::HeadersEndHeaders | FrameFlags::HeadersEndStream));
@@ -3968,7 +4016,7 @@ TEST(Http2Connection, FieldBlocksOnAStreamResetThenPrunedAreDecodedAndIgnored) {
 
   // Their trailers, sent before the client received the RST_STREAM: in a HEADERS frame on stream 1, split into a
   // HEADERS and a CONTINUATION frame on stream 3.
-  HpackEncoder encoder(config.headerTableSize);
+  HpackEncoder encoder(config.headerTableSize, config.headerTableSize);
   const RawBytes one = EncodeFieldBlock(encoder, {{"x-one", "first"}});
   FeedConnection(conn, HeadersFrame(1, one, FrameFlags::HeadersEndHeaders | FrameFlags::HeadersEndStream));
   const RawBytes two = EncodeFieldBlock(encoder, {{"x-two", "second"}, {"x-other", "o"}});
@@ -4003,7 +4051,7 @@ TEST(Http2Connection, ContinuationOfAStreamPrunedMeanwhileIsDecoded) {
   }
 
   const uint32_t streamId = (2U * kNbOtherStreams) + 1U;
-  HpackEncoder encoder(config.headerTableSize);
+  HpackEncoder encoder(config.headerTableSize, config.headerTableSize);
   const RawBytes request = EncodeRequest(encoder, "x-one", "first");
   const std::span<const std::byte> requestSpan(request.data(), request.size());
   FeedConnection(conn, HeadersFrame(streamId, requestSpan.first(3), FrameFlags::HeadersEndStream));
@@ -4102,7 +4150,7 @@ TEST(Http2Connection, NewStreamsAfterTheGoAwayOfThisEndpointAreDecodedAndIgnored
   const auto goAwayOutput = DrainPendingOutput(conn);
   EXPECT_EQ(ParseSingleGoAway(goAwayOutput).lastStreamId, 1U);
 
-  HpackEncoder encoder(config.headerTableSize);
+  HpackEncoder encoder(config.headerTableSize, config.headerTableSize);
   const RawBytes three = EncodeRequest(encoder, "x-one", "first");
   FeedConnection(conn, HeadersFrame(3, three, FrameFlags::HeadersEndHeaders | FrameFlags::HeadersEndStream));
   const RawBytes five = EncodeRequest(encoder, "x-two", "second");
@@ -4155,7 +4203,7 @@ TEST(Http2Connection, ClientIgnoresTheResponseOfAForgottenStreamAndRejectsTheOth
   ASSERT_EQ(client.getStream(1), nullptr);
   EXPECT_EQ(client.lastLocalStreamId(), liveStreamId);
 
-  HpackEncoder encoder(config.headerTableSize);
+  HpackEncoder encoder(config.headerTableSize, config.headerTableSize);
   const RawBytes late = EncodeFieldBlock(encoder, {{":status", "200"}, {"x-one", "first"}});
   FeedConnection(client, HeadersFrame(1, late, FrameFlags::HeadersEndHeaders | FrameFlags::HeadersEndStream));
   EXPECT_TRUE(recorder.streams.empty());
@@ -4452,7 +4500,7 @@ TEST(Http2Connection, DynamicTableSizeUpdateAboveHeaderTableSizeIsCompressionErr
   AdvanceToOpenAndDrainSettingsAck(conn);
   const uint8_t flags = FrameFlags::HeadersEndHeaders | FrameFlags::HeadersEndStream;
 
-  HpackEncoder encoder;
+  HpackEncoder encoder(4096, 4096);
   encoder.setMaxDynamicTableSize(config.headerTableSize);
   const RawBytes request = EncodeFieldBlock(
       encoder, {{":method", "GET"}, {":scheme", "https"}, {":authority", "example.com"}, {":path", "/"}});
@@ -4483,7 +4531,7 @@ TEST(Http2Connection, SmallerHeaderTableSizeAppliesOnSettingsAck) {
   };
 
   // The second request refers to the fields of the first one by their dynamic table index.
-  HpackEncoder encoder;
+  HpackEncoder encoder(4096, 4096);
   FeedConnection(conn, HeadersFrame(1, EncodeFieldBlock(encoder, fields), flags));
   FeedConnection(conn, HeadersFrame(3, EncodeFieldBlock(encoder, fields), flags));
   EXPECT_EQ(headerStreams, (vector<uint32_t>{1, 3}));
@@ -4647,6 +4695,95 @@ TEST(Http2Connection, HeaderTableSizeChangedTwiceSignalsTheSmallestThenTheLast) 
   EXPECT_EQ(Http2ConnectionTest::EncoderDynamicTable(conn).entryCount(), peerDecoder.dynamicTable().entryCount());
 }
 
+// The decoder of the peer starts with a table of 4096 bytes, and expects a size update in the next header block when it
+// advertises a smaller size (RFC 7541 §4.2): nghttp2 fails the connection with COMPRESSION_ERROR otherwise. A
+// headerTableSize below 4096 is signaled in the first header block, also when the size advertised by the peer does not
+// change the table of the encoder (0 and 0, 2048 and 3000), and when the peer advertises none.
+TEST(Http2Connection, HeaderTableSizeBelowTheInitialSizeIsSignaledInTheFirstHeaderBlock) {
+  static constexpr uint32_t kNotAdvertised = std::numeric_limits<uint32_t>::max();
+  struct Case {
+    uint32_t headerTableSize;
+    uint32_t advertised;
+    vector<uint32_t> updates;
+  };
+  static const Case cases[]{
+      Case{0U, 0U, {0U}},                    // The same size as the table of the encoder
+      Case{2048U, 3000U, {2048U}},           // Capped to the size of the table of the encoder
+      Case{2048U, kNotAdvertised, {2048U}},  // The peer still has 4096 bytes
+      Case{2048U, 1024U, {1024U}},           // Smaller than headerTableSize
+      Case{2048U, 65536U, {2048U}},          // Larger than the initial size
+      Case{4096U, 3000U, {3000U}},           // The default headerTableSize
+      Case{4096U, kNotAdvertised, {}},       // Nothing changes
+      Case{4096U, 4096U, {}},                // Nothing changes
+      Case{8192U, 3000U, {3000U}},           // Above the initial size
+      Case{8192U, 65536U, {8192U}},          // Above the initial size, capped by headerTableSize
+      Case{8192U, kNotAdvertised, {}},       // The initial size until the peer advertises a larger one
+  };
+
+  for (const bool isServer : {true, false}) {
+    for (const auto& [headerTableSize, advertised, updates] : cases) {
+      SCOPED_TRACE(::testing::Message() << (isServer ? "server" : "client") << ", headerTableSize " << headerTableSize
+                                        << ", advertised " << advertised);
+      Http2Config config;
+      config.headerTableSize = headerTableSize;
+      Http2Connection conn(config, isServer);
+      if (isServer) {
+        AdvanceToAwaitingSettingsAndDrainSettings(conn);
+      } else {
+        conn.sendClientPreface();
+        (void)DrainPendingOutput(conn);
+      }
+      const SettingsEntry entries[]{SettingsEntry{SettingsParameter::HeaderTableSize, advertised}};
+      RawBytes settings;
+      WriteSettingsFrame(settings, std::span<const SettingsEntry>(entries).first(advertised == kNotAdvertised ? 0 : 1));
+      FeedConnection(conn, settings);
+      (void)DrainPendingOutput(conn);
+      ASSERT_TRUE(conn.isOpen());
+
+      HpackDecoder peerDecoder(kDefaultHeaderTableSize, std::numeric_limits<uint32_t>::max(), true,
+                               isServer ? HpackDecoder::Messages::Responses : HpackDecoder::Messages::Requests);
+      if (advertised != kNotAdvertised) {
+        peerDecoder.setMaxDynamicTableSize(advertised);
+      }
+
+      RawChars headers;
+      if (!isServer) {
+        headers.append(MakeHttp1HeaderLine(":method", "GET"));
+        headers.append(MakeHttp1HeaderLine(":scheme", "http"));
+        headers.append(MakeHttp1HeaderLine(":authority", "example.com"));
+        headers.append(MakeHttp1HeaderLine(":path", "/"));
+      }
+      headers.append(MakeHttp1HeaderLine("x-custom", "value"));
+      for (const uint32_t streamId : {1U, 3U}) {
+        ASSERT_EQ(
+            conn.sendHeaders(streamId, isServer ? http::StatusCodeOK : http::StatusCode{}, HeadersView(headers), true),
+            ErrorCode::NoError);
+        const vector<std::byte> wireBlock = DecodeFirstHeadersFromOutput(DrainPendingOutput(conn)).headerBlockBytes;
+        const std::span<const std::byte> block(wireBlock);
+
+        // Only the first block signals the size.
+        RawBytes expectedUpdates;
+        if (streamId == 1U) {
+          HpackEncoder updateEncoder(4096, 4096);
+          for (const uint32_t size : updates) {
+            updateEncoder.encodeDynamicTableSizeUpdate(expectedUpdates, size);
+          }
+        }
+        ASSERT_GT(block.size(), expectedUpdates.size());
+        EXPECT_TRUE(std::ranges::equal(block.first(expectedUpdates.size()), expectedUpdates));
+        EXPECT_NE(static_cast<uint8_t>(block[expectedUpdates.size()]) & 0xE0U, 0x20U);  // not another size update
+
+        const auto result = peerDecoder.decode(block);
+        ASSERT_TRUE(result.isSuccess());
+        EXPECT_EQ(result.decodedHeaders.headers.at("x-custom"), "value");
+      }
+      const HpackDynamicTable& encoderTable = Http2ConnectionTest::EncoderDynamicTable(conn);
+      EXPECT_EQ(encoderTable.maxSizeBytes(), peerDecoder.dynamicTable().maxSizeBytes());
+      EXPECT_EQ(encoderTable.entryCount(), peerDecoder.dynamicTable().entryCount());
+    }
+  }
+}
+
 TEST(Http2Connection, DataFrameExceedsStreamRecvWindow) {
   Http2Config config;
   config.initialWindowSize = 65535;
@@ -4705,7 +4842,7 @@ TEST(Http2Connection, DataFrameOnHalfClosedRemoteIsStreamError) {
   AdvanceToOpenAndDrainSettingsAck(conn);
 
   // Have client send HEADERS with END_STREAM for stream 1 → HalfClosedRemote on server
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   RawBytes headerBlock;
   encoder.encode(headerBlock, ":method", "GET");
   encoder.encode(headerBlock, ":path", "/");
@@ -4767,7 +4904,7 @@ TEST(Http2Connection, HeadersEvenStreamIdFromClientIsProtocolError) {
   AdvanceToOpenAndDrainSettingsAck(conn);
 
   // Send a HEADERS frame with even stream ID (server-initiated) from a client peer
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   RawBytes headerBlock;
   encoder.encode(headerBlock, ":method", "GET");
   encoder.encode(headerBlock, ":path", "/");
@@ -4791,7 +4928,7 @@ TEST(Http2Connection, HeadersStreamIdNotIncreasingIsProtocolError) {
   Http2Connection conn(config, true);  // server
   AdvanceToOpenAndDrainSettingsAck(conn);
 
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
 
   // Send HEADERS for stream 3 first
   {
@@ -4863,7 +5000,7 @@ TEST(Http2Connection, HeadersAboveMaxConcurrentStreamsRefuseTheStream) {
     };
 
     // Stream 1 stays open (no END_STREAM).
-    HpackEncoder encoder(config.headerTableSize);
+    HpackEncoder encoder(config.headerTableSize, config.headerTableSize);
     const RawBytes first = EncodeFieldBlock(
         encoder, {{":method", "POST"}, {":scheme", "https"}, {":authority", "example.com"}, {":path", "/upload"}});
     FeedConnection(conn, HeadersFrame(1, first, FrameFlags::HeadersEndHeaders));
@@ -4999,7 +5136,7 @@ TEST(Http2Connection, HeadersDependingOnItselfOpenAndResetTheStreamAndDecodeTheF
       resetCode = errorCode;
     };
 
-    HpackEncoder encoder(config.headerTableSize);
+    HpackEncoder encoder(config.headerTableSize, config.headerTableSize);
     const RawBytes first = EncodeRequest(encoder, "x-first", "one");
     FeedConnection(conn, HeadersFrame(1, first, FrameFlags::HeadersEndHeaders));
 
@@ -5066,7 +5203,7 @@ TEST(Http2Connection, HeadersDependingOnItselfResetAnOpenStreamOnce) {
   };
   connSink.onStreamResetFn = [&](uint32_t streamId, ErrorCode) { resetStreams.push_back(streamId); };
 
-  HpackEncoder encoder(config.headerTableSize);
+  HpackEncoder encoder(config.headerTableSize, config.headerTableSize);
   const RawBytes first = EncodeFieldBlock(encoder, {{"x-first", "one"}});
   FeedConnection(conn, SelfDependentHeadersFrame(1, first, true));
   ExpectSingleRstStream(conn, 1, ErrorCode::ProtocolError);
@@ -5142,7 +5279,7 @@ TEST(Http2Connection, DecodedHeaderListOverLocalLimitResetsStream) {
   bool headersCalled = false;
   connSink.onHeadersDecodedFn = ([&](uint32_t, const SvToSvMap&, bool) { headersCalled = true; });
 
-  HpackEncoder encoder(config.headerTableSize);
+  HpackEncoder encoder(config.headerTableSize, config.headerTableSize);
   RawBytes headerBlock;
   encoder.encode(headerBlock, ":method", "GET");
   encoder.encode(headerBlock, ":scheme", "https");
@@ -5195,7 +5332,7 @@ TEST(Http2Connection, MalformedFieldSectionResetsStreamWithoutClosingConnection)
   bool headersCalled = false;
   connSink.onHeadersDecodedFn = ([&](uint32_t, const SvToSvMap&, bool) { headersCalled = true; });
 
-  HpackEncoder encoder(config.headerTableSize);
+  HpackEncoder encoder(config.headerTableSize, config.headerTableSize);
   RawBytes headerBlock;
   encoder.encode(headerBlock, ":method", "GET");
   encoder.encode(headerBlock, ":method", "GET");
@@ -5229,7 +5366,7 @@ TEST(Http2Connection, MalformedContinuationFieldSectionResetsStreamWithoutClosin
   bool headersCalled = false;
   connSink.onHeadersDecodedFn = ([&](uint32_t, const SvToSvMap&, bool) { headersCalled = true; });
 
-  HpackEncoder encoder(config.headerTableSize);
+  HpackEncoder encoder(config.headerTableSize, config.headerTableSize);
   RawBytes headerBlock;
   encoder.encode(headerBlock, ":method", "GET");
   encoder.encode(headerBlock, ":method", "GET");
@@ -5303,7 +5440,7 @@ TEST(Http2Connection, RejectedFieldBlockEndingTheStreamResetsItWithoutAFrame) {
     ASSERT_EQ(client.sendHeaders(1, http::StatusCode{}, HeadersView(request), true), ErrorCode::NoError);
     (void)DrainPendingOutput(client);
 
-    HpackEncoder encoder(config.headerTableSize);
+    HpackEncoder encoder(config.headerTableSize, config.headerTableSize);
     static constexpr auto kLiteral = HpackEncoder::IndexingMode::WithoutIndexing;
     RawBytes block;
     encoder.encode(block, http::PseudoHeaderStatus, "200", kLiteral);
@@ -5785,7 +5922,7 @@ TEST(Http2Connection, ContinuationDecodedHeaderListOverLocalLimitResetsStream) {
   bool headersCalled = false;
   connSink.onHeadersDecodedFn = ([&](uint32_t, const SvToSvMap&, bool) { headersCalled = true; });
 
-  HpackEncoder encoder(config.headerTableSize);
+  HpackEncoder encoder(config.headerTableSize, config.headerTableSize);
   RawBytes headerBlock;
   encoder.encode(headerBlock, ":method", "GET");
   encoder.encode(headerBlock, ":scheme", "https");
@@ -6026,7 +6163,7 @@ TEST(Http2Connection, DataFrameWithPaddedFlagButEmptyPayloadIsFrameSizeError) {
   AdvanceToOpenAndDrainSettingsAck(conn);
 
   // First create stream 1 with a valid HEADERS frame
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   RawBytes headerBlock;
   encoder.encode(headerBlock, ":method", "GET");
   encoder.encode(headerBlock, ":path", "/");
@@ -6081,7 +6218,7 @@ TEST(Http2Connection, ContinuationCompletionWithEndStreamClosesStream) {
   AdvanceToOpenAndDrainSettingsAck(conn);
 
   // Step 1: Client sends HEADERS on stream 1 with END_HEADERS (no END_STREAM) → Open
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   RawBytes headerBlock;
   encoder.encode(headerBlock, ":method", "GET");
   encoder.encode(headerBlock, ":path", "/");
@@ -6109,7 +6246,7 @@ TEST(Http2Connection, ContinuationCompletionWithEndStreamClosesStream) {
 
   // Step 3: Client sends HEADERS on stream 1 with END_STREAM but WITHOUT END_HEADERS
   // → enters continuation mode. Stream is HalfClosedLocal; onRecvHeaders(true) → Closed
-  HpackEncoder encoder2(4096);
+  HpackEncoder encoder2(4096, 4096);
   RawBytes headerBlock2;
   encoder2.encode(headerBlock2, ":method", "GET");
 
@@ -6128,7 +6265,7 @@ TEST(Http2Connection, ContinuationCompletionWithEndStreamClosesStream) {
 
   // Step 4: Send CONTINUATION with END_HEADERS to complete the block
   // onRecvHeaders(endStream=true) on HalfClosedLocal → Closed → closeStream called
-  HpackEncoder encoder3(4096);
+  HpackEncoder encoder3(4096, 4096);
   RawBytes contHeaderBlock;
   encoder3.encode(contHeaderBlock, ":path", "/");
 

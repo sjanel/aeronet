@@ -256,7 +256,7 @@ class ScriptedHttp2Transport final : public TransportBackend<ScriptedHttp2Transp
     addSettings();
 
     if (action == Action::HeadThenRefusedStream) {
-      http2::HpackEncoder encoder(4096);
+      http2::HpackEncoder encoder(4096, 4096);
       RawBytes head;
       encoder.encode(head, http::PseudoHeaderStatus, "200", http2::HpackEncoder::IndexingMode::WithoutIndexing);
       addHeadersFrame(head, /*endStream=*/false);
@@ -279,7 +279,7 @@ class ScriptedHttp2Transport final : public TransportBackend<ScriptedHttp2Transp
       : _action(Action::RespondWithField) {
     addSettings();
 
-    http2::HpackEncoder encoder(4096);
+    http2::HpackEncoder encoder(4096, 4096);
     RawBytes head;
     encoder.encode(head, http::PseudoHeaderStatus, "200", http2::HpackEncoder::IndexingMode::WithoutIndexing);
     RawBytes trailers;

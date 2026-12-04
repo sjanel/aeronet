@@ -80,7 +80,7 @@ void BM_ParseHeadersFrame(benchmark::State& state) {
       {":method", "GET"}, {":path", "/"}, {":scheme", "https"}, {":authority", "example.com"}, {"accept", "text/html"},
   };
 
-  HpackEncoder encoder;
+  HpackEncoder encoder(4096, 4096);
   RawBytes hpackBlock;
   for (const auto& hv : headers) {
     encoder.encode(hpackBlock, hv.name, hv.value);
@@ -143,7 +143,7 @@ void BM_WriteHeadersFrame(benchmark::State& state) {
   };
 
   // Pre-encode the HPACK block
-  HpackEncoder templateEncoder;
+  HpackEncoder templateEncoder(4096, 4096);
   RawBytes hpackBlock;
   for (const auto& hv : headers) {
     templateEncoder.encode(hpackBlock, hv.name, hv.value);

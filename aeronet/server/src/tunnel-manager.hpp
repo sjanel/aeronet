@@ -19,6 +19,10 @@
 #include "aeronet/vector.hpp"
 #include "pending-tunnel.hpp"
 
+#ifdef AERONET_ENABLE_HTTP2
+#include "aeronet/connection-state.hpp"
+#endif
+
 namespace aeronet::internal {
 
 struct ServerContext;
@@ -63,11 +67,12 @@ class TunnelManager {
   void expirePendingTunnels(std::chrono::steady_clock::time_point now);
 
   // Readable event on a tunnel endpoint (isTunneling()), or on an HTTP/1.1 client connection whose CONNECT tunnel is
-  // pending (tunnelPending).
-  CloseStatus handleReadable(ConnectionIt cnxIt);
+  // pending (tunnelPending). stopOnShortRead: see SingleHttpServer::handleReadableClient() - false when the end of the
+  // input may be pending, unreported (an event with a hang-up, coalesced with the last bytes).
+  CloseStatus handleReadable(ConnectionIt cnxIt, bool stopOnShortRead);
 
   // Relay the input of an endpoint of an HTTP/1.1 tunnel (client or upstream) to its peer.
-  CloseStatus relayInput(ConnectionIt cnxIt);
+  CloseStatus relayInput(ConnectionIt cnxIt, bool stopOnShortRead);
 
   // Writable event on a tunnel endpoint: completes the connection to an upstream (answering the CONNECT request of an
   // HTTP/1.1 client), and writes the bytes buffered for the endpoint.
@@ -142,7 +147,8 @@ class TunnelManager {
   // endpoint was closed (with its peer).
   bool shutdownWrite(ConnectionIt peerIt);
 
-  CloseStatus readInput(ConnectionIt cnxIt, std::size_t& bytesReadThisEvent, bool& hitEagain);
+  // Reads the input of a tunnel endpoint into its input buffer. A short read ends it only with stopOnShortRead.
+  CloseStatus readInput(ConnectionIt cnxIt, std::size_t& bytesReadThisEvent, bool& hitEagain, bool stopOnShortRead);
 
 #ifdef AERONET_ENABLE_HTTP2
   ITunnelBridge::TunnelSetup startH2Tunnel(NativeHandle clientFd, uint32_t streamId, std::string_view host,
@@ -154,17 +160,24 @@ class TunnelManager {
   // The stream of a pending HTTP/2 CONNECT request closed: forgets the resolution of its target, or closes the
   // connection to it in progress.
   void abandonH2Tunnel(NativeHandle clientFd, uint32_t streamId);
-  // Releases the upstream of a tunnel of a closing HTTP/2 client connection, without notifying it.
+  // Releases the upstream of a tunnel of a closing HTTP/2 client connection, without notifying it: a TCP reset tells
+  // the target that its tunnel failed (RFC 9113 §8.5).
   void releaseH2Upstream(NativeHandle upstreamFd);
 
-  // Relay the input of the upstream of an HTTP/2 tunnel to its stream, within the flow-control windows.
-  CloseStatus relayToStream(ConnectionIt cnxIt);
+  // Relay the input of the upstream of an HTTP/2 tunnel to its stream, within the flow-control windows. Its end ends
+  // the stream, the upstream staying open for the bytes of the client until it ends its side too.
+  CloseStatus relayToStream(ConnectionIt cnxIt, bool stopOnShortRead);
+
+  // Tells whether the tunnel of the upstream of an HTTP/2 stream ended on both sides: its end relayed to the stream,
+  // and the stream closed. It then closes once it wrote the last bytes of its client, and the end of its input.
+  bool h2TunnelEnded(const ConnectionState& upState);
 
   // Operations of the HTTP/2 handler on the upstream of one of its tunnels.
   // Returns false when bytes wait for the upstream to be writable (see ITunnelBridge::writeTunnel()).
   bool writeToUpstream(NativeHandle upstreamFd, std::span<const std::byte> data);
   void shutdownUpstreamWrite(NativeHandle upstreamFd);
-  void closeUpstream(NativeHandle upstreamFd);
+  // See ITunnelBridge::closeTunnel().
+  bool closeUpstream(NativeHandle upstreamFd, bool streamFailed);
   void resumeRelayToStream(NativeHandle upstreamFd);
 #endif
 

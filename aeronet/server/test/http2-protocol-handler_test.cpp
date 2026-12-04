@@ -118,7 +118,8 @@ class MockTunnelBridge final : public ITunnelBridge {
   std::function<NativeHandle(uint32_t, std::string_view, uint16_t)> onSetup;
   std::function<void(NativeHandle, std::span<const std::byte>)> onWrite;
   std::function<void(NativeHandle)> onShutdownWrite;
-  std::function<void(NativeHandle)> onClose;
+  // The upstream fd, and whether its stream failed (see ITunnelBridge::closeTunnel()).
+  std::function<void(NativeHandle, bool)> onClose;
   std::function<void(NativeHandle)> onWindowUpdate;
   // The streams whose pending tunnel was abandoned (see abandonTunnel()).
   vector<uint32_t> abandonedStreams;
@@ -126,6 +127,9 @@ class MockTunnelBridge final : public ITunnelBridge {
   bool resolveInBackground{false};
   // Returned by writeTunnel(): false when the upstream does not keep up.
   bool upstreamWritable{true};
+  // Returned by closeTunnel(): false when the upstream of a tunnel ended on both sides still writes the last bytes of
+  // its client.
+  bool upstreamClosesAtOnce{true};
 
   TunnelSetup setupTunnel(uint32_t streamId, std::string_view host, uint16_t port) override {
     TunnelSetup setup;
@@ -151,10 +155,11 @@ class MockTunnelBridge final : public ITunnelBridge {
     }
   }
 
-  void closeTunnel(NativeHandle upstreamFd) override {
+  bool closeTunnel(NativeHandle upstreamFd, bool streamFailed) override {
     if (onClose) {
-      onClose(upstreamFd);
+      onClose(upstreamFd, streamFailed);
     }
+    return upstreamClosesAtOnce;
   }
 
   void onTunnelWindowUpdate(NativeHandle upstreamFd) override {
@@ -1439,42 +1444,196 @@ TEST(Http2ProtocolHandler, ConnectTunnelClientEndStreamHalfClosesTunnel) {
   EXPECT_EQ(shutdownWriteFd, kFakeUpstreamFd);
   EXPECT_EQ(loop.handler.connection().activeStreamCount(), 1U);
 
+  // The end of the upstream ends the tunnel on both sides: its stream closes, finalized once the upstream closes,
+  // without a reset.
+  EXPECT_TRUE(loop.handler.endTunnelStream(1));
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), 1U);
   loop.handler.closeTunnelByUpstreamFd(kFakeUpstreamFd);
   EXPECT_EQ(loop.handler.connection().activeStreamCount(), 0U);
+  EXPECT_TRUE(loop.handler.tunnelUpstreams().empty());
+  loop.pumpServerToClient();
+  ASSERT_FALSE(loop.clientData.empty());
+  EXPECT_TRUE(loop.clientData.back().endStream);
+  EXPECT_TRUE(loop.streamResets.empty());
 }
 
-TEST(Http2ProtocolHandler, ConnectTunnelClosedByUpstreamSendsEndStream) {
+// A client with nothing to send ends the stream with its CONNECT HEADERS (RFC 9113 §8.5: END_STREAM is the TCP FIN):
+// the upstream gets the end of its input once the tunnel is established, and may still answer.
+TEST(Http2ProtocolHandler, ConnectEndingTheStreamHalfClosesTheUpstream) {
   Router router;
   router.setDefault([](const HttpRequestView&) { return HttpResponse(200); });
-
-  Http2ProtocolLoopback loop(router, WithTunnelBridge{});
-  loop.connect();
-
   constexpr NativeHandle kFakeUpstreamFd = 42;
 
-  MockTunnelBridge& bridge = *loop.tunnelBridge;
-  bridge.onSetup = [](uint32_t, std::string_view, uint16_t) -> NativeHandle { return kFakeUpstreamFd; };
+  for (const bool resolveInBackground : {false, true}) {
+    SCOPED_TRACE(resolveInBackground ? "pending tunnel" : "established tunnel");
+    Http2ProtocolLoopback loop(router, WithTunnelBridge{});
+    loop.connect();
 
-  // Establish tunnel.
+    vector<NativeHandle> shutdownFds;
+    MockTunnelBridge& bridge = *loop.tunnelBridge;
+    bridge.resolveInBackground = resolveInBackground;
+    bridge.onSetup = [](uint32_t, std::string_view, uint16_t) -> NativeHandle { return kFakeUpstreamFd; };
+    bridge.onShutdownWrite = [&](NativeHandle upstreamFd) { shutdownFds.push_back(upstreamFd); };
+
+    RawChars conn;
+    conn.append(MakeHttp1HeaderLine(":method", "CONNECT"));
+    conn.append(MakeHttp1HeaderLine(":authority", "example.com:443"));
+    ASSERT_EQ(loop.client.sendHeaders(1, http::StatusCode{}, HeadersView(conn), true), ErrorCode::NoError);
+    loop.pumpClientToServer();
+    if (resolveInBackground) {
+      // Nothing to half-close before the tunnel is established.
+      ASSERT_TRUE(loop.handler.isTunnelPending(1));
+      EXPECT_TRUE(shutdownFds.empty());
+      loop.handler.onTunnelResolved(1, kFakeUpstreamFd);
+    }
+    loop.pumpServerToClient();
+
+    ASSERT_TRUE(loop.handler.isTunnelStream(1));
+    ASSERT_FALSE(loop.clientHeaders.empty());
+    EXPECT_EQ(GetHeaderValue(loop.clientHeaders.back(), ":status"), "200");
+    EXPECT_FALSE(loop.clientHeaders.back().endStream);
+    EXPECT_EQ(shutdownFds, vector<NativeHandle>{kFakeUpstreamFd});
+
+    // The upstream still answers, until it ends its side too.
+    constexpr std::string_view kReply = "reply-after-the-client-end";
+    ASSERT_EQ(loop.handler.injectTunnelData(1, std::as_bytes(std::span<const char>(kReply.data(), kReply.size()))),
+              ErrorCode::NoError);
+    EXPECT_TRUE(loop.handler.endTunnelStream(1));
+    loop.handler.closeTunnelByUpstreamFd(kFakeUpstreamFd);
+    loop.pumpServerToClient();
+    ASSERT_EQ(loop.clientData.size(), 2U);
+    EXPECT_EQ(loop.clientData.front().data, kReply);
+    EXPECT_TRUE(loop.clientData.back().endStream);
+    EXPECT_TRUE(loop.streamResets.empty());
+    EXPECT_EQ(loop.handler.connection().activeStreamCount(), 0U);
+  }
+}
+
+namespace {
+
+// Opens the CONNECT tunnel of stream 1 of 'loop', to the upstream kFakeTunnelUpstreamFd.
+constexpr NativeHandle kFakeTunnelUpstreamFd = 42;
+
+void OpenTunnel(Http2ProtocolLoopback& loop) {
+  loop.tunnelBridge->onSetup = [](uint32_t, std::string_view, uint16_t) -> NativeHandle {
+    return kFakeTunnelUpstreamFd;
+  };
   RawChars conn;
   conn.append(MakeHttp1HeaderLine(":method", "CONNECT"));
   conn.append(MakeHttp1HeaderLine(":authority", "example.com:443"));
   ASSERT_EQ(loop.client.sendHeaders(1, http::StatusCode{}, HeadersView(conn), false), ErrorCode::NoError);
-
   loop.pumpClientToServer();
   loop.pumpServerToClient();
+  ASSERT_TRUE(loop.handler.isTunnelStream(1));
+}
+
+}  // namespace
+
+// The end of the upstream ends the stream (RFC 9113 §8.5: END_STREAM is the TCP FIN), the tunnel staying open for the
+// bytes of the client until it ends its side too. The upstream closes then, its stream closed without error.
+TEST(Http2ProtocolHandler, ConnectTunnelEndedByUpstreamStillReceivesTheClient) {
+  Router router;
+  router.setDefault([](const HttpRequestView&) { return HttpResponse(200); });
+  Http2ProtocolLoopback loop(router, WithTunnelBridge{});
+  loop.connect();
+  OpenTunnel(loop);
+  MockTunnelBridge& bridge = *loop.tunnelBridge;
+  std::string written;
+  bridge.onWrite = [&written](NativeHandle, std::span<const std::byte> data) {
+    written.append(reinterpret_cast<const char*>(data.data()), data.size());
+  };
+  vector<NativeHandle> shutdownFds;
+  bridge.onShutdownWrite = [&shutdownFds](NativeHandle fd) { shutdownFds.push_back(fd); };
+  vector<std::pair<NativeHandle, bool>> closes;
+  bridge.onClose = [&closes](NativeHandle fd, bool streamFailed) { closes.emplace_back(fd, streamFailed); };
+
+  EXPECT_FALSE(loop.handler.endTunnelStream(1));
+  loop.pumpServerToClient();
+  ASSERT_FALSE(loop.clientData.empty());
+  EXPECT_TRUE(loop.clientData.back().endStream);
   EXPECT_TRUE(loop.handler.isTunnelStream(1));
 
-  // Upstream fd closes → handler sends empty DATA with END_STREAM.
-  loop.handler.closeTunnelByUpstreamFd(kFakeUpstreamFd);
+  constexpr std::string_view kLate = "sent-after-the-end-of-the-upstream";
+  ASSERT_EQ(loop.client.sendData(1, std::as_bytes(std::span<const char>(kLate.data(), kLate.size())), false),
+            ErrorCode::NoError);
+  loop.pumpClientToServer();
+  EXPECT_EQ(written, kLate);
+  EXPECT_TRUE(closes.empty());
+
+  ASSERT_EQ(loop.client.sendData(1, std::span<const std::byte>{}, true), ErrorCode::NoError);
+  loop.pumpClientToServer();
+  EXPECT_EQ(shutdownFds, vector<NativeHandle>{kFakeTunnelUpstreamFd});
+  EXPECT_EQ(closes, (vector<std::pair<NativeHandle, bool>>{{kFakeTunnelUpstreamFd, false}}));
   EXPECT_FALSE(loop.handler.isTunnelStream(1));
+  EXPECT_TRUE(loop.handler.tunnelUpstreams().empty());
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), 0U);
+  EXPECT_TRUE(loop.streamResets.empty());
+}
 
-  loop.pumpServerToClient();
+// The upstream of a tunnel ended on both sides may outlive its stream, writing the last bytes of the client: the
+// handler knows it until it closes, and the connection does not close before, even after a GOAWAY (sent, or received).
+TEST(Http2ProtocolHandler, ConnectTunnelUpstreamOutlivesItsStreamUntilItCloses) {
+  Router router;
+  router.setDefault([](const HttpRequestView&) { return HttpResponse(200); });
+  for (const bool clientGoAway : {false, true}) {
+    SCOPED_TRACE(clientGoAway ? "GOAWAY of the client" : "GOAWAY of the server");
+    Http2ProtocolLoopback loop(router, WithTunnelBridge{});
+    loop.connect();
+    OpenTunnel(loop);
+    loop.tunnelBridge->upstreamClosesAtOnce = false;
 
-  // Client should receive a DATA frame with END_STREAM.
-  ASSERT_FALSE(loop.clientData.empty());
-  EXPECT_EQ(loop.clientData.back().streamId, 1U);
-  EXPECT_TRUE(loop.clientData.back().endStream);
+    EXPECT_FALSE(loop.handler.endTunnelStream(1));
+    ASSERT_EQ(loop.client.sendData(1, std::span<const std::byte>{}, true), ErrorCode::NoError);
+    loop.pumpClientToServer();
+    EXPECT_FALSE(loop.handler.isTunnelStream(1));
+    EXPECT_EQ(loop.handler.connection().activeStreamCount(), 0U);
+    ASSERT_EQ(loop.handler.tunnelUpstreams().size(), 1U);
+    EXPECT_TRUE(loop.handler.hasRequestsInProgress());
+
+    if (clientGoAway) {
+      loop.client.initiateGoAway(ErrorCode::NoError);
+      const auto goAway = DrainPendingOutput(loop.client, 8);
+      EXPECT_NE(loop.handler.processInput(goAway).action, ProtocolProcessResult::Action::Close);
+    } else {
+      loop.handler.onKeepAliveTimeout();
+    }
+    EXPECT_FALSE(loop.state.isAnyCloseRequested());
+
+    loop.handler.closeTunnelByUpstreamFd(kFakeTunnelUpstreamFd);
+    EXPECT_TRUE(loop.handler.tunnelUpstreams().empty());
+    EXPECT_FALSE(loop.handler.hasRequestsInProgress());
+    EXPECT_TRUE(loop.state.isDrainCloseRequested());
+    loop.pumpServerToClient();
+    EXPECT_TRUE(loop.streamResets.empty());
+  }
+}
+
+// A failure of the upstream (a reset, a failed read or write) fails the stream of its tunnel with CONNECT_ERROR (RFC
+// 9113 §8.5), whether its client ended its side or not: the upstream closes by itself.
+TEST(Http2ProtocolHandler, ConnectTunnelUpstreamFailureResetsTheStreamWithConnectError) {
+  Router router;
+  router.setDefault([](const HttpRequestView&) { return HttpResponse(200); });
+  for (const bool clientEnded : {false, true}) {
+    SCOPED_TRACE(clientEnded ? "client ended" : "client sending");
+    Http2ProtocolLoopback loop(router, WithTunnelBridge{});
+    loop.connect();
+    OpenTunnel(loop);
+    bool closeCalled = false;
+    loop.tunnelBridge->onClose = [&closeCalled](NativeHandle, bool) { closeCalled = true; };
+    if (clientEnded) {
+      ASSERT_EQ(loop.client.sendData(1, std::span<const std::byte>{}, true), ErrorCode::NoError);
+      loop.pumpClientToServer();
+    }
+
+    loop.handler.closeTunnelByUpstreamFd(kFakeTunnelUpstreamFd);
+    EXPECT_FALSE(loop.handler.isTunnelStream(1));
+    EXPECT_TRUE(loop.handler.tunnelUpstreams().empty());
+    EXPECT_EQ(loop.handler.connection().activeStreamCount(), 0U);
+    EXPECT_FALSE(closeCalled);
+    loop.pumpServerToClient();
+    EXPECT_EQ(loop.streamResets, (vector<std::pair<uint32_t, ErrorCode>>{{1U, ErrorCode::ConnectError}}));
+    EXPECT_TRUE(loop.clientData.empty());
+  }
 }
 
 TEST(Http2ProtocolHandler, ConnectTunnelStreamResetCleanupsTunnel) {
@@ -1489,7 +1648,10 @@ TEST(Http2ProtocolHandler, ConnectTunnelStreamResetCleanupsTunnel) {
 
   MockTunnelBridge& bridge = *loop.tunnelBridge;
   bridge.onSetup = [](uint32_t, std::string_view, uint16_t) -> NativeHandle { return kFakeUpstreamFd; };
-  bridge.onClose = [&](NativeHandle) { closeCalled = true; };
+  bridge.onClose = [&](NativeHandle, bool streamFailed) {
+    closeCalled = true;
+    EXPECT_TRUE(streamFailed);  // the connection to the target is reset (RFC 9113 §8.5)
+  };
 
   // Establish tunnel.
   RawChars conn;
@@ -2451,7 +2613,7 @@ TEST(Http2ProtocolHandler, ConnectTunnelOnTransportClosingCleansUp) {
     NativeHandle fd = nextFd++;
     return fd;
   };
-  bridge.onClose = [&](NativeHandle fd) { closedFds.push_back(fd); };
+  bridge.onClose = [&](NativeHandle fd, bool) { closedFds.push_back(fd); };
 
   // Establish two tunnels on different streams.
   RawChars conn1;
@@ -3156,7 +3318,7 @@ namespace {
 // A HEADERS frame of fields encoded by hand, as Http2Connection drops the connection-specific ones. Literals without
 // indexing leave the HPACK dynamic tables of the connection untouched.
 [[nodiscard]] RawBytes MakeRawHeadersFrame(uint32_t streamId, HeadersView fields, bool endStream) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   RawBytes block;
   for (const auto [name, value] : fields) {
     encoder.encode(block, name, value, HpackEncoder::IndexingMode::WithoutIndexing);
@@ -4478,7 +4640,8 @@ TEST(Http2ProtocolHandler, ConnectionWindowUpdateNotifiesEachTunnelOnce) {
   std::ranges::sort(notified);
   EXPECT_EQ(notified, (vector<NativeHandle>{kUpstreamFd1, kUpstreamFd3}));
 
-  // A notification may close tunnels (its relay found the upstream ended): the closed ones are not notified anymore.
+  // A notification may close tunnels (its relay found the upstream failed, or its tunnel ended on both sides): the
+  // closed ones are not notified anymore.
   notified.clear();
   bridge.onWindowUpdate = [&notified, &loop](NativeHandle upstreamFd) {
     notified.push_back(upstreamFd);
@@ -4495,6 +4658,46 @@ TEST(Http2ProtocolHandler, ConnectionWindowUpdateNotifiesEachTunnelOnce) {
   loop.client.sendWindowUpdate(0, 1024);
   loop.pumpClientToServer();
   EXPECT_EQ(notified.size(), 1U);
+}
+
+// An increase of SETTINGS_INITIAL_WINDOW_SIZE is credit for every stream (RFC 9113 §6.9.2): the relay of each tunnel,
+// which may wait for credit on its stream, is resumed as for a WINDOW_UPDATE, once its window grew.
+TEST(Http2ProtocolHandler, InitialWindowSizeIncreaseNotifiesEachTunnel) {
+  Router router;
+  Http2ProtocolLoopback loop(router, WithTunnelBridge{});
+  loop.connect();
+
+  constexpr NativeHandle kUpstreamFd1 = 101;
+  constexpr NativeHandle kUpstreamFd3 = 103;
+  MockTunnelBridge& bridge = *loop.tunnelBridge;
+  bridge.onSetup = [](uint32_t streamId, std::string_view, uint16_t) -> NativeHandle {
+    return streamId == 1 ? kUpstreamFd1 : kUpstreamFd3;
+  };
+  for (const uint32_t streamId : {1U, 3U}) {
+    RawChars connect;
+    connect.append(MakeHttp1HeaderLine(":method", "CONNECT"));
+    connect.append(MakeHttp1HeaderLine(":authority", "example.com:443"));
+    ASSERT_EQ(loop.client.sendHeaders(streamId, http::StatusCode{}, HeadersView(connect), false), ErrorCode::NoError);
+  }
+  loop.pumpClientToServer();
+  loop.pumpServerToClient();
+  ASSERT_EQ(loop.handler.tunnelUpstreams().size(), 2U);
+
+  vector<NativeHandle> notified;
+  bridge.onWindowUpdate = [&notified, &loop](NativeHandle upstreamFd) {
+    notified.push_back(upstreamFd);
+    for (const uint32_t streamId : {1U, 3U}) {
+      EXPECT_EQ(loop.handler.connection().getStream(streamId)->sendWindow(),
+                static_cast<int32_t>(kDefaultInitialWindowSize));
+    }
+  };
+  // No credit for the streams anymore: nothing to resume.
+  loop.feedHandler(InitialWindowSizeSettings(0));
+  EXPECT_TRUE(notified.empty());
+
+  loop.feedHandler(InitialWindowSizeSettings(kDefaultInitialWindowSize));
+  std::ranges::sort(notified);
+  EXPECT_EQ(notified, (vector<NativeHandle>{kUpstreamFd1, kUpstreamFd3}));
 }
 
 // ============== Multiple Concurrent Streams Tests ==============
@@ -8542,9 +8745,10 @@ TEST(Http2ProtocolHandler, ResponseCutByTheCreditOfTheConnectionIsServedFirstNex
     loop.pumpClientToServer();
     loop.pumpServerToClient();
   }
-  EXPECT_GE(loop.receivedData(1).size(), kConnectionWindowSize + (3U * kCredit));
+  EXPECT_GE(loop.receivedData(1).size(), kConnectionWindowSize + (static_cast<std::size_t>(3U * kCredit)));
   EXPECT_GE(loop.receivedData(3).size(), 3U * kCredit);
-  EXPECT_EQ(loop.receivedData(1).size() + loop.receivedData(3).size(), kConnectionWindowSize + (8U * (kCredit + 1U)));
+  EXPECT_EQ(loop.receivedData(1).size() + loop.receivedData(3).size(),
+            kConnectionWindowSize + (static_cast<std::size_t>(8U * (kCredit + 1U))));
 }
 
 // So is a response cut by the end of another one: the last bytes of the responses that complete use credit too.
@@ -8603,8 +8807,9 @@ TEST(Http2ProtocolHandler, ResponsesWaitingForTheirTurnAreKeptWhileTheOthersProg
                  [&body](const HttpRequestView&) { return HttpResponse(200, std::string(body)); });
 
   Http2ProtocolLoopback loop(router, 16U << 20U, Http2ProtocolLoopback::kDefaultBufferBytes, kLargeStreamWindowSize);
-  static constexpr std::string_view kPaths[]{"/string", "/string", "/string", "/string",
-                                             "/string", "/string", "/string", "/string"};
+  static constexpr std::string_view kPaths[]{
+      "/string", "/string", "/string", "/string", "/string", "/string", "/string", "/string",
+  };
   StartResponsesWithoutConnectionCredit(loop, kPaths);
 
   // A credit every 10 s: 80 s between two turns.

@@ -164,7 +164,7 @@ void BM_ConnectionQueueOwnedDataFragments(benchmark::State& state) {
   WriteSettingsFrame(clientInput, {});
   WriteSettingsAckFrame(clientInput);
 
-  HpackEncoder encoder;
+  HpackEncoder encoder(4096, 4096);
   RawBytes hpackBlock;
   encoder.encode(hpackBlock, ":method", "GET");
   encoder.encode(hpackBlock, ":path", "/benchmark");
@@ -225,7 +225,7 @@ void BM_ConnectionSendCapturedBody(benchmark::State& state) {
   WriteSettingsFrame(clientInput, {});
   WriteSettingsAckFrame(clientInput);
 
-  HpackEncoder encoder;
+  HpackEncoder encoder(4096, 4096);
   RawBytes hpackBlock;
   encoder.encode(hpackBlock, ":method", "GET");
   encoder.encode(hpackBlock, ":path", "/benchmark");
@@ -288,7 +288,7 @@ void BM_ConnectionBatchSmallResponses(benchmark::State& state) {
   WriteSettingsFrame(clientInput, {});
   WriteSettingsAckFrame(clientInput);
 
-  HpackEncoder encoder;
+  HpackEncoder encoder(4096, 4096);
   for (uint32_t streamIndex = 0; streamIndex < responseCount; ++streamIndex) {
     RawBytes hpackBlock;
     encoder.encode(hpackBlock, ":method", "GET");
@@ -454,7 +454,7 @@ void BM_ConnectionResponsesWithOwnedBodies(benchmark::State& state) {
   // Enough connection-level credit for all the bodies.
   WriteWindowUpdateFrame(clientInput, 0, 1U << 20U);
 
-  HpackEncoder encoder;
+  HpackEncoder encoder(4096, 4096);
   for (uint32_t streamIndex = 0; streamIndex < responseCount; ++streamIndex) {
     RawBytes hpackBlock;
     encoder.encode(hpackBlock, ":method", "GET");
@@ -534,7 +534,7 @@ void BM_ConnectionProcessDataFrames(benchmark::State& state) {
   WriteSettingsAckFrame(clientInput);
 
   // HEADERS frame for stream 1 (need HPACK-encoded pseudo-headers)
-  HpackEncoder encoder;
+  HpackEncoder encoder(4096, 4096);
   RawBytes hpackBlock;
   encoder.encode(hpackBlock, ":method", "POST");
   encoder.encode(hpackBlock, ":path", "/benchmark");
@@ -609,7 +609,7 @@ class AnsweringSink final : public EventSink {
 // The fields of a small GET request: the first block indexes them in the dynamic table, the next ones refer to them.
 struct RequestFieldBlocks {
   RequestFieldBlocks() {
-    HpackEncoder encoder;
+    HpackEncoder encoder(4096, 4096);
     for (RawBytes* pBlock : {&first, &next}) {
       encoder.encode(*pBlock, ":method", "GET");
       encoder.encode(*pBlock, ":path", "/ping");

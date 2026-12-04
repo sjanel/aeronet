@@ -2500,12 +2500,28 @@ TEST_F(StaticFileHandlerTest, TruncatedListingKeepsTheFirstEntriesAtLinearCost) 
     body.assign(resp.bodyInMemory());
     return std::chrono::duration_cast<std::chrono::milliseconds>(elapsed);
   };
+  std::string fullBody;
   std::string body;
-  (void)timeListing(kNbFiles + 1, body);  // warms the directory entry cache
-  const auto fullListing = timeListing(kNbFiles + 1, body);
-  EXPECT_FALSE(body.contains("Listing truncated"));
-  const auto truncatedListing = timeListing(kLimit, body);
-  EXPECT_LT(truncatedListing, (2 * fullListing) + std::chrono::milliseconds{100});
+  (void)timeListing(kNbFiles + 1, fullBody);  // warms the directory entry cache
+  const auto withinBound = [](std::chrono::milliseconds truncated, std::chrono::milliseconds full) {
+    return truncated < (2 * full) + std::chrono::milliseconds{100};
+  };
+  // A pause of the machine during a listing (a busy CI runner, an antivirus scanning the new files) is not its cost:
+  // both listings are measured again, a few times at most, until one run is free of it. A cost that is not linear
+  // exceeds the bound in every run.
+  static constexpr int kMaxRuns = 5;
+  std::chrono::milliseconds fullListing{};
+  std::chrono::milliseconds truncatedListing{};
+  for (int run = 0; run < kMaxRuns; ++run) {
+    fullListing = timeListing(kNbFiles + 1, fullBody);
+    truncatedListing = timeListing(kLimit, body);
+    if (withinBound(truncatedListing, fullListing)) {
+      break;
+    }
+  }
+  EXPECT_FALSE(fullBody.contains("Listing truncated"));
+  EXPECT_TRUE(withinBound(truncatedListing, fullListing))
+      << "truncated listing: " << truncatedListing.count() << " ms, full listing: " << fullListing.count() << " ms";
 
   EXPECT_TRUE(body.contains(Format("Listing truncated after {} entries.", kLimit)));
   EXPECT_LT(body.find("z-subdir"), body.find("f00000"));

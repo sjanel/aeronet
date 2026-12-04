@@ -169,7 +169,7 @@ ProtocolProcessResult Http2ProtocolHandler::processInput(std::span<const std::by
                  ConvertProcessResultErrorMsgToSv(result.errorMsg));
       break;
     case Http2Connection::ProcessResult::Action::GoAway:
-      if (result.errorCode != ErrorCode::NoError || _connection.goAwayCompleted()) {
+      if (result.errorCode != ErrorCode::NoError || goAwayCompleted()) {
         output.action = ProtocolProcessResult::Action::Close;
       } else {
         output.action = _connection.hasPendingOutput() ? ProtocolProcessResult::Action::ResponseReady
@@ -184,59 +184,6 @@ ProtocolProcessResult Http2ProtocolHandler::processInput(std::span<const std::by
 
   return output;
 }
-
-namespace {
-
-http::Method ParseHttpMethod(std::string_view method) {
-  assert(!method.empty());
-  switch (method[0]) {
-    case 'C':
-      if (method == MethodToStr(http::Method::CONNECT)) {
-        return http::Method::CONNECT;
-      }
-      return http::kMethodInvalid;
-    case 'D':
-      if (method == MethodToStr(http::Method::DELETE)) {
-        return http::Method::DELETE;
-      }
-      return http::kMethodInvalid;
-    case 'G':
-      if (method == MethodToStr(http::Method::GET)) {
-        return http::Method::GET;
-      }
-      return http::kMethodInvalid;
-    case 'H':
-      if (method == MethodToStr(http::Method::HEAD)) {
-        return http::Method::HEAD;
-      }
-      return http::kMethodInvalid;
-    case 'O':
-      if (method == MethodToStr(http::Method::OPTIONS)) {
-        return http::Method::OPTIONS;
-      }
-      return http::kMethodInvalid;
-    case 'P':
-      if (method == MethodToStr(http::Method::POST)) {
-        return http::Method::POST;
-      }
-      if (method == MethodToStr(http::Method::PUT)) {
-        return http::Method::PUT;
-      }
-      if (method == MethodToStr(http::Method::PATCH)) {
-        return http::Method::PATCH;
-      }
-      return http::kMethodInvalid;
-    case 'T':
-      if (method == MethodToStr(http::Method::TRACE)) {
-        return http::Method::TRACE;
-      }
-      return http::kMethodInvalid;
-    default:
-      return http::kMethodInvalid;
-  }
-}
-
-}  // namespace
 
 void Http2ProtocolHandler::onHeadersDecoded(uint32_t streamId, DecodedHeaders& decodedHeaders, bool endStream) {
   auto [it, inserted] = _streams.try_emplace(streamId);
@@ -306,7 +253,7 @@ void Http2ProtocolHandler::onHeadersDecoded(uint32_t streamId, DecodedHeaders& d
     return;
   }
 
-  const http::Method parsedMethod = ParseHttpMethod(methodValue);
+  const http::Method parsedMethod = http::ParseMethodStr(methodValue);
   if (parsedMethod == http::kMethodInvalid) {
     // Unknown extension methods are syntactically valid but unsupported by aeronet.
     log::debug("Unknown HTTP method received: {}", methodValue);
@@ -450,10 +397,9 @@ void Http2ProtocolHandler::onData(uint32_t streamId, std::span<const std::byte> 
 
   // A CONNECT waiting for its target resolution or connection: keep the data until the tunnel is established. Its
   // receive window is held meanwhile (see handleConnectRequest()), which bounds this buffer by the initial stream
-  // window.
+  // window. The end of the client side, if any, is forwarded then too (see onTunnelResolved()).
   if (state.tunnelPending) {
     state.request->bodyBuffer.append(reinterpret_cast<const char*>(data.data()), data.size());
-    state.tunnelPendingEndStream = state.tunnelPendingEndStream || endStream;
     return;
   }
 
@@ -607,13 +553,15 @@ void Http2ProtocolHandler::onStreamClosed(uint32_t streamId) {
       // Reset before its tunnel was established: its target is no longer resolved, nor connected.
       _tunnelBridge->abandonTunnel(streamId);
     }
-    // Clean up tunnel state for a given stream (using the consolidated StreamState).
+    // Its tunnel closes with it: at once when it failed, else once its upstream wrote the last bytes of the client.
     const auto upstreamFd = it->second.tunnelUpstreamFd;
     if (upstreamFd != kInvalidHandle) {
-      _tunnelUpstreams.erase(upstreamFd);
       it->second.tunnelUpstreamFd = kInvalidHandle;
-
-      _tunnelBridge->closeTunnel(upstreamFd);
+      const Http2Stream* pStream = _connection.getStream(streamId);
+      assert(pStream != nullptr);
+      if (_tunnelBridge->closeTunnel(upstreamFd, pStream->errorCode() != ErrorCode::NoError)) {
+        _tunnelUpstreams.erase(upstreamFd);
+      }
     }
     releasePendingSend(streamId, it->second);
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
@@ -628,15 +576,16 @@ void Http2ProtocolHandler::onStreamClosed(uint32_t streamId) {
 }
 
 void Http2ProtocolHandler::requestCloseIfGoAwayCompleted() {
-  if (_connection.goAwayCompleted()) {
+  if (goAwayCompleted()) {
     _pConnectionState->requestDrainAndClose();
   }
 }
 
 void Http2ProtocolHandler::onWindowUpdate(uint32_t streamId, [[maybe_unused]] uint32_t increment) {
   if (streamId == 0) {
-    // Connection-level window update: notify all tunnel streams. A notification may close its tunnel (its upstream
-    // ended), erasing it from _tunnelUpstreams: they are notified from a copy of their upstream fds.
+    // Credit for every stream (a WINDOW_UPDATE of the connection, or a SETTINGS_INITIAL_WINDOW_SIZE increase): notify
+    // all tunnel streams. A notification may close its tunnel (its upstream ended), erasing it from _tunnelUpstreams:
+    // they are notified from a copy of their upstream fds.
     if (_tunnelUpstreams.empty()) {
       return;
     }
@@ -1076,8 +1025,12 @@ void Http2ProtocolHandler::dispatchRequest(StreamsMap::iterator it) {
     handleConnectRequest(streamId, req);
     it = _streams.find(streamId);
     if (it->second.tunnelUpstreamFd != kInvalidHandle) {
-      // A successful CONNECT remains active until both sides of the tunnel close.
+      // A successful CONNECT remains active until both sides of the tunnel close. A client with nothing to send ended
+      // its side with its HEADERS: the upstream gets the end of its input, and may still answer.
       recycleRequest(it->second.request);
+      if (tunnelClientEnded(streamId)) {
+        _tunnelBridge->shutdownTunnelWrite(it->second.tunnelUpstreamFd);
+      }
     } else if (!it->second.tunnelPending) {
       releaseStreamAfterResponse(it);
     }
@@ -1279,11 +1232,12 @@ void Http2ProtocolHandler::onTunnelResolved(uint32_t streamId, NativeHandle upst
   establishTunnel(streamId, upstreamFd);
   log::debug("HTTP/2 CONNECT tunnel established on stream {} → {}", streamId, it->second.request->request.authority());
 
-  // Forward what the client sent while the target was resolved, then drop the request.
+  // Forward what the client sent while the target was resolved, then drop the request. A failed write closes the
+  // upstream, and the stream with it if the client ended its side: whether it did is known before.
   it = _streams.find(streamId);
   StreamState& state = it->second;
   const RawChars earlyData = std::move(state.request->bodyBuffer);
-  const bool clientEnded = state.tunnelPendingEndStream;
+  const bool clientEnded = tunnelClientEnded(streamId);
   recycleRequest(state.request);
   // The receive window, held while resolving, stays held while the upstream has not written these bytes (see
   // onTunnelUpstreamDrained()).
@@ -1294,6 +1248,15 @@ void Http2ProtocolHandler::onTunnelResolved(uint32_t streamId, NativeHandle upst
   if (clientEnded) {
     _tunnelBridge->shutdownTunnelWrite(upstreamFd);
   }
+}
+
+bool Http2ProtocolHandler::tunnelClientEnded(uint32_t streamId) {
+  // The server ends its side of a tunnel only when its upstream closes, which closes the tunnel: a tunnel stream on
+  // which the client can no longer send was ended by the client, with END_STREAM on a DATA frame, or on its HEADERS
+  // when it had nothing to send (RFC 9113 §8.5: END_STREAM is the TCP FIN).
+  const Http2Stream* pStream = _connection.getStream(streamId);
+  assert(pStream != nullptr);
+  return !pStream->canReceive();
 }
 
 void Http2ProtocolHandler::failPendingTunnel(uint32_t streamId, http::StatusCode statusCode, std::string_view reason) {
@@ -1312,21 +1275,34 @@ void Http2ProtocolHandler::onTunnelUpstreamDrained(NativeHandle upstreamFd) {
   }
 }
 
+bool Http2ProtocolHandler::endTunnelStream(uint32_t streamId) {
+  [[maybe_unused]] const ErrorCode err =
+      _connection.sendData(streamId, std::span<const std::byte>{}, /*endStream=*/true);
+  assert(err == ErrorCode::NoError && "a tunnel stream can send until its upstream ends");
+  return _connection.getStream(streamId)->isClosed();
+}
+
 void Http2ProtocolHandler::closeTunnelByUpstreamFd(NativeHandle upstreamFd) {
-  auto it = _tunnelUpstreams.find(upstreamFd);
+  const auto it = _tunnelUpstreams.find(upstreamFd);
   if (it == _tunnelUpstreams.end()) {
     return;
   }
+
   const uint32_t streamId = it->second;
-  auto streamIt = _streams.find(streamId);
-  if (streamIt != _streams.end()) {
-    streamIt->second.tunnelUpstreamFd = kInvalidHandle;
-  }
   _tunnelUpstreams.erase(it);
 
-  // Send empty DATA with END_STREAM to gracefully close the tunnel stream.
-  (void)_connection.sendData(streamId, std::span<const std::byte>{}, /*endStream=*/true);
-  _connection.finalizeSendClosedStream(streamId);
+  const auto streamIt = _streams.find(streamId);
+  if (streamIt == _streams.end()) {
+    // Its tunnel ended on both sides, its stream closed before (see onStreamClosed()): it may be the last work of the
+    // connection after its GOAWAY.
+    requestCloseIfGoAwayCompleted();
+    return;
+  }
+
+  streamIt->second.tunnelUpstreamFd = kInvalidHandle;
+  // A failure of the connection to the target fails the stream (RFC 9113 §8.5). A stream closed by the end of both
+  // sides of its tunnel (see endTunnelStream()) is only finalized.
+  _connection.sendRstStream(streamId, ErrorCode::ConnectError);
 }
 
 bool Http2ProtocolHandler::isTunnelStream(uint32_t streamId) const noexcept {
@@ -1335,7 +1311,7 @@ bool Http2ProtocolHandler::isTunnelStream(uint32_t streamId) const noexcept {
 }
 
 Http2ProtocolHandler::TunnelUpstreamsMap Http2ProtocolHandler::drainTunnelUpstreamFds() {
-  auto ret = std::move(_tunnelUpstreams);
+  TunnelUpstreamsMap ret = std::move(_tunnelUpstreams);
   for (auto& [streamId, state] : _streams) {
     state.tunnelUpstreamFd = kInvalidHandle;
   }
@@ -1364,12 +1340,12 @@ bool Http2ProtocolHandler::responseExceedsPendingLimits(uint32_t streamId, const
 
   const auto limit = _pCtx->config.maxOutboundBufferBytes;
   const std::size_t retained = retainedOutboundBytes();
-  if (retained > limit) {
+  if (limit < retained) {
     return true;
   }
   std::size_t available = limit - retained;
   const auto consumeBudget = [&available](std::size_t size) {
-    if (size > available) {
+    if (available < size) {
       return false;
     }
     available -= size;
@@ -1548,7 +1524,7 @@ void Http2ProtocolHandler::startAsyncHandler(StreamsMap::iterator it, const Rout
 void Http2ProtocolHandler::resumeAsyncTask(uint32_t streamId) {
   auto it = _streams.find(streamId);
   // Only called from resumeAsyncTaskByHandle which just found the entry - cannot be absent.
-  auto* pAsync = it->second.asyncTask();
+  PendingAsyncTask* pAsync = it->second.asyncTask();
   assert(it != _streams.end() && pAsync != nullptr);
 
   if (pAsync->task.run()) {
@@ -1560,7 +1536,7 @@ void Http2ProtocolHandler::onAsyncTaskCompleted(uint32_t streamId) {
   auto it = _streams.find(streamId);
   assert(it != _streams.end());
   // Called from startAsyncHandler (just inserted) or resumeAsyncTask (just found) - cannot be absent.
-  auto* pAsync = it->second.asyncTask();
+  PendingAsyncTask* pAsync = it->second.asyncTask();
   assert(pAsync != nullptr);
 
   HttpRequestView& req = pAsync->streamRequest->request;
@@ -1573,7 +1549,7 @@ void Http2ProtocolHandler::onAsyncTaskCompleted(uint32_t streamId) {
 }
 
 HttpRequestView& Http2ProtocolHandler::ReleaseAsyncTask(StreamState& state) noexcept {
-  auto* pAsync = state.asyncTask();
+  PendingAsyncTask* pAsync = state.asyncTask();
   assert(pAsync != nullptr);
   state.request = std::move(pAsync->streamRequest);
   HttpRequestView& req = state.request->request;
@@ -1682,7 +1658,7 @@ bool Http2ProtocolHandler::onSweep(std::chrono::steady_clock::time_point now, bo
     initiateGoAway(ErrorMsg::ServerDraining);
   }
   for (auto it = _streams.begin(); it != _streams.end();) {
-    auto& streamState = it->second;
+    StreamState& streamState = it->second;
     if (streamState.deadline.time_since_epoch().count() == 0 || now <= streamState.deadline) {
       ++it;
       continue;
@@ -1715,7 +1691,7 @@ bool Http2ProtocolHandler::onSweep(std::chrono::steady_clock::time_point now, bo
     // A request body stalled for streamIdleTimeout (the stream still has its request), or a handler exceeding the
     // per-route request timeout (the request is owned by its async task).
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
-    auto* pAsync = streamState.asyncTask();
+    PendingAsyncTask* pAsync = streamState.asyncTask();
     HttpRequestView& request = pAsync != nullptr ? pAsync->streamRequest->request : streamState.request->request;
 #else
     HttpRequestView& request = streamState.request->request;
@@ -1746,7 +1722,8 @@ bool Http2ProtocolHandler::onSweep(std::chrono::steady_clock::time_point now, bo
 
   // A client reading the output is alive, even if it sends nothing (its windows may be large enough for the whole
   // download): it is not pinged, and the acknowledgement of a PING may wait behind the output written before it.
-  const auto result = _connection.checkTimeouts(now, std::max(_pConnectionState->lastActivity, _lastOutputWrite));
+  const Http2Connection::ProcessResult result =
+      _connection.checkTimeouts(now, std::max(_pConnectionState->lastActivity, _lastOutputWrite));
   if (result.action == Http2Connection::ProcessResult::Action::Error) [[unlikely]] {
     log::debug("HTTP/2 connection fd # {} closed: {}", _fd, ConvertProcessResultErrorMsgToSv(result.errorMsg));
     _pCtx->telemetry.counterAdd(result.errorMsg == ErrorMsg::SETTINGSTimeout

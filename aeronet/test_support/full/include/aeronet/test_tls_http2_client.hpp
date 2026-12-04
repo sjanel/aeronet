@@ -96,9 +96,10 @@ class TlsHttp2Client {
   uint32_t connect(std::string_view authority, const std::vector<std::pair<std::string, std::string>>& headers = {});
 
   /// Send a CONNECT request without waiting for its response (see waitAndGetResponse()).
+  /// @param endStream Whether its HEADERS end the stream: the client has nothing to send in the tunnel
   /// @return Stream ID, or 0 on failure
-  uint32_t sendConnect(std::string_view authority,
-                       const std::vector<std::pair<std::string, std::string>>& headers = {});
+  uint32_t sendConnect(std::string_view authority, const std::vector<std::pair<std::string, std::string>>& headers = {},
+                       bool endStream = false);
 
   /// Send data on an open stream: an established tunnel, or a request opened by openRequestStream().
   /// @param streamId Stream ID returned by connect() or openRequestStream()
@@ -145,10 +146,11 @@ class TlsHttp2Client {
   std::optional<Response> waitForResponseHeaders(uint32_t streamId,
                                                  std::chrono::milliseconds timeout = std::chrono::milliseconds{5000});
 
- private:
-  /// Write data to TLS connection.
+  /// Write data to TLS connection, as is: also frames that the HTTP/2 connection does not send, a second SETTINGS
+  /// frame for instance.
   bool writeAll(std::span<const std::byte> data);
 
+ private:
   /// Write and consume every queued HTTP/2 output fragment.
   bool flushConnectionOutput();
 

@@ -93,7 +93,8 @@ class Http2RequestBench {
 
     // A client indexes the fields of its first request, and refers to them for the next ones: the first block inserts
     // them in the dynamic table, the second one, sent for each benchmarked stream, references them.
-    HpackEncoder encoder(_ctx.config.http2.headerTableSize);
+    const uint32_t tableSize = _ctx.config.http2.headerTableSize;
+    HpackEncoder encoder(tableSize, tableSize);
     RawBytes firstBlock;
     RawBytes block;
     for (RawBytes* pBlock : {&firstBlock, &block}) {
@@ -230,7 +231,7 @@ class Http2ParallelDownloadsBench {
     feed(setup);
 
     // Literals without indexing: the same block for each request.
-    HpackEncoder encoder(0);
+    HpackEncoder encoder(0, 0);
     _block.setSize(FrameHeader::kSize);
     for (const http::HeaderView& field : kPseudoHeaderFields) {
       encoder.encode(_block, field.name, field.value);

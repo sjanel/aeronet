@@ -311,8 +311,10 @@ Http2Connection::Http2Connection(const Http2Config& config, bool isServer, traci
       _connectionSendWindow(static_cast<int32_t>(kDefaultInitialWindowSize)),
       _connectionRecvWindow(static_cast<int32_t>(config.connectionWindowSize)),
       // The tables of both endpoints start with the initial size (RFC 9113 §4.3.1), and headerTableSize caps both of
-      // ours. A smaller encoder table needs no signaling: its entries are the newest ones of the table of the peer.
-      _hpackEncoder(std::min(config.headerTableSize, kDefaultHeaderTableSize)),
+      // ours. The decoder of the peer compares the size it advertises with the last size signaled, the initial one
+      // until then: when it is smaller, it expects a size update in the next header block (RFC 7541 §4.2), which the
+      // encoder only sends if its own table changes. Like nghttp2, signal a smaller encoder table, so that both agree.
+      _hpackEncoder(std::min(config.headerTableSize, kDefaultHeaderTableSize), kDefaultHeaderTableSize),
       // Until the peer acknowledges our SETTINGS, its encoder may still use the initial table size: a smaller
       // headerTableSize is applied on the acknowledgement.
       _hpackDecoder(std::max(config.headerTableSize, kDefaultHeaderTableSize), config.maxHeaderListSize,
@@ -1637,6 +1639,7 @@ Http2Connection::ProcessResult Http2Connection::handleSettingsFrame(FrameHeader 
 
   // A single pass over the streams, regardless of the number of occurrences in the frame. A closed stream, retained for
   // its late frames, has no window anymore (RFC 9113 §6.9.2): whatever credit the peer granted on it cannot overflow.
+  uint32_t windowIncrease = 0;
   if (newInitialWindowSize != kUnsetWindowSizeValue) {
     for (auto& [id, stream] : _streams) {
       if (stream.isClosed()) {
@@ -1647,6 +1650,9 @@ Http2Connection::ProcessResult Http2Connection::handleSettingsFrame(FrameHeader 
         return connectionError(err, ErrorMsg::WindowSizeUpdateOverflow);
       }
     }
+    if (newInitialWindowSize > _peerSettings.initialWindowSize) {
+      windowIncrease = newInitialWindowSize - _peerSettings.initialWindowSize;
+    }
     _peerSettings.initialWindowSize = newInitialWindowSize;
   }
 
@@ -1654,6 +1660,12 @@ Http2Connection::ProcessResult Http2Connection::handleSettingsFrame(FrameHeader 
 
   if (_state == ConnectionState::AwaitingSettings) {
     _state = ConnectionState::Open;
+  }
+
+  // An increase is credit granted to every stream, like a WINDOW_UPDATE of the connection: the sink resumes the sends
+  // waiting for it. Notified once the streams are updated, as its callback may finalize some.
+  if (windowIncrease != 0 && _pSink != nullptr) {
+    _pSink->onWindowUpdate(0, windowIncrease);
   }
 
   return ProcessResult{ProcessResult::Action::OutputReady};

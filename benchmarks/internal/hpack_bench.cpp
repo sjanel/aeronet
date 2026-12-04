@@ -28,7 +28,7 @@ namespace {
 
 // Encode a set of headers into a raw HPACK block using the encoder.
 RawBytes EncodeHeaderBlock(std::span<const http::HeaderView> headers) {
-  HpackEncoder encoder;
+  HpackEncoder encoder(4096, 4096);
   RawBytes out;
   for (const auto& hv : headers) {
     encoder.encode(out, hv.name, hv.value);
@@ -432,7 +432,7 @@ BENCHMARK(BM_HpackDecodeLargeStateful);
 
 void BM_HpackEncodeSmall(benchmark::State& state) {
   for ([[maybe_unused]] auto iter : state) {
-    HpackEncoder encoder;
+    HpackEncoder encoder(4096, 4096);
     RawBytes out;
     for (const auto& hv : kSmallHeaders) {
       encoder.encode(out, hv.name, hv.value);
@@ -444,7 +444,7 @@ BENCHMARK(BM_HpackEncodeSmall);
 
 void BM_HpackEncodeMedium(benchmark::State& state) {
   for ([[maybe_unused]] auto iter : state) {
-    HpackEncoder encoder;
+    HpackEncoder encoder(4096, 4096);
     RawBytes out;
     for (const auto& hv : kMediumHeaders) {
       encoder.encode(out, hv.name, hv.value);
@@ -456,7 +456,7 @@ BENCHMARK(BM_HpackEncodeMedium);
 
 void BM_HpackEncodeLarge(benchmark::State& state) {
   for ([[maybe_unused]] auto iter : state) {
-    HpackEncoder encoder;
+    HpackEncoder encoder(4096, 4096);
     RawBytes out;
     for (const auto& hv : kLargeHeaders.hdrs) {
       encoder.encode(out, hv.name, hv.value);
@@ -468,7 +468,7 @@ BENCHMARK(BM_HpackEncodeLarge);
 
 // Stateful encode: encoder persists across iterations (dynamic table builds up)
 void BM_HpackEncodeSmallStateful(benchmark::State& state) {
-  HpackEncoder encoder;
+  HpackEncoder encoder(4096, 4096);
   for ([[maybe_unused]] auto iter : state) {
     RawBytes out;
     for (const auto& hv : kSmallHeaders) {
@@ -480,7 +480,7 @@ void BM_HpackEncodeSmallStateful(benchmark::State& state) {
 BENCHMARK(BM_HpackEncodeSmallStateful);
 
 void BM_HpackEncodeMediumStateful(benchmark::State& state) {
-  HpackEncoder encoder;
+  HpackEncoder encoder(4096, 4096);
   for ([[maybe_unused]] auto iter : state) {
     RawBytes out;
     for (const auto& hv : kMediumHeaders) {
@@ -492,7 +492,7 @@ void BM_HpackEncodeMediumStateful(benchmark::State& state) {
 BENCHMARK(BM_HpackEncodeMediumStateful);
 
 void BM_HpackEncodeLargeStateful(benchmark::State& state) {
-  HpackEncoder encoder;
+  HpackEncoder encoder(4096, 4096);
   for ([[maybe_unused]] auto iter : state) {
     RawBytes out;
     for (const auto& hv : kLargeHeaders.hdrs) {
@@ -529,7 +529,7 @@ void BM_HpackEncodeResponsesWithVaryingFields(benchmark::State& state) {
     responses[responseIdx][8] = {"strict-transport-security", "max-age=31536000; includeSubDomains"};
   }
 
-  HpackEncoder encoder;
+  HpackEncoder encoder(4096, 4096);
   RawBytes out;
   std::size_t responseIdx = 0;
   std::size_t totalBytes = 0;
@@ -585,7 +585,7 @@ void BM_HpackEncodeResponsesFullDynamicTable(benchmark::State& state) {
     responses[responseIdx][9] = {"strict-transport-security", "max-age=31536000; includeSubDomains"};
   }
 
-  HpackEncoder encoder;
+  HpackEncoder encoder(4096, 4096);
   RawBytes out;
   int second = 0;
   for (; second < kNbFillerDates; ++second) {
@@ -642,7 +642,7 @@ void BM_HpackEncodeResponsesOverflowingDynamicTable(benchmark::State& state) {
     ch = kAlphabet[rng % kAlphabet.size()];
   }
 
-  HpackEncoder encoder;
+  HpackEncoder encoder(4096, 4096);
   RawBytes out;
   std::size_t valueIdx = 0;
   const auto encodeField = [&](std::string_view name, std::string_view value) {
@@ -695,7 +695,7 @@ void BM_HpackRequestsWithVaryingPaths(benchmark::State& state) {
     paths.emplace_back("/api/v1/orders/" + std::to_string(100000U + ((id * 2654435761ULL) % 900000U)) + "/status");
   }
 
-  HpackEncoder encoder;
+  HpackEncoder encoder(4096, 4096);
   auto decoder = CreateHpackDecoder();
   RawBytes block;
   std::size_t pathIdx = 0;
@@ -744,7 +744,7 @@ std::string HeaderText(std::size_t size) {
 RawBytes EncodeLiteralField(std::string_view name, std::string_view value, bool huffman) {
   RawBytes block;
   if (huffman) {
-    HpackEncoder encoder;
+    HpackEncoder encoder(4096, 4096);
     encoder.encode(block, name, value, HpackEncoder::IndexingMode::WithoutIndexing);
     return block;
   }
@@ -773,7 +773,7 @@ RawBytes EncodeLiteralField(std::string_view name, std::string_view value, bool 
 // Encode a field whose value is 'size' bytes of text, not indexed: the length of the Huffman string, then its bits.
 void BM_HpackHuffmanEncode(benchmark::State& state) {
   const std::string value = HeaderText(static_cast<std::size_t>(state.range(0)));
-  HpackEncoder encoder;
+  HpackEncoder encoder(4096, 4096);
   RawBytes out;
   for ([[maybe_unused]] auto iter : state) {
     out.clear();
@@ -849,7 +849,7 @@ const std::deque<std::string>& MixedLengthValues() {
 // Encode fields whose values are header text of mixed lengths, not indexed.
 void BM_HpackHuffmanEncodeMixedLengths(benchmark::State& state) {
   const std::deque<std::string>& values = MixedLengthValues();
-  HpackEncoder encoder;
+  HpackEncoder encoder(4096, 4096);
   RawBytes out;
   std::size_t idx = 0;
   int64_t nbBytes = 0;
@@ -900,7 +900,7 @@ BENCHMARK(BM_HpackDecodeLiteralMixedLengths)->Arg(0)->Arg(1)->ArgName("huffman")
 void BM_HpackFindHeader(benchmark::State& state) {
   const int dynTableEntries = static_cast<int>(state.range(0));
 
-  HpackEncoder encoder;
+  HpackEncoder encoder(4096, 4096);
   // Populate dynamic table
   RawBytes dummy;
   for (int ii = 0; ii < dynTableEntries; ++ii) {
@@ -931,7 +931,8 @@ BENCHMARK(BM_HpackFindHeader)->Arg(0)->Arg(10)->Arg(50)->Arg(100);
 // Production lookup policy across byte-sized tables. At 4 KiB this exercises the selected contiguous linear scan;
 // enlarged tables cross the lazy encoder-index threshold and exercise the selected hash/serial lookup.
 void BM_HpackFindHeaderByTableSize(benchmark::State& state) {
-  HpackEncoder encoder(static_cast<uint32_t>(state.range(0)));
+  const auto tableSize = static_cast<uint32_t>(state.range(0));
+  HpackEncoder encoder(tableSize, tableSize);
   RawBytes dummy;
   for (std::size_t idx = 0; idx < kDynamicTableWorkloadSize; ++idx) {
     encoder.encode(dummy, kDynamicTableWorkload.names[idx], kDynamicTableWorkload.values[idx]);
@@ -973,7 +974,7 @@ void BM_HpackRoundTrip(benchmark::State& state) {
                                                  : std::span<const http::HeaderView>(kLargeHeaders.hdrs, headerCount);
 
   for ([[maybe_unused]] auto iter : state) {
-    HpackEncoder encoder;
+    HpackEncoder encoder(4096, 4096);
     RawBytes encoded;
     for (const auto& hv : headers) {
       encoder.encode(encoded, hv.name, hv.value);

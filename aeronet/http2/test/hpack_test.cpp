@@ -389,7 +389,7 @@ TEST(HpackDecoder, RejectsNulInValue) {
 // translated to HTTP/1.1 (HTTP Garden "bonus bonus" bug #1: whitespace not stripped in HTTP/2 to HTTP/1.1 downgrades).
 TEST(HpackDecoder, RejectsLeadingOrTrailingWhitespaceInValue) {
   for (std::string_view value : {"\ta\t", " a", "a ", "\ta", "a\t", " ", "\t"}) {
-    HpackEncoder encoder(4096);
+    HpackEncoder encoder(4096, 4096);
     auto decoder = CreateHpackDecoder();
     RawBytes encoded;
     encoder.encode(encoded, "test1", value);
@@ -401,7 +401,7 @@ TEST(HpackDecoder, RejectsLeadingOrTrailingWhitespaceInValue) {
   }
   // pseudo-header values are field values too
   {
-    HpackEncoder encoder(4096);
+    HpackEncoder encoder(4096, 4096);
     auto decoder = CreateHpackDecoder();
     RawBytes encoded;
     encoder.encode(encoded, ":path", "/ ");
@@ -409,7 +409,7 @@ TEST(HpackDecoder, RejectsLeadingOrTrailingWhitespaceInValue) {
   }
   // inner whitespace and empty values are fine
   for (std::string_view value : {"a b", "a\tb", ""}) {
-    HpackEncoder encoder(4096);
+    HpackEncoder encoder(4096, 4096);
     auto decoder = CreateHpackDecoder();
     RawBytes encoded;
     encoder.encode(encoded, "test1", value);
@@ -437,7 +437,7 @@ TEST(HpackDecoder, AcceptsPseudoHeaderViaFullIndex) {
 }
 
 TEST(HpackDecoder, RejectsDuplicatePseudoHeader) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   auto decoder = CreateHpackDecoder();
   RawBytes encoded;
   encoder.encode(encoded, ":method", "GET");
@@ -451,7 +451,7 @@ TEST(HpackDecoder, RejectsDuplicatePseudoHeader) {
 }
 
 TEST(HpackDecoder, RejectsPseudoHeaderAfterRegularField) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   auto decoder = CreateHpackDecoder();
   RawBytes encoded;
   encoder.encode(encoded, "x-first", "value");
@@ -465,7 +465,7 @@ TEST(HpackDecoder, RejectsPseudoHeaderAfterRegularField) {
 }
 
 TEST(HpackDecoder, RejectsUndefinedPseudoHeaderAndFinishesDecodingBlock) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   auto decoder = CreateHpackDecoder();
   RawBytes encoded;
   encoder.encode(encoded, ":extension", "value");
@@ -482,7 +482,7 @@ TEST(HpackDecoder, RejectsUndefinedPseudoHeaderAndFinishesDecodingBlock) {
 }
 
 TEST(HpackDecoder, AcceptsDefinedProtocolPseudoHeaderForContextValidation) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   auto decoder = CreateHpackDecoder();
   RawBytes encoded;
   encoder.encode(encoded, ":protocol", "websocket");
@@ -865,7 +865,7 @@ TEST(HpackDecoder, DuplicateSingletonHeaderIsRejected) {
 namespace {
 
 RawBytes EncodeLiteralField(std::string_view name, std::string_view value) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   RawBytes encoded;
   encoder.encode(encoded, name, value, HpackEncoder::IndexingMode::WithoutIndexing);
   return encoded;
@@ -1001,7 +1001,7 @@ TEST(HpackDecoder, StaticTableFieldsAreNotCopied) {
 }
 
 TEST(HpackDecoder, TakenOverHeadersOutliveTheNextDecodes) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   auto decoder = CreateHpackDecoder();
 
   const std::string token(200, 't');  // Huffman-encoded by the encoder, then referenced from the dynamic table
@@ -1037,7 +1037,7 @@ TEST(HpackDecoder, TakenOverHeadersOutliveTheNextDecodes) {
   // Evict the entries of the dynamic table, then decode a block with other values in the storage of the decoder.
   decoder.setMaxDynamicTableSize(0);
   EXPECT_EQ(decoder.dynamicTable().entryCount(), 0U);
-  HpackEncoder otherEncoder(0);
+  HpackEncoder otherEncoder(0, 0);
   RawBytes other;
   otherEncoder.encode(other, ":path", "/zzzzzzzzzzzzzzzz");
   otherEncoder.encode(other, "x-token", std::string(200, 'z'));
@@ -1056,7 +1056,7 @@ TEST(HpackDecoder, TakenOverHeadersOutliveTheNextDecodes) {
 TEST(HpackDecoder, HeaderListBeyondTheLimitIsNotStored) {
   static constexpr uint32_t kMaxHeaderListSize = 8192;
   HpackDecoder decoder(4096, kMaxHeaderListSize, true);
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
 
   // A 4000-byte field added to the dynamic table, then referenced by each of the next 1000 bytes of the block: a 4 KB
   // block for a 4 MB header list, whose repeated values, joined as they came, took gigabytes to store.
@@ -1086,7 +1086,7 @@ TEST(HpackDecoder, HeaderListBeyondTheLimitIsNotStored) {
 TEST(HpackDecoder, HeaderListAtTheLimitIsAccepted) {
   static constexpr uint32_t kMaxHeaderListSize = 100;
   HpackDecoder decoder(4096, kMaxHeaderListSize, true);
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   static constexpr auto kWithoutIndexing = HpackEncoder::IndexingMode::WithoutIndexing;
 
   // name + value + 32 bytes: exactly the limit, then one byte more.
@@ -1111,7 +1111,7 @@ TEST(HpackDecoder, HeaderListAtTheLimitIsAccepted) {
 }
 
 TEST(HpackDecoder, RepeatedFieldsAreJoinedInOrder) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   auto decoder = CreateHpackDecoder();
 
   RawBytes block;
@@ -1135,7 +1135,7 @@ TEST(HpackDecoder, RepeatedFieldsAreJoinedInOrder) {
 }
 
 TEST(HpackDecoder, ManyRepeatedFieldsAreJoinedOnceInOrder) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   auto decoder = CreateHpackDecoder();
 
   // Two fields repeated in turn, 1000 times each: joining each value as it comes would copy the previous ones each
@@ -1163,7 +1163,7 @@ TEST(HpackDecoder, ManyRepeatedFieldsAreJoinedOnceInOrder) {
 }
 
 TEST(HpackDecoder, HuffmanContentEncodingKeepsItsCaseInTheDynamicTable) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   auto decoder = CreateHpackDecoder();
 
   static constexpr std::string_view kValue = "GZIP-AND-SOME-MORE-UPPERCASE";
@@ -1198,7 +1198,7 @@ TEST(HpackDecoder, DecodeDynamicTableSizeUpdate) {
 // RFC 7541 §6.3: a size update beyond the limit of the decoder would let the encoder make the table hold up to 4 GiB.
 TEST(HpackDecoder, DynamicTableSizeUpdateAboveTheLimitIsACompressionError) {
   auto decoder = CreateHpackDecoder();
-  HpackEncoder encoder;
+  HpackEncoder encoder(4096, 4096);
 
   RawBytes block;
   encoder.encodeDynamicTableSizeUpdate(block, 0);
@@ -1287,7 +1287,7 @@ TEST(HpackDecoder, DynamicTableSizeUpdateAfterAFieldIsACompressionError) {
 
 TEST(HpackDecoder, SetMaxDynamicTableSizeBoundsTheSizeUpdates) {
   auto decoder = CreateHpackDecoder();
-  HpackEncoder encoder;
+  HpackEncoder encoder(4096, 4096);
   RawBytes block;
 
   // A lower limit reduces the table right away.
@@ -1515,7 +1515,7 @@ TEST(HpackDecoder, IndexedNameSelfEviction) {
 // ============================
 
 TEST(HpackEncoder, EncodeIndexedHeader) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   RawBytes output;
 
   // :method: GET should use indexed representation (index 2)
@@ -1527,7 +1527,7 @@ TEST(HpackEncoder, EncodeIndexedHeader) {
 }
 
 TEST(HpackEncoder, EncodeLiteralNewName) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   RawBytes output;
 
   encoder.encode(output, "custom-header", "custom-value");
@@ -1539,7 +1539,7 @@ TEST(HpackEncoder, EncodeLiteralNewName) {
 }
 
 TEST(HpackEncoder, EncodeReuseDynamicTable) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
 
   // First encode adds to dynamic table
   RawBytes output1;
@@ -1556,7 +1556,7 @@ TEST(HpackEncoder, EncodeReuseDynamicTable) {
 }
 
 TEST(HpackEncoder, FindHeaderInStaticTable) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
 
   // :method: GET should be found with full match
   auto result = encoder.findHeader(":method", "GET");
@@ -1571,7 +1571,7 @@ TEST(HpackEncoder, FindHeaderInStaticTable) {
 }
 
 TEST(HpackEncoder, FindHeaderInDynamicTable) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
 
   // Add a custom header
   RawBytes output;
@@ -1584,7 +1584,7 @@ TEST(HpackEncoder, FindHeaderInDynamicTable) {
 }
 
 TEST(HpackEncoder, FindSmallHeaderInDynamicTable) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
 
   // Add a custom header
   RawBytes output;
@@ -1597,7 +1597,7 @@ TEST(HpackEncoder, FindSmallHeaderInDynamicTable) {
 }
 
 TEST(HpackEncoder, FindHeaderTooLongToBeAStaticHeader) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
 
   // Add a custom header
   RawBytes output;
@@ -1610,14 +1610,14 @@ TEST(HpackEncoder, FindHeaderTooLongToBeAStaticHeader) {
 }
 
 TEST(HpackEncoder, FindHeaderNotFound) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
 
   auto result = encoder.findHeader("x-nonexistent", "value");
   EXPECT_EQ(result.match, HpackLookupResult::Match::None);
 }
 
 TEST(HpackEncoder, LargeDynamicTableIndexedLookup) {
-  HpackEncoder encoder(65536);
+  HpackEncoder encoder(65536, 65536);
   RawBytes output;
   for (std::size_t idx = 0; idx < 160U; ++idx) {
     const auto suffix = std::to_string(idx);
@@ -1641,7 +1641,7 @@ TEST(HpackEncoder, LargeDynamicTableIndexedLookup) {
 }
 
 TEST(HpackEncoder, LargeDynamicTableIndexTracksChurn) {
-  HpackEncoder encoder(16384);
+  HpackEncoder encoder(16384, 16384);
   RawBytes output;
   const std::string value(64U, 'v');
   for (std::size_t idx = 0; idx < 200U; ++idx) {
@@ -1668,7 +1668,7 @@ TEST(HpackEncoder, LargeDynamicTableIndexTracksChurn) {
 }
 
 TEST(HpackEncoder, LargeDynamicTableIndexHandlesHashCollisions) {
-  HpackEncoder encoder(65536);
+  HpackEncoder encoder(65536, 65536);
   RawBytes output;
   for (std::size_t idx = 0; idx < 128U; ++idx) {
     const auto suffix = std::to_string(idx);
@@ -1698,7 +1698,7 @@ TEST(HpackEncoder, LargeDynamicTableIndexHandlesHashCollisions) {
 }
 
 TEST(HpackEncoder, LargeDynamicTableIndexHandlesResizeAndClear) {
-  HpackEncoder encoder(65536);
+  HpackEncoder encoder(65536, 65536);
   RawBytes output;
   const std::string value(64U, 'v');
   for (std::size_t idx = 0; idx < 500U; ++idx) {
@@ -1720,7 +1720,7 @@ TEST(HpackEncoder, LargeDynamicTableIndexHandlesResizeAndClear) {
 }
 
 TEST(HpackEncoder, LargeDynamicTableIndexResetsBelowActivationThreshold) {
-  HpackEncoder encoder(65536);
+  HpackEncoder encoder(65536, 65536);
   RawBytes output;
   const std::string value(64U, 'v');
   for (std::size_t idx = 0; idx < 140U; ++idx) {
@@ -1735,7 +1735,7 @@ TEST(HpackEncoder, LargeDynamicTableIndexResetsBelowActivationThreshold) {
 }
 
 TEST(HpackEncoder, CopiesAndMovesLargeDynamicTableIndex) {
-  HpackEncoder encoder(65536);
+  HpackEncoder encoder(65536, 65536);
   RawBytes output;
   for (std::size_t idx = 0; idx < 140U; ++idx) {
     const auto suffix = std::to_string(idx);
@@ -1745,18 +1745,18 @@ TEST(HpackEncoder, CopiesAndMovesLargeDynamicTableIndex) {
   HpackEncoder copied(encoder);
   EXPECT_EQ(copied.findHeader("x-copy-0", "value-0").match, HpackLookupResult::Match::Full);
 
-  HpackEncoder copyAssigned;
+  HpackEncoder copyAssigned(4096, 4096);
   copyAssigned = encoder;
   EXPECT_EQ(copyAssigned.findHeader("x-copy-139", "value-139").index, 62U);
 
   HpackEncoder moved(std::move(copied));
   EXPECT_EQ(moved.findHeader("x-copy-0", "value-0").match, HpackLookupResult::Match::Full);
 
-  HpackEncoder moveAssigned;
+  HpackEncoder moveAssigned(4096, 4096);
   moveAssigned = std::move(copyAssigned);
   EXPECT_EQ(moveAssigned.findHeader("x-copy-139", "value-139").index, 62U);
 
-  HpackEncoder small;
+  HpackEncoder small(4096, 4096);
   HpackEncoder smallCopy(small);
   copyAssigned = small;
   EXPECT_EQ(smallCopy.findHeader("x-copy-0", "value-0").match, HpackLookupResult::Match::None);
@@ -1764,7 +1764,7 @@ TEST(HpackEncoder, CopiesAndMovesLargeDynamicTableIndex) {
 }
 
 TEST(HpackEncoder, EncodeDynamicTableSizeUpdate) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   RawBytes output;
 
   encoder.encodeDynamicTableSizeUpdate(output, 1024);
@@ -1776,7 +1776,7 @@ TEST(HpackEncoder, EncodeDynamicTableSizeUpdate) {
 }
 
 TEST(HpackEncoder, SetMaxDynamicTableSizeSignalsOnlyAChange) {
-  HpackEncoder encoder;
+  HpackEncoder encoder(4096, 4096);
   RawBytes output;
 
   encoder.setMaxDynamicTableSize(4096U);
@@ -1789,6 +1789,33 @@ TEST(HpackEncoder, SetMaxDynamicTableSizeSignalsOnlyAChange) {
   ASSERT_EQ(output.size(), 4U);  // 0x3f 0xe1 0x07 (1024), then 0x82
   EXPECT_EQ(static_cast<uint8_t>(output[0]), 0x3FU);
   EXPECT_EQ(encoder.dynamicTable().maxSizeBytes(), 1024U);
+}
+
+// A table size other than the one the decoder starts with is signaled in the first block only, also when the same size
+// is set again before it: the decoder still has its initial size.
+TEST(HpackEncoder, TableSizeOtherThanTheDecoderOneIsSignaledInTheFirstBlock) {
+  const auto encodeMethod = [](HpackEncoder& encoder) {
+    RawBytes output;
+    encoder.encode(output, ":method", "GET");
+    return vector<std::byte>(output.begin(), output.end());
+  };
+  const vector<std::byte> methodOnly{std::byte{0x82}};
+  const vector<std::byte> signaled1024{std::byte{0x3F}, std::byte{0xE1}, std::byte{0x07}, std::byte{0x82}};
+
+  HpackEncoder smaller(1024U, 4096U);
+  EXPECT_EQ(smaller.dynamicTable().maxSizeBytes(), 1024U);
+  EXPECT_EQ(encodeMethod(smaller), signaled1024);
+  EXPECT_EQ(encodeMethod(smaller), methodOnly);
+
+  HpackEncoder setAgain(1024U, 4096U);
+  setAgain.setMaxDynamicTableSize(1024U);
+  EXPECT_EQ(encodeMethod(setAgain), signaled1024);
+
+  HpackEncoder cleared(0U, 4096U);
+  EXPECT_EQ(encodeMethod(cleared), (vector<std::byte>{std::byte{0x20}, std::byte{0x82}}));
+
+  HpackEncoder sameSize(4096U, 4096U);
+  EXPECT_EQ(encodeMethod(sameSize), methodOnly);
 }
 
 // RFC 7541 §4.2: the sizes set between two header blocks are signaled by at most two updates, the smallest one then the
@@ -1821,7 +1848,7 @@ TEST(HpackEncoder, SizesSetBetweenTwoBlocksSignalTheSmallestThenTheLast) {
   // The block of a single indexed field, starting with the given updates.
   const auto expectedBlock = [&bytesOf](const vector<uint32_t>& updates) {
     RawBytes block;
-    HpackEncoder encoder;
+    HpackEncoder encoder(4096, 4096);
     for (const uint32_t size : updates) {
       encoder.encodeDynamicTableSizeUpdate(block, size);
     }
@@ -1832,7 +1859,7 @@ TEST(HpackEncoder, SizesSetBetweenTwoBlocksSignalTheSmallestThenTheLast) {
   for (std::size_t idx = 0; idx < std::size(cases); ++idx) {
     SCOPED_TRACE(idx);
     const auto& [sizes, updates] = cases[idx];
-    HpackEncoder encoder;
+    HpackEncoder encoder(4096, 4096);
     for (const uint32_t size : sizes) {
       encoder.setMaxDynamicTableSize(size);
     }
@@ -1858,7 +1885,7 @@ TEST(HpackEncoder, SizesSetBetweenTwoBlocksSignalTheSmallestThenTheLast) {
 // A decoder reduces its table as soon as a smaller limit applies (HpackDecoder::setMaxDynamicTableSize()): the encoder
 // has to evict the same entries, even when the size is raised again before its next block.
 TEST(HpackEncoder, SizeRaisedBeforeTheNextBlockStaysInSyncWithTheDecoder) {
-  HpackEncoder encoder;
+  HpackEncoder encoder(4096, 4096);
   auto decoder = CreateHpackDecoder();
   const auto setSizes = [&](uint32_t smallest) {
     for (const uint32_t size : {smallest, 4096U}) {
@@ -1905,7 +1932,7 @@ TEST(HpackEncoder, SizeRaisedBeforeTheNextBlockStaysInSyncWithTheDecoder) {
 }
 
 TEST(HpackEncoder, LargeDynamicTableIndexFollowsTheSmallestSize) {
-  HpackEncoder encoder(65536);
+  HpackEncoder encoder(65536, 65536);
   RawBytes output;
   const std::string value(64U, 'v');
   for (std::size_t idx = 0; idx < 500U; ++idx) {
@@ -1933,7 +1960,7 @@ TEST(HpackEncoder, LargeDynamicTableIndexFollowsTheSmallestSize) {
 }
 
 TEST(HpackEncoder, EncodeNeverIndexed_WithStaticName) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   RawBytes output;
 
   // Use a known static name ':method' but different value -> name-only match
@@ -1944,7 +1971,7 @@ TEST(HpackEncoder, EncodeNeverIndexed_WithStaticName) {
 }
 
 TEST(HpackEncoder, EncodeNeverIndexed_NewName) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   RawBytes output;
 
   encoder.encode(output, "x-new-name", "v", HpackEncoder::IndexingMode::NeverIndexed);
@@ -1954,7 +1981,7 @@ TEST(HpackEncoder, EncodeNeverIndexed_NewName) {
 }
 
 TEST(HpackEncoder, EncodeWithoutIndexing_WithStaticName) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   RawBytes output;
 
   // Known static name ':method' with a different value should use name-only without indexing
@@ -1965,7 +1992,7 @@ TEST(HpackEncoder, EncodeWithoutIndexing_WithStaticName) {
 }
 
 TEST(HpackEncoder, EncodeWithoutIndexing_NewName) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   RawBytes output;
 
   encoder.encode(output, "x-new-name", "v", HpackEncoder::IndexingMode::WithoutIndexing);
@@ -2036,7 +2063,7 @@ TEST(HpackEncoder, CredentialsAreNeverIndexed) {
 }
 
 TEST(HpackEncoder, CredentialsAreSentAsNeverIndexedLiterals) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   auto decoder = CreateHpackDecoder();
   const std::string longCookie = "session=" + std::string(32, 'c');
   const std::pair<std::string_view, std::string_view> fields[]{
@@ -2072,7 +2099,7 @@ TEST(HpackEncoder, CredentialsAreSentAsNeverIndexedLiterals) {
 }
 
 TEST(HpackEncoder, FieldsWithoutIndexingLeaveTheDynamicTableToRepeatedOnes) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   auto decoder = CreateHpackDecoder();
   for (int responseIdx = 0; responseIdx < 3; ++responseIdx) {
     const std::string length = std::to_string(1000 + responseIdx);
@@ -2103,7 +2130,7 @@ TEST(HpackEncoder, FieldsWithoutIndexingLeaveTheDynamicTableToRepeatedOnes) {
 // ============================
 
 TEST(HpackRoundTrip, SimpleHeaders) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   auto decoder = CreateHpackDecoder();
 
   RawBytes encoded;
@@ -2129,7 +2156,7 @@ TEST(HpackRoundTrip, SimpleHeaders) {
 }
 
 TEST(HpackRoundTrip, RepeatedHeaders) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   auto decoder = CreateHpackDecoder();
 
   // Encode same header multiple times
@@ -2165,7 +2192,7 @@ TEST(HpackRoundTrip, RepeatedHeaders) {
 }
 
 TEST(HpackRoundTrip, DateHeaderValue) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   auto decoder = CreateHpackDecoder();
 
   static constexpr std::string_view kDate = "Thu, 01 Jan 1970 00:00:00 GMT";
@@ -2193,7 +2220,7 @@ struct RFC7231DateBuf {
 }  // namespace
 
 TEST(HpackRoundTrip, CurrentDateHeaderValue) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   HpackDecoder decoder = CreateHpackDecoder();
 
   const RFC7231DateBuf dateBuf = [] {
@@ -2231,7 +2258,7 @@ TEST(HpackRoundTrip, CurrentDateHeaderValue) {
 }
 
 TEST(HpackRoundTrip, ResponseHeaderSetIncludesDate) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   auto decoder = CreateHpackDecoder();
 
   const RFC7231DateBuf dateBuf = [] {
@@ -2302,7 +2329,7 @@ namespace {
 
 // Round-trip 'value' as a header value through the encoder and decoder and return what came back.
 std::string HuffmanRoundTrip(std::string_view value) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   auto decoder = CreateHpackDecoder();
   RawBytes encoded;
   encoder.encode(encoded, "x-rt", value);
@@ -2349,7 +2376,7 @@ TEST(HpackHuffman, RoundTripsEveryByteValue) {
       // (Failed to decode literal header value) - which is what still lets
       // this loop assert Huffman correctness for these three without
       // expecting a successful round trip.
-      HpackEncoder encoder(4096);
+      HpackEncoder encoder(4096, 4096);
       auto decoder = CreateHpackDecoder();
       RawBytes encoded;
       encoder.encode(encoded, "x-rt", value);
@@ -2607,7 +2634,7 @@ TEST(HpackDecoder, AcceptsOtherControlAndHighBytesAtAnyPositionOfTheValue) {
 // A field that is not indexed is encoded with the index of its static name, even when the dynamic table holds the same
 // field (indexed by an earlier one): the dynamic table is not scanned for it.
 TEST(HpackEncoder, FieldWithoutIndexingUsesItsStaticNameIndex) {
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   RawBytes indexed;
   encoder.encode(indexed, "content-length", "10");
   ASSERT_EQ(encoder.dynamicTable().entryCount(), 1U);
@@ -2677,7 +2704,7 @@ TEST(HpackDecoder, IndexedFieldsDecodeLikeTheirLiterals) {
       {"te", "trailers"},
   };
   auto decoder = CreateHpackDecoder();
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
 
   std::size_t namesAndValuesSize = 0;
   for (const http::HeaderView& field : kFields) {
@@ -2716,7 +2743,7 @@ TEST(HpackDecoder, IndexedFieldsDecodeLikeTheirLiterals) {
 
 TEST(HpackDecoder, RepeatedIndexedFieldsAreMerged) {
   auto decoder = CreateHpackDecoder();
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   RawBytes block;
   encoder.encode(block, "accept", "text/html");
   encoder.encode(block, "cookie", "a=1; session=0123456789abcdef");
@@ -2741,7 +2768,7 @@ TEST(HpackDecoder, RepeatedIndexedFieldsAreMerged) {
 
 TEST(HpackDecoder, RepeatedIndexedSingletonFieldIsRejected) {
   auto decoder = CreateHpackDecoder();
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   RawBytes block;
   encoder.encode(block, "content-length", "12");
   ASSERT_TRUE(decoder.decode(block).isSuccess());
@@ -2756,7 +2783,7 @@ TEST(HpackDecoder, RepeatedIndexedSingletonFieldIsRejected) {
 
   // The set-cookie fields of a response are joined with a line feed.
   HpackDecoder responseDecoder(4096, std::numeric_limits<uint32_t>::max(), true, HpackDecoder::Messages::Responses);
-  HpackEncoder responseEncoder(4096);
+  HpackEncoder responseEncoder(4096, 4096);
   RawBytes responseBlock;
   responseEncoder.encode(responseBlock, "set-cookie", "a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT");
   ASSERT_TRUE(responseDecoder.decode(responseBlock).isSuccess());
@@ -2769,7 +2796,7 @@ TEST(HpackDecoder, RepeatedIndexedSingletonFieldIsRejected) {
 // A pseudo-header field cannot follow a regular field, whichever way this one is stored.
 TEST(HpackDecoder, PseudoHeaderAfterAnIndexedRegularFieldIsRejected) {
   auto decoder = CreateHpackDecoder();
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   RawBytes block;
   encoder.encode(block, ":path", "/some/path");
   encoder.encode(block, "x-field", "value");
@@ -2791,7 +2818,7 @@ TEST(HpackDecoder, PseudoHeaderAfterAnIndexedRegularFieldIsRejected) {
 // The fields of the dynamic table that are not stored as received, or that are refused, are checked each time.
 TEST(HpackDecoder, EachReferenceToAFieldThatIsNotPlainIsChecked) {
   auto decoder = CreateHpackDecoder();
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   RawBytes block;
   encoder.encode(block, "x-bad-value", "line\nfeed");
   ASSERT_EQ(decoder.decode(block).error, HpackDecoder::DecodeResult::Error::MalformedFieldValue);
@@ -2837,7 +2864,7 @@ TEST(HpackDecoder, EachReferenceToAFieldThatIsNotPlainIsChecked) {
 
 TEST(HpackDecoder, EachReferenceToAConnectionSpecificFieldOfAResponseIsRecorded) {
   HpackDecoder decoder(4096, std::numeric_limits<uint32_t>::max(), true, HpackDecoder::Messages::Responses);
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   RawBytes block;
   encoder.encode(block, "connection", "close");
   encoder.encode(block, "x-field", "value");
@@ -2862,7 +2889,7 @@ TEST(HpackDecoder, EachReferenceToAConnectionSpecificFieldOfAResponseIsRecorded)
 TEST(HpackDecoder, FieldAddedBeyondTheHeaderListLimitIsCheckedWhenReferenced) {
   static constexpr uint32_t kMaxHeaderListSize = 100;
   HpackDecoder decoder(4096, kMaxHeaderListSize, true);
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   RawBytes block;
   encoder.encode(block, "x-large", std::string(kMaxHeaderListSize, 'v'), HpackEncoder::IndexingMode::WithoutIndexing);
   encoder.encode(block, "x-bad", "line\nfeed");
@@ -2884,7 +2911,7 @@ TEST(HpackDecoder, FieldAddedBeyondTheHeaderListLimitIsCheckedWhenReferenced) {
   // Indexed plain fields count in the header list size, and are not stored beyond its limit.
   HpackDecoder smallDecoder(4096, kMaxHeaderListSize, true);
   block.clear();
-  HpackEncoder smallEncoder(4096);
+  HpackEncoder smallEncoder(4096, 4096);
   smallEncoder.encode(block, "x-plain", "0123456789");  // 7 + 10 + 32 bytes
   ASSERT_TRUE(smallDecoder.decode(block).isSuccess());
   static constexpr uint8_t twice[]{0xBE, 0xBE};
@@ -2903,7 +2930,7 @@ TEST(HpackDecoder, FieldAddedBeyondTheHeaderListLimitIsCheckedWhenReferenced) {
 TEST(HpackDecoder, PlainFieldsAreRememberedThroughEvictions) {
   // Room for 4 entries of 5 + 5 + 32 bytes.
   HpackDecoder decoder(168, std::numeric_limits<uint32_t>::max(), true);
-  HpackEncoder encoder(168);
+  HpackEncoder encoder(168, 168);
   static constexpr std::size_t kNbEntries = 4;
 
   const auto isValid = [](std::size_t idx) { return idx % 3U != 1U; };
@@ -2969,7 +2996,7 @@ TEST(HpackEncoder, FieldsDeepInTheDynamicTableAreFoundAgain) {
       {"x-frame-options", "DENY"},
       {"strict-transport-security", "max-age=31536000; includeSubDomains"},
   };
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   auto decoder = CreateHpackDecoder();
   RawBytes block;
   for (const http::HeaderView& field : kFields) {
@@ -3016,7 +3043,7 @@ TEST(HpackEncoder, ManyRepeatedFieldsAreAllFound) {
     fields[idx] = {names[idx], values[idx]};
   }
 
-  HpackEncoder encoder(8192);
+  HpackEncoder encoder(8192, 8192);
   HpackDecoder decoder(8192, std::numeric_limits<uint32_t>::max(), true);
   for (int message = 0; message < 4; ++message) {
     RawBytes block;
@@ -3035,7 +3062,7 @@ TEST(HpackEncoder, ManyRepeatedFieldsAreAllFound) {
 // A field is not found where it was once its entry is evicted, or after the table was emptied.
 TEST(HpackEncoder, EvictedFieldsAreNotFoundAgain) {
   // Room for 3 entries of 3 + 1 + 32 bytes.
-  HpackEncoder encoder(108);
+  HpackEncoder encoder(108, 108);
   HpackDecoder decoder(108, std::numeric_limits<uint32_t>::max(), true);
   static constexpr http::HeaderView kFields[]{{"x-a", "1"}, {"x-b", "2"}, {"x-c", "3"}, {"x-d", "4"}, {"x-e", "5"}};
 
@@ -3097,7 +3124,7 @@ TEST(HpackRoundTrip, RandomRepeatedFieldsThroughSmallAndLargeTables) {
   std::mt19937 rng(20261114);  // NOLINT(bugprone-random-generator-seed)
 
   for (const uint32_t tableSize : {0U, 64U, 150U, 400U, 4096U}) {
-    HpackEncoder encoder(tableSize);
+    HpackEncoder encoder(tableSize, tableSize);
     HpackDecoder decoder(tableSize, std::numeric_limits<uint32_t>::max(), true);
     for (int message = 0; message < 500; ++message) {
       RawBytes block;
@@ -3169,7 +3196,7 @@ TEST(HpackEncoder, FieldsWithTheSameFingerprintAreToldApart) {
   std::mt19937 rng(20261116);               // NOLINT(bugprone-random-generator-seed)
 
   for (const uint32_t tableSize : {300U, 4096U, 16384U}) {
-    HpackEncoder encoder(tableSize);
+    HpackEncoder encoder(tableSize, tableSize);
     HpackDecoder decoder(tableSize, std::numeric_limits<uint32_t>::max(), true);
     std::size_t nbFull = 0;
     std::size_t nbNameOnly = 0;
@@ -3384,7 +3411,7 @@ TEST(HpackAppendixC, IntegerExamples) {
   EXPECT_EQ(decoder.dynamicTable().maxSizeBytes(), 1337U);
 
   RawBytes encoded;
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   encoder.encodeDynamicTableSizeUpdate(encoded, 10);
   encoder.encodeDynamicTableSizeUpdate(encoded, 1337);
   static constexpr std::byte expected[]{std::byte{0x2A}, std::byte{0x3F}, std::byte{0x9A}, std::byte{0x0A}};
@@ -3486,7 +3513,7 @@ void ExpectEncodesAppendixC(HpackEncoder& encoder, std::span<const std::span<con
 // writes the same bytes.
 TEST(HpackAppendixC, EncoderWritesTheRequestExamplesWithHuffmanCoding) {
   static constexpr std::span<const http::HeaderView> kMessages[]{kRequest1, kRequest2, kRequest3};
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   ASSERT_NO_FATAL_FAILURE(ExpectEncodesAppendixC(encoder, kMessages, kRequestsWithHuffmanHex));
   ExpectDynamicTable(encoder.dynamicTable(), kRequestTable3, 164);
 }
@@ -3495,7 +3522,7 @@ TEST(HpackAppendixC, EncoderWritesTheRequestExamplesWithHuffmanCoding) {
 // HpackAudit.EncoderKeepsTheStaticIndexOfANameAlsoInTheDynamicTable for the next ones).
 TEST(HpackAppendixC, EncoderWritesTheFirstResponseExampleWithHuffmanCoding) {
   static constexpr std::span<const http::HeaderView> kMessages[]{kResponse1};
-  HpackEncoder encoder(kResponseExamplesTableSize);
+  HpackEncoder encoder(kResponseExamplesTableSize, kResponseExamplesTableSize);
   ASSERT_NO_FATAL_FAILURE(
       ExpectEncodesAppendixC(encoder, kMessages, std::span<const std::string_view>(kResponsesWithHuffmanHex, 1U)));
   ExpectDynamicTable(encoder.dynamicTable(), kResponseTable1, 222);
@@ -3508,7 +3535,7 @@ TEST(HpackAppendixC, EncoderEvictsLikeTheResponseExamples) {
       {{}, kResponse2, kResponseTable2, 222},
       {{}, kResponse3, kResponseTable3, 215},
   };
-  HpackEncoder encoder(kResponseExamplesTableSize);
+  HpackEncoder encoder(kResponseExamplesTableSize, kResponseExamplesTableSize);
   HpackDecoder decoder(kResponseExamplesTableSize, std::numeric_limits<uint32_t>::max(), true,
                        HpackDecoder::Messages::Responses);
   for (const AppendixCMessage& message : kMessages) {
@@ -3942,7 +3969,7 @@ TEST(HpackAudit, FieldNamesAndValuesAreValidatedAtDecodeTime) {
       HpackDecoder decoder = CreateHpackDecoder();
       block.clear();
       if (withEncoder) {
-        HpackEncoder encoder(4096);
+        HpackEncoder encoder(4096, 4096);
         if (testCase.name.empty() ||
             std::ranges::any_of(testCase.name, [](char ch) { return ch >= 'A' && ch <= 'Z'; })) {
           // the encoder asserts on empty and upper-case names
@@ -4150,7 +4177,7 @@ TEST(HpackAudit, EncoderKeepsTheStaticIndexOfANameAlsoInTheDynamicTable) {
       "4803333037c1c0bf",
       kResponsesWithHuffmanHex[2],
   };
-  HpackEncoder encoder(kResponseExamplesTableSize);
+  HpackEncoder encoder(kResponseExamplesTableSize, kResponseExamplesTableSize);
   for (std::size_t idx = 0; idx < std::size(kMessages); ++idx) {
     RawBytes block;
     for (const http::HeaderView& field : kMessages[idx]) {
@@ -4167,7 +4194,7 @@ TEST(HpackAudit, EncoderKeepsTheStaticIndexOfANameAlsoInTheDynamicTable) {
 // The lookup index of a large dynamic table (built at 128 entries, so for a table above 4096 bytes) is kept in sync by
 // encode(), also when a field evicts enough entries to leave fewer than 128 of them (it asserted there).
 TEST(HpackAudit, EncoderEvictionBelowTheLookupIndexThreshold) {
-  HpackEncoder encoder(8192);
+  HpackEncoder encoder(8192, 8192);
   HpackDecoder decoder(8192, std::numeric_limits<uint32_t>::max(), true);
   RawBytes block;
   for (int idx = 0; idx < 200; ++idx) {
@@ -4661,7 +4688,7 @@ TEST(HpackAudit, EncoderBlocksAreDecodedByTheModelUnderTableSizeChanges) {
   };
 
   uint32_t tableSize = 4096;
-  HpackEncoder encoder(tableSize);
+  HpackEncoder encoder(tableSize, tableSize);
   ModelHpackDecoder model(tableSize);
   HpackDecoder decoder(tableSize, std::numeric_limits<uint32_t>::max(), true, HpackDecoder::Messages::Responses);
   vector<ModelField> decodedFields;
@@ -4766,7 +4793,7 @@ TEST(HpackAudit, IndexingPolicyAsSeenByTheModel) {
       {"x-custom", "value", Representation::WithIndexing, 0},
   };
 
-  HpackEncoder encoder(4096);
+  HpackEncoder encoder(4096, 4096);
   ModelHpackDecoder model(4096);
   vector<ModelField> fields;
   // Three messages: the fields that are not indexed are sent the same way each time.
@@ -4989,7 +5016,7 @@ TEST(HpackHuffman, EncoderWritesTheShortestOfTheHuffmanAndRawStrings) {
         }
       }
 
-      HpackEncoder encoder(4096);
+      HpackEncoder encoder(4096, 4096);
       RawBytes block;
       encoder.encode(block, "x", value, HpackEncoder::IndexingMode::WithoutIndexing);
 

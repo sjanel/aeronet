@@ -47,8 +47,12 @@ class ITunnelBridge {
   /// Half-close the upstream tunnel fd (shutdown write side).
   virtual void shutdownTunnelWrite(NativeHandle upstreamFd) = 0;
 
-  /// Close and deregister an upstream tunnel fd.
-  virtual void closeTunnel(NativeHandle upstreamFd) = 0;
+  /// Close the upstream tunnel fd of a stream that closed. A tunnel ended by both sides (the end of the upstream
+  /// relayed, then the stream closed without error) closes once the upstream wrote the last bytes of the client, and
+  /// the end of its input: returns false then, Http2ProtocolHandler::closeTunnelByUpstreamFd() being called when it
+  /// closes. A stream failed (reset with an error) or closed before the end of the upstream resets the connection to
+  /// the target (RFC 9113 §8.5). Returns whether the upstream closed.
+  [[nodiscard]] virtual bool closeTunnel(NativeHandle upstreamFd, bool streamFailed) = 0;
 
   /// Notify the server that a WINDOW_UPDATE was received for a tunnel stream,
   /// allowing the server to resume forwarding buffered upstream data.
