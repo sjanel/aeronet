@@ -299,6 +299,44 @@ TEST(ResponseParserTest, IncrementalDelivery) {
   EXPECT_EQ(resp.bodyInMemory(), "hello world");
 }
 
+// The body bytes still to receive of a buffered body of known length, up to which the HTTP/1.1 engine grows its receive
+// buffer. Unknown before the end of the head, for chunked and closing-delimited bodies, and for a streamed body.
+TEST(ResponseParserTest, BufferedBodyRemaining) {
+  using enum Http1ResponseParser::Status;
+  RawChars bodyBuf;
+  Http1ResponseParser parser(bodyBuf);
+  {
+    HttpResponse resp;
+    parser.reset(false);
+    EXPECT_EQ(parser.bufferedBodyRemaining(), ResponseBodyInfo::kUnknownSize);
+    std::string buf = "HTTP/1.1 200 OK\r\ncontent-length: 11\r\n";
+    EXPECT_EQ(parser.parse(buf, false, resp, kMax), NeedMore);
+    EXPECT_EQ(parser.bufferedBodyRemaining(), ResponseBodyInfo::kUnknownSize);
+    buf.append("\r\nhello");
+    EXPECT_EQ(parser.parse(buf, false, resp, kMax), NeedMore);
+    EXPECT_EQ(parser.bufferedBodyRemaining(), 6U);
+    buf.append(" world");
+    EXPECT_EQ(parser.parse(buf, false, resp, kMax), Complete);
+    EXPECT_EQ(parser.bufferedBodyRemaining(), ResponseBodyInfo::kUnknownSize);
+  }
+  for (const std::string_view raw :
+       {"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello", "HTTP/1.1 200 OK\r\n\r\nhello"}) {
+    HttpResponse resp;
+    parser.reset(false);
+    EXPECT_EQ(ParseCopy(parser, raw, false, resp, kMax), NeedMore) << raw;
+    EXPECT_EQ(parser.bufferedBodyRemaining(), ResponseBodyInfo::kUnknownSize) << raw;
+  }
+  {
+    HttpResponse resp;
+    parser.reset(false, /*streamHead=*/true);
+    std::string buf = "HTTP/1.1 200 OK\r\ncontent-length: 11\r\n\r\n";
+    EXPECT_EQ(parser.parse(buf, false, resp, kMax), HeadComplete);
+    EXPECT_EQ(parser.bufferedBodyRemaining(), 11U);  // buffered, unless streamed
+    parser.startStreaming();
+    EXPECT_EQ(parser.bufferedBodyRemaining(), ResponseBodyInfo::kUnknownSize);
+  }
+}
+
 TEST(ResponseParserTest, KeepAliveDefaults) {
   RawChars bodyBuf;  // shared: the three parsers below run sequentially
 

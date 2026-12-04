@@ -72,6 +72,22 @@ std::size_t SpliceRequestHeadLines(std::string_view wire, std::size_t headEnd, s
   return headEnd + cookiesSize + extraLines.size() + closeSize;
 }
 
+namespace {
+
+// Before a read of `readBytes` at the end of the receive buffer `buffer`, grows it when it lacks the room: doubles its
+// capacity, which RawChars does not do with AERONET_ENABLE_ADDITIONAL_MEMORY_CHECKS (it grows exactly: a 6 MiB body
+// read 16 KiB at a time would be copied 384 times), but not beyond the `remaining` bytes of the body and the room of a
+// read more, which sees the bytes following its end (`remaining` is ResponseBodyInfo::kUnknownSize when unknown).
+void GrowReceiveBuffer(RawChars& buffer, std::size_t readBytes, std::size_t remaining) {
+  if (buffer.capacity() - buffer.size() >= readBytes) {
+    return;
+  }
+  const std::size_t room = std::max<std::size_t>(readBytes, (2U * buffer.capacity()) - buffer.size());
+  buffer.ensureAvailableCapacity(remaining < room - readBytes ? remaining + readBytes : room);
+}
+
+}  // namespace
+
 // Writes the request of an HTTP/1.1 exchange while watching the connection for its response (RFC 9112 §9.5): a final
 // response from 300 received before the end of the request, or the closing of the connection, stops the writing, as the
 // server will not read the rest. A 2xx response does not: the server may still read the request content. The response
@@ -407,6 +423,7 @@ HttpClientResult ClientConnection::exchangeForHttp11(HttpClient& client, Transpo
   // The response bytes received while the request was written are parsed before any read.
   for (bool read = responseBuffer.empty();; read = true) {
     if (read) {
+      GrowReceiveBuffer(responseBuffer, minReadChunkBytes, parser.bufferedBodyRemaining());
       const TransportResult transportRes = ReadAppend(transport, responseBuffer, minReadChunkBytes);
       if (transportRes.bytesProcessed == 0) {
         if (transportRes.want == TransportHint::ReadReady || transportRes.want == TransportHint::WriteReady) {

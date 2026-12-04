@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <semaphore>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -544,6 +545,68 @@ TEST_F(HttpClientE2ETest, Http11FirstReadWaitsForTheResponse) {
   ASSERT_TRUE(result) << ErrcToStr(result.error());
   EXPECT_EQ(result->bodyInMemory(), "world");
   EXPECT_EQ(transport.wouldBlockReadsBeforeData(), 0U);
+}
+
+namespace {
+
+// Plain transport over a non-blocking socket, counting the moves of the buffer that the reads fill: a read that does
+// not start where the previous one ended fills another allocation.
+class ReadBufferMovesTransport final : public TransportBackend<ReadBufferMovesTransport> {
+ public:
+  explicit ReadBufferMovesTransport(NativeHandle fd) noexcept : _plain(fd) {}
+
+  TransportResult read(char* buf, std::size_t len) {
+    if (_pNextRead != nullptr && buf != _pNextRead) {
+      ++_moves;
+    }
+    const TransportResult res = _plain.read(buf, len);
+    _pNextRead = buf + res.bytesProcessed;
+    return res;
+  }
+
+  TransportResult write(std::string_view data) { return _plain.write(data); }
+
+  TransportResult write(std::string_view firstBuf, std::string_view secondBuf) {
+    return _plain.write(firstBuf, secondBuf);
+  }
+
+  TransportResult write(std::span<const std::string_view> buffers) { return _plain.write(buffers); }
+
+  [[nodiscard]] std::size_t moves() const noexcept { return _moves; }
+
+ private:
+  PlainTransport _plain;
+  const char* _pNextRead{nullptr};
+  std::size_t _moves{0};
+};
+
+}  // namespace
+
+// The receive buffer of a large body doubles, up to the end of a body of known length: a logarithmic number of moves,
+// also where RawChars grows exactly (with AERONET_ENABLE_ADDITIONAL_MEMORY_CHECKS, a growth of one read at a time
+// copied a 6 MiB body 384 times, seconds under TSAN), and no capacity beyond the response and the room of a read.
+TEST_F(HttpClientE2ETest, Http11ReceiveBufferDoublesUpToTheBodyLength) {
+  HttpClient client(HttpClientConfig{}.withDecompression(false));
+  auto req = client.makeRequest(http::Method::GET, Url("/large-identity"));
+  HttpRequestTest::Finalize(req);
+  test::ClientConnection socket(ts.port());
+  ASSERT_TRUE(SetNonBlocking(socket.fd()));
+  ReadBufferMovesTransport transport(socket.fd());
+  internal::ClientConnection connection(internal::ClientConnection::Type::Http11);
+  bool requestSent = false;
+  const std::size_t scratchBefore = HttpClientTest::ScratchCapacity(client);
+
+  auto result = connection.exchange(client, transport, socket.fd(), req, SteadyClock::now() + std::chrono::seconds{10},
+                                    requestSent);
+
+  ASSERT_TRUE(result) << ErrcToStr(result.error());
+  const std::string& body = LargeIdentityResponseBody();
+  EXPECT_EQ(result->bodyInMemory(), body);
+  const std::size_t readBytes = client.config().minReadChunkBytes;
+  // From one read (16 KiB) to 1 MiB: 6 doublings, then the growth to the end of the body. A growth per read: 64 moves.
+  EXPECT_LE(transport.moves(), static_cast<std::size_t>(std::bit_width(body.size() / readBytes)) + 1U);
+  // The client keeps a receive buffer of the capacity of the one that the body took over.
+  EXPECT_LE(HttpClientTest::ScratchCapacity(client) - scratchBefore, body.size() + (2U * readBytes));
 }
 
 TEST_F(HttpClientE2ETest, Http11WriteErrorBeforeAnyBytesLeavesRequestUnsent) {
