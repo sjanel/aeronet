@@ -70,20 +70,26 @@ class BenchmarkError(RuntimeError):
     pass
 
 
-# Maven Central coordinates (group, artifact, version) of the Undertow server classpath, in classpath order.
+# Maven Central coordinates (group, artifact, version) of the Undertow server classpath, in classpath order: the
+# runtime dependency closure of undertow-core (mvn dependency:tree -Dscope=runtime), each jar at its latest release.
 UNDERTOW_JARS: Tuple[Tuple[str, str, str], ...] = (
     ("io.undertow", "undertow-core", "2.4.4.Final"),
     ("org.jboss.xnio", "xnio-api", "3.8.17.Final"),
     ("org.jboss.xnio", "xnio-nio", "3.8.17.Final"),
     ("org.jboss.logging", "jboss-logging", "3.6.3.Final"),
     ("org.wildfly.common", "wildfly-common", "2.0.1"),
-    ("org.jboss.threads", "jboss-threads", "3.9.2"),
-    ("io.smallrye.common", "smallrye-common-net", "2.19.0"),
-    ("io.smallrye.common", "smallrye-common-cpu", "2.19.0"),
-    ("io.smallrye.common", "smallrye-common-expression", "2.19.0"),
-    ("io.smallrye.common", "smallrye-common-os", "2.19.0"),
-    ("io.smallrye.common", "smallrye-common-ref", "2.19.0"),
-    ("io.smallrye.common", "smallrye-common-constraint", "2.19.0"),
+    ("org.wildfly.client", "wildfly-client-config", "1.0.1.Final"),
+    ("org.jboss.threads", "jboss-threads", "3.12.0"),
+    ("io.smallrye.common", "smallrye-common-net", "2.22.1"),
+    ("io.smallrye.common", "smallrye-common-cpu", "2.22.1"),
+    ("io.smallrye.common", "smallrye-common-expression", "2.22.1"),
+    ("io.smallrye.common", "smallrye-common-os", "2.22.1"),
+    ("io.smallrye.common", "smallrye-common-ref", "2.22.1"),
+    ("io.smallrye.common", "smallrye-common-constraint", "2.22.1"),
+    ("io.smallrye.common", "smallrye-common-function", "2.22.1"),
+    ("io.smallrye.common", "smallrye-common-annotation", "2.22.1"),
+    # Java 25 classes, loaded only on Java 22+ (smallrye-common-net checks the runtime version first).
+    ("io.smallrye.ffm", "smallrye-ffm", "0.5"),
 )
 MAVEN_CENTRAL_URL = "https://repo1.maven.org/maven2"
 

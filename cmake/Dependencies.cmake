@@ -390,8 +390,8 @@ endif()
 
 if(AERONET_ENABLE_GLAZE)
   set(_aeronet_glaze_declare
-    URL https://github.com/stephenberry/glaze/archive/refs/tags/v9.0.0.tar.gz
-    URL_HASH SHA256=dd7b033c5bf6e4308615bb7834c541291d5b20f64121d9a68222a39414635517
+    URL https://github.com/stephenberry/glaze/archive/refs/tags/v9.1.0.tar.gz
+    URL_HASH SHA256=55f8a675397c505f9bee6c160e1c26b0085868f185d04d7a7727531fdbff4bd4
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
   )
   # glaze is header-only, but its CMakeLists requires CMake 3.31 since glaze 8.1, and aeronet needs glaze >= 8.4.

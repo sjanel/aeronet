@@ -675,7 +675,7 @@ BENCHMARK(BM_HpackEncodeResponsesOverflowingDynamicTable)
 // as one byte, but each new path is inserted in both dynamic tables, evicting the fields that repeat, and a larger
 // table makes all lookups of the encoder slower.
 void BM_HpackRequestsWithVaryingPaths(benchmark::State& state) {
-  static constexpr std::size_t kNbPaths = 1UL << 16;
+  static constexpr std::size_t kNbPaths = 1UL << 16U;
   static constexpr http::HeaderView kRegularFields[]{
       {"accept", "application/json"},
       {"accept-encoding", "zstd, br, gzip, deflate"},

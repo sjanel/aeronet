@@ -78,7 +78,7 @@ if(AERONET_BENCH_ENABLE_UWEBSOCKETS)
   FetchContent_Declare(
     uwebsockets
     GIT_REPOSITORY https://github.com/uNetworking/uWebSockets.git
-    GIT_TAG        v20.80.0
+    GIT_TAG        v20.81.0
     GIT_SHALLOW    TRUE
   )
   FetchContent_Declare(
