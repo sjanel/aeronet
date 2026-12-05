@@ -4,12 +4,13 @@
 #include <benchmark/benchmark.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <random>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
-#include "aeronet/http-constants.hpp"
 #include "aeronet/string-equal-ignore-case.hpp"
 #include "aeronet/tolower-str.hpp"
 
@@ -34,27 +35,29 @@ constexpr bool IsReservedHeaderImpl(std::string_view name) noexcept {
   return std::ranges::binary_search(kReservedOrderedLowerCaseHeaders, std::string_view{lowerCaseName, name.size()});
 }
 
-constexpr std::string_view kHeaders[]{"authorization",
-                                      "cache-control",
-                                      "content-encoding",
-                                      "content-length",
-                                      "content-range",
-                                      "content-type",
-                                      "cookie",
-                                      "expect",
-                                      "expires",
-                                      "host",
-                                      "if-match",
-                                      "if-modified-since",
-                                      "if-none-match",
-                                      "if-unmodified-since",
-                                      "pragma",
-                                      "range",
-                                      "set-cookie",
-                                      "te",
-                                      "trailer",
-                                      "transfer-encoding",
-                                      "vary"};
+constexpr std::string_view kHeaders[]{
+    "authorization",
+    "cache-control",
+    "content-encoding",
+    "content-length",
+    "content-range",
+    "content-type",
+    "cookie",
+    "expect",
+    "expires",
+    "host",
+    "if-match",
+    "if-modified-since",
+    "if-none-match",
+    "if-unmodified-since",
+    "pragma",
+    "range",
+    "set-cookie",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "vary",
+};
 
 // Candidate for replacing IsReservedOrForbiddenRequestHeader: linear scan
 // using the project's SIMD CaseInsensitiveEqual. CaseInsensitiveEqual
@@ -169,10 +172,20 @@ const std::vector<std::string>& NeverReserved() {
 // Only reserved headers: worst case for "must confirm a match", cycles
 // through all 10 entries of the table.
 const std::vector<std::string>& AlwaysReserved() {
-  static const std::vector<std::string> kSample =
-      Shuffled({"Content-Length", "Content-Type", "Host", "if-none-match", "Transfer-Encoding", "pragma", "TE",
-                "Trailer", "authorization", "Set-Cookie"},
-               /*seed=*/13);
+  static const std::vector<std::string> kSample = Shuffled(
+      {
+          "Content-Length",
+          "Content-Type",
+          "Host",
+          "if-none-match",
+          "Transfer-Encoding",
+          "pragma",
+          "TE",
+          "Trailer",
+          "authorization",
+          "Set-Cookie",
+      },
+      /*seed=*/13);
   return kSample;
 }
 
@@ -182,14 +195,24 @@ const std::vector<std::string>& AlwaysReserved() {
 // the comparison itself, as opposed to a length-based fast reject.
 const std::vector<std::string>& NearMiss() {
   static const std::vector<std::string> kSample = [] {
-    std::vector<std::string> v;
-    for (std::string_view h : {"Content-Length", "Content-Type", "Host", "if-none-match", "Transfer-Encoding", "pragma",
-                               "TE", "Trailer", "authorization", "Set-Cookie"}) {
-      std::string str(h);
+    std::vector<std::string> headers;
+    for (std::string_view header : {
+             "Content-Length",
+             "Content-Type",
+             "Host",
+             "if-none-match",
+             "Transfer-Encoding",
+             "pragma",
+             "TE",
+             "Trailer",
+             "authorization",
+             "Set-Cookie",
+         }) {
+      std::string str(header);
       str.back() = (str.back() == 'x') ? 'y' : 'x';  // flip last byte, keep length/case pattern
-      v.push_back(std::move(str));
+      headers.push_back(std::move(str));
     }
-    return Shuffled(std::move(v), /*seed=*/99);
+    return Shuffled(std::move(headers), /*seed=*/99);
   }();
   return kSample;
 }
@@ -198,7 +221,7 @@ template <auto Fn>
 void RunOver(benchmark::State& state, const std::vector<std::string>& data) {
   std::vector<std::string_view> views(data.begin(), data.end());
   std::size_t idx = 0;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     std::string_view key = views[idx];
     // Non-const-ref DoNotOptimize: the const-ref overload is only a
     // read-barrier and, as of this benchmark version, is documented as
@@ -215,29 +238,27 @@ void RunOver(benchmark::State& state, const std::vector<std::string>& data) {
   }
   state.SetItemsProcessed(state.iterations());
 }
-}  // namespace
-
 // --- Realistic mix (both reserved and non-reserved headers) ---
-static void BM_Binary_RealisticMix(benchmark::State& s) { RunOver<IsReservedHeaderBinary>(s, RealisticMix()); }
-static void BM_Linear_RealisticMix(benchmark::State& s) { RunOver<IsReservedHeaderLinear>(s, RealisticMix()); }
+void BM_Binary_RealisticMix(benchmark::State& state) { RunOver<IsReservedHeaderBinary>(state, RealisticMix()); }
+void BM_Linear_RealisticMix(benchmark::State& state) { RunOver<IsReservedHeaderLinear>(state, RealisticMix()); }
 BENCHMARK(BM_Binary_RealisticMix);
 BENCHMARK(BM_Linear_RealisticMix);
 
 // --- Hot path: headers that are never reserved (always rejected) ---
-static void BM_Binary_NeverReserved(benchmark::State& s) { RunOver<IsReservedHeaderBinary>(s, NeverReserved()); }
-static void BM_Linear_NeverReserved(benchmark::State& s) { RunOver<IsReservedHeaderLinear>(s, NeverReserved()); }
+void BM_Binary_NeverReserved(benchmark::State& state) { RunOver<IsReservedHeaderBinary>(state, NeverReserved()); }
+void BM_Linear_NeverReserved(benchmark::State& state) { RunOver<IsReservedHeaderLinear>(state, NeverReserved()); }
 BENCHMARK(BM_Binary_NeverReserved);
 BENCHMARK(BM_Linear_NeverReserved);
 
 // --- Rare path: headers that always match a reserved entry ---
-static void BM_Binary_AlwaysReserved(benchmark::State& s) { RunOver<IsReservedHeaderBinary>(s, AlwaysReserved()); }
-static void BM_Linear_AlwaysReserved(benchmark::State& s) { RunOver<IsReservedHeaderLinear>(s, AlwaysReserved()); }
+void BM_Binary_AlwaysReserved(benchmark::State& state) { RunOver<IsReservedHeaderBinary>(state, AlwaysReserved()); }
+void BM_Linear_AlwaysReserved(benchmark::State& state) { RunOver<IsReservedHeaderLinear>(state, AlwaysReserved()); }
 BENCHMARK(BM_Binary_AlwaysReserved);
 BENCHMARK(BM_Linear_AlwaysReserved);
 
 // --- Worst case shape: same length, differs only in the last byte ---
-static void BM_Binary_NearMiss(benchmark::State& s) { RunOver<IsReservedHeaderBinary>(s, NearMiss()); }
-static void BM_Linear_NearMiss(benchmark::State& s) { RunOver<IsReservedHeaderLinear>(s, NearMiss()); }
+void BM_Binary_NearMiss(benchmark::State& state) { RunOver<IsReservedHeaderBinary>(state, NearMiss()); }
+void BM_Linear_NearMiss(benchmark::State& state) { RunOver<IsReservedHeaderLinear>(state, NearMiss()); }
 BENCHMARK(BM_Binary_NearMiss);
 BENCHMARK(BM_Linear_NearMiss);
 
@@ -245,11 +266,11 @@ BENCHMARK(BM_Linear_NearMiss);
 // to see how each approach scales as header-name length grows (this is
 // where the SIMD 8/16-byte blocks in CaseInsensitiveEqual should start
 // to show a widening gap vs. the scalar tolower_n + binary_search path).
-static void BM_Binary_ByLength(benchmark::State& state) {
+void BM_Binary_ByLength(benchmark::State& state) {
   const auto len = static_cast<std::size_t>(state.range(0));
   const std::string key(len, 'z');  // mismatches every candidate
   std::string_view sv = key;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     // The non-const-ref DoNotOptimize overload stops the compiler from
     // proving this call is loop-invariant and folding/hoisting it away
     // at compile time (the const-ref overload is documented as
@@ -272,11 +293,11 @@ static void BM_Binary_ByLength(benchmark::State& state) {
   }
 }
 
-static void BM_Linear_ByLength(benchmark::State& state) {
+void BM_Linear_ByLength(benchmark::State& state) {
   const auto len = static_cast<std::size_t>(state.range(0));
   const std::string key(len, 'z');
   std::string_view sv = key;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     benchmark::DoNotOptimize(sv);  // see BM_Binary_ByLength for why this must be non-const
     bool result = IsReservedHeaderLinear(sv);
     benchmark::DoNotOptimize(result);
@@ -286,6 +307,7 @@ static void BM_Linear_ByLength(benchmark::State& state) {
 BENCHMARK(BM_Binary_ByLength)->Arg(2)->Arg(4)->Arg(6)->Arg(8)->Arg(10)->Arg(14)->Arg(18)->Arg(24)->Arg(32);
 BENCHMARK(BM_Linear_ByLength)->Arg(2)->Arg(4)->Arg(6)->Arg(8)->Arg(10)->Arg(14)->Arg(18)->Arg(24)->Arg(32);
 
+}  // namespace
 }  // namespace aeronet::http
 
 BENCHMARK_MAIN();

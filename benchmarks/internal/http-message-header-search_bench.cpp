@@ -31,7 +31,7 @@ HttpResponse BuildResponse(std::size_t headerCount, bool addTarget) {
 void BM_HeaderValuePresentAtEnd(benchmark::State& state) {
   const auto response = BuildResponse(static_cast<std::size_t>(state.range(0)), true);
 
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     benchmark::DoNotOptimize(response.headerValue("content-language"));
   }
 
@@ -42,7 +42,7 @@ void BM_HeaderValuePresentAtEnd(benchmark::State& state) {
 void BM_HeaderValueAbsent(benchmark::State& state) {
   const auto response = BuildResponse(static_cast<std::size_t>(state.range(0)), false);
 
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     benchmark::DoNotOptimize(response.headerValue("content-language"));
   }
 
@@ -64,7 +64,7 @@ constexpr std::string_view kHandlerHeaders[][2]{
 
 // Cost of headerAddLine() on a response without body, the room for the headers being reserved up front.
 void BM_HeaderAddLine(benchmark::State& state) {
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     HttpResponse response(1024, http::StatusCodeOK);
     for (const auto& [name, value] : kHandlerHeaders) {
       response.headerAddLine(LowerAsciiKey{name}, value);
@@ -76,7 +76,7 @@ void BM_HeaderAddLine(benchmark::State& state) {
 
 // Same, through header(), which first looks the header up.
 void BM_HeaderSet(benchmark::State& state) {
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     HttpResponse response(1024, http::StatusCodeOK);
     for (const auto& [name, value] : kHandlerHeaders) {
       response.header(LowerAsciiKey{name}, value);
@@ -91,7 +91,7 @@ constexpr std::string_view kFormattedHeaders[]{
     "content-range", "x-range-1", "x-range-2", "x-range-3", "x-range-4", "x-range-5", "x-range-6", "x-range-7",
 };
 
-constexpr std::size_t kMaxRangeLen = std::string_view("bytes ").size() + (3U * 20U) + 2U;
+constexpr std::size_t kMaxRangeLen = std::string_view("bytes ").size() + (3UL * 20UL) + 2U;
 
 char* WriteRange(std::uint64_t first, std::uint64_t length, std::uint64_t total, char* out) {
   out = Append(std::string_view("bytes "), out);
@@ -106,7 +106,7 @@ char* WriteRange(std::uint64_t first, std::uint64_t length, std::uint64_t total,
 // A value formatted by the caller into a stack buffer, then copied by headerAddLine().
 void BM_HeaderAddLineFormatted(benchmark::State& state) {
   std::uint64_t first = 0;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     HttpResponse response(1024, http::StatusCodeOK);
     for (const std::string_view name : kFormattedHeaders) {
       char buf[kMaxRangeLen];
@@ -122,7 +122,7 @@ void BM_HeaderAddLineFormatted(benchmark::State& state) {
 // Same value, written in place by headerInlineAddLine().
 void BM_HeaderInlineAddLineFormatted(benchmark::State& state) {
   std::uint64_t first = 0;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     HttpResponse response(1024, http::StatusCodeOK);
     for (const std::string_view name : kFormattedHeaders) {
       response.headerInlineAddLine(LowerAsciiKey{name}, kMaxRangeLen, [first](char* out) -> std::size_t {

@@ -15,6 +15,7 @@
 #include "aeronet/city-hash.hpp"
 #include "aeronet/flat-hash-map.hpp"
 #include "aeronet/hpack.hpp"
+#include "aeronet/http-header-view.hpp"
 #include "aeronet/http-header.hpp"
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/vector.hpp"
@@ -276,7 +277,7 @@ class IndexedDynamicTable {
 
     ++_newestSerial;
     index(name, value, _newestSerial);
-    if (_table.entryCount() * 4U + 32U < _index.size()) {
+    if ((_table.entryCount() * 4U) + 32U < _index.size()) {
       rebuild();
     }
     return true;

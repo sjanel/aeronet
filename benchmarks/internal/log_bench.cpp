@@ -19,7 +19,7 @@ namespace {
 void BM_AeronetLogFiltered(benchmark::State& state) {
   log::set_level(log::level::info);
   int value = 0;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     log::debug("filtered message {} {}", value, "text");
     benchmark::DoNotOptimize(++value);
   }
@@ -53,7 +53,7 @@ class NullDefaultLogger {
 void BM_SpdlogFiltered(benchmark::State& state) {
   log::set_level(log::level::info);
   int value = 0;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     spdlog::debug("filtered message {} {}", value, "text");
     benchmark::DoNotOptimize(++value);
   }
@@ -63,7 +63,7 @@ BENCHMARK(BM_SpdlogFiltered);
 void BM_AeronetLogWritten(benchmark::State& state) {
   const NullDefaultLogger nullLogger;
   int value = 0;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     log::info("written message {} {}", value, "text");
     benchmark::DoNotOptimize(++value);
   }
@@ -73,7 +73,7 @@ BENCHMARK(BM_AeronetLogWritten);
 void BM_SpdlogWritten(benchmark::State& state) {
   const NullDefaultLogger nullLogger;
   int value = 0;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     spdlog::info("written message {} {}", value, "text");
     benchmark::DoNotOptimize(++value);
   }

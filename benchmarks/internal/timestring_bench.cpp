@@ -21,7 +21,7 @@ namespace {
 
 // 'nbDates' (a power of 2) random dates of 1990 to 2050, in IMF-fixdate format.
 vector<std::string> RandomDates(int64_t nbDates) {
-  std::mt19937_64 rng(42);
+  std::mt19937_64 rng(42);  // NOLINT(bugprone-random-generator-seed): reproducible workload
   std::uniform_int_distribution<int64_t> seconds(20LL * 365 * 86400, 80LL * 365 * 86400);
   vector<std::string> dates;
   dates.reserve(static_cast<vector<std::string>::size_type>(nbDates));
@@ -37,7 +37,7 @@ void BM_TryParseTimeRFC7231(benchmark::State& state) {
   const vector<std::string> dates = RandomDates(state.range(0));
   const auto mask = dates.size() - 1U;
   vector<std::string>::size_type dateIdx = 0;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     benchmark::DoNotOptimize(TryParseTimeRFC7231(dates[dateIdx++ & mask]));
   }
 }
@@ -47,7 +47,7 @@ void BM_MonthOfAbbreviation(benchmark::State& state) {
   const vector<std::string> dates = RandomDates(state.range(0));
   const auto mask = dates.size() - 1U;
   vector<std::string>::size_type dateIdx = 0;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     benchmark::DoNotOptimize(MonthOfAbbreviation(dates[dateIdx++ & mask].data() + 8));
   }
 }

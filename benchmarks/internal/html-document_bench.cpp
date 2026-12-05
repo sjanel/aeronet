@@ -10,13 +10,14 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <string>
 #include <string_view>
 
 #include "aeronet/css-selector.hpp"
 #include "aeronet/html-document.hpp"
 #include "aeronet/html-element.hpp"
+#include "aeronet/memory-utils-sv.hpp"
+#include "aeronet/memory-utils.hpp"
 
 namespace aeronet {
 
@@ -30,61 +31,56 @@ constexpr std::string_view kRowEnd = "</td></tr>";
 constexpr std::string_view kFoot = "</table></body></html>";
 
 // Sum of the decimal digit counts of 0, 1, ..., n-1, in O(log n).
-size_t TotalDigits(uint64_t n) {
-  size_t total = 0;
-  uint64_t lo = 0, hi = 10;  // numbers with d digits are [lo, hi), except d=1 which includes 0
-  for (size_t d = 1; lo < n; ++d) {
-    total += static_cast<size_t>(std::min(n, hi) - lo) * d;
+std::size_t TotalDigits(uint64_t count) {
+  std::size_t total = 0;
+  uint64_t lo = 0;
+  uint64_t hi = 10;  // numbers with this digit count are [lo, hi), except one digit also includes 0
+  for (std::size_t digits = 1; lo < count; ++digits) {
+    total += static_cast<std::size_t>(std::min(count, hi) - lo) * digits;
     lo = hi;
-    hi *= 10;  // may wrap on the last iteration, but then lo >= n and we stop
+    hi *= 10;  // may wrap on the last iteration, but then lo >= count and we stop
   }
   return total;
 }
 
-inline char* Put(char* p, std::string_view s) {
-  std::memcpy(p, s.data(), s.size());
-  return p + s.size();
-}
-
 // A page with a table of 'rows' rows. 'cellText' is the text of the second cell of each row.
 std::string MakeTablePage(int64_t rows, std::string_view cellText) {
-  const uint64_t n = rows > 0 ? static_cast<uint64_t>(rows) : 0;
+  const uint64_t count = rows > 0 ? static_cast<uint64_t>(rows) : 0;
 
   const std::size_t perRowFixed =
       kRowStart.size() + kAfterHref.size() + kMidCell.size() + cellText.size() + kRowEnd.size();
-  const std::size_t total = kHead.size() + kFoot.size() + n * perRowFixed + 2 * TotalDigits(n);
+  const std::size_t total = kHead.size() + kFoot.size() + (count * perRowFixed) + (2 * TotalDigits(count));
 
   std::string html;
   html.resize_and_overwrite(total, [&](char* buf, std::size_t) {
     char* const end = buf + total;
-    char* p = Put(buf, kHead);
-    for (uint64_t row = 0; row < n; ++row) {
-      p = Put(p, kRowStart);
+    char* pData = Append(kHead, buf);
+    for (uint64_t row = 0; row < count; ++row) {
+      pData = Append(kRowStart, pData);
 
       // Format the number directly into the output, remember where it landed.
-      char* const num = p;
-      p = std::to_chars(p, end, row).ptr;
-      const std::size_t len = static_cast<std::size_t>(p - num);
+      char* const num = pData;
+      pData = std::to_chars(pData, end, row).ptr;
+      const std::size_t len = static_cast<std::size_t>(pData - num);
 
-      p = Put(p, kAfterHref);
+      pData = Append(kAfterHref, pData);
 
       // Second occurrence: copy the digits we just wrote (source precedes dest, no overlap).
-      std::memcpy(p, num, len);
-      p += len;
+      pData = Append(num, len, pData);
 
-      p = Put(p, kMidCell);
-      p = Put(p, cellText);
-      p = Put(p, kRowEnd);
+      pData = Append(kMidCell, pData);
+      pData = Append(cellText, pData);
+      pData = Append(kRowEnd, pData);
     }
-    p = Put(p, kFoot);
-    return static_cast<std::size_t>(p - buf);  // == total
+    pData = Append(kFoot, pData);
+    return static_cast<std::size_t>(pData - buf);  // == total
   });
   return html;
 }
 
 void BM_ParseUtf8(benchmark::State& state) {
   const std::string html = MakeTablePage(state.range(0), "6.00815 ZRX");
-  for ([[maybe_unused]] auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     HtmlDocument doc(html, "text/html; charset=utf-8");
     benchmark::DoNotOptimize(doc);
   }
@@ -94,7 +90,7 @@ void BM_ParseUtf8(benchmark::State& state) {
 // Each cell has 3 non-ASCII characters ("été" in windows-1252).
 void BM_ParseWindows1252(benchmark::State& state) {
   const std::string html = MakeTablePage(state.range(0), "\xE9t\xE9 6.00815");
-  for ([[maybe_unused]] auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     HtmlDocument doc(html, "text/html; charset=windows-1252");
     benchmark::DoNotOptimize(doc);
   }
@@ -104,7 +100,7 @@ void BM_ParseWindows1252(benchmark::State& state) {
 // Same document without declared encoding: validated as UTF-8 first.
 void BM_ParseUndeclaredUtf8(benchmark::State& state) {
   const std::string html = MakeTablePage(state.range(0), "\xC3\xA9t\xC3\xA9 6.00815");
-  for ([[maybe_unused]] auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     HtmlDocument doc(html);
     benchmark::DoNotOptimize(doc);
   }
@@ -117,7 +113,7 @@ void BM_ParseNestedElements(benchmark::State& state) {
   for (int64_t idx = 0; idx < state.range(0); ++idx) {
     html += "<div>";
   }
-  for ([[maybe_unused]] auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     HtmlDocument doc(html, "text/html; charset=utf-8");
     benchmark::DoNotOptimize(doc);
   }
@@ -131,7 +127,7 @@ void BM_ParseMisnestedFormatting(benchmark::State& state) {
   for (int64_t idx = 0; idx < state.range(0); ++idx) {
     html += "<p><b id=" + std::to_string(idx) + ">x</p>";
   }
-  for ([[maybe_unused]] auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     HtmlDocument doc(html, "text/html; charset=utf-8");
     benchmark::DoNotOptimize(doc);
   }
@@ -145,7 +141,7 @@ void BM_ParseTextBetweenIgnoredTags(benchmark::State& state) {
   for (int64_t idx = 0; idx < state.range(0); ++idx) {
     html += R"(<tr><td class="c">12.5</td><td>BTC</td></tr>)";
   }
-  for ([[maybe_unused]] auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     HtmlDocument doc(html, "text/html; charset=utf-8");
     benchmark::DoNotOptimize(doc);
   }
@@ -158,8 +154,8 @@ void BM_ParseManyAttributes(benchmark::State& state) {
   for (int64_t idx = 0; idx < state.range(0); ++idx) {
     html += " a" + std::to_string(idx);
   }
-  html += ">";
-  for ([[maybe_unused]] auto _ : state) {
+  html += '>';
+  for ([[maybe_unused]] auto iter : state) {
     HtmlDocument doc(html, "text/html; charset=utf-8");
     benchmark::DoNotOptimize(doc);
   }
@@ -172,9 +168,9 @@ void BM_ParseDistinctNames(benchmark::State& state) {
   std::string html;
   for (int64_t idx = 0; idx < state.range(0); ++idx) {
     const std::string number = std::to_string(idx);
-    html += "<x-" + number + " a" + number + "></x-" + number + ">";
+    html.append("<x-").append(number).append(" a").append(number).append("></x-").append(number).append(">");
   }
-  for ([[maybe_unused]] auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     HtmlDocument doc(html, "text/html; charset=utf-8");
     benchmark::DoNotOptimize(doc);
   }
@@ -185,7 +181,7 @@ constexpr std::string_view kCellSelector = "table.fees tr.row > td.name";
 
 void BM_QueryAllText(benchmark::State& state) {
   const HtmlDocument doc(MakeTablePage(state.range(0), "6.00815 ZRX"));
-  for ([[maybe_unused]] auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     auto cells = doc.querySelectorAll(kCellSelector);
     benchmark::DoNotOptimize(cells);
   }
@@ -195,7 +191,7 @@ void BM_QueryAllText(benchmark::State& state) {
 void BM_QueryAllCompiled(benchmark::State& state) {
   const HtmlDocument doc(MakeTablePage(state.range(0), "6.00815 ZRX"));
   const CssSelector selector(kCellSelector);
-  for ([[maybe_unused]] auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     auto cells = doc.querySelectorAll(selector);
     benchmark::DoNotOptimize(cells);
   }
@@ -205,7 +201,7 @@ void BM_QueryAllCompiled(benchmark::State& state) {
 void BM_ForEachCompiled(benchmark::State& state) {
   const HtmlDocument doc(MakeTablePage(state.range(0), "6.00815 ZRX"));
   const CssSelector selector(kCellSelector);
-  for ([[maybe_unused]] auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     std::size_t count = 0;
     doc.forEach(selector, [&count](HtmlElement) { ++count; });
     benchmark::DoNotOptimize(count);
@@ -216,7 +212,7 @@ void BM_ForEachCompiled(benchmark::State& state) {
 // The first match: the search stops there.
 void BM_QueryFirstText(benchmark::State& state) {
   const HtmlDocument doc(MakeTablePage(state.range(0), "6.00815 ZRX"));
-  for ([[maybe_unused]] auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     HtmlElement cell = doc.querySelector(kCellSelector);
     benchmark::DoNotOptimize(cell);
   }
@@ -225,7 +221,7 @@ void BM_QueryFirstText(benchmark::State& state) {
 void BM_TextContent(benchmark::State& state) {
   const HtmlDocument doc(MakeTablePage(state.range(0), "6.00815 ZRX"));
   const auto rows = doc.querySelectorAll("tr");
-  for ([[maybe_unused]] auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     std::size_t size = 0;
     for (HtmlElement row : rows) {
       size += row.textContent().size();
@@ -240,7 +236,7 @@ void BM_TextContentBuffer(benchmark::State& state) {
   const HtmlDocument doc(MakeTablePage(state.range(0), "6.00815 ZRX"));
   const auto rows = doc.querySelectorAll("tr");
   std::string buffer;
-  for ([[maybe_unused]] auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     std::size_t size = 0;
     for (HtmlElement row : rows) {
       size += row.textContent(buffer).size();
@@ -256,7 +252,7 @@ constexpr std::string_view kLongCellText = "6.00815 ZRX - 0x Protocol Token";
 void BM_CellTextContent(benchmark::State& state) {
   const HtmlDocument doc(MakeTablePage(state.range(0), kLongCellText));
   const auto cells = doc.querySelectorAll("td");
-  for ([[maybe_unused]] auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     std::size_t size = 0;
     for (HtmlElement cell : cells) {
       size += cell.textContent().size();
@@ -271,7 +267,7 @@ void BM_CellTextContentBuffer(benchmark::State& state) {
   const HtmlDocument doc(MakeTablePage(state.range(0), kLongCellText));
   const auto cells = doc.querySelectorAll("td");
   std::string buffer;
-  for ([[maybe_unused]] auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     std::size_t size = 0;
     for (HtmlElement cell : cells) {
       size += cell.textContent(buffer).size();
@@ -284,7 +280,7 @@ void BM_CellTextContentBuffer(benchmark::State& state) {
 void BM_InnerHtml(benchmark::State& state) {
   const HtmlDocument doc(MakeTablePage(state.range(0), "6.00815 ZRX"));
   const auto rows = doc.querySelectorAll("tr");
-  for ([[maybe_unused]] auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     std::size_t size = 0;
     for (HtmlElement row : rows) {
       size += row.innerHtml().size();
@@ -299,7 +295,7 @@ void BM_AppendInnerHtml(benchmark::State& state) {
   const HtmlDocument doc(MakeTablePage(state.range(0), "6.00815 ZRX"));
   const auto rows = doc.querySelectorAll("tr");
   std::string buffer;
-  for ([[maybe_unused]] auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     std::size_t size = 0;
     for (HtmlElement row : rows) {
       buffer.clear();
@@ -322,7 +318,7 @@ void BM_AssignedJson(benchmark::State& state) {
   const HtmlDocument doc(html);
   int64_t jsonSize = 0;
   const HtmlDocument* pDoc = &doc;
-  for ([[maybe_unused]] auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     // The document escapes at each iteration: the search cannot be hoisted out of the loop.
     benchmark::DoNotOptimize(pDoc);
     std::string_view json = pDoc->assignedJson("window.__INITIAL_PROPS__");

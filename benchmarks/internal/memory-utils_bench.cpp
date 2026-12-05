@@ -15,12 +15,14 @@
 
 #include <benchmark/benchmark.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <random>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "aeronet/memory-utils-sv.hpp"
@@ -35,51 +37,51 @@ namespace {
 // runtime size).
 inline void CopyMemcpy(std::string_view sv, char* dst) noexcept { std::memcpy(dst, sv.data(), sv.size()); }
 
-// Overlapping fixed-width stores: no call for n <= 16. Reads/writes stay inside
-// [ptr, ptr + n) so it is memory-safe for any caller (no padding/slack needed).
+// Overlapping fixed-width stores: no call for size <= 16. Reads/writes stay inside
+// [ptr, ptr + size) so it is memory-safe for any caller (no padding/slack needed).
 inline void CopyOverlap16(std::string_view sv, char* dst) noexcept {
   const char* src = sv.data();
-  std::size_t n = sv.size();
-  if (n > 16) {
-    std::memcpy(dst, src, n);
+  std::size_t size = sv.size();
+  if (size > 16) {
+    std::memcpy(dst, src, size);
     return;
   }
-  if (n >= 8) {
+  if (size >= 8) {
     std::uint64_t lo;
     std::uint64_t hi;
     std::memcpy(&lo, src, 8);
-    std::memcpy(&hi, src + n - 8, 8);
+    std::memcpy(&hi, src + size - 8, 8);
     std::memcpy(dst, &lo, 8);
-    std::memcpy(dst + n - 8, &hi, 8);
-  } else if (n >= 4) {
+    std::memcpy(dst + size - 8, &hi, 8);
+  } else if (size >= 4) {
     std::uint32_t lo;
     std::uint32_t hi;
     std::memcpy(&lo, src, 4);
-    std::memcpy(&hi, src + n - 4, 4);
+    std::memcpy(&hi, src + size - 4, 4);
     std::memcpy(dst, &lo, 4);
-    std::memcpy(dst + n - 4, &hi, 4);
-  } else if (n >= 2) {
+    std::memcpy(dst + size - 4, &hi, 4);
+  } else if (size >= 2) {
     std::uint16_t lo;
     std::uint16_t hi;
     std::memcpy(&lo, src, 2);
-    std::memcpy(&hi, src + n - 2, 2);
+    std::memcpy(&hi, src + size - 2, 2);
     std::memcpy(dst, &lo, 2);
-    std::memcpy(dst + n - 2, &hi, 2);
-  } else if (n == 1) {
+    std::memcpy(dst + size - 2, &hi, 2);
+  } else if (size == 1) {
     dst[0] = src[0];
   }
 }
 
-// Same idea, extended to n <= 32 using a pair of 16-byte (SSE) overlapping
+// Same idea, extended to size <= 32 using a pair of 16-byte (SSE) overlapping
 // stores for the 17..32 range.
 inline void CopyOverlap32(std::string_view sv, char* dst) noexcept {
   const char* src = sv.data();
-  std::size_t n = sv.size();
-  if (n > 32) {
-    std::memcpy(dst, src, n);
+  std::size_t size = sv.size();
+  if (size > 32) {
+    std::memcpy(dst, src, size);
     return;
   }
-  if (n >= 16) {
+  if (size >= 16) {
     // Two overlapping 16-byte copies via 2x uint64 each (lets the compiler pick
     // movups without us pulling in <immintrin.h>).
     std::uint64_t lo0;
@@ -88,34 +90,34 @@ inline void CopyOverlap32(std::string_view sv, char* dst) noexcept {
     std::uint64_t hi1;
     std::memcpy(&lo0, src, 8);
     std::memcpy(&lo1, src + 8, 8);
-    std::memcpy(&hi0, src + n - 16, 8);
-    std::memcpy(&hi1, src + n - 8, 8);
+    std::memcpy(&hi0, src + size - 16, 8);
+    std::memcpy(&hi1, src + size - 8, 8);
     std::memcpy(dst, &lo0, 8);
     std::memcpy(dst + 8, &lo1, 8);
-    std::memcpy(dst + n - 16, &hi0, 8);
-    std::memcpy(dst + n - 8, &hi1, 8);
-  } else if (n >= 8) {
+    std::memcpy(dst + size - 16, &hi0, 8);
+    std::memcpy(dst + size - 8, &hi1, 8);
+  } else if (size >= 8) {
     std::uint64_t lo;
     std::uint64_t hi;
     std::memcpy(&lo, src, 8);
-    std::memcpy(&hi, src + n - 8, 8);
+    std::memcpy(&hi, src + size - 8, 8);
     std::memcpy(dst, &lo, 8);
-    std::memcpy(dst + n - 8, &hi, 8);
-  } else if (n >= 4) {
+    std::memcpy(dst + size - 8, &hi, 8);
+  } else if (size >= 4) {
     std::uint32_t lo;
     std::uint32_t hi;
     std::memcpy(&lo, src, 4);
-    std::memcpy(&hi, src + n - 4, 4);
+    std::memcpy(&hi, src + size - 4, 4);
     std::memcpy(dst, &lo, 4);
-    std::memcpy(dst + n - 4, &hi, 4);
-  } else if (n >= 2) {
+    std::memcpy(dst + size - 4, &hi, 4);
+  } else if (size >= 2) {
     std::uint16_t lo;
     std::uint16_t hi;
     std::memcpy(&lo, src, 2);
-    std::memcpy(&hi, src + n - 2, 2);
+    std::memcpy(&hi, src + size - 2, 2);
     std::memcpy(dst, &lo, 2);
-    std::memcpy(dst + n - 2, &hi, 2);
-  } else if (n == 1) {
+    std::memcpy(dst + size - 2, &hi, 2);
+  } else if (size == 1) {
     dst[0] = src[0];
   }
 }
@@ -139,7 +141,7 @@ std::vector<std::string> MakeHttpishStrings() {
   std::vector<std::string> out;
   out.reserve(kCount);
 
-  std::mt19937_64 rng(0xC0FFEE);
+  std::mt19937_64 rng(0xC0FFEE);  // NOLINT(bugprone-random-generator-seed): reproducible workload
   // 50% header-name-ish, 35% short value, 15% method-ish.
   std::discrete_distribution<int> kind({15, 50, 35});
   std::normal_distribution<double> nameLen(11.0, 4.0);  // ~ "Content-Type"
@@ -147,9 +149,8 @@ std::vector<std::string> MakeHttpishStrings() {
   std::uniform_int_distribution<int> methodLen(3, 7);   // GET .. OPTIONS
   std::uniform_int_distribution<int> chr('a', 'z');
 
-  auto clamp = [](double v, int lo, int hi) {
-    int i = static_cast<int>(v);
-    return i < lo ? lo : (i > hi ? hi : i);
+  auto clamp = [](double value, int lo, int hi) {
+    return std::clamp(static_cast<int>(value), lo, hi);
   };
 
   for (std::size_t i = 0; i < kCount; ++i) {
@@ -165,11 +166,11 @@ std::vector<std::string> MakeHttpishStrings() {
         len = clamp(valLen(rng), 1, 40);
         break;
     }
-    std::string s(static_cast<std::size_t>(len), 'x');
-    for (auto& c : s) {
-      c = static_cast<char>(chr(rng));
+    std::string value(static_cast<std::size_t>(len), 'x');
+    for (char& ch : value) {
+      ch = static_cast<char>(chr(rng));
     }
-    out.emplace_back(std::move(s));
+    out.emplace_back(std::move(value));
   }
   return out;
 }
@@ -182,20 +183,20 @@ const std::vector<std::string> kHttpStrings = MakeHttpishStrings();
 
 template <auto CopyFn>
 void BM_FixedSize(benchmark::State& state) {
-  const auto n = static_cast<std::size_t>(state.range(0));  // runtime-opaque size
-  const std::string src(n, 'x');
+  const auto size = static_cast<std::size_t>(state.range(0));  // runtime-opaque size
+  const std::string src(size, 'x');
   const std::string_view sv(src);
   auto dst = MakeDst();
   char* const begin = dst.data();
   char* const limit = begin + kDstSize;
 
-  for (auto _ : state) {
-    char* d = begin;
+  for ([[maybe_unused]] auto iter : state) {
+    char* pData = begin;
     for (int i = 0; i < kCopiesPerIter; ++i) {
-      CopyFn(sv, d);
-      d += n;
-      if (d + 64 > limit) {
-        d = begin;
+      CopyFn(sv, pData);
+      pData += size;
+      if (pData + 64 > limit) {
+        pData = begin;
       }
     }
     benchmark::DoNotOptimize(dst.data());
@@ -203,7 +204,7 @@ void BM_FixedSize(benchmark::State& state) {
   }
 
   state.SetItemsProcessed(state.iterations() * kCopiesPerIter);
-  state.SetBytesProcessed(state.iterations() * kCopiesPerIter * static_cast<int64_t>(n));
+  state.SetBytesProcessed(state.iterations() * kCopiesPerIter * static_cast<int64_t>(size));
 }
 
 template <auto CopyFn>
@@ -213,7 +214,7 @@ void BM_MixedHttp(benchmark::State& state) {
   char* const limit = begin + kDstSize;
 
   std::int64_t bytes = 0;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     char* ptr = begin;
     for (const auto& str : kHttpStrings) {
       CopyFn(std::string_view(str), ptr);
