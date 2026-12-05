@@ -9,6 +9,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <memory>
+#include <new>
 #include <optional>
 #include <random>
 #include <span>
@@ -24,14 +25,15 @@
 #include <thread>
 
 #ifdef AERONET_LINUX
-#include <pthread.h>
-#include <sys/resource.h>
-
 #include <cerrno>
+
+#include "aeronet/no-new-thread-scope.hpp"
 #endif
 
 #include "aeronet/async-await-state.hpp"
 #include "aeronet/async-resume-poster.hpp"
+#include "aeronet/thread-pool-config.hpp"
+#include "aeronet/thread-pool.hpp"
 #endif
 
 #include "aeronet/chrono-lite.hpp"
@@ -52,6 +54,7 @@
 #include "aeronet/lower-ascii-key.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/sanitizer-test-support.hpp"
+#include "aeronet/sys-test-support.hpp"
 #include "aeronet/telemetry-config.hpp"
 #include "aeronet/tracing/tracer.hpp"
 #include "aeronet/unix-dogstatsd-sink.hpp"
@@ -625,28 +628,10 @@ void RaisePostedFlagThenThrow(const AsyncResumePoster& poster, std::coroutine_ha
   throw std::runtime_error("connection closed while background work was running");
 }
 
-// Raises its flag when destroyed. As a thread_local of a work function, at the exit of the detached thread of a
-// deferred work, after all its other accesses: waiting for the flag synchronizes with all of them (a sleep does not,
-// for ThreadSanitizer), so that the test ends, and the process exits, without racing with the thread (its logging).
-class ThreadExitFlag {
- public:
-  explicit ThreadExitFlag(std::atomic<bool>& flag) noexcept : _pFlag(&flag) {}
-
-  ThreadExitFlag(const ThreadExitFlag&) = delete;
-  ThreadExitFlag(ThreadExitFlag&&) = delete;
-  ThreadExitFlag& operator=(const ThreadExitFlag&) = delete;
-  ThreadExitFlag& operator=(ThreadExitFlag&&) = delete;
-
-  ~ThreadExitFlag() { _pFlag->store(true, std::memory_order_release); }
-
- private:
-  std::atomic<bool>* _pFlag;
-};
-
-// Whether the flag of a ThreadExitFlag is raised within 5 seconds.
-bool WaitForThreadExit(const std::atomic<bool>& threadExited) {
+// Whether 'flag' is raised within 5 seconds.
+bool WaitForFlag(const std::atomic<bool>& flag) {
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  while (!threadExited.load(std::memory_order_acquire)) {
+  while (!flag.load(std::memory_order_acquire)) {
     if (std::chrono::steady_clock::now() >= deadline) {
       return false;
     }
@@ -654,47 +639,6 @@ bool WaitForThreadExit(const std::atomic<bool>& threadExited) {
   }
   return true;
 }
-
-#ifdef AERONET_LINUX
-// While alive, this process cannot start any new thread (unless privileged): its soft RLIMIT_NPROC is 0. The hard limit
-// is kept, so the soft one can be restored - lowering the hard limit is irreversible.
-class NoNewThreadScope {
- public:
-  NoNewThreadScope() {
-    if (::getrlimit(RLIMIT_NPROC, &_saved) == 0) {
-      const rlimit noNewThread{0, _saved.rlim_max};
-      _active = ::setrlimit(RLIMIT_NPROC, &noNewThread) == 0;
-    }
-  }
-
-  NoNewThreadScope(const NoNewThreadScope&) = delete;
-  NoNewThreadScope(NoNewThreadScope&&) = delete;
-  NoNewThreadScope& operator=(const NoNewThreadScope&) = delete;
-  NoNewThreadScope& operator=(NoNewThreadScope&&) = delete;
-
-  ~NoNewThreadScope() {
-    if (_active && ::setrlimit(RLIMIT_NPROC, &_saved) != 0) {
-      ADD_FAILURE() << "cannot restore RLIMIT_NPROC: " << std::strerror(errno);
-    }
-  }
-
-  [[nodiscard]] bool active() const noexcept { return _active; }
-
- private:
-  rlimit _saved{};
-  bool _active{false};
-};
-
-// Whether a thread can be started right now, without the exception of std::thread.
-bool CanStartThread() {
-  pthread_t thread{};
-  if (::pthread_create(&thread, nullptr, [](void*) -> void* { return nullptr; }, nullptr) != 0) {
-    return false;
-  }
-  ::pthread_join(thread, nullptr);
-  return true;
-}
-#endif
 
 }  // namespace
 
@@ -723,82 +667,106 @@ TEST_F(HttpRequestViewTest, AwaitablesUpdateTheAsyncAwaitState) {
   EXPECT_TRUE(posted.load(std::memory_order_acquire));
 }
 
-// When the resume poster throws (e.g. connection closed while background work was running),
-// DeferredWorkAwaitable::await_suspend swallows the exception and calls log::error.
-// Verified here by confirming no exception escapes and the code reaches the error path.
-TEST_F(HttpRequestViewTest, DeferredWork_PostCallbackThrows_AbsorbedAndLogged) {
-  // The poster will throw, simulating a broken event-loop channel.
+// When the resume poster throws (memory exhaustion), the thread of the deferred work logs it: nothing escapes.
+TEST_F(HttpRequestViewTest, DeferredWorkPostFailureIsAbsorbedAndLogged) {
   std::atomic<bool> postCallbackInvoked{false};
-  std::atomic<bool> threadExited{false};
+  // Destroyed after the awaitable: waits for its thread, which logs the error once the poster threw.
+  ThreadPool pool(ThreadPoolConfig{});
   AsyncAwaitState asyncAwait;
   asyncAwait.resumePoster = {.pPost = &RaisePostedFlagThenThrow, .pContext = &postCallbackInvoked};
+  asyncAwait.pThreadPool = &pool;
   setAsyncAwait(&asyncAwait);
 
-  // Manually drive await_suspend; it spawns a detached background thread.
-  auto awaitable = req.deferWork([&threadExited] {
-    thread_local const ThreadExitFlag exitFlag(threadExited);
-    return 42;
-  });
-  awaitable.await_suspend(std::coroutine_handle<>{});
-
-  // The thread exits once the exception of the poster is caught and logged.
-  ASSERT_TRUE(WaitForThreadExit(threadExited));
-  EXPECT_TRUE(postCallbackInvoked.load(std::memory_order_acquire))
-      << "Background thread should have called postCallback";
-
-  // If we reach here without a crash, the throwing path is handled correctly.
+  auto awaitable = req.deferWork([] { return 42; });
+  ASSERT_TRUE(awaitable.await_suspend(std::coroutine_handle<>{}));
   EXPECT_EQ(asyncAwait.reason, AsyncAwaitState::Reason::WaitingForCallback);
+  ASSERT_TRUE(WaitForFlag(postCallbackInvoked));
 }
 
-TEST_F(HttpRequestViewTest, DeferredWorkCompletionOutlivesAwaitableStorage) {
-  std::atomic<bool> workStarted{false};
-  std::atomic<bool> finishWork{false};
-  std::atomic<bool> postCallbackInvoked{false};
-  std::atomic<bool> threadExited{false};
+TEST_F(HttpRequestViewTest, DeferredWorkRunsOnTheThreadPoolOfItsRequest) {
+  std::atomic<bool> posted{false};
+  ThreadPool pool(ThreadPoolConfig{.maxThreads = 1});
   AsyncAwaitState asyncAwait;
-  asyncAwait.resumePoster = {.pPost = &RaisePostedFlag, .pContext = &postCallbackInvoked};
+  asyncAwait.resumePoster = {.pPost = &RaisePostedFlag, .pContext = &posted};
+  asyncAwait.pThreadPool = &pool;
   setAsyncAwait(&asyncAwait);
 
-  {
-    auto awaitable = req.deferWork([&] {
-      thread_local const ThreadExitFlag exitFlag(threadExited);
-      workStarted.store(true, std::memory_order_release);
-      while (!finishWork.load(std::memory_order_acquire)) {
-        std::this_thread::yield();
-      }
+  std::thread::id workThreads[2];
+  for (std::thread::id& workThread : workThreads) {
+    posted.store(false, std::memory_order_relaxed);
+    asyncAwait.reason = AsyncAwaitState::Reason::None;
+    auto awaitable = req.deferWork([&workThread] {
+      workThread = std::this_thread::get_id();
       return std::string(1024, 'x');
     });
-    awaitable.await_suspend(std::coroutine_handle<>{});
+    ASSERT_TRUE(awaitable.await_suspend(std::coroutine_handle<>{}));
+    EXPECT_EQ(asyncAwait.reason, AsyncAwaitState::Reason::WaitingForCallback);
+    ASSERT_TRUE(WaitForFlag(posted));
+    EXPECT_EQ(awaitable.await_resume(), std::string(1024, 'x'));
+  }
+  EXPECT_NE(workThreads[0], std::this_thread::get_id());
+  // The thread of the first work, idle, runs the second one.
+  EXPECT_EQ(workThreads[0], workThreads[1]);
+}
 
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (!workStarted.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
-      std::this_thread::yield();
+TEST_F(HttpRequestViewTest, DeferredWorkRejectedByAFullQueueIsRethrownByAwaitResume) {
+  std::atomic<bool> posted{false};
+  std::atomic<bool> release{false};
+  ThreadPool pool(ThreadPoolConfig{.maxQueuedTasks = 0, .maxThreads = 1});
+  AsyncAwaitState asyncAwait;
+  asyncAwait.resumePoster = {.pPost = &RaisePostedFlag, .pContext = &posted};
+  asyncAwait.pThreadPool = &pool;
+  setAsyncAwait(&asyncAwait);
+
+  auto running = req.deferWork([&release] {
+    while (!release.load(std::memory_order_acquire)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    ASSERT_TRUE(workStarted.load(std::memory_order_acquire));
+  });
+  ASSERT_TRUE(running.await_suspend(std::coroutine_handle<>{}));
+
+  asyncAwait.reason = AsyncAwaitState::Reason::None;
+  auto rejected = req.deferWork([] { return 42; });
+  ASSERT_FALSE(rejected.await_suspend(std::coroutine_handle<>{}));
+  // Not suspended: the coroutine continues right away, without waiting for a completion.
+  EXPECT_EQ(asyncAwait.reason, AsyncAwaitState::Reason::None);
+  try {
+    (void)rejected.await_resume();
+    ADD_FAILURE() << "rejected work should throw";
+  } catch (const std::system_error& error) {
+    EXPECT_EQ(error.code(), std::errc::resource_unavailable_try_again);
+    EXPECT_TRUE(std::string_view(error.what()).contains("queue is full")) << error.what();
   }
 
-  finishWork.store(true, std::memory_order_release);
-  // Not only until the completion is posted: the thread would outlive the test.
-  ASSERT_TRUE(WaitForThreadExit(threadExited));
-  EXPECT_TRUE(postCallbackInvoked.load(std::memory_order_acquire));
-  EXPECT_EQ(asyncAwait.reason, AsyncAwaitState::Reason::WaitingForCallback);
+  // Without memory to build the error, std::bad_alloc is rethrown instead.
+  if (AERONET_WANT_MALLOC_OVERRIDES) {
+    auto rejectedWithoutMemory = req.deferWork([] { return 42; });
+    test::FailNextMalloc();
+    const bool suspended = rejectedWithoutMemory.await_suspend(std::coroutine_handle<>{});
+    test::ResetToSysMalloc();
+    ASSERT_FALSE(suspended);
+    EXPECT_THROW((void)rejectedWithoutMemory.await_resume(), std::bad_alloc);
+  }
+
+  release.store(true, std::memory_order_release);
+  ASSERT_TRUE(WaitForFlag(posted));
+  running.await_resume();
 }
 
 #ifdef AERONET_LINUX
 TEST_F(HttpRequestViewTest, DeferredWorkThreadCreationFailureIsRethrownByAwaitResume) {
+  ThreadPool pool(ThreadPoolConfig{});
   AsyncAwaitState asyncAwait;
   asyncAwait.resumePoster = {.pPost = [](const AsyncResumePoster&, std::coroutine_handle<>) {}};
+  asyncAwait.pThreadPool = &pool;
   setAsyncAwait(&asyncAwait);
 
   // ThreadSanitizer starts its background thread along with the first thread of the process: not under the limit below.
   std::thread([] {}).join();
 
-  // In this process, not in a forked child: ThreadSanitizer cannot start a thread in a child forked while another
-  // thread was alive (a detached thread of a previous test still finishing for instance) - it aborts instead of
-  // failing.
-  const NoNewThreadScope noNewThread;
+  const test::NoNewThreadScope noNewThread;
   ASSERT_TRUE(noNewThread.active()) << std::strerror(errno);
-  if (CanStartThread()) {
+  if (test::CanStartThread()) {
     GTEST_SKIP() << "privileged user: RLIMIT_NPROC does not apply";
   }
 
@@ -806,10 +774,15 @@ TEST_F(HttpRequestViewTest, DeferredWorkThreadCreationFailureIsRethrownByAwaitRe
   ASSERT_FALSE(awaitable.await_suspend(std::coroutine_handle<>{}));
   // Not suspended: the coroutine continues right away, without waiting for a completion.
   EXPECT_EQ(asyncAwait.reason, AsyncAwaitState::Reason::None);
-  EXPECT_THROW((void)awaitable.await_resume(), std::system_error);
+  try {
+    (void)awaitable.await_resume();
+    ADD_FAILURE() << "rejected work should throw";
+  } catch (const std::system_error& error) {
+    EXPECT_EQ(error.code(), std::errc::resource_unavailable_try_again);
+    EXPECT_TRUE(std::string_view(error.what()).contains("no thread")) << error.what();
+  }
 }
 #endif
-
 #endif
 
 TEST_F(HttpRequestViewTest, NoCRLF) { EXPECT_EQ(reqSet(RawChars("GET /some-path HTTP/1.1")), 0); }

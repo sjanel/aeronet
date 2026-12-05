@@ -47,7 +47,13 @@
 #include "aeronet/url-decode.hpp"
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
+#include <exception>
+#include <system_error>
+
+#include "aeronet/async-await-state.hpp"
 #include "aeronet/log.hpp"
+#include "aeronet/thread-pool-task.hpp"
+#include "aeronet/thread-pool.hpp"
 #endif
 
 namespace aeronet {
@@ -55,6 +61,28 @@ namespace aeronet {
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 void LogAsyncCallbackPostFailure(const char* what) noexcept {
   log::error("Exception posting async callback: {}", what);
+}
+
+bool HttpRequestView::deferToThreadPool(ThreadPoolTask& task, std::exception_ptr& error) const noexcept {
+  assert(_pAsyncAwait != nullptr && _pAsyncAwait->pThreadPool != nullptr);
+  const ThreadPool::SubmitStatus status = _pAsyncAwait->pThreadPool->submit(task);
+  if (status == ThreadPool::SubmitStatus::Queued) {
+    // Once queued only: the event loop running this coroutine cannot process the completion of the work before the
+    // coroutine suspended.
+    markAwaitingCallback();
+    return true;
+  }
+  const char* what = status == ThreadPool::SubmitStatus::QueueFull
+                         ? "deferred work rejected: the thread pool queue is full"
+                         : "deferred work rejected: no thread can be started";
+  try {
+    error = std::make_exception_ptr(
+        std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again), what));
+  } catch (...) {
+    // std::bad_alloc building the error.
+    error = std::current_exception();
+  }
+  return false;
 }
 #endif
 

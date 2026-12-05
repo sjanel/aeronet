@@ -16,6 +16,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -43,7 +44,7 @@ using namespace std::chrono_literals;
 constexpr std::string_view kGet = "GET /file HTTP/1.1\r\nHost: localhost\r\nUser-Agent: bench\r\n\r\n";
 
 class FileResponseFixture : public benchmark::Fixture {
- protected:
+ public:
   // Argument 0: the size of the file in KiB. Argument 1: whether the file is read into the buffer of its head (default
   // inlineFileThresholdBytes) or sent with sendfile() (0). Argument 2: whether TCP_NODELAY is set.
   void SetUp(const benchmark::State& state) override {
@@ -95,7 +96,7 @@ class FileResponseFixture : public benchmark::Fixture {
     return true;
   }
 
-  void run(benchmark::State& state) {
+  void process(benchmark::State& state) {
     recvBuffer.resize(std::size_t{1} << 17U);
     // The size of a response, constant (fixed width Date header): measured on a first request.
     test::sendAll(client->fd(), kGet);
@@ -113,7 +114,7 @@ class FileResponseFixture : public benchmark::Fixture {
       }
     }
     state.SetItemsProcessed(state.iterations());
-    state.SetBytesProcessed(state.iterations() * (state.range(0) << 10U));
+    state.SetBytesProcessed(state.iterations() * (static_cast<uint32_t>(state.range(0)) << 10U));
   }
 
   test::ScopedTempDir tmpDir;
@@ -125,9 +126,10 @@ class FileResponseFixture : public benchmark::Fixture {
   std::string recvBuffer;
 };
 
+BENCHMARK_DEFINE_F(FileResponseFixture, Get)(benchmark::State& state) { process(state); }
+
 }  // namespace
 
-BENCHMARK_DEFINE_F(FileResponseFixture, Get)(benchmark::State& state) { run(state); }
 BENCHMARK_REGISTER_F(FileResponseFixture, Get)
     ->ArgNames({"KiB", "inline", "nodelay"})
     ->ArgsProduct({{1, 4, 16, 32, 64}, {0, 1}, {0, 1}})

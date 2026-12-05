@@ -5,11 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <format>
-#include <functional>
-#include <memory>
-#include <mutex>
 #include <random>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -29,9 +25,13 @@
 
 #ifdef AERONET_BENCH_ENABLE_DROGON
 #include <drogon/drogon.h>  // IWYU pragma: export
+
+#include <functional>
+#include <mutex>
 #endif
 #ifdef AERONET_BENCH_ENABLE_OATPP
 #include <charconv>
+#include <memory>
 #include <oatpp/core/Types.hpp>
 #include <oatpp/core/async/Coroutine.hpp>
 #include <oatpp/core/async/Executor.hpp>
@@ -52,8 +52,8 @@ using namespace aeronet;
 
 namespace {
 
-inline const std::string kBodyPath = "/body";
-inline const std::string kHeaderPath = "/headers";
+inline const std::string kBodyPath = "/body";       // NOLINT(bugprone-throwing-static-initialization)
+inline const std::string kHeaderPath = "/headers";  // NOLINT(bugprone-throwing-static-initialization)
 
 inline constexpr std::string_view kHeadersBody = "OK";
 inline constexpr int kMaxConnectionRetries = 5;

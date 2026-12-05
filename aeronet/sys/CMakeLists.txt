@@ -6,6 +6,11 @@ if(NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     list(REMOVE_ITEM AERONET_SYS_SRC_LIST src/zerocopy.cpp)
 endif()
 
+# The thread pool runs the deferred work of the async handlers only.
+if(NOT AERONET_ENABLE_ASYNC_HANDLERS)
+    list(REMOVE_ITEM AERONET_SYS_SRC_LIST src/thread-pool.cpp)
+endif()
+
 AeronetAddProjectLibrary(aeronet_sys
     ${AERONET_SYS_SRC_LIST}
 )
@@ -86,6 +91,16 @@ if(WIN32)
         test/local-socket-pair_test.cpp
         LIBRARIES
         aeronet_sys
+    )
+endif()
+
+# Threads started on demand, stopped once idle, bounded queue (thread creation failures emulated on Linux)
+if(AERONET_ENABLE_ASYNC_HANDLERS)
+    AeronetAddUnitTest(
+        thread-pool_test
+        test/thread-pool_test.cpp
+        LIBRARIES
+        aeronet_basic_test_support
     )
 endif()
 

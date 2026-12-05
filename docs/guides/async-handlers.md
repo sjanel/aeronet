@@ -14,7 +14,7 @@ That is the right model for short handlers, which is most of them: no thread swi
 An async handler splits the request in two:
 
 - the coroutine body, which still runs on the event loop thread, and must stay short;
-- `deferWork()` calls, which run the blocking parts on a background thread and resume the coroutine on the event loop once they complete.
+- `deferWork()` calls, which run the blocking parts on a thread of the server's pool and resume the coroutine on the event loop once they complete.
 
 ## Choosing a handler type
 
@@ -25,7 +25,7 @@ An async handler splits the request in two:
 | Blocking I/O: database, other HTTP services, blocking SDKs, file system | Async + `deferWork()` | The event loop keeps serving other connections. |
 | CPU-heavy work (hashing, image processing, compression) | Async + `deferWork()` if the machine has spare cores, otherwise synchronous on more server threads | A background thread only helps when it can run in parallel. |
 | Large generated responses | Streaming (`HttpResponseWriter`) | Sends the response piece by piece; see [Streaming responses](streaming-responses.md). |
-| Many clients waiting for server-side events | WebSocket | One `deferWork()` thread per waiting client does not scale to thousands; see [WebSocket](../protocols/websocket.md). |
+| Many clients waiting for server-side events | WebSocket | A pool thread held by each waiting client does not scale to thousands; see [WebSocket](../protocols/websocket.md). |
 
 ## Your first async handler
 
@@ -112,7 +112,7 @@ An exception escaping the coroutine (from its body, or rethrown by `co_await`) p
 2. Request middleware, CORS checks and `OPTIONS` / `TRACE` handling run first, like for any route. When one of them answers before the body was received, the server closes the connection after the response, which announces it (`Connection: close`): the rest of the body cannot be skipped reliably.
 3. The coroutine runs on the event loop until its first suspension:
     - `co_await req.bodyAwaitable()` / `readBodyAsync()` suspends until the whole body is received (it completes right away if it already is);
-    - `co_await req.deferWork(work)` suspends until `work` returns on its background thread.
+    - `co_await req.deferWork(work)` suspends until `work` returns on its thread of the pool.
 4. On `co_return`, the response middleware runs, then the response is sent. If the handler completed without reading the body, the response is sent once the body was fully received, to keep the connection in sync. Unless the client waits for `100 Continue` (`Expect: 100-continue`), only sent once the handler waits for the body: the response is then sent right away, and the connection closes after it.
 5. The requests pipelined behind it on the same connection are then served, in order.
 
@@ -122,7 +122,7 @@ While a handler runs with its whole request received, the server does not read t
 
 1. Each stream is independent: a suspended handler never delays the other streams of the connection.
 2. The handler is dispatched **once the whole request body is received** (`END_STREAM`): `bodyAwaitable()` and `readBodyAsync()` complete right away, and the per-route body limit is checked before the dispatch.
-3. A stream reset by the client (`RST_STREAM`) or answered by a route timeout does not interrupt the running work: the coroutine is destroyed once its work completes, without being resumed. Until then, it keeps counting against `maxConcurrentStreams`, like an open stream: above this limit, the new streams of the connection are refused with `REFUSED_STREAM`, whatever their route, so that opening then resetting streams cannot start threads without limit.
+3. A stream reset by the client (`RST_STREAM`) or answered by a route timeout does not interrupt the running work: the coroutine is destroyed once its work completes, without being resumed. Until then, it keeps counting against `maxConcurrentStreams`, like an open stream: above this limit, the new streams of the connection are refused with `REFUSED_STREAM`, whatever their route, so that opening then resetting streams cannot pile up work without limit.
 
 Tests: `WorkOfResetStreamsCountsAgainstMaxConcurrentStreams`, `TimedOutHandlerIsCountedInTheRequestMetrics` and `LastDeferredResponseAfterGoAwayClosesTheConnectionRightAway` in [http-async_test.cpp](../../tests/http-async_test.cpp), `OrphanedAsyncTasksCountAgainstMaxConcurrentStreams` in [http2-protocol-handler-async_test.cpp](../../aeronet/server/test/http2-protocol-handler-async_test.cpp).
 
@@ -177,7 +177,7 @@ router.setPath(http::Method::POST, "/checksum", [](HttpRequestView& req) -> Requ
 
 ### Running blocking work with deferWork()
 
-`req.deferWork(work)` starts `work` on a new background thread, suspends the coroutine, and resumes it on the event loop thread with the value returned by `work`.
+`req.deferWork(work)` hands `work` to the [thread pool](#size-the-thread-pool-and-shed-the-excess-load) of the server, suspends the coroutine, and resumes it on the event loop thread with the value returned by `work`.
 
 ```cpp
 #include <cstddef>
@@ -221,9 +221,9 @@ router.setPath(http::Method::POST, "/reports", [](HttpRequestView& req) -> Reque
 Key properties:
 
 - **Return value**: `co_await` returns the value returned by the work function (a returned reference is copied, the work being over when the coroutine resumes).
-- **Exceptions**: thrown by the work function, they are rethrown by `co_await`. If no thread can be started (thread limit reached), the `std::system_error` is rethrown by `co_await` as well.
-- **One thread per call**: each call creates (and detaches) an OS thread. Group consecutive blocking calls in one `deferWork()` when they do not need the event loop in between.
-- **Signals**: on Linux, the thread inherits the signal mask of the event loop, which blocks `SIGPIPE` (see [Performance](../operations/performance.md#settings)): a write to a closed pipe or socket from the work function fails with `EPIPE` instead of raising `SIGPIPE`.
+- **Exceptions**: thrown by the work function, they are rethrown by `co_await`. When the thread pool rejects the work (its queue is full, or no thread can be started), `co_await` throws `std::system_error` with `std::errc::resource_unavailable_try_again`, without running it.
+- **Thread pool**: the work runs on a thread of a pool owned by the server, which a `MultiHttpServer` shares among all its event loops. Threads start on demand up to `threadPool.maxThreads`, are reused from one call to the next, and stop after `threadPool.idleThreadTimeout` without work. Past `maxThreads` running work functions, the work waits for a free thread, in submission order. Group consecutive blocking calls in one `deferWork()` when they do not need the event loop in between.
+- **Signals**: on Linux, the threads of the pool inherit the signal mask of the event loop, which blocks `SIGPIPE` (see [Performance](../operations/performance.md#settings)): a write to a closed pipe or socket from the work function fails with `EPIPE` instead of raising `SIGPIPE`.
 - **Resumption**: the coroutine always resumes on the event loop thread of its connection. Everything between two `co_await` runs there, like a synchronous handler.
 - **No cancellation**: a running work function cannot be interrupted. Bound its duration in the blocking call itself (database statement timeouts, client timeouts...).
 
@@ -351,8 +351,8 @@ int main() {
 }
 ```
 
-!!! warning "Background threads are short-lived"
-    Each `deferWork()` call runs on a new thread, so `thread_local` caches do not survive from one call to the next. Keep reusable resources (database connections, HTTP clients) in a thread-safe pool owned by the application.
+!!! warning "Threads of the pool are reused"
+    A `thread_local` value set by a work function is still there for the next work function of the same thread, whatever its request or its server: do not leave request data in it. A thread stops after `threadPool.idleThreadTimeout` without work, so a `thread_local` cache may be rebuilt at any time. Keep shared resources (database connections) in a thread-safe pool owned by the application.
 
 ## Use cases
 
@@ -426,7 +426,7 @@ router.setPath(http::Method::GET, "/weather/{city}", [](HttpRequestView& req) ->
 
 ### Chain dependent calls, group independent ones
 
-Each `deferWork()` costs a thread creation and a round trip through the event loop. Chain calls when a step needs the event loop (to inspect a result, or to decide whether to continue); otherwise run them in a single work function.
+Each `deferWork()` costs a handoff to the thread pool and a round trip through the event loop (a few microseconds, see [Performance](#performance)). Chain calls when a step needs the event loop (to inspect a result, or to decide whether to continue); otherwise run them in a single work function.
 
 ```cpp
 #include <future>
@@ -446,7 +446,7 @@ router.setPath(http::Method::GET, "/orders/{id}/invoice", [](HttpRequestView& re
   co_return req.makeResponse(invoice);
 });
 
-// Independent calls: one background thread, and std::async to run them in parallel.
+// Independent calls: one work function, and std::async to run them in parallel.
 router.setPath(http::Method::GET, "/dashboard", [](HttpRequestView& req) -> RequestTask<HttpResponse> {
   std::string page = co_await req.deferWork([] {
     auto orders = std::async(std::launch::async, [] { return std::string("orders"); });
@@ -457,80 +457,61 @@ router.setPath(http::Method::GET, "/dashboard", [](HttpRequestView& req) -> Requ
 });
 ```
 
-### Bound the number of running work functions
+### Size the thread pool and shed the excess load
 
-Every running `deferWork()` holds an OS thread, a coroutine frame and its connection. Under a traffic burst, or when a backend slows down, their number can grow quickly; past the system thread limit, `co_await` throws `std::system_error`. Bound them explicitly and shed the excess load with `503 Service Unavailable`:
+The work functions of a server run on a thread pool, configured by `HttpServerConfig::threadPool` (`withThreadPool()`):
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `maxThreads` | 512 | Threads running work functions at once. A `MultiHttpServer` shares one pool among all its event loops: the limit holds for the whole server. Past it, the work waits for a free thread, in submission order. |
+| `maxQueuedTasks` | no limit | Work functions waiting for a thread. Past it, the work is rejected. With 0, a work function is only accepted if a thread can take it right away. |
+| `idleThreadTimeout` | 10 s | A thread without work for that long stops. `std::chrono::milliseconds::max()` keeps the idle threads. |
+
+Threads start on demand, from the event loop: a server that never calls `deferWork()` starts none. Rejected work is not run: `co_await` throws `std::system_error` with `std::errc::resource_unavailable_try_again`, also when no thread of the pool runs and none can be started (system thread limit). A coroutine answering `503 Service Unavailable` then sheds the excess load under a traffic burst, or when a backend slows down.
+
+Tests: [thread-pool_test.cpp](../../aeronet/sys/test/thread-pool_test.cpp), `DeferredWorkRunsOnTheThreadPoolOfItsRequest`, `DeferredWorkRejectedByAFullQueueIsRethrownByAwaitResume` and `DeferredWorkThreadCreationFailureIsRethrownByAwaitResume` in [http-request-view_test.cpp](../../aeronet/http/test/http-request-view_test.cpp), `EventLoopsOfAMultiHttpServerShareItsThreadPool` and `WorkRejectedByTheThreadPoolCanBeAnswered503` in [http-async_test.cpp](../../tests/http-async_test.cpp).
 
 ```cpp
-#include <atomic>
 #include <string>
 #include <system_error>
 #include <utility>
 
 using namespace aeronet;
 
-namespace {
-
-// Holds a slot of a bounded counter for its lifetime. The coroutine frame owning it is destroyed when its work is over,
-// even if the connection was closed meanwhile: the counter tracks the threads actually running.
-class Slot {
- public:
-  Slot(std::atomic<int>& counter, int limit) : _counter(counter) {
-    _acquired = _counter.fetch_add(1, std::memory_order_relaxed) < limit;
-  }
-
-  Slot(const Slot&) = delete;
-  Slot& operator=(const Slot&) = delete;
-
-  ~Slot() { _counter.fetch_sub(1, std::memory_order_relaxed); }
-
-  [[nodiscard]] bool acquired() const noexcept { return _acquired; }
-
- private:
-  std::atomic<int>& _counter;
-  bool _acquired;
-};
-
-HttpResponse Busy() {
-  HttpResponse response(http::StatusCodeServiceUnavailable, "busy, retry later\n");
-  response.header(http::RetryAfter, "1");
-  return response;
-}
-
-}  // namespace
-
 int main() {
-  // Shared by all the server threads.
-  std::atomic<int> running{0};
-  static constexpr int kMaxRunning = 512;
-
   Router router;
-  router.setPath(http::Method::GET, "/reports/{id}", [&running](HttpRequestView& req) -> RequestTask<HttpResponse> {
-    const Slot slot(running, kMaxRunning);
-    if (!slot.acquired()) {
-      co_return Busy();
-    }
+  router.setPath(http::Method::GET, "/reports/{id}", [](HttpRequestView& req) -> RequestTask<HttpResponse> {
     std::string report;
-    bool started = true;
+    bool rejected = false;
     try {
       report = co_await req.deferWork([&req] { return "report " + std::string(req.pathParamValueOrEmpty("id")); });
-    } catch (const std::system_error&) {
-      started = false;  // no thread available
+    } catch (const std::system_error& ex) {
+      if (ex.code() != std::errc::resource_unavailable_try_again) {
+        throw;  // thrown by the work function: answered 500
+      }
+      rejected = true;  // too much work waiting for a thread
     }
-    if (!started) {
-      co_return Busy();
+    if (rejected) {
+      HttpResponse response(http::StatusCodeServiceUnavailable, "busy, retry later\n");
+      response.header(http::RetryAfter, "1");
+      co_return response;
     }
     co_return req.makeResponse(report);
   });
 
-  HttpServer server(HttpServerConfig{}.withPort(8080).withNbThreads(4), std::move(router));
+  ThreadPoolConfig threadPool;
+  threadPool.maxThreads = 64;        // at most 64 blocking calls at once, for the 4 event loops together
+  threadPool.maxQueuedTasks = 1024;  // then up to 1024 waiting ones, and 503 beyond
+  HttpServer server(HttpServerConfig{}.withPort(8080).withNbThreads(4).withThreadPool(threadPool), std::move(router));
   server.run();
 }
 ```
 
+`postConfigUpdate()` changes the pool of a running server: a lower `maxThreads` stops the threads beyond it once their work is over, a lower `maxQueuedTasks` keeps the work already waiting.
+
 ### Time out slow requests
 
-A per-route timeout answers `408 Request Timeout` and closes the connection (HTTP/1.1) or ends the stream (HTTP/2) when the handler takes too long. The work function keeps running until it returns, and can still read the request and its body (its result is then discarded, the coroutine not being resumed): pair the route timeout with a timeout in the blocking call itself, so that threads do not pile up behind a stuck backend.
+A per-route timeout answers `408 Request Timeout` and closes the connection (HTTP/1.1) or ends the stream (HTTP/2) when the handler takes too long. The work function keeps running until it returns, and can still read the request and its body (its result is then discarded, the coroutine not being resumed): pair the route timeout with a timeout in the blocking call itself, so that a stuck backend does not hold the threads of the pool.
 
 Over HTTP/2, when the output of the connection already holds `maxOutboundBufferBytes` (a client that stopped reading), the `408` does not fit: like any response in that case, it is replaced by `503 Service Unavailable`, which ends the stream as well.
 
@@ -558,11 +539,11 @@ reports.setPath(http::Method::GET, "/daily",
                 [](HttpRequestView& req) -> RequestTask<HttpResponse> { co_return req.makeResponse("daily\n"); });
 ```
 
-There is no timeout by default: without one, a work function that never returns holds its connection (and its thread) forever, and blocks the destruction of the server.
+There is no timeout by default: without one, a work function that never returns holds its connection (and a thread of the pool) forever, and blocks the destruction of the server.
 
 ### Wait for an event (long polling)
 
-A work function can wait for an application event, with a deadline. Each waiting client holds a thread: this suits a moderate number of clients; prefer [WebSocket](../protocols/websocket.md) to push events to many of them.
+A work function can wait for an application event, with a deadline. Each waiting client holds a thread of the pool, which serves no other work meanwhile: count them in `threadPool.maxThreads`. This suits a moderate number of clients; prefer [WebSocket](../protocols/websocket.md) to push events to many of them.
 
 ```cpp
 #include <chrono>
@@ -618,8 +599,8 @@ int main() {
 
 - **Router updates** (`server.router()`, `postRouterUpdate()`) can be applied while handlers are suspended. A suspended handler keeps its own handler object alive. The response middleware and the CORS policy applied to its response are the ones of the route matching its request when it completes (a removed route no longer contributes any).
 - **Graceful drain** (`beginDrain()`): in-flight async requests complete normally (their responses close the connection) within the drain deadline; connections still open at the deadline are closed.
-- **Stop**: `stop()` closes the connections; their running work functions complete in the background, without resuming their coroutines.
-- **Destruction**: the destructor of a server waits for the work functions still running (it logs a warning every 5 seconds while waiting). Keep work functions bounded in time.
+- **Stop**: `stop()` closes the connections; their work functions, running or waiting for a thread, complete in the background, without resuming their coroutines.
+- **Destruction**: the destructor of a server waits for its work functions still running or waiting for a thread (it logs a warning every 5 seconds while waiting). Keep work functions bounded in time.
 
 ## Performance
 
@@ -629,8 +610,8 @@ int main() {
 | --- | --- |
 | Dispatching an async handler | One allocation for the coroutine frame (its size depends on the local variables), a copy of the request head in a buffer reused by the next requests of the connection, and a reference count increment on the handler. A handler completing right away makes 3 allocations per request against 2 for a synchronous one |
 | `co_await` of the body, already received | Nothing: it completes without suspending |
-| `co_await req.deferWork(work)` | One OS thread created (by the event loop thread) and detached, a few small allocations (result state, thread start), one wake-up of the event loop, one resumption |
-| Waiting | Nothing on the event loop: a suspended handler costs memory only (its frame, its connection buffers, and the stack of its background thread) |
+| `co_await req.deferWork(work)` | No allocation: the work is queued in the coroutine frame. A handoff to an idle thread of the pool (or the start of a thread, while fewer than `maxThreads` run), one wake-up of the event loop, one resumption |
+| Waiting | Nothing on the event loop: a suspended handler costs memory only (its frame and its connection buffers), and its work holds a thread of the pool while it runs |
 
 ### Measurements
 
@@ -638,47 +619,47 @@ Indicative measurements of a single event loop thread (one `SingleHttpServer`, r
 
 | Endpoint | Handler | Server CPUs | Requests/s | Latency p50 | Latency p99 |
 | --- | --- | --- | --- | --- | --- |
-| Trivial | Synchronous | 1 | 190,000 | 0.33 ms | 0.38 ms |
-| Trivial | Async, no suspension | 1 | 178,000 | 0.36 ms | 0.45 ms |
-| Trivial | Async + `deferWork()` | 1 | 53,000 | 1.07 ms | 2.4 ms |
-| Trivial | Async + `deferWork()` | 8 | 70,000 | 0.88 ms | 1.5 ms |
-| 1 ms blocking call | Synchronous | 1 | 900 | 68 ms | 75 ms |
-| 1 ms blocking call | Async + `deferWork()` | 1 | 22,000 | 2.6 ms | 5 to 13 ms |
-| 1 ms blocking call | Async + `deferWork()` | 8 | 53,000 | 1.2 ms | 1.6 ms |
-| 50 µs of CPU work | Synchronous | 1 | 17,600 | 3.6 ms | 4.2 ms |
-| 50 µs of CPU work | Async + `deferWork()` | 1 | 12,200 | 5.2 ms | 9.4 ms |
-| 50 µs of CPU work | Async + `deferWork()` | 8 | 60,000 | 0.97 ms | 1.9 ms |
+| Trivial | Synchronous | 1 | 274,000 | 0.23 ms | 0.27 ms |
+| Trivial | Async, no suspension | 1 | 269,000 | 0.24 ms | 0.27 ms |
+| Trivial | Async + `deferWork()` | 1 | 153,000 | 0.41 ms | 0.62 ms |
+| Trivial | Async + `deferWork()` | 8 | 183,000 | 0.32 ms | 1.3 ms |
+| 1 ms blocking call | Synchronous | 1 | 940 | 68 ms | 71 ms |
+| 1 ms blocking call | Async + `deferWork()` | 1 | 58,000 | 1.08 ms | 1.4 ms |
+| 1 ms blocking call | Async + `deferWork()` | 8 | 57,700 | 1.09 ms | 1.4 ms |
+| 50 µs of CPU work | Synchronous | 1 | 18,600 | 3.4 ms | 3.6 ms |
+| 50 µs of CPU work | Async + `deferWork()` | 1 | 17,600 | 3.4 ms | 6.7 ms |
+| 50 µs of CPU work | Async + `deferWork()` | 8 | 83,000 | 0.75 ms | 1.6 ms |
 
-"Server CPUs" is the set of cores the server process (its event loop and the threads of `deferWork()`) may run on. Absolute numbers depend on the machine, the network and the handlers; the ratios between the rows are what matters.
+"Server CPUs" is the set of cores the server process (its event loop and the threads of its pool, with the default configuration) may run on. Absolute numbers depend on the machine, the network and the handlers; the ratios between the rows are what matters.
 
 ### What the numbers mean
 
-- **A coroutine without suspension costs a few percent** (6% here, on a handler that does nothing): the frame allocation and the head copy. For handlers doing real work, the difference vanishes; still, do not turn fast synchronous handlers into coroutines without a reason.
-- **`deferWork()` costs about 10 to 15 µs of event loop time per call** in this setup, mostly the thread creation. It pays off for blocking calls lasting from a few hundred microseconds; below that, a synchronous handler is cheaper.
-- **Blocking the event loop is the worst case**: with 1 ms of blocking per request, the synchronous handler serves 25 to 60 times fewer requests, and every client waits behind the others (68 ms median latency instead of 1 to 3 ms).
-- **CPU-heavy work only benefits from `deferWork()` with spare cores**: on a single core, it adds thread overhead and is slower than a synchronous handler. Without spare cores, run more server threads (`HttpServerConfig::withNbThreads()`) instead.
+- **A coroutine without suspension costs a few percent** (2% here, on a handler that does nothing): the frame allocation and the head copy. For handlers doing real work, the difference vanishes; still, do not turn fast synchronous handlers into coroutines without a reason.
+- **`deferWork()` costs about 2 µs of event loop time per call** in this setup (3 µs of CPU in all, with the pool thread, on a single core): the handoff to the pool, the wake-up of the event loop and the resumption. It pays off for any call blocking longer than that.
+- **Blocking the event loop is the worst case**: with 1 ms of blocking per request, the synchronous handler serves 60 times fewer requests, and every client waits behind the others (68 ms median latency instead of 1.1 ms). With `deferWork()`, 64 connections each waiting 1 ms cap the load at 64,000 requests per second: the event loop is not the limit.
+- **CPU-heavy work only benefits from `deferWork()` with spare cores**: on a single core, it is slightly slower than a synchronous handler, with a longer tail latency. Without spare cores, run more server threads (`HttpServerConfig::withNbThreads()`) instead.
 
 ### Guidelines
 
 - Keep the coroutine body short: everything outside `deferWork()` runs on the event loop thread, blocking calls included.
 - Group consecutive blocking calls in one work function; chain `deferWork()` calls only when a step needs the event loop.
-- Bound the number of running work functions (see [Bound the number of running work functions](#bound-the-number-of-running-work-functions)): each one holds a thread (whose stack reserves 8 MiB of virtual memory on Linux by default, a few pages being actually used), a frame and a connection.
+- Size the thread pool for the blocking calls running at once, and bound the waiting ones (see [Size the thread pool and shed the excess load](#size-the-thread-pool-and-shed-the-excess-load)): each thread reserves 8 MiB of virtual memory for its stack on Linux by default (a few pages being actually used), and each waiting work holds a frame and a connection.
 - Set route timeouts, and timeouts in the blocking calls themselves.
 - For parallelism within one client, prefer HTTP/2 (independent streams) or several connections: an HTTP/1.1 connection serves its requests one at a time.
-- Size the server threads (`withNbThreads()`) for the work done on the event loops, and the machine for the work done in the background threads.
+- Size the server threads (`withNbThreads()`) for the work done on the event loops, and `threadPool.maxThreads` for the work done in the background.
 
 ## Common pitfalls
 
-- **Blocking in the coroutine body**: only the work function runs on a background thread. A blocking call written directly in the coroutine blocks the event loop like a synchronous handler.
+- **Blocking in the coroutine body**: only the work function runs on a thread of the pool. A blocking call written directly in the coroutine blocks the event loop like a synchronous handler.
 - **Reading the body from a work function before awaiting it**: on HTTP/1.1 the handler may start before the body is received. Await it in the coroutine, then pass it to the work function.
 - **Unsynchronized shared state**: concurrent work functions run on different threads.
-- **Unbounded concurrency**: one thread per running `deferWork()`. A slow backend can exhaust the threads of the process.
+- **One slow backend delaying all the deferred work**: the pool serves every route of the server. Work blocked on a stuck backend holds its thread, and once `maxThreads` are held, the work of the other routes waits too. Set timeouts in the blocking calls.
 - **Expecting cancellation**: a closed connection, a reset stream or a timeout does not stop a running work function.
 - **Foreign awaitables**: only aeronet's awaitables (and `std::suspend_always` / `std::suspend_never`) compile in a `RequestTask`; wrap other asynchronous APIs in `deferWork()`.
 
 ## Limitations
 
-- Each `deferWork()` call creates a thread: there is no built-in thread pool yet.
+- One thread pool per server (shared by the event loops of a `MultiHttpServer`): no per-route limit or priority.
 - Running work cannot be cancelled.
 - Request bodies are buffered (within `maxBodyBytes`) before `bodyAwaitable()` / `readBodyAsync()` complete: there is no incremental upload streaming.
 - Coroutines cannot await other coroutines (`RequestTask` is not awaitable).
@@ -688,4 +669,4 @@ Indicative measurements of a single event loop thread (one `SingleHttpServer`, r
 - Request views and their lifetime: [Memory management and string_view safety](requests.md#lifetime-of-request-data).
 - Route options (timeouts, limits): [Routing and requests](routing.md) and the [server configuration reference](../reference/server-configuration.md).
 - Runnable example: [examples/async-handlers.cpp](../../examples/async-handlers.cpp).
-- Tests: [http-async_test.cpp](../../tests/http-async_test.cpp) (`PipelinedRequestsCompletingRightAwayAroundADeferredOne` among them), [http-protocol-parity_test.cpp](../../tests/http-protocol-parity_test.cpp), [http-routing_test.cpp](../../tests/http-routing_test.cpp), [request-task_test.cpp](../../aeronet/objects/test/request-task_test.cpp). Benchmarks: `PipelinedAsyncGet` and `PipelinedDeferredGet` in [http1-pipeline_bench.cpp](../../benchmarks/internal/http1-pipeline_bench.cpp).
+- Tests: [http-async_test.cpp](../../tests/http-async_test.cpp) (`PipelinedRequestsCompletingRightAwayAroundADeferredOne` among them), [thread-pool_test.cpp](../../aeronet/sys/test/thread-pool_test.cpp), [http-protocol-parity_test.cpp](../../tests/http-protocol-parity_test.cpp), [http-routing_test.cpp](../../tests/http-routing_test.cpp), [request-task_test.cpp](../../aeronet/objects/test/request-task_test.cpp). Benchmarks: `PipelinedAsyncGet` and `PipelinedDeferredGet` in [http1-pipeline_bench.cpp](../../benchmarks/internal/http1-pipeline_bench.cpp).

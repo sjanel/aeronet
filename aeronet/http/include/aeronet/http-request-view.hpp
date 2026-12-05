@@ -18,7 +18,6 @@
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 #include <coroutine>
-#include <thread>
 #endif
 
 #include "aeronet/chrono-lite.hpp"
@@ -47,6 +46,7 @@
 
 #include "aeronet/async-await-state.hpp"
 #include "aeronet/async-resume-poster.hpp"
+#include "aeronet/thread-pool-task.hpp"
 #endif
 
 namespace aeronet {
@@ -129,92 +129,91 @@ class HttpRequestView {
   //     return slowDatabaseQuery();  // blocking I/O is fine here
   //   });
   //
-  // The coroutine suspends immediately, the work function executes on a new thread, and when complete,
-  // the server's event loop is notified to resume the coroutine with the result.
+  // The coroutine suspends immediately, the work function executes on a thread of the thread pool of the server, and
+  // when complete, the server's event loop is notified to resume the coroutine with the result.
   // The coroutine frame and the request are kept alive until the work completed, even if the connection (or the HTTP/2
-  // stream) is closed meanwhile: a work function may thus capture them by reference.
+  // stream) is closed meanwhile: a work function may thus capture them by reference. So is this awaitable, living in
+  // the coroutine frame: it is the task queued in the thread pool, with the work and its result (nothing is allocated).
   //
   // Exception handling: If the work function throws, the exception is captured and rethrown when
-  // await_resume() is called, propagating it through the coroutine normally. The same goes for a failure to start the
-  // background thread (std::system_error).
+  // await_resume() is called, propagating it through the coroutine normally. The same goes for work that the thread
+  // pool rejects (std::system_error, see ThreadPoolConfig).
   template <typename Result, typename WorkFn>
-  class DeferredWorkAwaitable {
+  class DeferredWorkAwaitable : private ThreadPoolTask {
    public:
     using AeronetAwaitableTag = void;
 
     DeferredWorkAwaitable(HttpRequestView& request, WorkFn work)
-        : _request(request),
-          _work(std::move(work)),
-          _state(std::make_shared<State>()),
-          _resumePoster(request.asyncResumePoster()) {}
+        : ThreadPoolTask{&Run}, _request(request), _resumePoster(request.asyncResumePoster()), _work(std::move(work)) {}
+
+    // Queued in the thread pool by address.
+    DeferredWorkAwaitable(const DeferredWorkAwaitable&) = delete;
+    DeferredWorkAwaitable(DeferredWorkAwaitable&&) = delete;
+    DeferredWorkAwaitable& operator=(const DeferredWorkAwaitable&) = delete;
+    DeferredWorkAwaitable& operator=(DeferredWorkAwaitable&&) = delete;
+
+    ~DeferredWorkAwaitable() = default;
 
     [[nodiscard]] bool await_ready() const noexcept { return false; }
 
     bool await_suspend(std::coroutine_handle<> handle) noexcept {
-      try {
-        std::thread([handle, work = std::optional<WorkFn>(std::move(_work)), state = _state,
-                     resumePoster = _resumePoster] mutable {
-          try {
-            if constexpr (std::is_void_v<Result>) {
-              (*work)();
-            } else {
-              state->result.emplace((*work)());
-            }
-          } catch (...) {
-            state->exception = std::current_exception();
-          }
-          // Its captures are destroyed before the completion is posted: once it is, the handler can complete and the
-          // server stop, destroying what they may refer to (a connection pool for instance). Reset instead of moved to
-          // a local: a const capture is copied by a move, the original then living until the end of this thread.
-          work.reset();
-          // Hand the result over to the event loop before resuming it: the awaitable keeps it alive until the coroutine
-          // consumed it, so that it (and a captured exception) is always destroyed by the event loop thread, never by
-          // this one concurrently with its use.
-          state.reset();
-          try {
-            resumePoster(handle);
-          } catch (const std::exception& ex) {
-            // Only fails on memory exhaustion: the coroutine is then never resumed.
-            // Logging is delegated to a non-template free function (defined in http-request-view.cpp) so the
-            // (heavy) logging dependency stays out of this widely-included header.
-            LogAsyncCallbackPostFailure(ex.what());
-          }
-        }).detach();
-      } catch (...) {
-        // No thread could be started (std::system_error): resume right away, await_resume() rethrowing the error.
-        _state->exception = std::current_exception();
-        return false;
-      }
-      // Marked once the thread is started only: the event loop running this coroutine cannot process its completion
-      // before this function returns.
-      _request.markAwaitingCallback();
-      return true;
+      _handle = handle;
+      // Rejected work resumes right away, await_resume() rethrowing the error.
+      return _request.deferToThreadPool(*this, _exception);
     }
 
     Result await_resume() {
-      if (_state->exception) {
-        std::rethrow_exception(_state->exception);
+      if (_exception) {
+        std::rethrow_exception(_exception);
       }
       if constexpr (std::is_void_v<Result>) {
         return;
       } else {
-        return std::move(*_state->result);
+        return std::move(*_result);
       }
     }
 
    private:
     struct NoResult {};
 
-    struct State {
-      // std::optional: Result does not need to be default constructible.
-      std::conditional_t<std::is_void_v<Result>, NoResult, std::optional<Result>> result;
-      std::exception_ptr exception;
-    };
+    // Runs on a thread of the pool, concurrently with the event loop, which does not use this awaitable until the
+    // resumption of the coroutine is posted.
+    static void Run(ThreadPoolTask& task) noexcept {
+      auto& self = static_cast<DeferredWorkAwaitable&>(task);
+      try {
+        if constexpr (std::is_void_v<Result>) {
+          (*self._work)();
+        } else {
+          self._result.emplace((*self._work)());
+        }
+      } catch (...) {
+        self._exception = std::current_exception();
+      }
+      // Its captures are destroyed before the completion is posted: once it is, the handler can complete and the server
+      // stop, destroying what they may refer to (a connection pool for instance). The result (and a captured exception)
+      // is destroyed by the event loop, with the coroutine frame.
+      self._work.reset();
+      // Once posted, the coroutine may resume and destroy this awaitable.
+      const AsyncResumePoster resumePoster = self._resumePoster;
+      const std::coroutine_handle<> handle = self._handle;
+      try {
+        resumePoster(handle);
+      } catch (const std::exception& ex) {
+        // Only fails on memory exhaustion: the coroutine is then never resumed.
+        // Logging is delegated to a non-template free function (defined in http-request-view.cpp) so the
+        // (heavy) logging dependency stays out of this widely-included header.
+        LogAsyncCallbackPostFailure(ex.what());
+      }
+    }
 
     HttpRequestView& _request;
-    WorkFn _work;
-    std::shared_ptr<State> _state;
     AsyncResumePoster _resumePoster;
+    std::coroutine_handle<> _handle;
+    std::exception_ptr _exception;
+    // std::optional: destroyed by the thread of the pool once run, and Result does not need to be default
+    // constructible.
+    std::optional<WorkFn> _work;
+    std::conditional_t<std::is_void_v<Result>, NoResult, std::optional<Result>> _result;
   };
 #endif
 
@@ -407,8 +406,10 @@ class HttpRequestView {
   // This is the idiomatic way to perform blocking operations (database queries, API calls, file I/O)
   // in async handlers without blocking the server's event loop.
   //
-  // The work function executes on a detached thread. When it completes, the server's event loop
-  // is notified and the coroutine resumes with the result.
+  // The work function executes on a thread of the thread pool of the server (shared by all the event loops of a
+  // MultiHttpServer, see ThreadPoolConfig), in submission order. When it completes, the server's event loop is notified
+  // and the coroutine resumes with the result. Work rejected by the pool (queue full, no thread) is not run: co_await
+  // throws std::system_error with std::errc::resource_unavailable_try_again.
   //
   // Usage:
   //   auto user = co_await req.deferWork([userId = std::string(userId)] {
@@ -839,6 +840,11 @@ class HttpRequestView {
     assert(_pAsyncAwait != nullptr && _pAsyncAwait->resumePoster.pPost != nullptr);
     return _pAsyncAwait->resumePoster;
   }
+
+  // Queues the deferred work 'task' of a coroutine of this request in the thread pool of the server, and marks the
+  // coroutine waiting for it. Returns false if the pool rejects it, 'error' then holding the std::system_error to
+  // rethrow.
+  bool deferToThreadPool(ThreadPoolTask& task, std::exception_ptr& error) const noexcept;
 #endif
 
   [[nodiscard]] HttpResponse::Options makeResponseOptions() const noexcept;
