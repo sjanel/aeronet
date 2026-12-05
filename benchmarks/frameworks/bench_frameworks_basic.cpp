@@ -1,6 +1,5 @@
 #include <benchmark/benchmark.h>
 
-#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -21,6 +20,7 @@
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-server-config.hpp"
+#include "aeronet/http-status-code.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/lower-ascii-key.hpp"
 #include "aeronet/single-http-server.hpp"
@@ -31,6 +31,7 @@
 #include <drogon/drogon.h>  // IWYU pragma: export
 #endif
 #ifdef AERONET_BENCH_ENABLE_OATPP
+#include <charconv>
 #include <oatpp/core/Types.hpp>
 #include <oatpp/core/async/Coroutine.hpp>
 #include <oatpp/core/async/Executor.hpp>
@@ -69,7 +70,7 @@ struct AeronetServerRunner {
           HttpServerConfig cfg{};
           cfg.maxRequestsPerConnection = 1000000;  // allow plenty of persistent reuse for benchmarks
           cfg.maxHeaderBytes = 256U * 1024;        // allow large headers for benchmarks
-          cfg.maxBodyBytes = 1UL << 25;
+          cfg.maxBodyBytes = 1UL << 25U;
           cfg.withTcpNoDelay();  // disable Nagle's algorithm for more consistent latency measurements
           return cfg;
         }()) {

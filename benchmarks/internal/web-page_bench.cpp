@@ -18,6 +18,7 @@
 
 #include "aeronet/address-space.hpp"
 #include "aeronet/http-status-code.hpp"
+#include "aeronet/internal/web-session.hpp"
 #include "aeronet/timedef.hpp"
 #include "aeronet/web-client-config.hpp"
 #include "aeronet/web-client.hpp"
@@ -38,7 +39,7 @@ internal::JsLimits Limits(const WebClientConfig& config) {
 
 void BM_JsEngine(benchmark::State& state) {
   const WebClientConfig config;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     internal::JsEngine engine(Limits(config));
     benchmark::DoNotOptimize(engine.context());
   }
@@ -47,7 +48,7 @@ BENCHMARK(BM_JsEngine);
 
 // The first page of a WebClient also compiles the JavaScript part of the Web APIs (later pages read its bytecode).
 void BM_FirstPageOfASession(benchmark::State& state) {
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     internal::WebSession session{WebClientConfig{}};
     internal::Page page(session, "https://example.com/", http::StatusCodeOK, kSmallPage, "text/html",
                         AddressSpace::Public);
@@ -58,7 +59,7 @@ BENCHMARK(BM_FirstPageOfASession);
 
 void BM_PageSetup(benchmark::State& state) {
   internal::WebSession session{WebClientConfig{}};
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     internal::Page page(session, "https://example.com/", http::StatusCodeOK, kSmallPage, "text/html",
                         AddressSpace::Public);
     benchmark::DoNotOptimize(page.context());
@@ -70,7 +71,7 @@ BENCHMARK(BM_PageSetup);
 // and run on the first use of one of them.
 void BM_PageSetupWithNetworkApi(benchmark::State& state) {
   internal::WebSession session{WebClientConfig{}};
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     internal::Page page(session, "https://example.com/", http::StatusCodeOK, kSmallPage, "text/html",
                         AddressSpace::Public);
     auto result = page.evaluate("typeof fetch", std::chrono::seconds{10});
@@ -82,7 +83,7 @@ BENCHMARK(BM_PageSetupWithNetworkApi);
 // The same with the first use of the observers and media queries (matchMedia()), then of Intl.
 void RunPageSetupWith(benchmark::State& state, std::string_view script) {
   internal::WebSession session{WebClientConfig{}};
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     internal::Page page(session, "https://example.com/", http::StatusCodeOK, kSmallPage, "text/html",
                         AddressSpace::Public);
     auto result = page.evaluate(script, std::chrono::seconds{10});
@@ -118,7 +119,7 @@ void RunLoop(benchmark::State& state, std::string_view statement, std::string_vi
       "const text = document.querySelector('.price').firstChild; " +
       std::string(setup) + "; for (let i = 0; i < " + std::to_string(kLoopIterations) + "; ++i) { " +
       std::string(statement) + "; } n }";
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     auto result = page.evaluate(script, std::chrono::seconds{10});
     benchmark::DoNotOptimize(result);
   }
@@ -191,7 +192,7 @@ void BM_EvaluateOverhead(benchmark::State& state) {
   internal::WebSession session{WebClientConfig{}};
   internal::Page page(session, "https://example.com/", http::StatusCodeOK, kSmallPage, "text/html",
                       AddressSpace::Public);
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     auto result = page.evaluate("0", std::chrono::seconds{10});
     benchmark::DoNotOptimize(result);
   }
@@ -206,7 +207,7 @@ void RunPage(benchmark::State& state, std::string_view statement) {
   internal::WebSession session{WebClientConfig{}};
   const std::string html = std::string(kSmallPage) + "<script>for (let i = 0; i < " + std::to_string(kPageLoopItems) +
                            "; ++i) { " + std::string(statement) + "; }</script>";
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     internal::Page page(session, "https://example.com/", http::StatusCodeOK, html, "text/html", AddressSpace::Public);
     internal::Page::Outcome outcome = page.run(nullptr, LoadState::NetworkIdle, SteadyClock::time_point::max());
     benchmark::DoNotOptimize(outcome);
@@ -246,7 +247,7 @@ void RunLargeScript(benchmark::State& state, std::size_t maxScriptCacheBytes) {
         .append(" + b; return c > 10 ? [c, a, b].join('-') : { a, b, c, d: `${a}:${b}` }; }\n");
   }
   html.append("window.done = typeof f1999;</script>");
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     internal::Page page(session, "https://example.com/", http::StatusCodeOK, html, "text/html", AddressSpace::Public);
     internal::Page::Outcome outcome = page.run(nullptr, LoadState::Load, SteadyClock::time_point::max());
     benchmark::DoNotOptimize(outcome);

@@ -28,7 +28,6 @@
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-server-config.hpp"
-#include "aeronet/native-handle.hpp"
 #include "aeronet/single-http-server.hpp"
 #include "aeronet/socket-ops.hpp"
 #include "aeronet/test_util.hpp"
@@ -64,7 +63,7 @@ constexpr std::string_view kDeferredGet = "GET /deferred HTTP/1.1\r\nHost: local
 #endif
 
 class PipelineFixture : public benchmark::Fixture {
- protected:
+ public:
   // Argument 0: the number of pipelined requests of a batch. Argument 1: whether TCP_NODELAY is set (the default
   // configuration does not set it on plaintext HTTP/1.1 connections).
   void SetUp(const benchmark::State& state) override {
@@ -105,6 +104,7 @@ class PipelineFixture : public benchmark::Fixture {
     server.reset();
   }
 
+ protected:
   // Receives exactly nbBytes (the responses all have the same size). Returns false on error or timeout.
   [[nodiscard]] bool recvExactly(std::size_t nbBytes) {
     while (nbBytes != 0) {
@@ -196,8 +196,6 @@ class PipelineFixture : public benchmark::Fixture {
   std::string recvBuffer;
 };
 
-}  // namespace
-
 BENCHMARK_DEFINE_F(PipelineFixture, PipelinedGet)(benchmark::State& state) { run(state, kGet); }
 BENCHMARK_REGISTER_F(PipelineFixture, PipelinedGet)
     ->ArgsProduct({{1, 8, 64, 512, 4096}, {0, 1}})
@@ -248,6 +246,7 @@ BENCHMARK_REGISTER_F(PipelineFixture, ChunkedUpload)
     ->ArgNames({"bodyKiB", "nodelay"})
     ->UseRealTime();
 
+}  // namespace
 }  // namespace aeronet
 
 BENCHMARK_MAIN();

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "aeronet/compression-config.hpp"
 #include "aeronet/compression-test-helpers.hpp"
@@ -16,6 +17,7 @@
 #include "aeronet/http-client-error.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-response.hpp"
+#include "aeronet/http-status-code.hpp"
 #include "aeronet/internal/response-streamer.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/response-body-sink.hpp"
@@ -43,7 +45,7 @@ class CountingSink final : public ResponseBodySink {
 // test::SupportedEncodings(), received in pieces of state.range(1) bytes.
 void BM_StreamDecodedBody(benchmark::State& state) {
   const auto encodings = test::SupportedEncodings();
-  if (static_cast<std::size_t>(state.range(0)) >= encodings.size()) {
+  if (std::cmp_greater_equal(state.range(0), encodings.size())) {
     state.SkipWithMessage("encoding not compiled in");
     return;
   }
@@ -57,7 +59,7 @@ void BM_StreamDecodedBody(benchmark::State& state) {
   internal::HttpClientCodec codec(CompressionConfig{});
   internal::ResponseStreamer streamer;
   CountingSink sink;
-  for ([[maybe_unused]] auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     streamer.beginRequest(&sink, config, codec);
     streamer.beginExchange(false, false, false);
     HttpResponse head(http::StatusCodeOK);

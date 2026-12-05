@@ -74,7 +74,7 @@ void BM_ParseChunkSizeLines(benchmark::State& state) {
   std::size_t maxChunkSize = std::size_t{256} << 20U;
   benchmark::DoNotOptimize(maxLineSize);
   benchmark::DoNotOptimize(maxChunkSize);
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     benchmark::DoNotOptimize(asClient ? WalkChunksAsClient(body) : WalkChunksAsServer(body, maxLineSize, maxChunkSize));
   }
   state.SetItemsProcessed(state.iterations() * static_cast<int64_t>(kNbChunks));
@@ -103,7 +103,7 @@ AERONET_NOINLINE std::size_t WalkHexDigitChain(std::string_view body) {
 template <auto HexDigitFn>
 void BM_HexDigitChain(benchmark::State& state) {
   const std::string body = MakeChunkedBody(16);
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     benchmark::DoNotOptimize(WalkHexDigitChain<HexDigitFn>(body));
   }
   state.SetItemsProcessed(state.iterations() * static_cast<int64_t>(kNbChunks));
@@ -131,13 +131,13 @@ AERONET_NOINLINE std::size_t PercentDecode(std::string_view encoded, char* out) 
 template <auto HexDigitFn>
 void BM_HexDigitPercentDecode(benchmark::State& state) {
   static constexpr std::size_t kNbBytes = 4096;
-  std::mt19937 rng(42);
+  std::mt19937 rng(42);  // NOLINT(bugprone-random-generator-seed): reproducible workload
   std::string encoded;
   for (std::size_t bytePos = 0; bytePos < kNbBytes; ++bytePos) {
     encoded += std::format("%{:02X}", rng() & 0xFFU);
   }
   std::string decoded(kNbBytes, '\0');
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     benchmark::DoNotOptimize(PercentDecode<HexDigitFn>(encoded, decoded.data()));
   }
   state.SetBytesProcessed(state.iterations() * static_cast<int64_t>(kNbBytes));

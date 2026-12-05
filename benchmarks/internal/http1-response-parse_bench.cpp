@@ -53,7 +53,7 @@ std::string MakeIdentityResponse(std::size_t bodyBytes) {
 // response-header storage or body assembly dominating the measurement.
 std::string MakeHeadOnlyResponse(std::size_t headerCount, std::size_t valueBytes) {
   std::string raw = "HTTP/1.1 204 No Content\r\n";
-  raw.reserve(raw.size() + headerCount * (sizeof("Content-Type: \r\n") - 1U + valueBytes) + 2U);
+  raw.reserve(raw.size() + (headerCount * (sizeof("Content-Type: \r\n") - 1U + valueBytes)) + 2U);
   for (std::size_t idx = 0; idx < headerCount; ++idx) {
     raw.append("Content-Type: ");
     raw.append(valueBytes, 'x');
@@ -67,7 +67,7 @@ void BM_ChunkedTransferBody(benchmark::State& state) {
   std::string response =
       MakeChunkedResponse(static_cast<std::size_t>(state.range(0)), static_cast<std::size_t>(state.range(1)));
   RawChars bodyBuf;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     HttpResponse resp;
     Http1ResponseParser parser(bodyBuf);
     parser.reset(false);
@@ -83,7 +83,7 @@ void BM_IdentityTransferBody(benchmark::State& state) {
   const std::string response = MakeIdentityResponse(static_cast<std::size_t>(state.range(0)));
   RawChars bodyBuf;
   RawChars receiveBuffer(response.size());
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     receiveBuffer.assign(response);
     HttpResponse resp;
     Http1ResponseParser parser(bodyBuf);
@@ -100,7 +100,7 @@ void BM_ResponseHeadScan(benchmark::State& state) {
   std::string response =
       MakeHeadOnlyResponse(static_cast<std::size_t>(state.range(0)), static_cast<std::size_t>(state.range(1)));
   RawChars bodyBuf;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     HttpResponse resp;
     Http1ResponseParser parser(bodyBuf);
     parser.reset(false);
@@ -130,7 +130,7 @@ void BM_ResponseConnectionHeader(benchmark::State& state) {
   }
   response.append(http::CRLF);
   RawChars bodyBuf;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     HttpResponse resp;
     Http1ResponseParser parser(bodyBuf);
     parser.reset(false);
@@ -171,7 +171,7 @@ void BM_StreamChunkedBody(benchmark::State& state) {
   CountingSink sink;
   ResponseBodySink* pSink = &sink;
   benchmark::DoNotOptimize(pSink);  // a sink of unknown type, as for the engine
-  for ([[maybe_unused]] auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     HttpResponse resp;
     Http1ResponseParser parser(bodyBuf);
     parser.reset(false, /*streamHead=*/true);
@@ -203,7 +203,7 @@ void BM_StreamChunkedBody(benchmark::State& state) {
   state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) * static_cast<int64_t>(response.size()));
 }
 BENCHMARK(BM_StreamChunkedBody)
-    ->ArgsProduct({{1L << 20}, {16, 256, 1024, 16384}})
+    ->ArgsProduct({{1UL << 20U}, {16, 256, 1024, 16384}})
     ->ArgNames({"body", "chunk"})
     ->Unit(benchmark::kMicrosecond);
 

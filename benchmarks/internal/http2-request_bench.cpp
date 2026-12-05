@@ -11,10 +11,12 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "aeronet/connection-state.hpp"
+#include "aeronet/format-lite.hpp"
 #include "aeronet/hpack.hpp"
-#include "aeronet/http-header.hpp"
+#include "aeronet/http-header-view.hpp"
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-server-config.hpp"
@@ -28,7 +30,6 @@
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/router.hpp"
 #include "aeronet/sv-buffer.hpp"
-#include "aeronet/vector.hpp"
 
 namespace aeronet::http2 {
 namespace {
@@ -118,7 +119,7 @@ class Http2RequestBench {
     _streamId += 2;
     if (feed(_frame) < _responseBody.size()) [[unlikely]] {
       // The benchmark would go on, reporting the cost of requests that are only decoded, or refused.
-      std::fprintf(stderr, "HTTP/2 request on stream %u was not answered\n", _streamId - 2U);
+      std::fputs(Format("HTTP/2 request on stream {} was not answered\n", _streamId - 2U).c_str(), stderr);
       std::abort();
     }
 
@@ -155,8 +156,10 @@ class Http2RequestBench {
       const auto res = _handler.processInput(input);
       if (res.bytesConsumed == 0 || res.action == ProtocolProcessResult::Action::Close ||
           res.action == ProtocolProcessResult::Action::CloseImmediate) {
-        std::fprintf(stderr, "HTTP/2 connection stopped processing at stream %u (action %d)\n", _streamId,
-                     static_cast<int>(res.action));
+        std::fputs(Format("HTTP/2 connection stopped processing at stream {} (action {})\n", _streamId,
+                          static_cast<int>(res.action))
+                       .c_str(),
+                   stderr);
         std::abort();
       }
       input = input.subspan(res.bytesConsumed);
@@ -251,8 +254,8 @@ class Http2ParallelDownloadsBench {
     std::size_t nbRounds = 0;
     while (_handler.hasRequestsInProgress()) {
       const int32_t window = _handler.connection().connectionSendWindow();
-      if (++nbRounds > _body.size() * nbStreams || window == static_cast<int32_t>(kDefaultInitialWindowSize)) {
-        std::fprintf(stderr, "HTTP/2 downloads stalled before stream %u\n", _streamId);
+      if (++nbRounds > _body.size() * nbStreams || std::cmp_equal(window, kDefaultInitialWindowSize)) {
+        std::fputs(Format("HTTP/2 downloads stalled before stream {}\n", _streamId).c_str(), stderr);
         std::abort();
       }
       _input.clear();
@@ -280,7 +283,7 @@ class Http2ParallelDownloadsBench {
     while (!input.empty()) {
       const std::size_t bytesConsumed = _handler.processInput(input).bytesConsumed;
       if (bytesConsumed == 0) {
-        std::fprintf(stderr, "HTTP/2 connection stopped processing at stream %u\n", _streamId);
+        std::fputs(Format("HTTP/2 connection stopped processing at stream {}\n", _streamId).c_str(), stderr);
         std::abort();
       }
       input = input.subspan(bytesConsumed);

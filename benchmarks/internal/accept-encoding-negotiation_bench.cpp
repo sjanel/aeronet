@@ -20,7 +20,7 @@ static_assert(kLongValue.size() > EncodingSelector::kMaxCachedAcceptEncodingSize
 // Requests of clients sending the same value, the common case: negotiated once, then answered by the cache.
 void BM_NegotiateSameValue(benchmark::State& state) {
   EncodingSelector selector{CompressionConfig{}};
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     benchmark::DoNotOptimize(selector.negotiateAcceptEncoding(kBrowserValue));
   }
 }
@@ -29,14 +29,14 @@ void BM_NegotiateSameValue(benchmark::State& state) {
 void BM_NegotiateAlternatingValues(benchmark::State& state) {
   EncodingSelector selector{CompressionConfig{}};
   std::size_t pos = 0;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     benchmark::DoNotOptimize(selector.negotiateAcceptEncoding((++pos % 2) == 0 ? kBrowserValue : kOtherValue));
   }
 }
 
 void BM_NegotiateLongValue(benchmark::State& state) {
   EncodingSelector selector{CompressionConfig{}};
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     benchmark::DoNotOptimize(selector.negotiateAcceptEncoding(kLongValue));
   }
 }

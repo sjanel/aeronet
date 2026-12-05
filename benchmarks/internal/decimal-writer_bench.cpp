@@ -23,6 +23,7 @@
 #include <benchmark/benchmark.h>
 
 #include <charconv>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <random>
@@ -67,18 +68,16 @@ std::vector<T> MakeRandomValues(std::size_t count, T lo, T hi, uint32_t seed = 4
   return values;
 }
 
-}  // namespace
-
 // -----------------------------------------------------------------------------
 // 1. Full-range random values: realistic mixed workload.
 // -----------------------------------------------------------------------------
 
 template <typename T>
-static void BM_WriteInt_Random(benchmark::State& state) {
+void BM_WriteInt_Random(benchmark::State& state) {
   auto values = MakeRandomValues<T>(kDataSetSize, std::numeric_limits<T>::min(), std::numeric_limits<T>::max());
   char buf[kBufSize];
   std::size_t idx = 0;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     char* end = WriteInt(buf, values[idx], ndigits(values[idx]));
     benchmark::DoNotOptimize(buf);
     benchmark::DoNotOptimize(end);
@@ -88,11 +87,11 @@ static void BM_WriteInt_Random(benchmark::State& state) {
 }
 
 template <typename T>
-static void BM_ToChars_Random(benchmark::State& state) {
+void BM_ToChars_Random(benchmark::State& state) {
   auto values = MakeRandomValues<T>(kDataSetSize, std::numeric_limits<T>::min(), std::numeric_limits<T>::max());
   char buf[kBufSize];
   std::size_t idx = 0;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     auto res = std::to_chars(buf, buf + kBufSize, values[idx]);
     benchmark::DoNotOptimize(buf);
     benchmark::DoNotOptimize(res.ptr);
@@ -151,19 +150,19 @@ struct BoundsU32 {
 };
 
 constexpr BoundsU32 kU32Bounds[]{
-    {1, 0u, 9u}, {3, 100u, 999u}, {5, 10000u, 99999u}, {7, 1000000u, 9999999u}, {10, 1000000000u, 4294967295u},
+    {1, 0U, 9U}, {3, 100U, 999U}, {5, 10000U, 99999U}, {7, 1000000U, 9999999U}, {10, 1000000000U, 4294967295U},
 };
 
 }  // namespace digit_ranges
 
-static void BM_WriteU64_FixedDigits(benchmark::State& state) {
-  const auto& b = digit_ranges::kU64Bounds[state.range(0)];
-  state.SetLabel(std::to_string(b.digits) + "_digits");
-  auto values = MakeRandomValues<uint64_t>(kDataSetSize, b.lo, b.hi);
+void BM_WriteU64_FixedDigits(benchmark::State& state) {
+  const auto& bounds = digit_ranges::kU64Bounds[state.range(0)];
+  state.SetLabel(std::to_string(bounds.digits) + "_digits");
+  auto values = MakeRandomValues<uint64_t>(kDataSetSize, bounds.lo, bounds.hi);
   char buf[kBufSize];
   std::size_t idx = 0;
-  for (auto _ : state) {
-    char* end = WriteU64(buf, values[idx], b.digits);
+  for ([[maybe_unused]] auto iter : state) {
+    char* end = WriteU64(buf, values[idx], bounds.digits);
     benchmark::DoNotOptimize(buf);
     benchmark::DoNotOptimize(end);
     idx = (idx + 1) & (kDataSetSize - 1);
@@ -172,13 +171,13 @@ static void BM_WriteU64_FixedDigits(benchmark::State& state) {
 }
 BENCHMARK(BM_WriteU64_FixedDigits)->DenseRange(0, 6);
 
-static void BM_ToCharsU64_FixedDigits(benchmark::State& state) {
-  const auto& b = digit_ranges::kU64Bounds[state.range(0)];
-  state.SetLabel(std::to_string(b.digits) + "_digits");
-  auto values = MakeRandomValues<uint64_t>(kDataSetSize, b.lo, b.hi);
+void BM_ToCharsU64_FixedDigits(benchmark::State& state) {
+  const auto& bounds = digit_ranges::kU64Bounds[state.range(0)];
+  state.SetLabel(std::to_string(bounds.digits) + "_digits");
+  auto values = MakeRandomValues<uint64_t>(kDataSetSize, bounds.lo, bounds.hi);
   char buf[kBufSize];
   std::size_t idx = 0;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     auto res = std::to_chars(buf, buf + kBufSize, values[idx]);
     benchmark::DoNotOptimize(buf);
     benchmark::DoNotOptimize(res.ptr);
@@ -188,14 +187,14 @@ static void BM_ToCharsU64_FixedDigits(benchmark::State& state) {
 }
 BENCHMARK(BM_ToCharsU64_FixedDigits)->DenseRange(0, 6);
 
-static void BM_WriteU32_FixedDigits(benchmark::State& state) {
-  const auto& b = digit_ranges::kU32Bounds[state.range(0)];
-  state.SetLabel(std::to_string(b.digits) + "_digits");
-  auto values = MakeRandomValues<uint32_t>(kDataSetSize, b.lo, b.hi);
+void BM_WriteU32_FixedDigits(benchmark::State& state) {
+  const auto& bounds = digit_ranges::kU32Bounds[state.range(0)];
+  state.SetLabel(std::to_string(bounds.digits) + "_digits");
+  auto values = MakeRandomValues<uint32_t>(kDataSetSize, bounds.lo, bounds.hi);
   char buf[kBufSize];
   std::size_t idx = 0;
-  for (auto _ : state) {
-    char* end = WriteU32(buf, values[idx], b.digits);
+  for ([[maybe_unused]] auto iter : state) {
+    char* end = WriteU32(buf, values[idx], bounds.digits);
     benchmark::DoNotOptimize(buf);
     benchmark::DoNotOptimize(end);
     idx = (idx + 1) & (kDataSetSize - 1);
@@ -204,13 +203,13 @@ static void BM_WriteU32_FixedDigits(benchmark::State& state) {
 }
 BENCHMARK(BM_WriteU32_FixedDigits)->DenseRange(0, 4);
 
-static void BM_ToCharsU32_FixedDigits(benchmark::State& state) {
-  const auto& b = digit_ranges::kU32Bounds[state.range(0)];
-  state.SetLabel(std::to_string(b.digits) + "_digits");
-  auto values = MakeRandomValues<uint32_t>(kDataSetSize, b.lo, b.hi);
+void BM_ToCharsU32_FixedDigits(benchmark::State& state) {
+  const auto& bounds = digit_ranges::kU32Bounds[state.range(0)];
+  state.SetLabel(std::to_string(bounds.digits) + "_digits");
+  auto values = MakeRandomValues<uint32_t>(kDataSetSize, bounds.lo, bounds.hi);
   char buf[kBufSize];
   std::size_t idx = 0;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     auto res = std::to_chars(buf, buf + kBufSize, values[idx]);
     benchmark::DoNotOptimize(buf);
     benchmark::DoNotOptimize(res.ptr);
@@ -238,10 +237,10 @@ BENCHMARK(BM_ToCharsU32_FixedDigits)->DenseRange(0, 4);
 // as "escaped" on every iteration forces the compiler to treat it as opaque,
 // giving both implementations a fair, non-hoistable measurement.
 #define EDGE_BENCH(NAME, TYPE, VALUE_EXPR)                  \
-  static void BM_WriteInt_##NAME(benchmark::State& state) { \
+  void BM_WriteInt_##NAME(benchmark::State& state) {        \
     TYPE value = (VALUE_EXPR);                              \
     char buf[kBufSize];                                     \
-    for (auto _ : state) {                                  \
+    for ([[maybe_unused]] auto iter : state) {              \
       benchmark::DoNotOptimize(value);                      \
       char* end = WriteInt(buf, value, ndigits(value));     \
       benchmark::DoNotOptimize(buf);                        \
@@ -249,10 +248,10 @@ BENCHMARK(BM_ToCharsU32_FixedDigits)->DenseRange(0, 4);
     }                                                       \
   }                                                         \
   BENCHMARK(BM_WriteInt_##NAME);                            \
-  static void BM_ToChars_##NAME(benchmark::State& state) {  \
+  void BM_ToChars_##NAME(benchmark::State& state) {         \
     TYPE value = (VALUE_EXPR);                              \
     char buf[kBufSize];                                     \
-    for (auto _ : state) {                                  \
+    for ([[maybe_unused]] auto iter : state) {              \
       benchmark::DoNotOptimize(value);                      \
       auto res = std::to_chars(buf, buf + kBufSize, value); \
       benchmark::DoNotOptimize(buf);                        \
@@ -290,43 +289,43 @@ EDGE_BENCH(I64_Min, int64_t, std::numeric_limits<int64_t>::min());
 //    back to back into one buffer.
 // -----------------------------------------------------------------------------
 
-static void BM_WriteInt_MultiField(benchmark::State& state) {
-  auto ids = MakeRandomValues<uint32_t>(kDataSetSize, 0u, std::numeric_limits<uint32_t>::max());
+void BM_WriteInt_MultiField(benchmark::State& state) {
+  auto ids = MakeRandomValues<uint32_t>(kDataSetSize, 0U, std::numeric_limits<uint32_t>::max());
   auto lengths = MakeRandomValues<uint64_t>(kDataSetSize, 0ULL, std::numeric_limits<uint64_t>::max());
-  auto ports = MakeRandomValues<uint16_t>(kDataSetSize, 0u, std::numeric_limits<uint16_t>::max());
+  auto ports = MakeRandomValues<uint16_t>(kDataSetSize, 0U, std::numeric_limits<uint16_t>::max());
   char buf[128];
   std::size_t idx = 0;
-  for (auto _ : state) {
-    char* p = buf;
-    p = WriteU32(p, ids[idx], ndigits(ids[idx]));
-    *p++ = ',';
-    p = WriteU64(p, lengths[idx], ndigits(lengths[idx]));
-    *p++ = ',';
-    p = WriteU16(p, ports[idx], ndigits(ports[idx]));
+  for ([[maybe_unused]] auto iter : state) {
+    char* pData = buf;
+    pData = WriteU32(pData, ids[idx], ndigits(ids[idx]));
+    *pData++ = ',';
+    pData = WriteU64(pData, lengths[idx], ndigits(lengths[idx]));
+    *pData++ = ',';
+    pData = WriteU16(pData, ports[idx], ndigits(ports[idx]));
     benchmark::DoNotOptimize(buf);
-    benchmark::DoNotOptimize(p);
+    benchmark::DoNotOptimize(pData);
     idx = (idx + 1) & (kDataSetSize - 1);
   }
   state.SetItemsProcessed(state.iterations());
 }
 BENCHMARK(BM_WriteInt_MultiField);
 
-static void BM_ToChars_MultiField(benchmark::State& state) {
-  auto ids = MakeRandomValues<uint32_t>(kDataSetSize, 0u, std::numeric_limits<uint32_t>::max());
+void BM_ToChars_MultiField(benchmark::State& state) {
+  auto ids = MakeRandomValues<uint32_t>(kDataSetSize, 0U, std::numeric_limits<uint32_t>::max());
   auto lengths = MakeRandomValues<uint64_t>(kDataSetSize, 0ULL, std::numeric_limits<uint64_t>::max());
-  auto ports = MakeRandomValues<uint16_t>(kDataSetSize, 0u, std::numeric_limits<uint16_t>::max());
+  auto ports = MakeRandomValues<uint16_t>(kDataSetSize, 0U, std::numeric_limits<uint16_t>::max());
   char buf[128];
   std::size_t idx = 0;
-  for (auto _ : state) {
-    char* p = buf;
+  for ([[maybe_unused]] auto iter : state) {
+    char* pData = buf;
     // The bounds leave room for the separators, as to_chars returns its 'last' argument when out of space.
-    p = std::to_chars(p, buf + 126, ids[idx]).ptr;
-    *p++ = ',';
-    p = std::to_chars(p, buf + 127, lengths[idx]).ptr;
-    *p++ = ',';
-    p = std::to_chars(p, buf + 128, ports[idx]).ptr;
+    pData = std::to_chars(pData, buf + 126, ids[idx]).ptr;
+    *pData++ = ',';
+    pData = std::to_chars(pData, buf + 127, lengths[idx]).ptr;
+    *pData++ = ',';
+    pData = std::to_chars(pData, buf + 128, ports[idx]).ptr;
     benchmark::DoNotOptimize(buf);
-    benchmark::DoNotOptimize(p);
+    benchmark::DoNotOptimize(pData);
     idx = (idx + 1) & (kDataSetSize - 1);
   }
   state.SetItemsProcessed(state.iterations());
@@ -339,11 +338,11 @@ BENCHMARK(BM_ToChars_MultiField);
 //    since the dispatch is resolved entirely at compile time.
 // -----------------------------------------------------------------------------
 
-static void BM_WriteU32_Direct(benchmark::State& state) {
-  auto values = MakeRandomValues<uint32_t>(kDataSetSize, 0u, std::numeric_limits<uint32_t>::max());
+void BM_WriteU32_Direct(benchmark::State& state) {
+  auto values = MakeRandomValues<uint32_t>(kDataSetSize, 0U, std::numeric_limits<uint32_t>::max());
   char buf[kBufSize];
   std::size_t idx = 0;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     const auto val = values[idx];
     char* end = WriteU32(buf, val, ndigits(val));
     benchmark::DoNotOptimize(buf);
@@ -354,11 +353,11 @@ static void BM_WriteU32_Direct(benchmark::State& state) {
 }
 BENCHMARK(BM_WriteU32_Direct);
 
-static void BM_WriteU32_ViaWriteInt(benchmark::State& state) {
-  auto values = MakeRandomValues<uint32_t>(kDataSetSize, 0u, std::numeric_limits<uint32_t>::max());
+void BM_WriteU32_ViaWriteInt(benchmark::State& state) {
+  auto values = MakeRandomValues<uint32_t>(kDataSetSize, 0U, std::numeric_limits<uint32_t>::max());
   char buf[kBufSize];
   std::size_t idx = 0;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     char* end = WriteInt(buf, values[idx], ndigits(values[idx]));
     benchmark::DoNotOptimize(buf);
     benchmark::DoNotOptimize(end);
@@ -367,6 +366,7 @@ static void BM_WriteU32_ViaWriteInt(benchmark::State& state) {
   state.SetItemsProcessed(state.iterations());
 }
 BENCHMARK(BM_WriteU32_ViaWriteInt);
+}  // namespace
 }  // namespace aeronet
 
 BENCHMARK_MAIN();

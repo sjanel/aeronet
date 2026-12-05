@@ -10,7 +10,6 @@
 #include <string>
 
 #include "aeronet/hpack.hpp"
-#include "aeronet/http-header.hpp"
 #include "aeronet/http2-frame-types.hpp"
 #include "aeronet/http2-frame.hpp"
 #include "aeronet/memory-utils.hpp"

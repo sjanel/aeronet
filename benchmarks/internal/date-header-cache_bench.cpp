@@ -1,10 +1,13 @@
 #include <benchmark/benchmark.h>
 
+#include <cstddef>
 #include <cstdint>
 
 #include "aeronet/header-write.hpp"
+#include "aeronet/http-constants.hpp"
 #include "aeronet/internal/date-header-cache.hpp"
 #include "aeronet/memory-utils-sv.hpp"
+#include "aeronet/time-constants.hpp"
 #include "aeronet/timedef.hpp"
 #include "aeronet/timestring.hpp"
 
@@ -17,7 +20,7 @@ static_assert(kCRLFDateHeaderLen == http::HeaderSize(http::Date.size(), RFC7231D
 void BM_SystemClockAndFormat(benchmark::State& state) {
   char out[kCRLFDateHeaderLen];
 
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     TimeToStringRFC7231(SysClock::now(), AppendFixed<http::CRLFDateHeaderSep>(out));
     benchmark::DoNotOptimize(out);
     benchmark::ClobberMemory();
@@ -32,7 +35,7 @@ void BM_CachedCopy(benchmark::State& state) {
   const char* header = cache.current();
   char out[kCRLFDateHeaderLen];
 
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     CopyCRLFDateHeader(header, out);
     benchmark::DoNotOptimize(out);
     benchmark::ClobberMemory();
@@ -46,7 +49,7 @@ void BM_CurrentAndCopy(benchmark::State& state) {
   internal::DateHeaderCache cache;
   char out[kCRLFDateHeaderLen];
 
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     CopyCRLFDateHeader(cache.current(), out);
     benchmark::DoNotOptimize(out);
     benchmark::ClobberMemory();

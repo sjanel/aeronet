@@ -1,21 +1,23 @@
 #include <benchmark/benchmark.h>
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <iterator>
 #include <random>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
+#include "aeronet/ascii-lower-mask.hpp"
 #include "aeronet/avx2.hpp"
 #include "aeronet/city-hash.hpp"
 #include "aeronet/flat-hash-map.hpp"
 #include "aeronet/string-equal-ignore-case.hpp"
 #include "aeronet/sv-to-sv-map.hpp"
-#include "aeronet/tolower-str.hpp"
 #include "aeronet/toupperlower.hpp"
 
 using namespace aeronet;
@@ -51,20 +53,20 @@ bool CIEqualScalar(std::string_view lhs, std::string_view rhs) noexcept {
   if (len >= 8) {
     std::size_t pos = 0;
     for (; pos + 8 <= len; pos += 8) {
-      std::uint64_t a;
-      std::uint64_t b;
-      std::memcpy(&a, pLhs + pos, sizeof(a));
-      std::memcpy(&b, pRhs + pos, sizeof(b));
-      if (AsciiLowerMask(a) != AsciiLowerMask(b)) {
+      std::uint64_t lhsChunk;
+      std::uint64_t rhsChunk;
+      std::memcpy(&lhsChunk, pLhs + pos, sizeof(lhsChunk));
+      std::memcpy(&rhsChunk, pRhs + pos, sizeof(rhsChunk));
+      if (AsciiLowerMask(lhsChunk) != AsciiLowerMask(rhsChunk)) {
         return false;
       }
     }
     if (pos != len) {
-      std::uint64_t a;
-      std::uint64_t b;
-      std::memcpy(&a, pLhs + len - 8, sizeof(a));
-      std::memcpy(&b, pRhs + len - 8, sizeof(b));
-      if (AsciiLowerMask(a) != AsciiLowerMask(b)) {
+      std::uint64_t lhsChunk;
+      std::uint64_t rhsChunk;
+      std::memcpy(&lhsChunk, pLhs + len - 8, sizeof(lhsChunk));
+      std::memcpy(&rhsChunk, pRhs + len - 8, sizeof(rhsChunk));
+      if (AsciiLowerMask(lhsChunk) != AsciiLowerMask(rhsChunk)) {
         return false;
       }
     }
@@ -92,9 +94,9 @@ inline __m128i SseAsciiLower(__m128i input) {
 
 // Lowercase + compare 16 bytes at a time entirely in the XMM domain: one unaligned load per side, lowercase,
 // _mm_cmpeq_epi8 + movemask. Avoids the GPR<->XMM round trips the 8-byte SWAR path pays per chunk.
-inline bool SseLower16Equal(const char* a, const char* b) {
-  const auto va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a));
-  const auto vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b));
+inline bool SseLower16Equal(const char* pLhs, const char* pRhs) {
+  const auto va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pLhs));
+  const auto vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pRhs));
   const auto eq = _mm_cmpeq_epi8(SseAsciiLower(va), SseAsciiLower(vb));
   return _mm_movemask_epi8(eq) == 0xFFFF;
 }
@@ -123,20 +125,20 @@ inline bool SseLower16Equal(const char* a, const char* b) {
   if (len >= 8) {
     std::size_t pos = 0;
     for (; pos + 8 <= len; pos += 8) {
-      std::uint64_t a;
-      std::uint64_t b;
-      std::memcpy(&a, pLhs + pos, sizeof(a));
-      std::memcpy(&b, pRhs + pos, sizeof(b));
-      if (AsciiLowerMask(a) != AsciiLowerMask(b)) {
+      std::uint64_t lhsChunk;
+      std::uint64_t rhsChunk;
+      std::memcpy(&lhsChunk, pLhs + pos, sizeof(lhsChunk));
+      std::memcpy(&rhsChunk, pRhs + pos, sizeof(rhsChunk));
+      if (AsciiLowerMask(lhsChunk) != AsciiLowerMask(rhsChunk)) {
         return false;
       }
     }
     if (pos != len) {
-      std::uint64_t a;
-      std::uint64_t b;
-      std::memcpy(&a, pLhs + len - 8, sizeof(a));
-      std::memcpy(&b, pRhs + len - 8, sizeof(b));
-      return AsciiLowerMask(a) == AsciiLowerMask(b);
+      std::uint64_t lhsChunk;
+      std::uint64_t rhsChunk;
+      std::memcpy(&lhsChunk, pLhs + len - 8, sizeof(lhsChunk));
+      std::memcpy(&rhsChunk, pRhs + len - 8, sizeof(rhsChunk));
+      return AsciiLowerMask(lhsChunk) == AsciiLowerMask(rhsChunk);
     }
     return true;
   }
@@ -162,9 +164,9 @@ inline __m256i Avx2AsciiLower(__m256i in, __m256i aMinus1, __m256i zPlus1, __m25
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((target("avx2")))
 #endif
-inline bool Avx2Lower32Equal(const char* a, const char* b) {
-  const auto va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a));
-  const auto vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b));
+inline bool Avx2Lower32Equal(const char* pLhs, const char* pRhs) {
+  const auto va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pLhs));
+  const auto vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pRhs));
   const auto aMinus1 = _mm256_set1_epi8(static_cast<char>('A' - 1));
   const auto zPlus1 = _mm256_set1_epi8(static_cast<char>('Z' + 1));
   const auto lowerMask = _mm256_set1_epi8(0x20);
@@ -233,7 +235,7 @@ std::vector<std::string> GenerateTestStrings() {
   std::vector<std::string> strings;
   strings.reserve(kCount);
 
-  std::mt19937_64 rng(0xC0FFEE);
+  std::mt19937_64 rng(0xC0FFEE);  // NOLINT(bugprone-random-generator-seed): reproducible workload
   std::normal_distribution<double> length_dist(16.0, 8.0);
   std::uniform_int_distribution<int> char_dist('a', 'z');
   std::bernoulli_distribution upper_dist(0.3);  // mix upper/lowercase
@@ -244,110 +246,111 @@ std::vector<std::string> GenerateTestStrings() {
       len = static_cast<std::size_t>(length_dist(rng));
     } while (len < kMinLen || len > kMaxLen);
 
-    std::string s;
-    s.resize(len);
+    std::string value;
+    value.resize(len);
 
     for (std::size_t j = 0; j < len; ++j) {
-      char c = static_cast<char>(char_dist(rng));
+      char character = static_cast<char>(char_dist(rng));
       if (upper_dist(rng)) {
-        c = static_cast<char>(c - 'a' + 'A');
+        character = static_cast<char>(character - 'a' + 'A');
       }
-      s[j] = c;
+      value[j] = character;
     }
 
-    strings.emplace_back(std::move(s));
+    strings.emplace_back(std::move(value));
   }
 
   return strings;
 }
 
+// Keep fixture generation before benchmark execution so setup cost is not timed.
+// NOLINTBEGIN(bugprone-throwing-static-initialization)
 const auto kStorage = GenerateTestStrings();
+// NOLINTEND(bugprone-throwing-static-initialization)
 
 template <typename Hash>
 void BuildMap(const std::vector<std::string>& storage, auto& map) {
   map.reserve(storage.size());
   // map.max_load_factor(0.7f);
 
-  for (const auto& s : storage) {
-    map.emplace(s, s);
+  for (const auto& value : storage) {
+    map.emplace(value, value);
   }
 }
-
-}  // namespace
 
 // ------------------------------------------------------------
 // Benchmarks
 // ------------------------------------------------------------
 
-static void Hash_CI_Boost(benchmark::State& state) {
+void Hash_CI_Boost(benchmark::State& state) {
   CaseInsensitiveHashBoostStyle hasher;
 
-  for (auto _ : state) {
-    for (std::string_view s : kStorage) {
-      benchmark::DoNotOptimize(hasher(s));
+  for ([[maybe_unused]] auto iter : state) {
+    for (std::string_view value : kStorage) {
+      benchmark::DoNotOptimize(hasher(value));
     }
   }
 
   state.SetItemsProcessed(state.iterations() * static_cast<int64_t>(kStorage.size()));
 }
 
-static void Hash_CI_FNV1a(benchmark::State& state) {
+void Hash_CI_FNV1a(benchmark::State& state) {
   CaseInsensitiveHashFnv1Style hasher;
 
-  for (auto _ : state) {
-    for (std::string_view s : kStorage) {
-      benchmark::DoNotOptimize(hasher(s));
+  for ([[maybe_unused]] auto iter : state) {
+    for (std::string_view value : kStorage) {
+      benchmark::DoNotOptimize(hasher(value));
     }
   }
 
   state.SetItemsProcessed(state.iterations() * static_cast<int64_t>(kStorage.size()));
 }
 
-static void Hash_City(benchmark::State& state) {
+void Hash_City(benchmark::State& state) {
   CityHash hasher;
 
-  for (auto _ : state) {
-    for (std::string_view s : kStorage) {
-      benchmark::DoNotOptimize(hasher(s));
+  for ([[maybe_unused]] auto iter : state) {
+    for (std::string_view value : kStorage) {
+      benchmark::DoNotOptimize(hasher(value));
     }
   }
 
   state.SetItemsProcessed(state.iterations() * static_cast<int64_t>(kStorage.size()));
 }
 
-static void UnorderedMap_Find_City(benchmark::State& state) {
+void UnorderedMap_Find_City(benchmark::State& state) {
   std::unordered_map<std::string_view, std::string_view, CityHash> map;
   BuildMap<CityHash>(kStorage, map);
 
-  for (auto _ : state) {
-    for (std::string_view s : kStorage) {
-      benchmark::DoNotOptimize(map.find(s));
+  for ([[maybe_unused]] auto iter : state) {
+    for (std::string_view value : kStorage) {
+      benchmark::DoNotOptimize(map.find(value));
     }
   }
 
   state.SetItemsProcessed(state.iterations() * static_cast<int64_t>(kStorage.size()));
 }
 
-static void FlatHashMap_Find_City(benchmark::State& state) {
+void FlatHashMap_Find_City(benchmark::State& state) {
   SvToSvMap map;
   BuildMap<CityHash>(kStorage, map);
 
-  for (auto _ : state) {
-    for (std::string_view s : kStorage) {
-      benchmark::DoNotOptimize(map.find(s));
+  for ([[maybe_unused]] auto iter : state) {
+    for (std::string_view value : kStorage) {
+      benchmark::DoNotOptimize(map.find(value));
     }
   }
 
   state.SetItemsProcessed(state.iterations() * static_cast<int64_t>(kStorage.size()));
 }
 
-static void FlatHashMap_Find_Sv(benchmark::State& state) {
+void FlatHashMap_Find_Sv(benchmark::State& state) {
   flat_hash_map<std::string_view, std::string_view, std::hash<std::string_view>> map;
   BuildMap<std::hash<std::string_view>>(kStorage, map);
 
-  for (auto _ : state) {
-    for (std::string_view s : kStorage) {
-      benchmark::DoNotOptimize(map.find(s));
+  for ([[maybe_unused]] auto iter : state) {
+    for (std::string_view value : kStorage) {
+      benchmark::DoNotOptimize(map.find(value));
     }
   }
 
@@ -385,36 +388,38 @@ std::pair<std::string, std::string> MakeEqualMixedCase(std::size_t len) {
   return {lhs, rhs};
 }
 
-const std::vector<std::string> kHeaderNames = {"Host",
-                                               "Date",
-                                               "ETag",
-                                               "Vary",
-                                               "Allow",
-                                               "Accept",
-                                               "Cookie",
-                                               "Server",
-                                               "Expect",
-                                               "Origin",
-                                               "Connection",
-                                               "Content-Type",
-                                               "User-Agent",
-                                               "Content-Length",
-                                               "Accept-Encoding",
-                                               "Cache-Control",
-                                               "Authorization",
-                                               "Content-Encoding",
-                                               "Transfer-Encoding",
-                                               "If-None-Match",
-                                               "Last-Modified",
-                                               "Set-Cookie",
-                                               "Location",
-                                               "Referer",
-                                               "Upgrade",
-                                               "Pragma",
-                                               "Age",
-                                               "Range",
-                                               "TE",
-                                               "Via"};
+constexpr std::string_view kHeaderNames[]{
+    "Host",
+    "Date",
+    "ETag",
+    "Vary",
+    "Allow",
+    "Accept",
+    "Cookie",
+    "Server",
+    "Expect",
+    "Origin",
+    "Connection",
+    "Content-Type",
+    "User-Agent",
+    "Content-Length",
+    "Accept-Encoding",
+    "Cache-Control",
+    "Authorization",
+    "Content-Encoding",
+    "Transfer-Encoding",
+    "If-None-Match",
+    "Last-Modified",
+    "Set-Cookie",
+    "Location",
+    "Referer",
+    "Upgrade",
+    "Pragma",
+    "Age",
+    "Range",
+    "TE",
+    "Via",
+};
 
 }  // namespace
 
@@ -425,7 +430,7 @@ void CIEqual_Equal(benchmark::State& state) {
   std::string_view svl(lhs);
   std::string_view svr(rhs);
   bool sink = false;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     benchmark::DoNotOptimize(svl);
     benchmark::DoNotOptimize(svr);
     sink ^= Fn(svl, svr);
@@ -438,11 +443,11 @@ void CIEqual_Equal(benchmark::State& state) {
 template <auto Fn>
 void CIEqual_DiffFirst(benchmark::State& state) {
   auto [lhs, rhs] = MakeEqualMixedCase(static_cast<std::size_t>(state.range(0)));
-  rhs[0] = static_cast<char>(rhs[0] ^ 0x01);  // not a case-only difference
+  rhs[0] = static_cast<char>(static_cast<unsigned char>(rhs[0]) ^ 0x01U);  // not a case-only difference
   std::string_view svl(lhs);
   std::string_view svr(rhs);
   bool sink = false;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     benchmark::DoNotOptimize(svl);
     benchmark::DoNotOptimize(svr);
     sink ^= Fn(svl, svr);
@@ -455,11 +460,11 @@ void CIEqual_DiffFirst(benchmark::State& state) {
 template <auto Fn>
 void CIEqual_DiffLast(benchmark::State& state) {
   auto [lhs, rhs] = MakeEqualMixedCase(static_cast<std::size_t>(state.range(0)));
-  rhs[rhs.size() - 1] = static_cast<char>(rhs[rhs.size() - 1] ^ 0x01);
+  rhs[rhs.size() - 1] = static_cast<char>(static_cast<unsigned char>(rhs[rhs.size() - 1]) ^ 0x01U);
   std::string_view svl(lhs);
   std::string_view svr(rhs);
   bool sink = false;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     benchmark::DoNotOptimize(svl);
     benchmark::DoNotOptimize(svr);
     sink ^= Fn(svl, svr);
@@ -473,16 +478,16 @@ void CIEqual_DiffLast(benchmark::State& state) {
 template <auto Fn>
 void CIEqual_HeaderClassify(benchmark::State& state) {
   std::vector<std::string> incoming;
-  incoming.reserve(kHeaderNames.size());
+  incoming.reserve(std::size(kHeaderNames));
   for (const auto& name : kHeaderNames) {
-    std::string flipped = name;
+    std::string flipped(name);
     for (auto& chr : flipped) {
       chr = static_cast<char>(toupper(static_cast<unsigned char>(chr)));
     }
     incoming.push_back(std::move(flipped));
   }
   std::size_t matches = 0;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto iter : state) {
     for (const auto& in : incoming) {
       for (const auto& known : kHeaderNames) {
         if (Fn(std::string_view(in), std::string_view(known))) {
@@ -529,5 +534,7 @@ BENCHMARK_TEMPLATE(CIEqual_HeaderClassify, CIEqualSse);
 BENCHMARK_TEMPLATE(CIEqual_HeaderClassify, CIEqualAvx2);
 #endif
 BENCHMARK_TEMPLATE(CIEqual_HeaderClassify, CIEqualLibrary);
+
+}  // namespace
 
 BENCHMARK_MAIN();

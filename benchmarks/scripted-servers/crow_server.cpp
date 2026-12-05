@@ -247,9 +247,7 @@ int main(int argc, char* argv[]) {
       decoded.assign(body.data(), body.size());
     }
 
-    for (char& ch : decoded) {
-      ch = static_cast<char>(static_cast<unsigned char>(ch + 1U));
-    }
+    std::ranges::transform(decoded, decoded.begin(), [](unsigned char ch) { return static_cast<char>(ch + 1U); });
 
     crow::response res(200);
     res.add_header("Content-Type", "application/octet-stream");
