@@ -100,7 +100,7 @@ auto BuildLargeHeaders() {
   return result;
 }
 
-const auto kLargeHeaders = BuildLargeHeaders();
+const auto kLargeHeaders = BuildLargeHeaders();  // NOLINT(bugprone-throwing-static-initialization)
 
 constexpr std::size_t kDynamicTableEntryOverhead = 32U;
 constexpr std::size_t kDynamicTableWorkloadSize = 2048U;
@@ -121,7 +121,7 @@ auto BuildDynamicTableWorkload() {
   return workload;
 }
 
-const auto kDynamicTableWorkload = BuildDynamicTableWorkload();
+const auto kDynamicTableWorkload = BuildDynamicTableWorkload();  // NOLINT(bugprone-throwing-static-initialization)
 
 // Candidate contiguous circular table. Slots are reused after eviction and logical HPACK indices are translated to
 // ring positions, so neither insertion nor eviction relocates live Header handles once the table reaches steady state.

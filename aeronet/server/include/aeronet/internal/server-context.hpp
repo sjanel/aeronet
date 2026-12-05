@@ -42,6 +42,12 @@
 #include "aeronet/websocket-shared-deflate-streams.hpp"
 #endif
 
+namespace aeronet {
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+class ThreadPool;
+#endif
+}  // namespace aeronet
+
 namespace aeronet::internal {
 
 class TunnelManager;
@@ -125,6 +131,10 @@ struct ServerContext {
   // Queues the resumption of 'handle' for the event loop of the server context of 'poster', and wakes it up.
   // Called from background threads, through the poster of the connection.
   static void PostAsyncResume(const AsyncResumePoster& poster, std::coroutine_handle<> handle);
+
+  // Creates the thread pool of the deferred work from the configuration, unless it already has one (the pool of a
+  // previous run, or the one of the first server of its MultiHttpServer).
+  void ensureThreadPool();
 #endif
 
   ServerStatsInternal stats;
@@ -145,6 +155,11 @@ struct ServerContext {
   // Telemetry context - one per SingleHttpServer instance (no global singletons). Declared before the connections,
   // whose requests hold its spans: they are destroyed first.
   tracing::TelemetryContext telemetry;
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  // Runs the deferred work of the async handlers, shared by all the servers of a MultiHttpServer (none before the first
+  // run). Declared before the connections, whose coroutine frames hold the tasks it runs.
+  std::shared_ptr<ThreadPool> threadPool;
+#endif
   ConnectionStorage connections;
   SharedBuffers sharedBuffers;
   // Structured access log writer - one per event-loop thread.

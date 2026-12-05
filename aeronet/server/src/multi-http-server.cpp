@@ -545,9 +545,16 @@ void MultiHttpServer::ensureNextServersBuilt() {
   // kernel-level load balancing with zero contention on accept().
   const NativeHandle sharedListenFd = kInvalidHandle;
 #endif
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  // One thread pool for the deferred work of all the event loops, kept by the first server across the restarts.
+  firstServer._ctx.ensureThreadPool();
+#endif
   while (_servers.size() < targetCount) {
     auto& nextServer = _servers.emplace_back(firstServer, sharedListenFd);
     nextServer._lifecycleTracker = lifecycleTrackerPtr();
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+    nextServer._ctx.threadPool = firstServer._ctx.threadPool;
+#endif
   }
 
   // (Re)build the dedicated probe listener and its ProbeState when builtinProbes.dedicatedPort is configured.

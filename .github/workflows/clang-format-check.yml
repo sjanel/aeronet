@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Run clang-format style check for C/C++ programs.
-        uses: jidicula/clang-format-action@v4.18.0
+        uses: jidicula/clang-format-action@v4.19.0
         with:
-          clang-format-version: '22'
+          clang-format-version: '23'
           check-path: "aeronet"

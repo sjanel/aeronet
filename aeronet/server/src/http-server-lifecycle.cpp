@@ -407,6 +407,11 @@ void SingleHttpServer::prepareRun() {
   // Initialize access log writer if configured
   _ctx.accessLog = AccessLogWriter(_ctx.config.accessLog);
 
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  // No thread until the first deferred work.
+  _ctx.ensureThreadPool();
+#endif
+
   // Pre-clamp per-route limits against the global server limits so the hot path only needs a single comparison (no
   // runtime std::min).
   _ctx.router.clampConfigs(_ctx.config.maxHeaderBytes, _ctx.config.maxBodyBytes);

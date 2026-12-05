@@ -7,18 +7,14 @@
 
 #include <algorithm>
 #include <cstring>
-#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include "aeronet/compiler-config.hpp"
 #include "aeronet/header-line-parse.hpp"
-#include "aeronet/http-header.hpp"
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/is-header-whitespace.hpp"
-#include "aeronet/memory-utils.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/search-crlf.hpp"
 
@@ -26,7 +22,7 @@ namespace aeronet {
 
 class HttpRequestViewTest {
  public:
-  static HttpRequestView MakeRequest() { return HttpRequestView(); }
+  static HttpRequestView MakeRequest() { return {}; }
 
   static http::StatusCode ParseHead(HttpRequestView& request, std::span<char> buffer, RawChars& tmpBuffer) {
     HttpRequestView::HeadParseState headParseState = HttpRequestView::HeadParseState::None;  // a new request

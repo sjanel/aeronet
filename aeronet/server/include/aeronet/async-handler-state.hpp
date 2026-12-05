@@ -22,16 +22,17 @@ namespace aeronet {
 
 class CorsPolicy;
 class RequestPipeline;
+class ThreadPool;
 
 // The coroutine of an async handler and what its completion needs, shared by the HTTP/1.1 connections (see
 // AsyncHandlerState) and the HTTP/2 streams: the handler, kept alive while the coroutine may use it, the state that the
 // awaitables of its request update (see AsyncAwaitState), and the response middleware and CORS policy of its route.
 struct AsyncHandlerTask {
   // Takes the coroutine of an async handler just called (not started yet), whose route has the given CORS policy and
-  // response middleware. Its deferred work posts its resumption with resumePoster.
+  // response middleware. Its deferred work runs in threadPool, and posts its resumption with resumePoster.
   void start(RequestTask<HttpResponse> requestTask, SharedAsyncRequestHandler handler,
              const CorsPolicy* pRouteCorsPolicy, std::span<const ResponseMiddleware> responseMiddleware,
-             AsyncResumePoster resumePoster);
+             AsyncResumePoster resumePoster, ThreadPool& threadPool);
 
   // Points the request to the await state of this task, which must stay at the same address while the coroutine runs.
   void bind(HttpRequestView& request) noexcept { request._pAsyncAwait = &await; }

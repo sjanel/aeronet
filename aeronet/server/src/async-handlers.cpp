@@ -46,14 +46,14 @@ namespace aeronet {
 
 void AsyncHandlerTask::start(RequestTask<HttpResponse> requestTask, SharedAsyncRequestHandler handler,
                              const CorsPolicy* pRouteCorsPolicy, std::span<const ResponseMiddleware> responseMiddleware,
-                             AsyncResumePoster resumePoster) {
+                             AsyncResumePoster resumePoster, ThreadPool& threadPool) {
   assert(requestTask.valid());
   handlerKeepAlive = std::move(handler);
   coroutine = std::move(requestTask);
   pCorsPolicy = pRouteCorsPolicy;
   pResponseMiddleware = responseMiddleware.data();
   responseMiddlewareCount = static_cast<uint32_t>(responseMiddleware.size());
-  await = AsyncAwaitState{.resumePoster = resumePoster};
+  await = AsyncAwaitState{.resumePoster = resumePoster, .pThreadPool = &threadPool};
   routeMayHaveChanged = false;
 }
 
@@ -137,7 +137,7 @@ bool Http1Pipeline::dispatchAsyncHandler(ConnectionIt cnxIt, const SharedAsyncRe
   AsyncHandlerState& asyncState = state.ensureAsyncState(ctx.connections.asyncHandlerStatePool());
 
   asyncState.task.start(std::move(requestTask), handler, pCorsPolicy, responseMiddleware,
-                        ctx.asyncResumePoster(cnxIt->fd(), state.generation));
+                        ctx.asyncResumePoster(cnxIt->fd(), state.generation), *ctx.threadPool);
   asyncState.task.await.needsBody = !bodyReady;
   asyncState.bodyReceived = bodyReady;
   asyncState.active = true;

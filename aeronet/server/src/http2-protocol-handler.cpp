@@ -1531,7 +1531,7 @@ void Http2ProtocolHandler::startAsyncHandler(StreamsMap::iterator it, const Rout
 
   pendingRef.task.start(std::move(requestTask), routingResult.sharedAsyncRequestHandler(), routingResult.corsPolicy(),
                         routingResult.postMiddlewareRange(),
-                        _pCtx->asyncResumePoster(_fd, _pConnectionState->generation));
+                        _pCtx->asyncResumePoster(_fd, _pConnectionState->generation), *_pCtx->threadPool);
   pendingRef.task.bind(req);
 
   // Run the coroutine (it starts suspended due to initial_suspend = suspend_always) until it completes or suspends to

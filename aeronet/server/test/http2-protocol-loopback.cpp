@@ -111,6 +111,10 @@ HttpServerConfig MakeLoopServerConfig(uint32_t maxOutboundBufferBytes, const Htt
 TestServerContext::TestServerContext(HttpServerConfig config, Router router)
     : ServerContext(std::move(config), std::move(router)) {
   dateHeader = ::aeronet::internal::DateHeaderCache(&CachedDateSeconds);
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  // As the first run of a server.
+  ensureThreadPool();
+#endif
 }
 
 bool HasHeader(const HeaderEvent& ev, std::string_view name, std::string_view value) {

@@ -22,6 +22,10 @@
 #include "compression-config.hpp"
 #include "decompression-config.hpp"
 
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+#include "aeronet/thread-pool-config.hpp"
+#endif
+
 #ifdef AERONET_ENABLE_HTTP2
 #include "aeronet/http2-config.hpp"
 #endif
@@ -293,6 +297,14 @@ struct HttpServerConfig {
   // reset it, the client losing the end of the output if it had not read it yet (RFC 9112 §9.6). A value of 0 disables
   // the lingering close. Default: 5000 ms.
   std::chrono::milliseconds lingeringCloseTimeout{std::chrono::milliseconds{5000}};
+
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  // ===========================================
+  // Threads of the deferred work (deferWork())
+  // ===========================================
+  // Shared by all the event loops of a MultiHttpServer.
+  ThreadPoolConfig threadPool;
+#endif
 
 #ifdef AERONET_ENABLE_OPENSSL
   // =================
@@ -641,6 +653,11 @@ struct HttpServerConfig {
 
   // Enable (or disable) builtin probes with default configuration.
   HttpServerConfig& enableBuiltinProbes(bool on = true);
+
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  // Configure the threads running the deferred work of the async handlers.
+  HttpServerConfig& withThreadPool(ThreadPoolConfig cfg);
+#endif
 
 #ifdef AERONET_ENABLE_HTTP2
   // Configure HTTP/2 protocol settings

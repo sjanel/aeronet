@@ -17,8 +17,10 @@
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 #include <atomic>
 #include <coroutine>
+#include <memory>
 
 #include "aeronet/async-resume-poster.hpp"
+#include "aeronet/thread-pool.hpp"
 #endif
 
 namespace aeronet::internal {
@@ -73,6 +75,9 @@ ServerContext::ServerContext(ServerContext&& other) noexcept
       lifecycle(std::move(other.lifecycle)),
       router(std::move(other.router)),
       telemetry(std::move(other.telemetry)),
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+      threadPool(std::move(other.threadPool)),
+#endif
       connections(std::move(other.connections)),
       sharedBuffers(std::move(other.sharedBuffers)),
       io(std::move(other.io)),
@@ -106,6 +111,10 @@ ServerContext& ServerContext::operator=(ServerContext&& other) noexcept {
     router = std::move(other.router);
     // The connections before the telemetry: the old connections, holding spans of the old context, go first.
     connections = std::move(other.connections);
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+    // After the connections, whose coroutine frames hold the tasks it runs.
+    threadPool = std::move(other.threadPool);
+#endif
     sharedBuffers = std::move(other.sharedBuffers);
     telemetry = std::move(other.telemetry);
     io = std::move(other.io);
@@ -182,6 +191,12 @@ void ServerContext::PostAsyncResume(const AsyncResumePoster& poster, std::corout
   // Still under the lock: once it is released, the server may be destroyed (see
   // SingleHttpServer::waitForOrphanedAsyncWork()).
   ctx.lifecycle.wakeupFd.send();
+}
+
+void ServerContext::ensureThreadPool() {
+  if (!threadPool) {
+    threadPool = std::make_shared<ThreadPool>(config.threadPool);
+  }
 }
 #endif
 

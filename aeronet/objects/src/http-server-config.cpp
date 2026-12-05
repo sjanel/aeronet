@@ -22,6 +22,10 @@
 #include "aeronet/telemetry-config.hpp"
 #include "aeronet/zerocopy-mode.hpp"
 
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+#include "aeronet/thread-pool-config.hpp"
+#endif
+
 #ifdef AERONET_ENABLE_HTTP2
 #include "aeronet/http-headers-view.hpp"
 #include "aeronet/http2-config.hpp"
@@ -368,6 +372,13 @@ HttpServerConfig& HttpServerConfig::withZerocopyMode(ZerocopyMode mode) {
 }
 
 // Enable and configure builtin probes
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+HttpServerConfig& HttpServerConfig::withThreadPool(ThreadPoolConfig cfg) {
+  threadPool = cfg;
+  return *this;
+}
+#endif
+
 HttpServerConfig& HttpServerConfig::withBuiltinProbes(BuiltinProbesConfig cfg) {
   builtinProbes = std::move(cfg);
   builtinProbes.enabled = true;
@@ -456,6 +467,9 @@ void HttpServerConfig::validate() {
 
   builtinProbes.validate();
   accessLog.validate();
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  threadPool.validate();
+#endif
 
   if (connectAllowlist.size() > 1U && connectAllowlist.contains("*")) {
     throw std::invalid_argument("CONNECT allow list cannot contain \"*\" with other hosts");

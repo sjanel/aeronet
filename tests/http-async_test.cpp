@@ -7,8 +7,10 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/cors-policy.hpp"
@@ -22,6 +24,7 @@
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/middleware.hpp"
+#include "aeronet/multi-http-server.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/request-metrics.hpp"
 #include "aeronet/request-task.hpp"
@@ -29,6 +32,7 @@
 #include "aeronet/socket-ops.hpp"
 #include "aeronet/test_server_fixture.hpp"
 #include "aeronet/test_util.hpp"
+#include "aeronet/thread-pool-config.hpp"
 #include "aeronet/zerocopy-mode.hpp"
 
 #ifdef AERONET_ENABLE_ZLIB
@@ -1238,6 +1242,85 @@ TEST(HttpAsyncHandlers, DeferWorkSupportsVoidMoveOnlyAndNonDefaultConstructibleR
 
   const std::string resp = test::simpleGet(ts.port(), "/types");
   EXPECT_TRUE(resp.ends_with("\r\n\r\n12")) << resp;
+}
+
+TEST(HttpAsyncHandlers, EventLoopsOfAMultiHttpServerShareItsThreadPool) {
+  // Before the server, which waits for the deferred work when destroyed.
+  std::atomic_int running{0};
+  std::atomic_int maxRunning{0};
+  MultiHttpServer server(HttpServerConfig{}.withNbThreads(4).withThreadPool(ThreadPoolConfig{.maxThreads = 1}));
+  server.router().setPath(http::Method::GET, "/work", [&](HttpRequestView& req) -> RequestTask<HttpResponse> {
+    co_await req.deferWork([&] {
+      const int nowRunning = running.fetch_add(1, std::memory_order_acq_rel) + 1;
+      int previousMax = maxRunning.load(std::memory_order_acquire);
+      while (previousMax < nowRunning && !maxRunning.compare_exchange_weak(previousMax, nowRunning)) {
+      }
+      std::this_thread::sleep_for(10ms);
+      running.fetch_sub(1, std::memory_order_acq_rel);
+    });
+    co_return HttpResponse("done");
+  });
+  server.start();
+
+  // Concurrent connections, spread over the event loops by the kernel: their work runs one at a time.
+  static constexpr int kNbClients = 8;
+  const uint16_t port = server.port();
+  std::atomic_int nbAnswered{0};
+  {
+    std::vector<std::jthread> clients;
+    for (int clientNb = 0; clientNb < kNbClients; ++clientNb) {
+      clients.emplace_back([port, &nbAnswered] {
+        if (test::simpleGet(port, "/work").ends_with("done")) {
+          nbAnswered.fetch_add(1, std::memory_order_relaxed);
+        }
+      });
+    }
+  }
+  EXPECT_EQ(nbAnswered.load(), kNbClients);
+  EXPECT_EQ(maxRunning.load(), 1);
+}
+
+TEST(HttpAsyncHandlers, WorkRejectedByTheThreadPoolCanBeAnswered503) {
+  // Before the server, which waits for the deferred work when destroyed.
+  std::atomic_bool release{false};
+  std::atomic_int nbDispatched{0};
+  test::TestServer server(HttpServerConfig{}.withThreadPool(ThreadPoolConfig{.maxThreads = 1}));
+  server.resetRouterAndGet().setPath(http::Method::GET, "/work",
+                                     [&](HttpRequestView& req) -> RequestTask<HttpResponse> {
+                                       nbDispatched.fetch_add(1, std::memory_order_release);
+                                       std::string rejection;
+                                       try {
+                                         co_await req.deferWork([&release] { WaitFor(release); });
+                                       } catch (const std::system_error& error) {
+                                         rejection = error.what();
+                                       }
+                                       if (!rejection.empty()) {
+                                         co_return HttpResponse(http::StatusCodeServiceUnavailable).body(rejection);
+                                       }
+                                       co_return HttpResponse("done");
+                                     });
+
+  static constexpr std::string_view kRequest = "GET /work HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+  test::ClientConnection running(server.port());
+  test::sendAll(running.fd(), kRequest);
+  // Waits for the thread, busy: the queue has no limit yet.
+  test::ClientConnection queued(server.port());
+  test::sendAll(queued.fd(), kRequest);
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (nbDispatched.load(std::memory_order_acquire) != 2 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+  ASSERT_EQ(nbDispatched.load(std::memory_order_acquire), 2);
+
+  // Applies to the next work, the queued one stays.
+  server.postConfigUpdate([](HttpServerConfig& cfg) { cfg.threadPool.maxQueuedTasks = 0; });
+  const std::string rejected = test::simpleGet(server.port(), "/work");
+  EXPECT_TRUE(rejected.starts_with("HTTP/1.1 503")) << rejected;
+  EXPECT_TRUE(rejected.contains("queue is full")) << rejected;
+
+  release.store(true, std::memory_order_release);
+  EXPECT_TRUE(test::recvUntilClosed(running.fd(), 5s).ends_with("done"));
+  EXPECT_TRUE(test::recvUntilClosed(queued.fd(), 5s).ends_with("done"));
 }
 
 // Reading the body with readBody() made the request metrics throw (they called body()).

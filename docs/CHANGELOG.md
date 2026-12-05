@@ -4,6 +4,14 @@ All notable changes to aeronet are documented in this file.
 
 ## Unreleased
 
+### Breaking changes
+
+- **At most 512 `deferWork()` functions run at once per server** (`HttpServerConfig::threadPool.maxThreads`, shared by the event loops of a `MultiHttpServer`): the next ones wait for a free thread. Raise it if more calls block at once, long polling clients for instance. See [Size the thread pool](guides/async-handlers.md#size-the-thread-pool-and-shed-the-excess-load).
+
+### Performance
+
+- **`deferWork()` runs on a thread pool** instead of starting a thread per call: about 2 µs of event loop time per call instead of 10 to 15, and no allocation. 2.3 to 3.9 times more requests per second on a trivial deferred handler, 1.9 to 2.3 times with 1 ms of blocking on one core. Threads start on demand, are reused (`thread_local` values persist) and stop after `threadPool.idleThreadTimeout` (10 s) without work. Past `threadPool.maxQueuedTasks` waiting functions (no limit by default), `co_await` throws `std::system_error` (`std::errc::resource_unavailable_try_again`), to answer `503`. See [Performance](guides/async-handlers.md#performance).
+
 ## [1.8.0] - 2026-12-04
 
 ### 1.8.0 Highlights

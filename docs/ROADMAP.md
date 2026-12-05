@@ -10,7 +10,6 @@
 - **Pluggable logging sink API (non-access logs)** - spdlog backend supports custom sinks/formatters; an aeronet-native sink registration API is not yet exposed.
 - **Enhanced parser diagnostics** (byte offset in parse errors for better debugging)
 - **Manage TE header in the client**: currently the TE header is reserved in the framework, so it cannot be sent. It could be a good idea to have a flag in the config to allow sending TE headers in the client with trailers essentially (because trailers are natively supported by aeronet). If `TE: trailers` is sent, in HTTP/1.1 we also need to add `Connection: TE`.
-- **Thread pool for `deferWork()`**: each call creates an OS thread (see [Limitations](guides/async-handlers.md#limitations)). A bounded pool would reuse them, cap their number and provide backpressure when the work piles up. The same pool could serve the [asynchronous reads of cold files](#asynchronous-reads-of-cold-files).
 - **Protocol Buffers, next steps** (after the [delivered](modules/protobuf.md) bodies and `Accept` negotiation):
   - ProtoJSON options (`ignore_unknown_fields`, printing the fields at their default value) and deterministic binary serialization, behind an aeronet options struct (a server-wide `ProtobufConfig`, loadable from configuration files), since their names differ between protobuf versions;
   - streaming: length-delimited message streams over `HttpResponseWriter` and `readBody()`;
@@ -20,7 +19,7 @@
 
 - **Windows event loop performance**: The Windows backend uses WSAPoll (readiness‑based, like epoll/kqueue) which is functionally correct but less performant than IOCP for high‑concurrency workloads. A future IOCP backend would require a fundamental architecture shift from readiness to completion semantics.
 - **Linux `io_uring` backend**: its [design study](#linux-io_uring-backend-design-study) measured a small ceiling on the development machine (+3.2% to +3.6% on HTTP/1.1 keep-alive, +7% on connection churn), so its first stage only measures it on GitHub-hosted runners, before any library code.
-- **Asynchronous reads of cold files**: a page-cache miss blocks the whole event loop for 80 µs to 0.8 ms. [Design study](#asynchronous-reads-of-cold-files), a thread pool first.
+- **Asynchronous reads of cold files**: a page-cache miss blocks the whole event loop for 80 µs to 0.8 ms. [Design study](#asynchronous-reads-of-cold-files), a thread pool first, as `deferWork()` has.
 - **Encoded slash handling option**: an encoded slash (`%2F`) in the request path is always answered `400`. Some APIs put one in an identifier (npm scoped packages `/@scope%2fname`, GitLab `/projects/group%2Fproject`), and Tomcat, Apache and Spring Security let it through on demand. A parsing setting in `HttpServerConfig` (not `RouterConfig`: the path is decoded before routing, and `req.path()` is also read by middleware and static files) could add a `Keep` mode leaving `%2F` encoded in `req.path()`, so that `/{id}` captures `group%2Fproject`. It must then also keep `%25` encoded, otherwise `/a%252Fb` and `/a%2Fb` give the same path. A `Decode` mode (the former behavior) would only help catch-all and static routes.
 - **Tracing**: the HTTP/2 and middleware spans measured, middleware spans as children of their request span, and the incoming trace context (`traceparent`). [Plan](#tracing).
 - **macOS `EVFILT_TIMER` integration**: `TimerFd::armPeriodic()` on macOS is currently a no-op and relies on poll timeouts. Using kqueue's native `EVFILT_TIMER` would improve timer precision but requires event-loop refactoring to accommodate heterogeneous kqueue filter types.
@@ -360,13 +359,13 @@ At 200k requests/s, 0.8 ms is the loop time of 160 requests. Cloud block storage
 
 | | io_uring file reads | Thread pool |
 | --- | --- | --- |
-| Loop stall per miss | 16 µs for 128 KiB: the submission starts the I/O in the loop thread [probe, F3]; `IOSQE_ASYNC` would move it to an io-wq worker [doc] | A queue push and a futex wake, a few µs [assumed] |
+| Loop stall per miss | 16 µs for 128 KiB: the submission starts the I/O in the loop thread [probe, F3]; `IOSQE_ASYNC` would move it to an io-wq worker [doc] | A queue push and a futex wake: about 2 µs of loop time for a `deferWork()` round trip, resumption included ([measured](guides/async-handlers.md#performance)) |
 | Threads | None on ext4: async buffered reads, no io-wq worker seen [probe, F3]; io-wq workers on file systems without them [doc] | Worker threads |
 | Completion to the loop | An eventfd registered with `IORING_REGISTER_EVENTFD` (5.2) in the existing epoll, or the network ring of the [`io_uring` backend](#seams-compared) if it exists | The cross-thread path that already exists: a queue under a mutex, then `wakeupFd`, as async handler resumes do |
 | Requirements | Async buffered reads (5.9 (?)), io_uring allowed ([Security posture](#security-posture)) | None, every platform |
-| Shared with | The ring wrapper of the [`io_uring` backend](#seams-compared) | The [thread pool for `deferWork()`](#medium-priority) |
+| Shared with | The ring wrapper of the [`io_uring` backend](#seams-compared) | The [thread pool of `deferWork()`](guides/async-handlers.md#size-the-thread-pool-and-shed-the-excess-load) (`ThreadPool`, one per server, shared by a `MultiHttpServer`) |
 
-A miss costs 80 µs to 0.8 ms of disk time, against which a few µs of thread handoff do not matter, and the pool needs no kernel feature, no relaxed seccomp profile, and serves `deferWork()` too. So: an asynchronous file read interface with a pool behind it first, and a ring backend only if it beats the pool on CPU per miss at high miss rates.
+A miss costs 80 µs to 0.8 ms of disk time, against which a few µs of thread handoff do not matter, and the pool needs no kernel feature, no relaxed seccomp profile, and already exists for `deferWork()`. So: an asynchronous file read interface with a pool behind it first, and a ring backend only if it beats the pool on CPU per miss at high miss rates.
 
 **Design.**
 
@@ -390,7 +389,7 @@ A miss costs 80 µs to 0.8 ms of disk time, against which a few µs of thread ha
 
 **Stop criterion**: F1 is merged only if, with 10 and with 100 cold-file requests per second on the loop, the p99.9 latency of the hot requests is at least halved, the warm `files` scenario of `benchmarks/scripted-servers` stays within 1% of today, and the throughput of cold files is not lower.
 
-**Open questions**: the latencies of real storage (cloud block storage, network file systems, container overlays), from F0 on the runners and from users; small compressed files (serve the first cold request synchronously, or compress in the output path); the pool size, and whether one pool serves file reads and `deferWork()` for the whole process; macOS and Windows, which have no `cachestat()` (`mincore()` needs a mapping): offload every read above a size, or none.
+**Open questions**: the latencies of real storage (cloud block storage, network file systems, container overlays), from F0 on the runners and from users; small compressed files (serve the first cold request synchronously, or compress in the output path); whether file reads share the `ThreadPool` of `deferWork()` (where work blocked on a stuck backend would delay them, once `threadPool.maxThreads` are held) or get their own instance, with its own size; macOS and Windows, which have no `cachestat()` (`mincore()` needs a mapping): offload every read above a size, or none.
 
 **Kernel features**:
 
@@ -470,6 +469,38 @@ the [performance optimization backlog](#performance-optimization-backlog)):
 Delivered ([#738](https://github.com/sjanel/aeronet/issues/738)): [HTML parsing](modules/html.md), the
 [client cookie jar](modules/http-client.md#cookies) and [JavaScript pages](modules/web.md). Left:
 
+- **A Next.js site: the scripts empty a server-rendered page.** A product page of the Nintendo Store (Next.js 16.4.1,
+  pages router, behind a Queue-it waiting room that only a page load passes) comes rendered by the server, with 82 KB
+  of markup in `<div id="__next">`, but its scripts leave it empty: only the title and a cookie banner remain, with a
+  single uncaught error, which is not the cause. With stand-ins for the first four items below (in a patched prelude,
+  not kept), `#__next` holds the product again (87 KB, rendered by the client). By impact:
+  1. `HTMLSelectElement.options`, with `selectedIndex`, `selectedOptions`, `multiple`, `selected` and
+     `defaultSelected` of `HTMLOptionElement` (`defaultValue` and `defaultChecked` of `<input>` are missing too): React
+     DOM reads `select.options.length` for each `<select>` with a `value` or `defaultValue` prop (`updateOptions()`),
+     and the `TypeError` unmounts the whole root, server-rendered markup included. Next.js catches it: it only reaches
+     `console.error`, followed by "A client-side exception has occurred", not `WebPage::uncaughtErrors()`.
+  2. `Node.isEqualNode()`: the head manager of the Next.js pages router calls it (`updateHead()`, after each render),
+     with the same client-side exception.
+  3. Prefetches: `IntersectionObserver` reports each observed element as intersecting, so each Next.js `<Link>`
+     prefetches the data of its page: 104 `/_next/data/*.json` requests on this page, for 14 s, and `InternalError: out
+     of memory` past `maxScriptMemory` (256 MiB) after 67 of them (each holds the props of a whole page: 600 KB of JSON
+     for this one). A headless client never uses a prefetch: fail the requests marked as such (a `Purpose: prefetch` or
+     `Sec-Purpose: prefetch` header, sent by Next.js) at once as network errors (Next.js catches all of them but one,
+     an `Uncaught (in promise)` that a skipped prefetch should not report), or report as intersecting only the elements
+     of a first screen.
+  4. `document.createRange()` and `Range.createContextualFragment()` (see [Limitations](modules/web.md#limitations)):
+     the OneTrust cookie banner (`otBannerSdk.js`, on many sites) builds its markup with them, and fails with the only
+     error the page reports, `Uncaught (in promise) TypeError: not a function`. Its fallback for older browsers needs
+     `document.implementation.createHTMLDocument()`, missing too, like `DOMParser`. A minimal `Range` would do:
+     `createContextualFragment()` as the fragment parsing of `innerHTML` in the context of the start node, the boundary
+     setters, and empty rectangles.
+  5. Locale data in `Intl`: with the en-US formats whatever the locale, the client renders `€109.99` and
+     `October 29, 2026` where the server wrote `109,99 €` and `29 octobre 2026`. React reports a hydration mismatch
+     (minified error #418), recovers by rendering again on the client, and the page shows the en-US texts. The number
+     symbols, currency patterns, and month and day names of the main locales (a CLDR subset generated at build time,
+     optional for size) would fix both.
+  6. Missing too, not needed by this page: `document.scripts`, `forms`, `images` and `links`,
+     `document.createTreeWalker()`, `window.getSelection()`.
 - **Web APIs**:
   - the records of `MutationObserver` (it never calls back), and `WebPage::waitForSelector()`;
   - clicks and form input: default actions (links, checkboxes, form submission), which need navigations with a method

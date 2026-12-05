@@ -36,6 +36,10 @@
 #include "aeronet/tls-handshake-callback.hpp"
 #endif
 
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+#include "aeronet/thread-pool.hpp"  //NOLINT(misc-include-cleaner)
+#endif
+
 #ifdef AERONET_ENABLE_HTTP2
 #include "aeronet/http2-protocol-handler.hpp"
 #endif
@@ -305,6 +309,13 @@ void SingleHttpServer::applyPendingConfigUpdates() {
           // The previous writer, swapped into newAccessLog, flushes its buffered lines when destroyed.
           std::swap(_ctx.accessLog, newAccessLog);
         }
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+        // None before the first run, created from the updated configuration. Each server of a MultiHttpServer applies
+        // the same configuration to their shared pool.
+        if (_ctx.threadPool && _ctx.config.threadPool != previousConfig.threadPool) {
+          _ctx.threadPool->setConfig(_ctx.config.threadPool);
+        }
+#endif
       } catch (...) {
         // Swap rather than assign: the rejected configuration is then destroyed with previousConfig, which scrubs its
         // TLS secrets (a move assignment would free their buffers without scrubbing them).

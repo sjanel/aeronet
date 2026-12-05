@@ -114,9 +114,7 @@ class HttpRequestTest {
 
 namespace {
 
-std::string MakeBody(const benchmark::State& state) {
-  return std::string(static_cast<std::size_t>(state.range(0)), 'x');
-}
+auto MakeBody(const benchmark::State& state) { return std::string(static_cast<std::size_t>(state.range(0)), 'x'); }
 
 // ------------------------------------------------------------------
 // HttpResponse
