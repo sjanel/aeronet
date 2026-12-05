@@ -38,7 +38,7 @@ inline constexpr std::array<Encoding,
 #ifdef AERONET_ENABLE_ZSTD
         Encoding::zstd,
 #endif
-    };
+};
 
 // Exact byte length of the comma-separated list of the enabled codings (separators included).
 consteval std::size_t ComputeAcceptEncodingSize() {
