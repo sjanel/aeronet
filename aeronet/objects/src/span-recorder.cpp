@@ -13,7 +13,6 @@
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/memory-utils-sv.hpp"
-#include "aeronet/memory-utils.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/tracing/tracer.hpp"
 #include "aeronet/utf8-scalar.hpp"
@@ -62,20 +61,23 @@ SpanBatchHeader::SpanBatchHeader(std::string_view resource, std::string_view res
   const std::size_t scopeSpansHeadSize =
       LengthDelimitedSize(otlp::kScopeSpansScope, scope.size()) +
       (scopeSchemaUrl.empty() ? 0 : LengthDelimitedSize(otlp::kScopeSpansSchemaUrl, scopeSchemaUrl.size()));
+
   _scopeSpansLengthPos = resourceSpansHeadSize;
   _bytes.reserve(resourceSpansHeadSize + otlp::kMaxVarint32Size + scopeSpansHeadSize);
-  char* pos = AppendLengthDelimited(otlp::kResourceSpansResource, resource, _bytes.data());
+
+  char* pData = AppendLengthDelimited(otlp::kResourceSpansResource, resource, _bytes.data());
   if (!resourceSchemaUrl.empty()) {
-    pos = AppendLengthDelimited(otlp::kResourceSpansSchemaUrl, resourceSchemaUrl, pos);
+    pData = AppendLengthDelimited(otlp::kResourceSpansSchemaUrl, resourceSchemaUrl, pData);
   }
-  pos = otlp::AppendVarint(otlp::kResourceSpansScopeSpans, pos);
+  pData = otlp::AppendVarint(otlp::kResourceSpansScopeSpans, pData);
   // The length of the ScopeSpans, written by writeTo().
-  pos = otlp::AppendPaddedVarint32(0, pos);
-  pos = AppendLengthDelimited(otlp::kScopeSpansScope, scope, pos);
+  pData = otlp::AppendPaddedVarint32(0, pData);
+  pData = AppendLengthDelimited(otlp::kScopeSpansScope, scope, pData);
   if (!scopeSchemaUrl.empty()) {
-    pos = AppendLengthDelimited(otlp::kScopeSpansSchemaUrl, scopeSchemaUrl, pos);
+    pData = AppendLengthDelimited(otlp::kScopeSpansSchemaUrl, scopeSchemaUrl, pData);
   }
-  _bytes.setEnd(pos);
+
+  _bytes.setEnd(pData);
 }
 
 RawChars32 SpanBatchHeader::emptyBatch() const {
@@ -87,13 +89,13 @@ RawChars32 SpanBatchHeader::emptyBatch() const {
 
 void SpanBatchHeader::writeTo(RawChars32& batch) const noexcept {
   assert(batch.size() >= _bytes.size());
-  char* data = batch.data();
-  Copy(_bytes.data(), _bytes.size(), data);
+  char* pData = batch.data();
+  Copy(_bytes, pData);
   // The ScopeSpans field holds all the bytes after its length. A batch stays far below 4 GiB: at most kMaxQueuedSpans
   // spans of at most 8 attributes of request heads.
   const std::size_t scopeSpansPos = _scopeSpansLengthPos + otlp::kMaxVarint32Size;
   assert(batch.size() - scopeSpansPos <= UINT32_MAX);
-  otlp::AppendPaddedVarint32(static_cast<uint32_t>(batch.size() - scopeSpansPos), data + _scopeSpansLengthPos);
+  otlp::AppendPaddedVarint32(static_cast<uint32_t>(batch.size() - scopeSpansPos), pData + _scopeSpansLengthPos);
 }
 
 void SpanRecord::start(std::string_view name, uint64_t traceIdHigh, uint64_t traceIdLow, uint64_t spanId,
@@ -101,37 +103,42 @@ void SpanRecord::start(std::string_view name, uint64_t traceIdHigh, uint64_t tra
   _startTime = startTime;
   _startUnixNs = startUnixNs;
   _ended = false;
+
   _fields.clear();
-  _fields.ensureAvailableCapacity(
-      std::max(kSpanStartFieldsSize + otlp::VarintSize(name.size()) + name.size(), kInitialRecordCapacity));
-  char* pos = otlp::AppendVarint(otlp::kSpanTraceId, _fields.data());
-  *pos++ = static_cast<char>(otlp::kTraceIdSize);
-  pos = otlp::AppendLittleEndian(traceIdHigh, pos);
-  pos = otlp::AppendLittleEndian(traceIdLow, pos);
-  pos = otlp::AppendVarint(otlp::kSpanSpanId, pos);
-  *pos++ = static_cast<char>(otlp::kSpanIdSize);
-  pos = otlp::AppendLittleEndian(spanId, pos);
-  pos = AppendLengthDelimited(otlp::kSpanName, name, pos);
-  pos = otlp::AppendVarint(otlp::kSpanKind, pos);
-  *pos++ = static_cast<char>(otlp::kSpanKindInternal);
-  pos = otlp::AppendVarint(otlp::kSpanStartTimeUnixNano, pos);
-  pos = otlp::AppendLittleEndian(startUnixNs, pos);
-  pos = otlp::AppendVarint(otlp::kSpanFlags, pos);
-  pos = otlp::AppendLittleEndian(otlp::kSpanFlagsSampled, pos);
-  _fields.setEnd(pos);
+  _fields.reserve(std::max(kSpanStartFieldsSize + otlp::VarintSize(name.size()) + name.size(), kInitialRecordCapacity));
+
+  char* pData = otlp::AppendVarint(otlp::kSpanTraceId, _fields.data());
+  *pData++ = static_cast<char>(otlp::kTraceIdSize);
+  pData = otlp::AppendLittleEndian(traceIdHigh, pData);
+  pData = otlp::AppendLittleEndian(traceIdLow, pData);
+  pData = otlp::AppendVarint(otlp::kSpanSpanId, pData);
+  *pData++ = static_cast<char>(otlp::kSpanIdSize);
+  pData = otlp::AppendLittleEndian(spanId, pData);
+  pData = AppendLengthDelimited(otlp::kSpanName, name, pData);
+  pData = otlp::AppendVarint(otlp::kSpanKind, pData);
+  *pData++ = static_cast<char>(otlp::kSpanKindInternal);
+  pData = otlp::AppendVarint(otlp::kSpanStartTimeUnixNano, pData);
+  pData = otlp::AppendLittleEndian(startUnixNs, pData);
+  pData = otlp::AppendVarint(otlp::kSpanFlags, pData);
+  pData = otlp::AppendLittleEndian(otlp::kSpanFlagsSampled, pData);
+
+  _fields.setEnd(pData);
 }
 
 template <class WriteValue>
 void SpanRecord::appendAttribute(std::string_view key, std::size_t anyValueSize, WriteValue writeValue) noexcept {
   const std::size_t keyValueSize =
       LengthDelimitedSize(otlp::kKeyValueKey, key.size()) + LengthDelimitedSize(otlp::kKeyValueValue, anyValueSize);
+
   _fields.ensureAvailableCapacityExponential(LengthDelimitedSize(otlp::kSpanAttributes, keyValueSize));
-  char* pos = otlp::AppendVarint(otlp::kSpanAttributes, _fields.end());
-  pos = otlp::AppendVarint(keyValueSize, pos);
-  pos = AppendLengthDelimited(otlp::kKeyValueKey, key, pos);
-  pos = otlp::AppendVarint(otlp::kKeyValueValue, pos);
-  pos = otlp::AppendVarint(anyValueSize, pos);
-  _fields.setEnd(writeValue(pos));
+
+  char* pData = otlp::AppendVarint(otlp::kSpanAttributes, _fields.end());
+  pData = otlp::AppendVarint(keyValueSize, pData);
+  pData = AppendLengthDelimited(otlp::kKeyValueKey, key, pData);
+  pData = otlp::AppendVarint(otlp::kKeyValueValue, pData);
+  pData = otlp::AppendVarint(anyValueSize, pData);
+
+  _fields.setEnd(writeValue(pData));
 }
 
 void SpanRecord::setAttribute(std::string_view key, int64_t val) noexcept {
@@ -252,18 +259,16 @@ SpanRecorder::SpanRecorder(std::unique_ptr<SpanBatchSink> sink, SpanBatchHeader 
 }
 
 SpanRecorder::~SpanRecorder() {
-  // The contract of TelemetryContext::createSpan().
-  assert(allSpansReleased());
-  _exporter.finish(_batch, _nbBatchSpans);
-  logDroppedSpans();
-}
-
-bool SpanRecorder::allSpansReleased() const noexcept {
+// The contract of TelemetryContext::createSpan().
+#ifndef NDEBUG
   uint32_t nbFreeRecords = 0;
   for (const SpanRecord* pRecord = _pFreeRecords; pRecord != nullptr; pRecord = pRecord->_pNextFree) {
     ++nbFreeRecords;
   }
-  return nbFreeRecords == _records.size();
+  assert(nbFreeRecords == _records.size());
+#endif
+  _exporter.finish(_batch, _nbBatchSpans);
+  logDroppedSpans();
 }
 
 SpanPtr SpanRecorder::createSpan(std::string_view name) noexcept {

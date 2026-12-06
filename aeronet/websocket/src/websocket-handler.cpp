@@ -69,14 +69,14 @@ struct WebSocketHandler::MaskingKeys {
 WebSocketHandler::WebSocketHandler(WebSocketConfig config, WebSocketCallbacks callbacks
 #ifdef AERONET_ENABLE_ZLIB
                                    ,
-                                   DeflateNegotiatedParams deflateParams
+                                   DeflateNegotiatedParams deflateParams, SharedDeflateStreams* sharedStreams
 #endif
                                    )
     : _config(std::move(config)), _callbacks(std::move(callbacks)) {
   _config.validate();
 #ifdef AERONET_ENABLE_ZLIB
-  if (deflateParams.hasValue()) {
-    enableCompression(deflateParams);
+  if (_config.deflateConfig.enabled && deflateParams.hasValue()) {
+    enableCompression(deflateParams, sharedStreams);
   }
 #endif
 }
@@ -100,7 +100,7 @@ ProtocolProcessResult WebSocketHandler::processInput(std::span<const std::byte> 
   // them again, followed by the next received bytes, at the next call (they are not copied here).
   ProtocolProcessResult result;
 #ifdef AERONET_ENABLE_ZLIB
-  const bool allowRsv1 = (_deflateContext != nullptr);
+  const bool allowRsv1 = hasCompression();
 #else
   constexpr bool allowRsv1 = false;
 #endif

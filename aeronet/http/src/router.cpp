@@ -159,6 +159,7 @@ PathHandlerEntry& Router::setPath(http::Method method, std::string_view path, As
 
 #ifdef AERONET_ENABLE_WEBSOCKET
 PathHandlerEntry& Router::setWebSocket(std::string_view path, WebSocketEndpoint endpoint) {
+  endpoint.config.validate();
   PathHandlerEntry& entry = setPathInternal({}, path, std::move(endpoint));
   // An endpoint is reached by its upgrade request, a GET, which only supportedMethods() reports (no handler).
   _routesMethodBmp |= static_cast<http::MethodBmp>(http::Method::GET);

@@ -77,12 +77,17 @@ class WebSocketHandler final : public IProtocolHandler {
   /// Create a WebSocket handler.
   /// @param config     Configuration options
   /// @param callbacks  Event callbacks (can be set later via setCallbacks)
-  /// @param deflateParams Optional negotiated deflate parameters for compression
+  /// @param deflateParams Optional negotiated deflate parameters for compression, ignored if config.deflateConfig is
+  ///                      not enabled
+  /// @param sharedStreams Streams shared by the connections of an event loop, used by the compression for the
+  ///                      directions negotiated without context takeover (see enableCompression()), if not null. They
+  ///                      must outlive the handler.
   explicit WebSocketHandler(WebSocketConfig config = WebSocketConfig(),
                             WebSocketCallbacks callbacks = WebSocketCallbacks()
 #ifdef AERONET_ENABLE_ZLIB
                                 ,
-                            DeflateNegotiatedParams deflateParams = DeflateNegotiatedParams()
+                            DeflateNegotiatedParams deflateParams = DeflateNegotiatedParams(),
+                            SharedDeflateStreams* sharedStreams = nullptr
 #endif
   );
 
@@ -170,7 +175,7 @@ class WebSocketHandler final : public IProtocolHandler {
 
 #ifdef AERONET_ENABLE_ZLIB
   /// Check if compression is enabled.
-  [[nodiscard]] bool hasCompression() const noexcept { return _deflateContext != nullptr; }
+  [[nodiscard]] bool hasCompression() const noexcept { return static_cast<bool>(_deflateContext); }
 
   /// Enable permessage-deflate with the negotiated parameters, keeping the callbacks and configuration.
   /// Used when compression is negotiated for a handler created without it (e.g. by an endpoint factory).

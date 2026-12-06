@@ -59,6 +59,25 @@ namespace {
   return {};
 }
 
+#ifdef AERONET_ENABLE_ZLIB
+// Negotiate permessage-deflate: the first acceptable offer of the Sec-WebSocket-Extensions header, in the client's
+// order of preference (RFC 7692 §5), empty if there is none. Read from the end of the list, it is the last one found (a
+// client sends a few offers at most).
+[[nodiscard]] websocket::DeflateNegotiatedParams NegotiateDeflate(const SvToSvMap& headers,
+                                                                  const websocket::DeflateConfig& deflateConfig) {
+  websocket::DeflateNegotiatedParams negotiated;
+  if (const auto it = headers.find(websocket::SecWebSocketExtensions); it != headers.end()) {
+    for (http::HeaderValueReverseTokensIterator offers(it->second); offers.hasNext();) {
+      const websocket::DeflateNegotiatedParams params = websocket::ParseDeflateOffer(offers.next(), deflateConfig);
+      if (params.hasValue()) {
+        negotiated = params;
+      }
+    }
+  }
+  return negotiated;
+}
+#endif
+
 }  // namespace
 
 namespace upgrade {
@@ -128,21 +147,9 @@ UpgradeValidationResult ValidateWebSocketUpgrade(const SvToSvMap& headers, const
   }
 
 #ifdef AERONET_ENABLE_ZLIB
-  // Parse Sec-WebSocket-Extensions and negotiate permessage-deflate
-  it = headers.find(websocket::SecWebSocketExtensions);
-  if (it != headers.end() && !it->second.empty()) {
-    // Negotiate permessage-deflate if compression is enabled
-    if (config.deflateConfig.enabled) {
-      // The first acceptable offer, in the client's order of preference (RFC 7692 §5): read from the end of the list,
-      // it is the last one found (a client sends a few offers at most).
-      for (http::HeaderValueReverseTokensIterator offers(it->second); offers.hasNext();) {
-        const websocket::DeflateNegotiatedParams params =
-            websocket::ParseDeflateOffer(offers.next(), config.deflateConfig);
-        if (params.hasValue()) {
-          result.deflateParams = params;
-        }
-      }
-    }
+  // Negotiate permessage-deflate if compression is enabled
+  if (config.deflateConfig.enabled) {
+    result.deflateParams = NegotiateDeflate(headers, config.deflateConfig);
   }
 #endif
 
@@ -197,6 +204,7 @@ bool IsSameOriginRequest(std::string_view origin, std::string_view host, bool se
                               withoutDefaultPort(host));
 }
 
+namespace {
 std::size_t ComputeWebSocketUpgradeResponseSize(const UpgradeValidationResult& validationResult) {
   std::size_t responseSz = kSwitchingProtocolsHttp11HeaderLine.size() +
                            http::HeaderSize(http::Upgrade.size(), websocket::UpgradeValue.size()) +
@@ -219,7 +227,7 @@ std::size_t ComputeWebSocketUpgradeResponseSize(const UpgradeValidationResult& v
 }
 
 // Build raw HTTP response: "HTTP/1.1 101 Switching Protocols\r\n" + headers + "\r\n"
-void BuildWebSocketUpgradeResponse(const UpgradeValidationResult& validationResult, char* pData) {
+char* BuildWebSocketUpgradeResponse(const UpgradeValidationResult& validationResult, char* pData) {
   // Status line
   pData = AppendFixed<kSwitchingProtocolsHttp11HeaderLine>(pData);
 
@@ -242,8 +250,10 @@ void BuildWebSocketUpgradeResponse(const UpgradeValidationResult& validationResu
   }
 #endif
 
-  CopyFixed<http::CRLF>(pData);
+  return AppendFixed<http::CRLF>(pData);
 }
+
+}  // namespace
 
 WebSocketAcceptResult AcceptWebSocketUpgrade(const HttpRequestView& request, const SvToSvMap& requestHeaders,
                                              const WebSocketEndpoint& endpoint
@@ -254,11 +264,15 @@ WebSocketAcceptResult AcceptWebSocketUpgrade(const HttpRequestView& request, con
 ) {
   WebSocketAcceptResult result;
 #ifdef AERONET_ENABLE_ZLIB
-  const WebSocketUpgradeConfig upgradeConfig{endpoint.supportedProtocols, endpoint.config.deflateConfig};
+  WebSocketUpgradeConfig upgradeConfig{endpoint.supportedProtocols, endpoint.config.deflateConfig};
+  if (endpoint.factory) {
+    // The handler of the factory, created once the request is known to be valid, decides of the compression.
+    upgradeConfig.deflateConfig.enabled = false;
+  }
 #else
   const WebSocketUpgradeConfig upgradeConfig{endpoint.supportedProtocols};
 #endif
-  const UpgradeValidationResult validation = ValidateWebSocketUpgrade(requestHeaders, upgradeConfig);
+  UpgradeValidationResult validation = ValidateWebSocketUpgrade(requestHeaders, upgradeConfig);
   if (!validation.valid()) {
     result.pErrorMessage = validation.pErrorMessage;
     result.status = validation.unsupportedVersion ? WebSocketAcceptResult::Status::UnsupportedVersion
@@ -282,22 +296,31 @@ WebSocketAcceptResult AcceptWebSocketUpgrade(const HttpRequestView& request, con
       result.status = WebSocketAcceptResult::Status::Refused;
       return result;
     }
+#ifdef AERONET_ENABLE_ZLIB
+    // The extension is offered in the response only if the handler supports it: its configuration, not the one of the
+    // endpoint, is the one it was made with.
+    const websocket::DeflateConfig& handlerDeflateConfig = result.handler->config().deflateConfig;
+    if (handlerDeflateConfig.enabled) {
+      validation.deflateParams = NegotiateDeflate(requestHeaders, handlerDeflateConfig);
+      if (validation.deflateParams.hasValue() && !result.handler->hasCompression()) {
+        // Compression was negotiated but the handler was created without it.
+        result.handler->enableCompression(validation.deflateParams, &sharedStreams);
+      }
+    }
+#endif
   } else {
     websocket::WebSocketConfig config = endpoint.config;
     config.isServerSide = true;
-    result.handler = std::make_unique<websocket::WebSocketHandler>(std::move(config));
-  }
 #ifdef AERONET_ENABLE_ZLIB
-  if (!result.handler->hasCompression() && validation.deflateParams.hasValue()) {
-    // Compression was negotiated but the handler (from the factory, which keeps its callbacks) was created without it.
-    result.handler->enableCompression(validation.deflateParams, &sharedStreams);
-  }
+    result.handler = std::make_unique<websocket::WebSocketHandler>(std::move(config), websocket::WebSocketCallbacks(),
+                                                                   validation.deflateParams, &sharedStreams);
+#else
+    result.handler = std::make_unique<websocket::WebSocketHandler>(std::move(config));
 #endif
+  }
 
-  const std::size_t responseSize = ComputeWebSocketUpgradeResponseSize(validation);
-  result.response.ensureAvailableCapacity(responseSize);
-  BuildWebSocketUpgradeResponse(validation, result.response.data());
-  result.response.setSize(responseSize);
+  result.response.ensureAvailableCapacity(ComputeWebSocketUpgradeResponseSize(validation));
+  result.response.setEnd(BuildWebSocketUpgradeResponse(validation, result.response.data()));
   return result;
 }
 

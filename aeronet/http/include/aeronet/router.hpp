@@ -168,6 +168,8 @@ class Router {
   //
   // Path patterns work the same as other handlers (e.g. /chat/{room}).
   //
+  // Throws std::invalid_argument if endpoint.config is invalid (see WebSocketConfig::validate()).
+  //
   // Returns the PathHandlerEntry allowing further configuration (e.g. per-route CORS policy).
   // The returned reference is valid until the next call to setPath or setWebSocket.
   PathHandlerEntry& setWebSocket(std::string_view path, WebSocketEndpoint endpoint);

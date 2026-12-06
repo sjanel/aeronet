@@ -395,7 +395,8 @@ int main(int argc, char* argv[]) {
           .onPing = {},
           .onPong = {},
           .onClose = {},
-          .onError = {}});
+          .onError = {},
+      });
       return handler;
     };
   };
