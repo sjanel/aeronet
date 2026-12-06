@@ -17,7 +17,6 @@
 #include "aeronet/http-client-config-glaze.hpp"  // IWYU pragma: keep (glz::meta of HttpClientConfig)
 #include "aeronet/http-client-config.hpp"
 #include "aeronet/http-client.hpp"
-#include "aeronet/http-header.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/tcp-no-delay-mode.hpp"
@@ -48,7 +47,7 @@ HttpClientConfig MakeNonDefaultConfig() {
   config.maxIdleConnectionsPerHost = 3;
   config.minReadChunkBytes = 4096;
   config.globalHeaders.clear();
-  config.addGlobalHeader(http::Header("user-agent", "my-agent")).addGlobalHeader(http::Header("x-trace", "on"));
+  config.addGlobalHeader({"user-agent", "my-agent"}).addGlobalHeader({"x-trace", "on"});
   config.retry.baseDelay = 50ms;
   config.retry.maxDelay = 5s;
   config.retry.maxAttempts = 4;
@@ -347,7 +346,7 @@ TEST(ClientConfigLoaderTest, LargeValuesRoundTrip) {
   HttpClientConfig config;
   config.globalHeaders.clear();
   for (int headerPos = 0; headerPos < 1000; ++headerPos) {
-    config.addGlobalHeader(http::Header("x-header-" + std::to_string(headerPos), std::string(64, 'v')));
+    config.addGlobalHeader({"x-header-" + std::to_string(headerPos), std::string(64, 'v')});
   }
   const std::string largeValue(512UL * 1024UL, 'p');
   config.withDefaultAcceptEncoding(largeValue);

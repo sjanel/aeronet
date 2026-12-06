@@ -15,7 +15,6 @@
 #include <string_view>
 #include <thread>
 #include <utility>
-#include <vector>
 
 #ifdef AERONET_POSIX
 #include <sys/socket.h>
@@ -65,6 +64,7 @@
 #include "aeronet/toupperlower.hpp"
 #include "aeronet/transport-result.hpp"
 #include "aeronet/transport.hpp"
+#include "aeronet/vector.hpp"
 #include "collecting-body-sink.hpp"
 #include "first-read-recording-transport.hpp"
 #include "raw-test-server.hpp"
@@ -349,8 +349,8 @@ class ScriptedHttp2Transport final : public TransportBackend<ScriptedHttp2Transp
   }
 
   Action _action;
-  std::vector<std::string> _reads;
-  std::size_t _nextRead{0};
+  vector<std::string> _reads;
+  uint32_t _nextRead{0};
   std::string _written;
 };
 
@@ -1120,7 +1120,7 @@ TEST(HttpClientHttp2E2ETest, RepeatedSetCookieFieldsStaySeparate) {
   HttpClient client = MakeHttp2Client();
   auto resp = client.get(Url("/set-cookies")).value();
   EXPECT_TRUE(lastSeenHttp2.load());
-  std::vector<std::string_view> setCookies;
+  vector<std::string_view> setCookies;
   for (const auto& [name, value] : resp.headers()) {
     if (name == http::SetCookie) {
       setCookies.push_back(value);

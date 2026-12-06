@@ -80,7 +80,12 @@ HttpServerConfig config;
 config.withGlobalHeaders({});  // remove the default server header
 config.addGlobalHeader({"strict-transport-security", "max-age=31536000"});
 config.addGlobalHeader({"x-content-type-options", "nosniff"});
+
+// or replace the whole list at once, from any range of http::Header or http::HeaderView
+config.withGlobalHeaders({{"strict-transport-security", "max-age=31536000"}, {"x-content-type-options", "nosniff"}});
 ```
+
+`withGlobalHeaders()` also takes a range (a `std::vector<http::Header>` for instance) or a pair of iterators. It does not check the number of headers: `validate()` does, at the construction of the server.
 
 Responses created with `makeResponse()` start with the global headers already in place, so they need not be inserted before the body when the response is finalized.
 

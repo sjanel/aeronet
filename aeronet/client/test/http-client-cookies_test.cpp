@@ -20,7 +20,6 @@
 #include "aeronet/http-client-error.hpp"
 #include "aeronet/http-client.hpp"
 #include "aeronet/http-constants.hpp"
-#include "aeronet/http-header.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/http-request.hpp"
@@ -257,7 +256,7 @@ TEST_P(HttpClientCookiesTest, CookieHeaderOfTheRequestIsKept) {
 
   // A Cookie header of the configuration too.
   HttpClientConfig cfg = Config();
-  cfg.addGlobalHeader(http::Header(http::Cookie, "global=1"));
+  cfg.addGlobalHeader({http::Cookie, "global=1"});
   HttpClient globalClient(cfg);
   Get(globalClient, StoreUrl("/login"));
   EXPECT_EQ(Sorted(Get(globalClient, StoreUrl("/echo"))), "global=1;session=abc;theme=dark");

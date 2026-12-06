@@ -5,12 +5,12 @@
 #include <limits>
 #include <string>
 #include <string_view>
-#include <vector>
 
 #include "aeronet/encoder-result.hpp"
 #include "aeronet/encoding.hpp"
 #include "aeronet/fixedcapacityvector.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/vector.hpp"
 
 namespace aeronet {
 
@@ -63,8 +63,8 @@ RawChars BuildStreamingCompressed(EncoderContext& ctx, std::string_view payload,
 // What FeedNonFinal() observed.
 struct FedStream {
   RawChars decoded;
-  std::vector<std::size_t> completeAt;  // input sizes after which an empty final chunk reported a complete stream
-  bool ok{true};                        // every piece was decoded
+  vector<std::size_t> completeAt;  // input sizes after which an empty final chunk reported a complete stream
+  bool ok{true};                   // every piece was decoded
 };
 
 // Feed `stream` in pieces of `split` bytes, none of them final, to the freshly initialized decoder context `ctx`,

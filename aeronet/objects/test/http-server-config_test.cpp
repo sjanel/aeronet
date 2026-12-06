@@ -6,9 +6,9 @@
 #include <cstdint>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
-#include <vector>
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/decompression-config.hpp"
@@ -26,11 +26,9 @@ namespace aeronet {
 
 TEST(HttpServerConfigTest, WithGlobalHeadersShouldReplaceAllList) {
   HttpServerConfig config;
-  config.withGlobalHeaders(
-      std::vector<http::Header>{http::Header{"X-Valid", "value"}, http::Header{"X-Custom", "value"}});
+  config.withGlobalHeaders({{"X-Valid", "value"}, {"X-Custom", "value"}});
   EXPECT_EQ(config.globalHeaders.nbConcatenatedStrings(), 2U);
-  config.withGlobalHeaders(
-      std::vector<http::Header>{http::Header{"X-Valid2", "value"}, http::Header{"X-Custom2", "value"}});
+  config.withGlobalHeaders({{"X-Valid2", "value"}, {"X-Custom2", "value"}});
   EXPECT_EQ(config.globalHeaders.nbConcatenatedStrings(), 2U);
   config.withGlobalHeaders({});
   EXPECT_TRUE(config.globalHeaders.empty());
@@ -51,9 +49,9 @@ TEST(HttpServerConfigTest, NoGlobalHeadersIsValidAndShouldNotAddDefaultOnes) {
 TEST(HttpServerConfigTest, Http2GlobalHeadersHaveNoConnectionSpecificField) {
   HttpServerConfig config;
   config.withGlobalHeaders({});
-  config.addGlobalHeader(http::Header{"Keep-Alive", "timeout=5"});
-  config.addGlobalHeader(http::Header{"X-Kept", "1"});
-  config.addGlobalHeader(http::Header{"Proxy-Connection", "keep-alive"});
+  config.addGlobalHeader({"Keep-Alive", "timeout=5"});
+  config.addGlobalHeader({"X-Kept", "1"});
+  config.addGlobalHeader({"Proxy-Connection", "keep-alive"});
   config.validate();
 
   EXPECT_EQ(config.globalHeaders.nbConcatenatedStrings(), 3U);
@@ -61,7 +59,7 @@ TEST(HttpServerConfigTest, Http2GlobalHeadersHaveNoConnectionSpecificField) {
 
   // Computed again by each validation, as a configuration update can change the global headers.
   config.withGlobalHeaders({});
-  config.addGlobalHeader(http::Header{"Keep-Alive", "timeout=5"});
+  config.addGlobalHeader({"Keep-Alive", "timeout=5"});
   config.validate();
 
   EXPECT_TRUE(config.http2GlobalHeaders().empty());
@@ -70,14 +68,13 @@ TEST(HttpServerConfigTest, Http2GlobalHeadersHaveNoConnectionSpecificField) {
 
 TEST(HttpServerConfigTest, AddGlobalHeader) {
   HttpServerConfig config;
-  config.addGlobalHeader(http::Header{"X-Test", "value"});
+  config.addGlobalHeader({"X-Test", "value"});
   EXPECT_NO_THROW(config.validate());
 }
 
 TEST(HttpServerConfigTest, HeaderKey1) {
   HttpServerConfig config;
-  config.withGlobalHeaders(
-      std::vector<http::Header>{http::Header{"X-Valid", "value"}, http::Header{"X-Custom", "value"}});
+  config.withGlobalHeaders({{"X-Valid", "value"}, {"X-Custom", "value"}});
 
   EXPECT_NO_THROW(config.validate());
 }
@@ -151,14 +148,14 @@ TEST(HttpServerConfigTest, LocationAsGlobalHeaderShouldThrow) {
     SCOPED_TRACE(name);
 
     HttpServerConfig config;
-    config.addGlobalHeader(http::Header{name, "/home"});
+    config.addGlobalHeader({name, "/home"});
     EXPECT_THROW(config.validate(), std::invalid_argument);
 
     // Among other valid headers.
     HttpServerConfig other;
-    other.addGlobalHeader(http::Header{"X-Before", "1"});
-    other.addGlobalHeader(http::Header{name, "/home"});
-    other.addGlobalHeader(http::Header{"X-After", "2"});
+    other.addGlobalHeader({"X-Before", "1"});
+    other.addGlobalHeader({name, "/home"});
+    other.addGlobalHeader({"X-After", "2"});
     EXPECT_THROW(other.validate(), std::invalid_argument);
 
     HttpServerConfig appended;
@@ -169,7 +166,7 @@ TEST(HttpServerConfigTest, LocationAsGlobalHeaderShouldThrow) {
 
 TEST(HttpServerConfigTest, LocationAsGlobalHeaderErrorMentionsTheHeader) {
   HttpServerConfig config;
-  config.addGlobalHeader(http::Header{"Location", "/home"});
+  config.addGlobalHeader({"Location", "/home"});
   try {
     config.validate();
     FAIL() << "validate() should throw for a global location header";
@@ -184,8 +181,8 @@ TEST(HttpServerConfigTest, ContentEncodingAsGlobalHeaderShouldThrow) {
   for (std::string_view name : {"content-encoding", "Content-Encoding"}) {
     SCOPED_TRACE(name);
     HttpServerConfig config;
-    config.addGlobalHeader(http::Header{"X-Before", "1"});
-    config.addGlobalHeader(http::Header{name, "gzip"});
+    config.addGlobalHeader({"X-Before", "1"});
+    config.addGlobalHeader({name, "gzip"});
     try {
       config.validate();
       FAIL() << "validate() should throw for a global content-encoding header";
@@ -198,26 +195,27 @@ TEST(HttpServerConfigTest, ContentEncodingAsGlobalHeaderShouldThrow) {
 // Only the exact name is rejected.
 TEST(HttpServerConfigTest, HeadersWithLocationInTheirNameAreValidGlobalHeaders) {
   HttpServerConfig config;
-  config.addGlobalHeader(http::Header{"Content-Location", "/home"});
-  config.addGlobalHeader(http::Header{"X-Location", "/home"});
-  config.addGlobalHeader(http::Header{"Locations", "/home"});
+  config.addGlobalHeader({"Content-Location", "/home"});
+  config.addGlobalHeader({"X-Location", "/home"});
+  config.addGlobalHeader({"Locations", "/home"});
   EXPECT_NO_THROW(config.validate());
 }
 
 TEST(HttpServerConfigTest, TooManyGlobalHeaders1) {
   HttpServerConfig config;
-  std::vector<http::Header> headers;
-  headers.reserve(HttpServerConfig::kMaxGlobalHeaders + 1);
-  for (std::size_t i = 0; i < HttpServerConfig::kMaxGlobalHeaders + 1; ++i) {
-    headers.emplace_back("X-Header-" + std::to_string(i), "value");
+  const uint32_t nbGlobalHeaders = HttpServerConfig::kMaxGlobalHeaders + 1;
+  std::unique_ptr<http::Header[]> headers = std::make_unique_for_overwrite<http::Header[]>(nbGlobalHeaders);
+  for (uint32_t i = 0; i < nbGlobalHeaders; ++i) {
+    headers[i] = http::Header("X-Header-" + std::to_string(i), "value");
   }
-  EXPECT_THROW(config.withGlobalHeaders(headers), std::invalid_argument);
+  config.withGlobalHeaders(headers.get(), headers.get() + nbGlobalHeaders);
+  EXPECT_THROW(config.validate(), std::invalid_argument);
 }
 
 TEST(HttpServerConfigTest, TooManyGlobalHeaders2) {
   HttpServerConfig config;
   for (std::size_t i = 0; i < HttpServerConfig::kMaxGlobalHeaders + 1; ++i) {
-    config.addGlobalHeader(http::Header{"X-Header-" + std::to_string(i), "value"});
+    config.addGlobalHeader({"X-Header-" + std::to_string(i), "value"});
   }
   EXPECT_THROW(config.validate(), std::invalid_argument);
 }

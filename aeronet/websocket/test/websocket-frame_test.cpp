@@ -13,7 +13,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <vector>
 
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/vector.hpp"
@@ -457,21 +456,22 @@ TEST_F(WebSocketFrameTest, ApplyMaskEmpty) {
 namespace {
 
 // Masks data byte per byte, as RFC 6455 section 5.3 defines it: byte i is XORed with byte i % 4 of the masking key.
-std::vector<std::byte> ReferenceMask(std::span<const std::byte> data, MaskingKey maskingKey) {
+std::unique_ptr<std::byte[]> ReferenceMask(std::span<const std::byte> data, MaskingKey maskingKey) {
   std::byte keyBytes[kMaskingKeySize];
   std::memcpy(keyBytes, &maskingKey, kMaskingKeySize);
-  std::vector<std::byte> masked(data.begin(), data.end());
-  for (std::size_t idx = 0; idx < masked.size(); ++idx) {
+  std::unique_ptr<std::byte[]> masked = std::make_unique_for_overwrite<std::byte[]>(data.size());
+  std::memcpy(masked.get(), data.data(), data.size());
+  for (std::size_t idx = 0; idx < data.size(); ++idx) {
     masked[idx] ^= keyBytes[idx % kMaskingKeySize];
   }
   return masked;
 }
 
-std::vector<std::byte> PseudoRandomBytes(std::size_t size, uint32_t seed) {
-  std::vector<std::byte> bytes(size);
-  for (std::byte& byte : bytes) {
+std::unique_ptr<std::byte[]> PseudoRandomBytes(std::size_t size, uint32_t seed) {
+  std::unique_ptr<std::byte[]> bytes = std::make_unique_for_overwrite<std::byte[]>(size);
+  for (std::size_t idx = 0; idx < size; ++idx) {
     seed = (seed * 1103515245U) + 12345U;
-    byte = static_cast<std::byte>(seed >> 16U);
+    bytes[idx] = static_cast<std::byte>(seed >> 16U);
   }
   return bytes;
 }
@@ -482,36 +482,37 @@ std::vector<std::byte> PseudoRandomBytes(std::size_t size, uint32_t seed) {
 // follows each number of iterations of the SIMD loops.
 TEST_F(WebSocketFrameTest, ApplyMaskEverySizeMatchesReference) {
   const MaskingKey mask = MakeMask(0xC3, 0x5A, 0x01, 0xF0);
-  for (std::size_t size = 0; size <= 140; ++size) {
-    const auto original = PseudoRandomBytes(size, static_cast<uint32_t>(size));
+  for (uint32_t size = 0; size <= 140U; ++size) {
+    const auto original = PseudoRandomBytes(size, size);
     // Allocated with its exact size, for ASAN to report any access past its end.
     const auto data = std::make_unique_for_overwrite<std::byte[]>(size);
-    std::ranges::copy(original, data.get());
+    std::memcpy(data.get(), original.get(), size);
     ApplyMask(std::span<std::byte>(data.get(), size), mask);
-    EXPECT_TRUE(std::ranges::equal(std::span<const std::byte>(data.get(), size), ReferenceMask(original, mask)))
-        << "size " << size;
+    EXPECT_EQ(
+        std::memcmp(data.get(), ReferenceMask(std::span<const std::byte>(original.get(), size), mask).get(), size), 0);
   }
 }
 
 TEST_F(WebSocketFrameTest, AppendMaskedEverySizeMatchesReference) {
   const MaskingKey mask = MakeMask(0x9E, 0x37, 0x79, 0xB9);
-  for (std::size_t size = 0; size <= 140; ++size) {
-    const auto src = PseudoRandomBytes(size, static_cast<uint32_t>(size) + 1000U);
+  for (uint32_t size = 0; size <= 140U; ++size) {
+    const auto src = PseudoRandomBytes(size, size + 1000U);
+    std::span<const std::byte> srcSpan(src.get(), size);
     // Unaligned destination, ending at the end of its allocation.
     const auto dst = std::make_unique_for_overwrite<std::byte[]>(size + 1);
-    EXPECT_EQ(AppendMasked(src, dst.get() + 1, mask), dst.get() + 1 + size);
-    EXPECT_TRUE(std::ranges::equal(std::span<const std::byte>(dst.get() + 1, size), ReferenceMask(src, mask)))
-        << "size " << size;
-    EXPECT_TRUE(std::ranges::equal(src, PseudoRandomBytes(size, static_cast<uint32_t>(size) + 1000U)));
+    EXPECT_EQ(AppendMasked(srcSpan, dst.get() + 1, mask), dst.get() + 1 + size);
+    EXPECT_EQ(std::memcmp(dst.get() + 1, ReferenceMask(srcSpan, mask).get(), size), 0);
+    EXPECT_EQ(std::memcmp(src.get(), PseudoRandomBytes(size, size + 1000U).get(), size), 0);
   }
 }
 
 TEST_F(WebSocketFrameTest, AppendMaskedLargeData) {
   const MaskingKey mask = MakeMask(0x12, 0x34, 0x56, 0x78);
-  const auto src = PseudoRandomBytes((1UL << 20U) + 13U, 7);
-  std::vector<std::byte> dst(src.size());
-  EXPECT_EQ(AppendMasked(src, dst.data(), mask), dst.data() + dst.size());
-  EXPECT_TRUE(std::ranges::equal(dst, ReferenceMask(src, mask)));
+  const uint32_t sz = (1UL << 20U) + 13U;
+  const auto src = PseudoRandomBytes(sz, 7);
+  auto dst = std::make_unique_for_overwrite<std::byte[]>(sz);
+  EXPECT_EQ(AppendMasked(std::span<const std::byte>(src.get(), sz), dst.get(), mask), dst.get() + sz);
+  EXPECT_EQ(std::memcmp(dst.get(), ReferenceMask(std::span<const std::byte>(src.get(), sz), mask).get(), sz), 0);
 }
 
 // The header of a payload sent apart: once followed by the payload, masked separately, it parses as a whole frame.
@@ -523,7 +524,7 @@ TEST_F(WebSocketFrameTest, BuildFrameHeaderOfPayloadSentApart) {
     BuildFrameHeader(frame, Opcode::Binary, size, /*shouldMask=*/true, mask, /*rsv1=*/true);
     const std::size_t headerSize = frame.size();
     frame.ensureAvailableCapacity(size);
-    frame.setEnd(AppendMasked(payload, frame.data() + frame.size(), mask));
+    frame.setEnd(AppendMasked(std::span<const std::byte>(payload.get(), size), frame.data() + frame.size(), mask));
 
     const auto result = ParseFrame(buf_bytes(frame), kNoLimit, /*isServerSide=*/true, /*allowRsv1=*/true);
     ASSERT_EQ(result.status, FrameParseResult::Status::Complete) << size;
@@ -534,9 +535,11 @@ TEST_F(WebSocketFrameTest, BuildFrameHeaderOfPayloadSentApart) {
     EXPECT_TRUE(result.header.masked);
     EXPECT_EQ(result.header.maskingKey, mask);
     EXPECT_EQ(result.bytesConsumed, frame.size());
-    std::vector<std::byte> unmasked(result.payload.begin(), result.payload.end());
-    ApplyMask(unmasked, mask);
-    EXPECT_TRUE(std::ranges::equal(unmasked, payload)) << size;
+    auto unmasked = std::make_unique_for_overwrite<std::byte[]>(result.payload.size());
+    std::memcpy(unmasked.get(), result.payload.data(), result.payload.size());
+    ApplyMask(std::span<std::byte>(unmasked.get(), result.payload.size()), mask);
+
+    EXPECT_EQ(std::memcmp(unmasked.get(), payload.get(), size), 0);
   }
 
   // Unmasked, without RSV1 by default.

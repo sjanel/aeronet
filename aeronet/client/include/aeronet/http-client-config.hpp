@@ -3,7 +3,8 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <span>
+#include <initializer_list>
+#include <ranges>
 #include <string_view>
 #include <utility>
 
@@ -13,7 +14,7 @@
 #include "aeronet/concatenated-headers.hpp"
 #include "aeronet/decompression-config.hpp"
 #include "aeronet/encoding.hpp"
-#include "aeronet/http-header.hpp"
+#include "aeronet/http-header-view.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http2-config.hpp"
 #include "aeronet/retry-config.hpp"
@@ -244,12 +245,29 @@ class HttpClientConfig {
   // Telemetry configuration (OpenTelemetry tracing + DogStatsD metrics)
   TelemetryConfig telemetry;
 
-  HttpClientConfig& addGlobalHeader(const http::Header& header) {
-    globalHeaders.appendAsHttp1Header(header.name(), header.value());
+  HttpClientConfig& addGlobalHeader(const http::HeaderView& header) {
+    globalHeaders.appendAsHttp1Header(header.name, header.value);
     return *this;
   }
 
-  HttpClientConfig& withGlobalHeaders(std::span<const http::Header> headers);
+  // Replace the global request headers list with the headers of any range whose elements convert to
+  // http::HeaderView (http::Header, http::HeaderView, ...), without intermediate copy.
+  template <std::ranges::input_range R = std::initializer_list<http::HeaderView>>
+    requires std::convertible_to<std::ranges::range_reference_t<R>, http::HeaderView>
+  HttpClientConfig& withGlobalHeaders(R&& headers) {
+    globalHeaders.clear();
+    for (auto&& header : headers) {
+      http::HeaderView headerView(header);
+      globalHeaders.appendAsHttp1Header(headerView.name, headerView.value);
+    }
+    return *this;
+  }
+
+  // Replace the global request headers list with the headers of the iterator range [first, last).
+  template <class InputIt>
+  HttpClientConfig& withGlobalHeaders(InputIt first, InputIt last) {
+    return withGlobalHeaders(std::ranges::subrange(first, last));
+  }
 
   // Default Accept-Encoding advertised when the request does not set one. When left empty and response
   // decompression is enabled, the client auto-advertises the codecs it can actually decode; set this to

@@ -277,7 +277,7 @@ std::string_view UrlResolver::resolve(std::string_view base, std::string_view in
     _pBase = lxb_url_destroy(_pBase);
     _base.clear();
     if (!base.empty()) {
-      _base.ensureAvailableCapacity(base.size());  // before the parsing: nothing fails once the base is parsed
+      _base.reserve(base.size());  // before the parsing: nothing fails once the base is parsed
       _pBase = ParseUrl(&_parser, nullptr, base);
       if (_pBase == nullptr) {
         return {};  // not kept: the failure can be an allocation failure

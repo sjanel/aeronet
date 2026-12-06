@@ -25,6 +25,7 @@
 #include "aeronet/concatenated-strings.hpp"
 #include "aeronet/http-request-view-test-access.hpp"
 #include "aeronet/raw-bytes.hpp"
+#include "aeronet/sv-to-sv-map.hpp"
 #include "aeronet/websocket-config.hpp"
 #include "aeronet/websocket-constants.hpp"
 #include "aeronet/websocket-endpoint.hpp"

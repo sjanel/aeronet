@@ -5,8 +5,6 @@
 // scenario; otherwise Accept-Encoding is pinned to identity so the server returns raw bytes and the
 // comparison stays apples-to-apples with the other drivers.
 
-#include <string>
-
 #include "aeronet/client-protocol.hpp"
 #include "aeronet/http-client-config.hpp"
 #include "aeronet/http-client.hpp"

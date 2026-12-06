@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <initializer_list>
 #include <ranges>
-#include <span>
 #include <string_view>
 
 #include "aeronet/access-log-config.hpp"
@@ -14,7 +13,7 @@
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/concatenated-headers.hpp"
 #include "aeronet/concatenated-strings.hpp"
-#include "aeronet/http-header.hpp"
+#include "aeronet/http-header-view.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/tcp-no-delay-mode.hpp"
 #include "aeronet/telemetry-config.hpp"
@@ -636,11 +635,28 @@ struct HttpServerConfig {
   // To approximate unlimited behavior, use std::numeric_limits<uint32_t>::max().
   HttpServerConfig& withMaxPerEventReadBytes(std::size_t capBytes);
 
-  // Replace the global response headers list
-  HttpServerConfig& withGlobalHeaders(std::span<const http::Header> headers);
+  // Replace the global response headers list with the headers of any range whose elements convert to
+  // http::HeaderView (http::Header, http::HeaderView, ...), without intermediate copy. The maximum number of headers
+  // (kMaxGlobalHeaders) is checked by validate().
+  template <std::ranges::input_range R = std::initializer_list<http::HeaderView>>
+    requires std::convertible_to<std::ranges::range_reference_t<R>, http::HeaderView>
+  HttpServerConfig& withGlobalHeaders(R&& headers) {
+    globalHeaders.clear();
+    for (auto&& header : headers) {
+      http::HeaderView headerView(header);
+      globalHeaders.appendAsHttp1Header(headerView.name, headerView.value);
+    }
+    return *this;
+  }
+
+  // Replace the global response headers list with the headers of the iterator range [first, last).
+  template <class InputIt>
+  HttpServerConfig& withGlobalHeaders(InputIt first, InputIt last) {
+    return withGlobalHeaders(std::ranges::subrange(first, last));
+  }
 
   // Convenience: add a single global header entry (appended)
-  HttpServerConfig& addGlobalHeader(const http::Header& header);
+  HttpServerConfig& addGlobalHeader(const http::HeaderView& header);
 
   // Set TRACE handling policy. Default: Disabled.
   HttpServerConfig& withTracePolicy(TraceMethodPolicy policy);

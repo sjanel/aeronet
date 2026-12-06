@@ -5002,8 +5002,8 @@ TEST(HttpResponseWriterFailures, ContentLengthAfterHeadersSent) {
 
 TEST(HttpStreamingMakeResponse, PrefillsGlobalHeadersHttp11) {
   ts.postConfigUpdate([](HttpServerConfig& cfg) {
-    cfg.addGlobalHeader(http::Header{"X-Global", "gvalue"});
-    cfg.addGlobalHeader(http::Header{"X-Another", "anothervalue"});
+    cfg.addGlobalHeader({"X-Global", "gvalue"});
+    cfg.addGlobalHeader({"X-Another", "anothervalue"});
   });
 
   ts.router().setPath(http::Method::GET, "/stream-make-response",
