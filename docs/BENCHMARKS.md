@@ -105,35 +105,33 @@ Each internal micro-benchmark is its own executable named `aeronet-bench-interna
 
 | Target | Needs | Description |
 | ------ | ----- | ----------- |
-| `aeronet-bench-internal-request-parse` | HTTP server | HTTP/1.1 request parsing. |
-| `aeronet-bench-internal-http1-pipeline` | HTTP server | HTTP/1.1 requests pipelined on one connection, in batches of GET (with and without `TCP_NODELAY`) and of POST with a small body. |
-| `aeronet-bench-internal-file-response` | HTTP server | HTTP/1.1 file responses on one connection, read with their head or sent with `sendfile()` (`inlineFileThresholdBytes`), with and without `TCP_NODELAY`. |
-| `aeronet-bench-internal-router` | HTTP server | Route matching. |
-| `aeronet-bench-internal-rate-limit` | HTTP server | Rate limiting stores. |
-| `aeronet-bench-internal-date-header-cache` | HTTP server | `Date` header cache. |
-| `aeronet-bench-internal-keep-alive-deadline-queue` | HTTP server | Keep-alive deadline queue. |
-| `aeronet-bench-internal-zerocopy` | HTTP server | `MSG_ZEROCOPY` sends, including a response streamed to a slow reader. |
-| `aeronet-bench-internal-event-loop-poll-timeout` | HTTP server, Linux | Event loop poll timeout computation. |
-| `aeronet-bench-internal-http-message-construct`, `-http-message-header-search`, `-http-response-payload`, `-init-try-set-head`, `-reserved-header-check` | none | `HttpResponse` construction, header search and payload handling. |
-| `aeronet-bench-internal-uri-host` | none | Validation of the `Host` header field value, compared with the scan of any header value. |
-| `aeronet-bench-internal-http1-response-parse`, `-response-streamer` | HTTP client | Client response parser, response streaming. |
-| `aeronet-bench-internal-hpack`, `-http2-frame`, `-http2-flow-control` | HTTP/2 | HPACK, frame codec, flow control. |
-| `aeronet-bench-internal-http2-request` | HTTP/2, HTTP server | Server side of a stream, from its HEADERS frame to its response: request head decoding, routing, response encoding. |
-| `aeronet-bench-internal-websocket-mask`, `-websocket-utf8` | WebSocket | WebSocket frame masking, UTF-8 validation of text messages. |
-| `aeronet-bench-internal-decimal-writer`, `-memory-utils`, `-raw-bytes-growth`, `-search-crlf`, `-string-equal-ignore-case` | none | Low-level helpers: number formatting, copies, buffer growth, CRLF search, case-insensitive comparison. |
-| `aeronet-bench-internal-log` | none | A logging call filtered out by the level and written (null sink), through `aeronet::log` and through spdlog directly. |
-| `aeronet-bench-internal-transport-dispatch` | none | Isolated virtual-versus-inline/erased transport benchmark for plain and TLS paths. |
-| `aeronet-bench-throughput` | HTTP server | Google Benchmark skeleton for a trivial loopback workload. |
+| `request-parse_bench` | HTTP server | HTTP/1.1 request parsing. |
+| `http_bench1-pipeline` | HTTP server | HTTP/1.1 requests pipelined on one connection, in batches of GET (with and without `TCP_NODELAY`) and of POST with a small body. |
+| `file-response_bench` | HTTP server | HTTP/1.1 file responses on one connection, read with their head or sent with `sendfile()` (`inlineFileThresholdBytes`), with and without `TCP_NODELAY`. |
+| `router_bench` | HTTP server | Route matching. |
+| `rate-limit_bench` | HTTP server | Rate limiting stores. |
+| `date-header-cache_bench` | HTTP server | `Date` header cache. |
+| `keep-alive-deadline-queue_bench` | HTTP server | Keep-alive deadline queue. |
+| `zerocopy_bench` | HTTP server | `MSG_ZEROCOPY` sends, including a response streamed to a slow reader. |
+| `event-loop-poll-timeout_bench` | HTTP server, Linux | Event loop poll timeout computation. |
+| `http-message-construct_bench`, `-http-message-header-search`, `-http-response-payload`, `-init-try-set-head`, `-reserved-header-check` | none | `HttpResponse` construction, header search and payload handling. |
+| `uri-host_bench` | none | Validation of the `Host` header field value, compared with the scan of any header value. |
+| `http_bench1-response-parse`, `-response-streamer` | HTTP client | Client response parser, response streaming. |
+| `hpack_bench`, `-http2-frame`, `-http2-flow-control` | HTTP/2 | HPACK, frame codec, flow control. |
+| `http_bench2-request` | HTTP/2, HTTP server | Server side of a stream, from its HEADERS frame to its response: request head decoding, routing, response encoding. |
+| `websocket-mask_bench`, `-websocket-utf8` | WebSocket | WebSocket frame masking, UTF-8 validation of text messages. |
+| `decimal-writer_bench`, `-memory-utils`, `-raw-bytes-growth`, `-search-crlf`, `-string-equal-ignore-case` | none | Low-level helpers: number formatting, copies, buffer growth, CRLF search, case-insensitive comparison. |
+| `log_bench` | none | A logging call filtered out by the level and written (null sink), through `aeronet::log` and through spdlog directly. |
+| `transport-dispatch_bench` | none | Isolated virtual-versus-inline/erased transport benchmark for plain and TLS paths. |
 | `aeronet-bench-frameworks` | HTTP server | Comparison with other frameworks, see [Comparative Frameworks](#comparative-frameworks). |
 | `run-aeronet-bench` | | Runs request-parse, string-equal-ignore-case, router, event-loop-poll-timeout (Linux) and, with HTTP/2, hpack, http2-frame, http2-flow-control and http2-request, reporting aggregates only. |
 | `run-aeronet-bench-json` | | Runs request-parse and writes Google Benchmark JSON to `aeronet-benchmarks.json`. |
-| `run-aeronet-bench-throughput` | | Runs the throughput skeleton. |
 
 The scripted server and client benchmarks are built with the same configuration, and driven by their Python runners (see the READMEs linked above).
 
 ## Transport Dispatch Benchmark
 
-`aeronet-bench-internal-transport-dispatch` compares the former virtual, heap-owned shape with the final `Transport`
+`transport-dispatch_bench` compares the former virtual, heap-owned shape with the final `Transport`
 layout: inline plain storage and an erased out-of-line TLS/custom backend. The capability cases issue three queries per
 iteration. The write cases use an empty payload so no socket or TLS work obscures dispatch cost. The lifetime cases
 include construction and destruction, exposing the allocation removed from the plain path. These cases measure the
@@ -182,8 +180,8 @@ Build and run stable timing samples in Release mode:
 
 ```bash
 cmake -S . -B build-release -G Ninja -D CMAKE_BUILD_TYPE=Release -D AERONET_BUILD_BENCHMARKS=ON
-cmake --build build-release --target aeronet-bench-internal-transport-dispatch
-./build-release/aeronet-bench-internal-transport-dispatch \
+cmake --build build-release --target transport-dispatch_bench
+./build-release/transport-dispatch_bench \
   --benchmark_repetitions=7 --benchmark_min_time=1s --benchmark_report_aggregates_only=true
 ```
 
@@ -192,16 +190,16 @@ keeps the virtual and non-virtual counter totals independent and makes the raw t
 
 ```bash
 taskset -c 0 perf stat -e cycles,instructions,branches,branch-misses -- \
-  setarch x86_64 -R ./build-release/aeronet-bench-internal-transport-dispatch \
+  setarch x86_64 -R ./build-release/transport-dispatch_bench \
   --benchmark_filter='^BM_VirtualPlainWrite$' --benchmark_min_time=5000000000x
 taskset -c 0 perf stat -e cycles,instructions,branches,branch-misses -- \
-  setarch x86_64 -R ./build-release/aeronet-bench-internal-transport-dispatch \
+  setarch x86_64 -R ./build-release/transport-dispatch_bench \
   --benchmark_filter='^BM_InlinePlainWrite$' --benchmark_min_time=5000000000x
 taskset -c 0 perf stat -e cycles,instructions,branches,branch-misses -- \
-  setarch x86_64 -R ./build-release/aeronet-bench-internal-transport-dispatch \
+  setarch x86_64 -R ./build-release/transport-dispatch_bench \
   --benchmark_filter='^BM_VirtualTlsWrite$' --benchmark_min_time=5000000000x
 taskset -c 0 perf stat -e cycles,instructions,branches,branch-misses -- \
-  setarch x86_64 -R ./build-release/aeronet-bench-internal-transport-dispatch \
+  setarch x86_64 -R ./build-release/transport-dispatch_bench \
   --benchmark_filter='^BM_ErasedTlsWrite$' --benchmark_min_time=5000000000x
 ```
 
@@ -269,7 +267,7 @@ Build benchmarks as `RelWithDebInfo` with frame pointers:
 Record any finite benchmark command:
 
 ```bash
-./scripts/profile_benchmark.sh --freq 400 -- ./build-profile/aeronet-bench-internal-router
+./scripts/profile_benchmark.sh --freq 400 -- ./build-profile/router_bench
 ```
 
 Attach to an already-running server and open the result in Hotspot:

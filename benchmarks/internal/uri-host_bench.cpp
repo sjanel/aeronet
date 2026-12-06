@@ -1,7 +1,7 @@
 // Cost of the validation of the Host header field (RFC 9110 §7.2), run for each request by the HTTP/1 parser, compared
 // with the scan of the header value bytes that the parser runs for every header field.
 // Run:
-//   ./aeronet-bench-internal-uri-host --benchmark_counters_tabular=true
+//   ./uri-host_bench --benchmark_counters_tabular=true
 #include <benchmark/benchmark.h>
 
 #include <cstdint>

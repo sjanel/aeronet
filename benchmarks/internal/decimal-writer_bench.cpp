@@ -26,10 +26,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <random>
 #include <string>
 #include <type_traits>
-#include <vector>
 
 #include "aeronet/decimal-writer.hpp"
 #include "aeronet/ndigits.hpp"
@@ -50,19 +50,19 @@ constexpr std::size_t kDataSetSize = 1024;
 // Values are precomputed outside the timed loop so the RNG never pollutes the
 // measurement.
 template <typename T>
-std::vector<T> MakeRandomValues(std::size_t count, T lo, T hi, uint32_t seed = 42) {
-  std::vector<T> values;
-  values.reserve(count);
+std::unique_ptr<T[]> MakeRandomValues(std::size_t count, T lo, T hi, uint32_t seed = 42) {
+  std::unique_ptr<T[]> values = std::make_unique_for_overwrite<T[]>(count);
+  T* pArr = values.get();
   std::mt19937_64 rng(seed);
   if constexpr (std::is_signed_v<T>) {
     std::uniform_int_distribution<int64_t> dist(static_cast<int64_t>(lo), static_cast<int64_t>(hi));
     for (std::size_t i = 0; i < count; ++i) {
-      values.push_back(static_cast<T>(dist(rng)));
+      pArr[i] = static_cast<T>(dist(rng));
     }
   } else {
     std::uniform_int_distribution<uint64_t> dist(static_cast<uint64_t>(lo), static_cast<uint64_t>(hi));
     for (std::size_t i = 0; i < count; ++i) {
-      values.push_back(static_cast<T>(dist(rng)));
+      pArr[i] = static_cast<T>(dist(rng));
     }
   }
   return values;
@@ -75,10 +75,11 @@ std::vector<T> MakeRandomValues(std::size_t count, T lo, T hi, uint32_t seed = 4
 template <typename T>
 void BM_WriteInt_Random(benchmark::State& state) {
   auto values = MakeRandomValues<T>(kDataSetSize, std::numeric_limits<T>::min(), std::numeric_limits<T>::max());
+  auto* pArr = values.get();
   char buf[kBufSize];
   std::size_t idx = 0;
   for ([[maybe_unused]] auto iter : state) {
-    char* end = WriteInt(buf, values[idx], ndigits(values[idx]));
+    char* end = WriteInt(buf, pArr[idx], ndigits(pArr[idx]));
     benchmark::DoNotOptimize(buf);
     benchmark::DoNotOptimize(end);
     idx = (idx + 1) & (kDataSetSize - 1);
@@ -89,10 +90,11 @@ void BM_WriteInt_Random(benchmark::State& state) {
 template <typename T>
 void BM_ToChars_Random(benchmark::State& state) {
   auto values = MakeRandomValues<T>(kDataSetSize, std::numeric_limits<T>::min(), std::numeric_limits<T>::max());
+  auto* pArr = values.get();
   char buf[kBufSize];
   std::size_t idx = 0;
   for ([[maybe_unused]] auto iter : state) {
-    auto res = std::to_chars(buf, buf + kBufSize, values[idx]);
+    auto res = std::to_chars(buf, buf + kBufSize, pArr[idx]);
     benchmark::DoNotOptimize(buf);
     benchmark::DoNotOptimize(res.ptr);
     idx = (idx + 1) & (kDataSetSize - 1);

@@ -1,7 +1,7 @@
 // Run:
-//   ./aeronet-bench-internal-init-try-set-head --benchmark_counters_tabular=true
-//   ./aeronet-bench-internal-init-try-set-head --benchmark_filter=New            # only the string_view::find variant
-//   ./aeronet-bench-internal-init-try-set-head --benchmark_repetitions=5 --benchmark_report_aggregates_only=true
+//   ./init-try-set-head_bench --benchmark_counters_tabular=true
+//   ./init-try-set-head_bench --benchmark_filter=New            # only the string_view::find variant
+//   ./init-try-set-head_bench --benchmark_repetitions=5 --benchmark_report_aggregates_only=true
 //
 #include <benchmark/benchmark.h>
 

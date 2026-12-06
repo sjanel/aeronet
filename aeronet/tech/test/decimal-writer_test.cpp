@@ -2,13 +2,16 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <bit>
 #include <charconv>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <random>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 #include "aeronet/ndigits.hpp"
 
@@ -64,6 +67,18 @@ void CheckU32(uint32_t value) { CheckResult(WriteU32(buf, value, ndigits(value))
 void CheckU64(uint64_t value) { CheckResult(WriteU64(buf, value, ndigits(value)), value); }
 void CheckS64(int64_t value) { CheckResult(WriteSInt(buf, value, ndigits(value)), value); }
 
+// Every value of T through WriteInt and ndigits, as the library calls them.
+template <typename T>
+void CheckAllValues() {
+  using U = std::make_unsigned_t<T>;
+  for (uint32_t bits = 0; bits <= std::numeric_limits<U>::max(); ++bits) {
+    const T value = std::bit_cast<T>(static_cast<U>(bits));
+    const auto refRes = std::to_chars(refBuf, refBuf + sizeof(refBuf), value);
+    ASSERT_EQ(std::string_view(buf, WriteInt(buf, value, ndigits(value))), std::string_view(refBuf, refRes.ptr))
+        << "bits=" << bits;
+  }
+}
+
 }  // namespace
 
 TEST(DecimalWriter, WriteU16) {
@@ -71,6 +86,37 @@ TEST(DecimalWriter, WriteU16) {
     CheckU16(static_cast<uint16_t>(val));
   }
 }
+
+// WriteU16 overwrites a leading digit with the next pair: check that it pads with zeros and writes nothing outside
+// [out, out + nbDigits), for every value and every allowed width.
+TEST(DecimalWriter, WriteU16PaddedWritesExactlyNbDigits) {
+  static constexpr char kGuard = 'x';
+  char out[8];
+  for (uint32_t val = 0; val <= std::numeric_limits<uint16_t>::max(); ++val) {
+    const auto value = static_cast<uint16_t>(val);
+    const auto refRes = std::to_chars(refBuf, refBuf + sizeof(refBuf), value);
+    const std::string_view ref(refBuf, refRes.ptr);
+    for (uint8_t nbDigits = ndigits(value); nbDigits <= 5; ++nbDigits) {
+      std::ranges::fill(out, kGuard);
+      char* end = WriteU16(out + 1, value, nbDigits);
+      ASSERT_EQ(end, out + 1 + nbDigits) << "value=" << val << " nbDigits=" << static_cast<int>(nbDigits);
+      ASSERT_EQ(out[0], kGuard) << "value=" << val << " nbDigits=" << static_cast<int>(nbDigits);
+      ASSERT_TRUE(std::ranges::all_of(end, std::end(out), [](char ch) { return ch == kGuard; }))
+          << "value=" << val << " nbDigits=" << static_cast<int>(nbDigits);
+      const std::string_view written(out + 1, end);
+      ASSERT_EQ(written.substr(0, nbDigits - ref.size()), std::string_view("00000", nbDigits - ref.size()))
+          << "value=" << val << " nbDigits=" << static_cast<int>(nbDigits);
+      ASSERT_EQ(written.substr(nbDigits - ref.size()), ref)
+          << "value=" << val << " nbDigits=" << static_cast<int>(nbDigits);
+    }
+  }
+}
+
+// Types narrower than int: the absolute value of a negative one is cast back to its unsigned type (in WriteSInt and
+// ndigits) to reach the 16-bit writer.
+TEST(DecimalWriter, WriteS8AllValues) { CheckAllValues<int8_t>(); }
+
+TEST(DecimalWriter, WriteS16AllValues) { CheckAllValues<int16_t>(); }
 
 TEST(DecimalWriter, WriteU32Random) {
   std::uniform_int_distribution<uint32_t> nbDigitsDist(0, std::numeric_limits<uint32_t>::digits10 + 1);

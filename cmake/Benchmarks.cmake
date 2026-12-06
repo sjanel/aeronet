@@ -150,7 +150,13 @@ endif()
 # noticeably speeds up their build/link.
 # NO_WARNINGS_AS_ERRORS: for benchmarks compiling third-party framework code (see AeronetAddExternalExecutable).
 function(AeronetAddProjectBenchmark target)
-  cmake_parse_arguments(PARSE_ARGV 1 ARG "NO_WARNINGS_AS_ERRORS" "" "LIBRARIES")
+  cmake_parse_arguments(
+    PARSE_ARGV 1 ARG
+    "NO_WARNINGS_AS_ERRORS"
+    "FOLDER"
+    "LIBRARIES"
+  )
+
   set(sources ${ARG_UNPARSED_ARGUMENTS})
   if(NOT sources)
     message(FATAL_ERROR "AeronetAddProjectBenchmark requires at least target and one source")
@@ -162,12 +168,16 @@ function(AeronetAddProjectBenchmark target)
   else()
     AeronetAddProjectExecutable(${target} ${sources})
   endif()
+
   if(ARG_LIBRARIES)
     target_link_libraries(${target} PRIVATE ${ARG_LIBRARIES} benchmark::benchmark)
   else()
     target_link_libraries(${target} PRIVATE aeronet aeronet_test_support benchmark::benchmark)
   endif()
-  set_target_properties(${target} PROPERTIES FOLDER "benchmarks")
+
+  if(ARG_FOLDER)
+    set_target_properties(${target} PROPERTIES FOLDER "${ARG_FOLDER}")
+  endif()
 
   # Enable LTO/IPO if available and in Release builds
   if(AERONET_IPO_SUPPORTED AND CMAKE_BUILD_TYPE STREQUAL "Release")
@@ -176,165 +186,153 @@ function(AeronetAddProjectBenchmark target)
   endif()
 endfunction()
 
-AeronetAddProjectBenchmark(aeronet-bench-internal-decimal-writer ${AERONET_BENCH_INTERNAL_DECIMAL_WRITER}
-                           LIBRARIES aeronet_tech)
-set_target_properties(aeronet-bench-internal-decimal-writer PROPERTIES FOLDER "benchmarks/internal")
+AeronetAddProjectBenchmark(decimal-writer_bench ${AERONET_BENCH_INTERNAL_DECIMAL_WRITER}
+                           LIBRARIES aeronet_tech
+                           FOLDER "benchmarks/internal")
 
-AeronetAddProjectBenchmark(aeronet-bench-internal-init-try-set-head ${AERONET_BENCH_INTERNAL_INIT_TRY_SET_HEAD}
-                           LIBRARIES aeronet_http)
-set_target_properties(aeronet-bench-internal-init-try-set-head PROPERTIES FOLDER "benchmarks/internal")
+AeronetAddProjectBenchmark(init-try-set-head_bench ${AERONET_BENCH_INTERNAL_INIT_TRY_SET_HEAD}
+                           LIBRARIES aeronet_http
+                           FOLDER "benchmarks/internal")
 
-AeronetAddProjectBenchmark(aeronet-bench-internal-http-message-header-search
-                           ${AERONET_BENCH_INTERNAL_HTTP_MESSAGE_HEADER_SEARCH} LIBRARIES aeronet_http)
-set_target_properties(aeronet-bench-internal-http-message-header-search PROPERTIES FOLDER "benchmarks/internal")
+AeronetAddProjectBenchmark(http-message-header-search_bench
+                           ${AERONET_BENCH_INTERNAL_HTTP_MESSAGE_HEADER_SEARCH} LIBRARIES aeronet_http
+                           FOLDER "benchmarks/internal")
 
-AeronetAddProjectBenchmark(aeronet-bench-internal-http-response-payload ${AERONET_BENCH_INTERNAL_HTTP_RESPONSE_PAYLOAD}
-                           LIBRARIES aeronet_http)
-set_target_properties(aeronet-bench-internal-http-response-payload PROPERTIES FOLDER "benchmarks/internal")
+AeronetAddProjectBenchmark(http-response-payload_bench ${AERONET_BENCH_INTERNAL_HTTP_RESPONSE_PAYLOAD}
+                           LIBRARIES aeronet_http
+                           FOLDER "benchmarks/internal")
 
 if(AERONET_ENABLE_PROTOBUF)
-  AeronetAddProjectBenchmark(aeronet-bench-internal-protobuf-body ${AERONET_BENCH_ROOT}/internal/protobuf-body_bench.cpp
-                             LIBRARIES aeronet_http aeronet_test_protos)
-  set_target_properties(aeronet-bench-internal-protobuf-body PROPERTIES FOLDER "benchmarks/internal")
+  AeronetAddProjectBenchmark(protobuf-body_bench ${AERONET_BENCH_ROOT}/internal/protobuf-body_bench.cpp
+                             LIBRARIES aeronet_http aeronet_test_protos
+                             FOLDER "benchmarks/internal")
 endif()
 
 if(AERONET_ENABLE_HTML)
-  AeronetAddProjectBenchmark(aeronet-bench-internal-html-document ${AERONET_BENCH_ROOT}/internal/html-document_bench.cpp
-                             LIBRARIES aeronet_html)
-  set_target_properties(aeronet-bench-internal-html-document PROPERTIES FOLDER "benchmarks/internal")
+  AeronetAddProjectBenchmark(html-document_bench ${AERONET_BENCH_ROOT}/internal/html-document_bench.cpp
+                             LIBRARIES aeronet_html
+                             FOLDER "benchmarks/internal")
 endif()
 
 if(AERONET_ENABLE_JS)
   # The internal classes of aeronet_web, whose headers include quickjs.h and lexbor (compiled with, not linked: the
   # code of both is in the aeronet libraries).
-  AeronetAddProjectBenchmark(aeronet-bench-internal-web-page ${AERONET_BENCH_ROOT}/internal/web-page_bench.cpp
-                             LIBRARIES aeronet_web $<COMPILE_ONLY:qjs> $<COMPILE_ONLY:${AERONET_LEXBOR_TARGET}>)
-  target_include_directories(aeronet-bench-internal-web-page PRIVATE
+  AeronetAddProjectBenchmark(web-page_bench ${AERONET_BENCH_ROOT}/internal/web-page_bench.cpp
+                             LIBRARIES aeronet_web $<COMPILE_ONLY:qjs> $<COMPILE_ONLY:${AERONET_LEXBOR_TARGET}>
+                             FOLDER "benchmarks/internal")
+  target_include_directories(web-page_bench PRIVATE
                              ${PROJECT_SOURCE_DIR}/aeronet/web/src ${PROJECT_SOURCE_DIR}/aeronet/html/src)
-  set_target_properties(aeronet-bench-internal-web-page PROPERTIES FOLDER "benchmarks/internal")
 endif()
 
-AeronetAddProjectBenchmark(aeronet-bench-internal-http-message-construct ${AERONET_BENCH_INTERNAL_HTTP_MESSAGE_CONSTRUCT}
-                           LIBRARIES aeronet_http)
+AeronetAddProjectBenchmark(http-message-construct_bench ${AERONET_BENCH_INTERNAL_HTTP_MESSAGE_CONSTRUCT}
+                           LIBRARIES aeronet_http
+                           FOLDER "benchmarks/internal")
 if(AERONET_ENABLE_HTTP_CLIENT)
-  target_link_libraries(aeronet-bench-internal-http-message-construct PRIVATE aeronet_client)
+  target_link_libraries(http-message-construct_bench PRIVATE aeronet_client)
 endif()
-set_target_properties(aeronet-bench-internal-http-message-construct PROPERTIES FOLDER "benchmarks/internal")
 
 if(AERONET_ENABLE_HTTP_SERVER)
-  AeronetAddProjectBenchmark(aeronet-bench-internal-keep-alive-deadline-queue ${AERONET_BENCH_INTERNAL_KEEP_ALIVE_DEADLINE_QUEUE})
-  set_target_properties(aeronet-bench-internal-keep-alive-deadline-queue PROPERTIES FOLDER "benchmarks/internal")
+  AeronetAddProjectBenchmark(keep-alive-deadline-queue_bench ${AERONET_BENCH_INTERNAL_KEEP_ALIVE_DEADLINE_QUEUE} FOLDER "benchmarks/internal")
 
-  AeronetAddProjectBenchmark(aeronet-bench-internal-request-parse ${AERONET_BENCH_INTERNAL_REQUEST_PARSE})
-  set_target_properties(aeronet-bench-internal-request-parse PROPERTIES FOLDER "benchmarks/internal")
+  AeronetAddProjectBenchmark(request-parse_bench ${AERONET_BENCH_INTERNAL_REQUEST_PARSE} FOLDER "benchmarks/internal")
 
-  AeronetAddProjectBenchmark(aeronet-bench-internal-http1-pipeline ${AERONET_BENCH_INTERNAL_HTTP1_PIPELINE})
-  set_target_properties(aeronet-bench-internal-http1-pipeline PROPERTIES FOLDER "benchmarks/internal")
+  AeronetAddProjectBenchmark(http1-pipeline_bench ${AERONET_BENCH_INTERNAL_HTTP1_PIPELINE} FOLDER "benchmarks/internal")
 
-  AeronetAddProjectBenchmark(aeronet-bench-internal-file-response ${AERONET_BENCH_INTERNAL_FILE_RESPONSE})
-  set_target_properties(aeronet-bench-internal-file-response PROPERTIES FOLDER "benchmarks/internal")
+  AeronetAddProjectBenchmark(file-response_bench ${AERONET_BENCH_INTERNAL_FILE_RESPONSE} FOLDER "benchmarks/internal")
 
-  AeronetAddProjectBenchmark(aeronet-bench-internal-rate-limit ${AERONET_BENCH_INTERNAL_RATE_LIMIT} LIBRARIES aeronet_server)
-  set_target_properties(aeronet-bench-internal-rate-limit PROPERTIES FOLDER "benchmarks/internal")
+  AeronetAddProjectBenchmark(rate-limit_bench ${AERONET_BENCH_INTERNAL_RATE_LIMIT} LIBRARIES aeronet_server FOLDER "benchmarks/internal")
 
-  AeronetAddProjectBenchmark(aeronet-bench-internal-router ${AERONET_BENCH_INTERNAL_ROUTER})
-  set_target_properties(aeronet-bench-internal-router PROPERTIES FOLDER "benchmarks/internal")
+  AeronetAddProjectBenchmark(router_bench ${AERONET_BENCH_INTERNAL_ROUTER} FOLDER "benchmarks/internal")
 endif()
 
-AeronetAddProjectBenchmark(aeronet-bench-internal-chunk-size-line ${AERONET_BENCH_INTERNAL_CHUNK_SIZE_LINE} LIBRARIES aeronet_objects)
-set_target_properties(aeronet-bench-internal-chunk-size-line PROPERTIES FOLDER "benchmarks/internal")
+AeronetAddProjectBenchmark(chunk-size-line_bench ${AERONET_BENCH_INTERNAL_CHUNK_SIZE_LINE} LIBRARIES aeronet_objects FOLDER "benchmarks/internal")
 
-AeronetAddProjectBenchmark(aeronet-bench-internal-search-crlf ${AERONET_BENCH_INTERNAL_SEARCH_CRLF} LIBRARIES aeronet_tech)
-set_target_properties(aeronet-bench-internal-search-crlf PROPERTIES FOLDER "benchmarks/internal")
+AeronetAddProjectBenchmark(search-crlf_bench ${AERONET_BENCH_INTERNAL_SEARCH_CRLF} LIBRARIES aeronet_tech FOLDER "benchmarks/internal")
 
-AeronetAddProjectBenchmark(aeronet-bench-internal-timestring ${AERONET_BENCH_ROOT}/internal/timestring_bench.cpp
-                           LIBRARIES aeronet_tech)
-set_target_properties(aeronet-bench-internal-timestring PROPERTIES FOLDER "benchmarks/internal")
+AeronetAddProjectBenchmark(timestring_bench ${AERONET_BENCH_ROOT}/internal/timestring_bench.cpp
+                           LIBRARIES aeronet_tech
+                           FOLDER "benchmarks/internal")
 
-AeronetAddProjectBenchmark(aeronet-bench-internal-log ${AERONET_BENCH_ROOT}/internal/log_bench.cpp LIBRARIES aeronet_tech)
-set_target_properties(aeronet-bench-internal-log PROPERTIES FOLDER "benchmarks/internal")
+AeronetAddProjectBenchmark(log_bench ${AERONET_BENCH_ROOT}/internal/log_bench.cpp LIBRARIES aeronet_tech FOLDER "benchmarks/internal")
 
-AeronetAddProjectBenchmark(aeronet-bench-internal-format-lite ${AERONET_BENCH_ROOT}/internal/format-lite_bench.cpp
-                           LIBRARIES aeronet_tech)
-set_target_properties(aeronet-bench-internal-format-lite PROPERTIES FOLDER "benchmarks/internal")
+AeronetAddProjectBenchmark(format-lite_bench ${AERONET_BENCH_ROOT}/internal/format-lite_bench.cpp
+                           LIBRARIES aeronet_tech
+                           FOLDER "benchmarks/internal")
 
-AeronetAddProjectBenchmark(aeronet-bench-internal-string-equal-ignore-case ${AERONET_BENCH_INTERNAL_STRING_EQUAL} LIBRARIES aeronet_objects)
-set_target_properties(aeronet-bench-internal-string-equal-ignore-case PROPERTIES FOLDER "benchmarks/internal")
+AeronetAddProjectBenchmark(string-equal-ignore-case_bench ${AERONET_BENCH_INTERNAL_STRING_EQUAL} LIBRARIES aeronet_objects FOLDER "benchmarks/internal")
 
-AeronetAddProjectBenchmark(aeronet-bench-internal-accept-encoding-negotiation ${AERONET_BENCH_INTERNAL_ACCEPT_ENCODING}
-                           LIBRARIES aeronet_objects)
-set_target_properties(aeronet-bench-internal-accept-encoding-negotiation PROPERTIES FOLDER "benchmarks/internal")
+AeronetAddProjectBenchmark(accept-encoding-negotiation_bench ${AERONET_BENCH_INTERNAL_ACCEPT_ENCODING}
+                           LIBRARIES aeronet_objects
+                           FOLDER "benchmarks/internal")
 
-AeronetAddProjectBenchmark(aeronet-bench-internal-memory-utils ${AERONET_BENCH_INTERNAL_MEMORY_UTILS} LIBRARIES aeronet_tech)
-set_target_properties(aeronet-bench-internal-memory-utils PROPERTIES FOLDER "benchmarks/internal")
+AeronetAddProjectBenchmark(memory-utils_bench ${AERONET_BENCH_INTERNAL_MEMORY_UTILS} LIBRARIES aeronet_tech
+                           FOLDER "benchmarks/internal")
 
-AeronetAddProjectBenchmark(aeronet-bench-internal-raw-bytes-growth ${AERONET_BENCH_INTERNAL_RAW_BYTES_GROWTH}
-                           LIBRARIES aeronet_tech)
-set_target_properties(aeronet-bench-internal-raw-bytes-growth PROPERTIES FOLDER "benchmarks/internal")
+AeronetAddProjectBenchmark(raw-bytes-growth_bench ${AERONET_BENCH_INTERNAL_RAW_BYTES_GROWTH}
+                           LIBRARIES aeronet_tech
+                           FOLDER "benchmarks/internal")
 
 if(AERONET_ENABLE_HTTP_SERVER)
-  AeronetAddProjectBenchmark(aeronet-bench-internal-date-header-cache ${AERONET_BENCH_INTERNAL_DATE_HEADER_CACHE}
-                            LIBRARIES aeronet_server)
-  set_target_properties(aeronet-bench-internal-date-header-cache PROPERTIES FOLDER "benchmarks/internal")
+  AeronetAddProjectBenchmark(date-header-cache_bench ${AERONET_BENCH_INTERNAL_DATE_HEADER_CACHE}
+                            LIBRARIES aeronet_server
+                            FOLDER "benchmarks/internal")
 endif()
 
-AeronetAddProjectBenchmark(aeronet-bench-internal-reserved-header-check ${AERONET_BENCH_INTERNAL_RESERVED_HEADER_CHECK} LIBRARIES aeronet_objects)
-set_target_properties(aeronet-bench-internal-reserved-header-check PROPERTIES FOLDER "benchmarks/internal")
+AeronetAddProjectBenchmark(reserved-header-check_bench ${AERONET_BENCH_INTERNAL_RESERVED_HEADER_CHECK} LIBRARIES aeronet_objects FOLDER "benchmarks/internal")
 
-AeronetAddProjectBenchmark(aeronet-bench-internal-uri-host ${AERONET_BENCH_INTERNAL_URI_HOST} LIBRARIES aeronet_objects)
-set_target_properties(aeronet-bench-internal-uri-host PROPERTIES FOLDER "benchmarks/internal")
+AeronetAddProjectBenchmark(uri-host_bench ${AERONET_BENCH_INTERNAL_URI_HOST} LIBRARIES aeronet_objects FOLDER "benchmarks/internal")
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND AERONET_ENABLE_HTTP_SERVER)
-  AeronetAddProjectBenchmark(aeronet-bench-internal-zerocopy ${AERONET_BENCH_INTERNAL_ZEROCOPY}
-                             LIBRARIES aeronet_server aeronet_test_support)
-  set_target_properties(aeronet-bench-internal-zerocopy PROPERTIES FOLDER "benchmarks/internal")
+  AeronetAddProjectBenchmark(zerocopy_bench ${AERONET_BENCH_INTERNAL_ZEROCOPY}
+                             LIBRARIES aeronet_server aeronet_test_support
+                             FOLDER "benchmarks/internal")
 endif()
 
-AeronetAddProjectBenchmark(aeronet-bench-internal-transport-dispatch ${AERONET_BENCH_INTERNAL_TRANSPORT_DISPATCH}
-                           LIBRARIES aeronet_sys)
+AeronetAddProjectBenchmark(transport-dispatch_bench ${AERONET_BENCH_INTERNAL_TRANSPORT_DISPATCH}
+                           LIBRARIES aeronet_sys
+                           FOLDER "benchmarks/internal")
 if(AERONET_ENABLE_OPENSSL)
-  target_link_libraries(aeronet-bench-internal-transport-dispatch PRIVATE aeronet_tls)
+  target_link_libraries(transport-dispatch_bench PRIVATE aeronet_tls)
 endif()
-set_target_properties(aeronet-bench-internal-transport-dispatch PROPERTIES FOLDER "benchmarks/internal")
 
 # DogStatsD exports over a Unix datagram socket, Linux only.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set(AERONET_BENCH_INTERNAL_TELEMETRY ${AERONET_BENCH_ROOT}/internal/telemetry_bench.cpp)
-  AeronetAddProjectBenchmark(aeronet-bench-internal-telemetry ${AERONET_BENCH_INTERNAL_TELEMETRY}
-                             LIBRARIES aeronet_objects)
-  set_target_properties(aeronet-bench-internal-telemetry PROPERTIES FOLDER "benchmarks/internal")
+  AeronetAddProjectBenchmark(telemetry_bench ${AERONET_BENCH_INTERNAL_TELEMETRY}
+                             LIBRARIES aeronet_objects
+                             FOLDER "benchmarks/internal")
 endif()
 
 # Spans exported to an aeronet server; allocations counted by interposing glibc's malloc.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND AERONET_ENABLE_HTTP_SERVER AND AERONET_ENABLE_OPENTELEMETRY)
   set(AERONET_BENCH_INTERNAL_TRACING_SPAN ${AERONET_BENCH_ROOT}/internal/tracing-span_bench.cpp)
-  AeronetAddProjectBenchmark(aeronet-bench-internal-tracing-span ${AERONET_BENCH_INTERNAL_TRACING_SPAN}
-                             LIBRARIES aeronet_server)
-  set_target_properties(aeronet-bench-internal-tracing-span PROPERTIES FOLDER "benchmarks/internal")
+  AeronetAddProjectBenchmark(tracing-span_bench ${AERONET_BENCH_INTERNAL_TRACING_SPAN}
+                             LIBRARIES aeronet_server
+                             FOLDER "benchmarks/internal")
 endif()
 
 if(AERONET_ENABLE_HTTP_SERVER AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set(AERONET_BENCH_INTERNAL_EVENT_LOOP_POLL_TIMEOUT ${AERONET_BENCH_ROOT}/internal/event-loop-poll-timeout_bench.cpp)
-  AeronetAddProjectBenchmark(aeronet-bench-internal-event-loop-poll-timeout ${AERONET_BENCH_INTERNAL_EVENT_LOOP_POLL_TIMEOUT})
-  set_target_properties(aeronet-bench-internal-event-loop-poll-timeout PROPERTIES FOLDER "benchmarks/internal")
+  AeronetAddProjectBenchmark(event-loop-poll-timeout_bench ${AERONET_BENCH_INTERNAL_EVENT_LOOP_POLL_TIMEOUT} FOLDER "benchmarks/internal")
 endif()
 
 # HTTP client micro-benchmarks (guarded by the HTTP-client feature flag). The response parser lives in the
 # client module's private src/, so link aeronet_client and add that directory to the include path.
 if(AERONET_ENABLE_HTTP_CLIENT)
   set(AERONET_BENCH_INTERNAL_HTTP1_RESPONSE_PARSE ${AERONET_BENCH_ROOT}/internal/http1-response-parse_bench.cpp)
-  AeronetAddProjectBenchmark(aeronet-bench-internal-http1-response-parse ${AERONET_BENCH_INTERNAL_HTTP1_RESPONSE_PARSE} LIBRARIES aeronet_client)
-  target_include_directories(aeronet-bench-internal-http1-response-parse PRIVATE ${CMAKE_SOURCE_DIR}/aeronet/client/src)
-  set_target_properties(aeronet-bench-internal-http1-response-parse PROPERTIES FOLDER "benchmarks/internal")
+  AeronetAddProjectBenchmark(http1-response-parse_bench ${AERONET_BENCH_INTERNAL_HTTP1_RESPONSE_PARSE}
+                             LIBRARIES aeronet_client
+                             FOLDER "benchmarks/internal")
+  target_include_directories(http1-response-parse_bench PRIVATE ${CMAKE_SOURCE_DIR}/aeronet/client/src)
 
-  AeronetAddProjectBenchmark(aeronet-bench-internal-cookie-jar ${AERONET_BENCH_ROOT}/internal/cookie-jar_bench.cpp
-                             LIBRARIES aeronet_client)
-  set_target_properties(aeronet-bench-internal-cookie-jar PROPERTIES FOLDER "benchmarks/internal")
+  AeronetAddProjectBenchmark(cookie-jar_bench ${AERONET_BENCH_ROOT}/internal/cookie-jar_bench.cpp
+                             LIBRARIES aeronet_client
+                             FOLDER "benchmarks/internal")
 
   set(AERONET_BENCH_INTERNAL_RESPONSE_STREAMER ${AERONET_BENCH_ROOT}/internal/response-streamer_bench.cpp)
-  AeronetAddProjectBenchmark(aeronet-bench-internal-response-streamer ${AERONET_BENCH_INTERNAL_RESPONSE_STREAMER}
-                             LIBRARIES aeronet_client aeronet_test_support)
-  set_target_properties(aeronet-bench-internal-response-streamer PROPERTIES FOLDER "benchmarks/internal")
+  AeronetAddProjectBenchmark(response-streamer_bench ${AERONET_BENCH_INTERNAL_RESPONSE_STREAMER}
+                             LIBRARIES aeronet_client aeronet_test_support
+                             FOLDER "benchmarks/internal")
 endif()
 
 # HTTP/2 micro-benchmarks (guarded by HTTP/2 feature flag)
@@ -343,24 +341,24 @@ if(AERONET_ENABLE_HTTP2)
   set(AERONET_BENCH_INTERNAL_H2_FRAME ${AERONET_BENCH_ROOT}/internal/http2-frame_bench.cpp)
   set(AERONET_BENCH_INTERNAL_H2_FLOW ${AERONET_BENCH_ROOT}/internal/http2-flow-control_bench.cpp)
 
-  AeronetAddProjectBenchmark(aeronet-bench-internal-hpack ${AERONET_BENCH_INTERNAL_HPACK}
-                             LIBRARIES aeronet_http2)
-  set_target_properties(aeronet-bench-internal-hpack PROPERTIES FOLDER "benchmarks/internal")
+  AeronetAddProjectBenchmark(hpack_bench ${AERONET_BENCH_INTERNAL_HPACK}
+                             LIBRARIES aeronet_http2
+                             FOLDER "benchmarks/internal")
 
-  AeronetAddProjectBenchmark(aeronet-bench-internal-http2-frame ${AERONET_BENCH_INTERNAL_H2_FRAME}
-                             LIBRARIES aeronet_http2)
-  set_target_properties(aeronet-bench-internal-http2-frame PROPERTIES FOLDER "benchmarks/internal")
+  AeronetAddProjectBenchmark(http2-frame_bench ${AERONET_BENCH_INTERNAL_H2_FRAME}
+                             LIBRARIES aeronet_http2
+                             FOLDER "benchmarks/internal")
 
-  AeronetAddProjectBenchmark(aeronet-bench-internal-http2-flow-control ${AERONET_BENCH_INTERNAL_H2_FLOW}
-                            LIBRARIES aeronet_http2)
-  set_target_properties(aeronet-bench-internal-http2-flow-control PROPERTIES FOLDER "benchmarks/internal")
+  AeronetAddProjectBenchmark(http2-flow-control_bench ${AERONET_BENCH_INTERNAL_H2_FLOW}
+                            LIBRARIES aeronet_http2
+                            FOLDER "benchmarks/internal")
 
   # The server side of the streams (Http2ProtocolHandler), built with the HTTP server only.
   if(AERONET_ENABLE_HTTP_SERVER)
     set(AERONET_BENCH_INTERNAL_H2_REQUEST ${AERONET_BENCH_ROOT}/internal/http2-request_bench.cpp)
-    AeronetAddProjectBenchmark(aeronet-bench-internal-http2-request ${AERONET_BENCH_INTERNAL_H2_REQUEST}
-                               LIBRARIES aeronet_server)
-    set_target_properties(aeronet-bench-internal-http2-request PROPERTIES FOLDER "benchmarks/internal")
+    AeronetAddProjectBenchmark(http2-request_bench ${AERONET_BENCH_INTERNAL_H2_REQUEST}
+                               LIBRARIES aeronet_server
+                               FOLDER "benchmarks/internal")
   endif()
 endif()
 
@@ -369,26 +367,23 @@ if(AERONET_ENABLE_WEBSOCKET)
   set(AERONET_BENCH_INTERNAL_WS_MASK ${AERONET_BENCH_ROOT}/internal/websocket-mask_bench.cpp)
   set(AERONET_BENCH_INTERNAL_WS_UTF8 ${AERONET_BENCH_ROOT}/internal/websocket-utf8_bench.cpp)
 
-  AeronetAddProjectBenchmark(aeronet-bench-internal-websocket-mask ${AERONET_BENCH_INTERNAL_WS_MASK}
-                             LIBRARIES aeronet_websocket aeronet_tech)
-  set_target_properties(aeronet-bench-internal-websocket-mask PROPERTIES FOLDER "benchmarks/internal")
+  AeronetAddProjectBenchmark(websocket-mask_bench ${AERONET_BENCH_INTERNAL_WS_MASK}
+                             LIBRARIES aeronet_websocket aeronet_tech
+                             FOLDER "benchmarks/internal")
 
-  AeronetAddProjectBenchmark(aeronet-bench-internal-websocket-utf8 ${AERONET_BENCH_INTERNAL_WS_UTF8}
-                             LIBRARIES aeronet_websocket aeronet_tech)
-  set_target_properties(aeronet-bench-internal-websocket-utf8 PROPERTIES FOLDER "benchmarks/internal")
+  AeronetAddProjectBenchmark(websocket-utf8_bench ${AERONET_BENCH_INTERNAL_WS_UTF8}
+                             LIBRARIES aeronet_websocket aeronet_tech
+                             FOLDER "benchmarks/internal")
 
   # WebSocketClient against a loopback server thread streaming frames (Linux sockets).
   if(AERONET_ENABLE_HTTP_CLIENT AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    AeronetAddProjectBenchmark(aeronet-bench-internal-websocket-client
-                               ${AERONET_BENCH_ROOT}/internal/websocket-client_bench.cpp LIBRARIES aeronet_client)
-    set_target_properties(aeronet-bench-internal-websocket-client PROPERTIES FOLDER "benchmarks/internal")
+    AeronetAddProjectBenchmark(websocket-client_bench
+                               ${AERONET_BENCH_ROOT}/internal/websocket-client_bench.cpp LIBRARIES aeronet_client
+                               FOLDER "benchmarks/internal")
   endif()
 endif()
 
 if(AERONET_ENABLE_HTTP_SERVER)
-  # Throughput benchmark (simple skeleton; not using Google Benchmark intentionally)
-  AeronetAddProjectBenchmark(aeronet-bench-throughput ${AERONET_BENCH_ROOT}/e2e/bench_throughput_local.cpp)
-
   # Comparative framework benchmark (aeronet vs optional drogon/oatpp)
   set(AERONET_BENCH_FRAMEWORKS_SOURCES ${AERONET_BENCH_ROOT}/frameworks/bench_frameworks_basic.cpp)
   # The competitor frameworks' headers emit warnings we cannot fix.
@@ -436,41 +431,41 @@ endif()
 
 # Convenience run targets
 set(_AERONET_BENCH_DEPS
-  aeronet-bench-internal-request-parse
-  aeronet-bench-internal-string-equal-ignore-case
-  aeronet-bench-internal-router
+  request-parse_bench
+  string-equal-ignore-case_bench
+  router_bench
 )
 set(_AERONET_BENCH_CMDS
-  COMMAND aeronet-bench-internal-request-parse --benchmark_report_aggregates_only=true
-  COMMAND aeronet-bench-internal-string-equal-ignore-case --benchmark_report_aggregates_only=true
-  COMMAND aeronet-bench-internal-router --benchmark_report_aggregates_only=true
+  COMMAND request-parse_bench --benchmark_report_aggregates_only=true
+  COMMAND string-equal-ignore-case_bench --benchmark_report_aggregates_only=true
+  COMMAND router_bench --benchmark_report_aggregates_only=true
 )
-if(TARGET aeronet-bench-internal-event-loop-poll-timeout)
+if(TARGET event-loop-poll-timeout_bench)
   list(APPEND _AERONET_BENCH_DEPS
-    aeronet-bench-internal-event-loop-poll-timeout
+    event-loop-poll-timeout_bench
   )
   list(APPEND _AERONET_BENCH_CMDS
-    COMMAND aeronet-bench-internal-event-loop-poll-timeout --benchmark_report_aggregates_only=true
+    COMMAND event-loop-poll-timeout_bench --benchmark_report_aggregates_only=true
   )
 endif()
 if(AERONET_ENABLE_HTTP2)
   list(APPEND _AERONET_BENCH_DEPS
-    aeronet-bench-internal-hpack
-    aeronet-bench-internal-http2-frame
-    aeronet-bench-internal-http2-flow-control
+    hpack_bench
+    http2-frame_bench
+    http2-flow-control_bench
   )
   list(APPEND _AERONET_BENCH_CMDS
-    COMMAND aeronet-bench-internal-hpack --benchmark_report_aggregates_only=true
-    COMMAND aeronet-bench-internal-http2-frame --benchmark_report_aggregates_only=true
-    COMMAND aeronet-bench-internal-http2-flow-control --benchmark_report_aggregates_only=true
+    COMMAND hpack_bench --benchmark_report_aggregates_only=true
+    COMMAND http2-frame_bench --benchmark_report_aggregates_only=true
+    COMMAND http2-flow-control_bench --benchmark_report_aggregates_only=true
   )
 endif()
-if(TARGET aeronet-bench-internal-http2-request)
+if(TARGET http2-request_bench)
   list(APPEND _AERONET_BENCH_DEPS
-    aeronet-bench-internal-http2-request
+    http2-request_bench
   )
   list(APPEND _AERONET_BENCH_CMDS
-    COMMAND aeronet-bench-internal-http2-request --benchmark_report_aggregates_only=true
+    COMMAND http2-request_bench --benchmark_report_aggregates_only=true
   )
 endif()
 add_custom_target(run-aeronet-bench
@@ -478,19 +473,12 @@ add_custom_target(run-aeronet-bench
   DEPENDS ${_AERONET_BENCH_DEPS}
   COMMENT "Running aeronet internal microbenchmarks")
 
-if(TARGET aeronet-bench-throughput)
-  add_custom_target(run-aeronet-bench-throughput
-    COMMAND aeronet-bench-throughput
-    DEPENDS aeronet-bench-throughput
-    COMMENT "Running aeronet throughput skeleton benchmark")
-endif()
-
 ## (Removed) run-aeronet-bench-frameworks convenience target after converting to Google Benchmark.
 
 # JSON output helper for Google Benchmark (writes a JSON file under build dir)
 add_custom_target(run-aeronet-bench-json
-  COMMAND aeronet-bench-internal-request-parse --benchmark_format=json > aeronet-benchmarks.json
-  DEPENDS aeronet-bench-internal-request-parse
+  COMMAND request-parse_bench --benchmark_format=json > aeronet-benchmarks.json
+  DEPENDS request-parse_bench
   COMMENT "Running aeronet benchmarks (JSON output -> aeronet-benchmarks.json)")
 
 # Scripted server benchmarks (wrk-based external load testing)

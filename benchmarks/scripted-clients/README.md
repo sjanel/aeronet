@@ -11,7 +11,7 @@ external load generator*, it is **one over-provisioned server + many client impl
 
 ```text
             ┌─────────────────────────────────────────────┐
-            │  aeronet-bench-server --threads <remaining>  │  <- never the bottleneck
+            │  aeronet-bench-server --threads <remaining> │  <- never the bottleneck
             └─────────────────────────────────────────────┘
                          ▲      ▲      ▲      ▲
                          │      │      │      │   (each driver: several synchronous connections
