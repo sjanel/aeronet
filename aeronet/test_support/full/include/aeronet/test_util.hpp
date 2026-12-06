@@ -143,6 +143,18 @@ std::string SleepIntoNextSecond();
 // Whether a plain socket (without SO_REUSEADDR nor SO_REUSEPORT) can bind the given port, as an unrelated process
 // would.
 bool PortIsFreeForPlainBind(uint16_t port);
+
+// Waits for 'timeout' at most, until the other end of 'fd' (a loopback connection of this process, whose peer is a
+// server of this process) is no longer in the ESTABLISHED state of the kernel table (/proc/net/tcp): it closed its
+// side, shut it down, or reset the connection. It tells, without reading 'fd', that a server gave up on a client that
+// does not read, instead of sleeping a guessed time. Returns false on timeout. Throws if the table cannot be read, or
+// does not list the connection.
+bool WaitForPeerToLeaveEstablished(NativeHandle fd, std::chrono::milliseconds timeout);
+
+// Waits for 'timeout' at most, until a connection of this host to the loopback port 'port' is in progress (SYN_SENT)
+// when 'inProgress' is true, until none is when it is false. Returns false on timeout. Throws if the table cannot be
+// read. A StalledListener keeps the connections to it in progress.
+bool WaitForConnectionInProgress(uint16_t port, bool inProgress, std::chrono::milliseconds timeout);
 #endif
 
 // Very small HTTP/1.1 response parser (not resilient to all malformed cases, just for test consumption)

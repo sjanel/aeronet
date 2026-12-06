@@ -697,7 +697,7 @@ Acceptance Criteria
 
 ## Test suite reduction and speed
 
-Status: a first pass was done on 2026-11-08 (6024 -> 5888 tests, about 1,600 lines less, full `ctest -j12` from 11.4 s to 9.3 s, no covered line lost). Nothing below is implemented yet. Numbers are from that date, in a Debug build under `ctest -j12`. The slowest binaries are then `http-core_test` (9.2 s), `http-client-core_test` (7.3 s) and `http-client-tls-e2e_test` (5.6 s).
+Status: a first pass was done on 2026-11-08 (6024 -> 5888 tests, about 1,600 lines less, full `ctest -j12` from 11.4 s to 9.3 s, no covered line lost). A pass on the slowest binaries followed on 2026-12-06 (see "Slow tests done"). The rest below is not implemented yet. Numbers are from that date, in a Debug build under `ctest -j12`. The slowest binaries are then `http-core_test` (9.2 s), `http-client-core_test` (7.3 s) and `http-client-tls-e2e_test` (5.6 s).
 
 Goals
 
@@ -772,7 +772,6 @@ Other kinds of duplication:
 
 Dead waits, safe to remove:
 
-- `test::recvWithTimeout` does not stop at an EOF received before a complete head: it spins until its timeout. It should return on `recv() == 0`.
 - 81 calls use its default 500 ms timeout without an expected size (20 in `http-core_test`, 18 in `http-errors_test`, 11 in `websocket-integration_test`): each one not reaching a complete response waits the whole timeout.
 - `recvWithTimeout(fd, 1000ms)` before a `WaitForPeerClose`, whatever is received: `HttpResponseDispatchErrors.QueueDataTransportError`, `HttpResponseDispatchErrors.FlushOutboundTransportError`, `Http1WriterTransport.WriteBodyReturnsFalseAfterTransportError` (1 s each). `RecvUntilEnd` gives the data and the end in one call. Same for `HttpTlsNegative.PlainHttpToTlsPortRejected` (0.5 s).
 - Private servers on the default `pollInterval` of 500 ms, whose stop waits for a whole poll: six tests of `http-server-lifecycle_test` sit at exactly 0.5 s, `HttpServerMove.MoveAfterCompressingKeepsCompressing` (three servers) at 1.5 s, and probably `HttpTlsMoveAlpn.*`. Use `withPollInterval` unless the poll interval is what is tested.
@@ -795,7 +794,21 @@ Real work, to reduce:
 - `WebSocketUtf8.EveryLeadWithBoundaryContinuations`, `RandomMutations` and `EveryBytePair` (2.9 s together): exhaustive, a smaller sample in Debug.
 - Payload sizes of `ProtocolParity.LargeIncompressibleBodiesAreCompressedWhole` (0.8 s twice), `HttpClientSinkE2ETest.ContentCodedBodiesAreDecodedAsTheyArrive` (0.7 s) and `HttpClientCompressionE2E.LargeIncompressibleDirectlyCompressedRequestBody` (0.6 s).
 
-Tuned to real timing, to leave alone without deterministic hooks: `ZerocopyMode.*`, `HttpBackpressure.*`, `HttpKeepAlive.*` (most of the remaining time of `http-core_test`), `HttpConnectDefaultConfig.SlowResolutionDoesNotBlockTheEventLoop`, `WebSocketTimeouts.PongsKeepIdleConnectionOpen`, `HttpClientErrorE2ETest.InactivityTimeoutLetsASteadySlowResponseComplete`, `Http2Core.PingKeepAliveClosesTheConnectionOfADeadPeer`.
+Tuned to real timing, to leave alone without deterministic hooks: `ZerocopyMode.*`, `HttpBackpressure.*`, `HttpKeepAlive.*` (most of the remaining time of `http-core_test`), `WebSocketTimeouts.PongsKeepIdleConnectionOpen`, `HttpClientErrorE2ETest.InactivityTimeoutLetsASteadySlowResponseComplete`, `Http2Core.PingKeepAliveClosesTheConnectionOfADeadPeer`.
+
+### Slow tests done (2026-12-06)
+
+`http-connect_test` went from 17.2 s to 7.9 s and `http2-core_test` from 17.3 s to 8.7 s (Debug, run alone), with the same assertions. What worked, to reuse on the other slow binaries:
+
+- **A wait on the kernel TCP table instead of a sleep or a negative wait** (Linux, `test::WaitForPeerToLeaveEstablished` and `test::WaitForConnectionInProgress` of `test_util.hpp`, reading `/proc/net/tcp`):
+  - A server giving up on a client that does not read (`keepAliveTimeout`) is seen as its socket leaving ESTABLISHED, without reading the client: the `10 * keepAliveTimeout` sleeps of `HttpConnectStalledReader.RefusedTunnelIsClosedAfterKeepAliveTimeout` (2 x 2 s), `Http2Core.StalledReaderOfTheEndOfTheOutputIsClosedAfterKeepAliveTimeout` and `Http2Core.FailedConnectionWhoseClientDoesNotReadIsClosedAfterKeepAliveTimeout` (2 s each) ended after one `keepAliveTimeout`, the same 10x bound being kept for a failure. `HttpKeepAlive.StalledReaderIsClosedAfterKeepAliveTimeout` of `http-additional_test.cpp` has the same sleep, not converted yet.
+  - A connection of the server to a `StalledListener` target that must be closed was checked by waiting 1.5 s for a SYN retransmission that must never come. It is now a SYN_SENT socket that must disappear (the kernel retransmits the SYN of a socket in progress only): `ClientClosingWhileItsTargetConnectsCancelsTheTunnel`, `ClientClosingWithItsRequestToAConnectingTargetIsClosedRightAway`, `FailureToStopWatchingThePendingClientClosesIt`.
+  - Each was checked to fail when the library is broken (the stalled output not closed, the upstream of a cancelled tunnel not released).
+- **`GetAddrInfoHold` instead of a delay** (`HttpConnectDefaultConfig.SlowResolutionDoesNotBlockTheEventLoop`, 1.2 s to 0.07 s): the resolution lasts until the test releases it, the other connection is served meanwhile.
+- **Nagle and delayed acknowledgement in a test client**: `test::TlsHttp2Client` did not set `TCP_NODELAY`, so its second small write waited for the delayed ACK of the server, about 41 ms in 42 tests of `http2-core_test` (1.8 s). `TlsHttp2Client.MultipleSequentialRequests` keeps Nagle's algorithm on (`tcpNoDelay` false), so that one HTTP/2 over TLS test still runs a client not setting `TCP_NODELAY`. Look for tests all at the same 40-45 ms before looking at the server. The other TLS test binaries do not show it.
+- **A faster reader where the pace is not asserted** (`SlowDownload::kFastPause`, 1 ms instead of 5 ms between reads of 32 KiB): the output of the server still waits for the socket all along. `SettingsAcknowledgementIsReadWhileTheOutputWaitsForTheSocket` and `UploadIsReadWhileTheOutputOfAnotherStreamWaitsForTheSocket` keep 5 ms: their duration is the point (`settingsTimeout`, `streamIdleTimeout`).
+
+What is left in these two binaries is mostly real time: the three `StalledListener` tests that wait for the retransmitted SYN to complete (1 s each, the initial retransmission timeout of the kernel, `ConnectResponseWaitsForTheConnectionToTheTarget`, `TargetReadableBeforeItsConnectionCompletesIsNotReadUntilThen`, `FailureToStopWatchingTheConnectedTargetClosesTheTunnel`), `WriteUntilStalled` (300 ms of silence) in the two tunnel backpressure tests, and the timeouts of `http2-core_test` (`SteadySlowReaderOfTheEndOfTheOutputIsNotClosedAsIdle` 2 s, `PingKeepAliveClosesTheConnectionOfADeadPeer`, `SlowHandlerDoesNotGetItsOwnResponseSweptAsIdle`). The next binary at 10 s in Debug is `http2-connect_test`.
 
 ### Test infrastructure
 

@@ -434,7 +434,8 @@ TEST(HttpServerConfigLimits, PipelinedRequestsYieldToOtherConnectionsOnceRespons
   // Make sure that the server accepted the connections before blocking its event loop.
   for (const auto& cnx : {std::cref(pipelining), std::cref(other)}) {
     test::sendAll(cnx.get().fd(), "GET /warmup HTTP/1.1\r\nHost: x\r\n\r\n");
-    ASSERT_TRUE(test::recvWithTimeout(cnx.get().fd(), 2s).starts_with("HTTP/1.1 200"));
+    auto resp = test::recvWithTimeout(cnx.get().fd(), 2s, 118UL);
+    ASSERT_TRUE(resp.starts_with("HTTP/1.1 200"));
   }
 
   // Block the event loop in a handler while the requests below are sent, so that its next poll reports them together,
