@@ -23,6 +23,7 @@
 #include <string>
 
 #include "aeronet/concatenated-strings.hpp"
+#include "aeronet/http-request-view-test-access.hpp"
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/websocket-config.hpp"
 #include "aeronet/websocket-constants.hpp"
@@ -579,12 +580,66 @@ TEST(UpgradeHandlerTest, DetectUpgradeTarget_ListOfProtocols) {
 
 namespace {
 
+// Valid WebSocket key (24 base64 chars representing 16 bytes)
+constexpr std::string_view kValidWebSocketKey = "dGhlIHNhbXBsZSBub25jZQ==";
+
 RawChars BuildWebSocketUpgradeResponse(const UpgradeValidationResult& validationResult) {
-  const auto sz = upgrade::ComputeWebSocketUpgradeResponseSize(validationResult);
-  RawChars response(upgrade::ComputeWebSocketUpgradeResponseSize(validationResult));
-  upgrade::BuildWebSocketUpgradeResponse(validationResult, response.data());
-  response.setSize(sz);
-  return response;
+  HttpRequestView request = test::HttpRequestViewTestAccess::Make();
+
+  SvToSvMap headers;
+  WebSocketEndpoint endpoint;
+
+  headers.insert({http::Upgrade, websocket::UpgradeValue});
+  headers.insert({http::Connection, http::Upgrade});
+  headers.insert({websocket::SecWebSocketVersion, websocket::kWebSocketVersion});
+  headers.insert({websocket::SecWebSocketKey, kValidWebSocketKey});
+
+  if (!validationResult.selectedProtocol.empty()) {
+    endpoint.supportedProtocols.append(validationResult.selectedProtocol);
+    headers.insert({websocket::SecWebSocketProtocol, validationResult.selectedProtocol});
+  }
+
+#ifdef AERONET_ENABLE_ZLIB
+  websocket::SharedDeflateStreams sharedStreams;
+
+  // The headers view it: it must outlive the call to AcceptWebSocketUpgrade.
+  std::string permessageDeflate;
+
+  if (validationResult.deflateParams.hasValue()) {
+    const websocket::DeflateNegotiatedParams& deflateParams = validationResult.deflateParams;
+    endpoint.config.deflateConfig.enabled = true;
+
+    permessageDeflate = "permessage-deflate";
+    if (deflateParams.clientNoContextTakeover) {
+      permessageDeflate += "; client_no_context_takeover";
+    }
+    if (deflateParams.serverNoContextTakeover) {
+      permessageDeflate += "; server_no_context_takeover";
+    }
+    if (deflateParams.clientMaxWindowBits != 15) {
+      // 15 is the default - only make it appear if set not to its default value.
+      permessageDeflate += "; client_max_window_bits=";
+      permessageDeflate += std::to_string(deflateParams.clientMaxWindowBits);
+    }
+    permessageDeflate += "; server_max_window_bits=";
+    permessageDeflate += std::to_string(deflateParams.serverMaxWindowBits);
+
+    headers.insert({websocket::SecWebSocketExtensions, permessageDeflate});
+  }
+#endif
+
+  upgrade::WebSocketAcceptResult accept = upgrade::AcceptWebSocketUpgrade(request, headers, endpoint
+#ifdef AERONET_ENABLE_ZLIB
+                                                                          ,
+                                                                          sharedStreams
+#endif
+  );
+
+  if (accept.pErrorMessage != nullptr) {
+    EXPECT_STREQ(accept.pErrorMessage, "");
+  }
+
+  return std::move(accept.response);
 }
 
 }  // namespace
@@ -598,7 +653,7 @@ TEST(UpgradeHandlerTest, BuildWebSocketUpgradeResponse_Basic) {
 
   const auto response = BuildWebSocketUpgradeResponse(validationResult);
 
-  const std::string_view responseView(response.data(), response.size());
+  const std::string_view responseView(response);
 
   // Check status line
   EXPECT_TRUE(responseView.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
@@ -620,7 +675,7 @@ TEST(UpgradeHandlerTest, BuildWebSocketUpgradeResponse_WithProtocol) {
   validationResult.selectedProtocol = "graphql-ws";
 
   const auto response = BuildWebSocketUpgradeResponse(validationResult);
-  const std::string_view responseView(response.data(), response.size());
+  const std::string_view responseView(response);
 
   EXPECT_TRUE(
       responseView.contains(MakeHttp1HeaderLine(websocket::SecWebSocketProtocol, validationResult.selectedProtocol)));
@@ -640,7 +695,7 @@ TEST(UpgradeHandlerTest, BuildWebSocketUpgradeResponse_WithDeflate) {
   };
 
   const auto response = BuildWebSocketUpgradeResponse(validationResult);
-  const std::string_view responseView(response.data(), response.size());
+  const std::string_view responseView(response);
 
   // Check extension header is present
   std::string expectedExtensions(websocket::SecWebSocketExtensions);
@@ -889,6 +944,7 @@ TEST_F(UpgradeHandlerHarness, AcceptWebSocketUpgrade_InvalidRequest) {
                                  "Connection: Upgrade\r\n"
                                  "Sec-WebSocket-Version: 13\r\n")),
             http::StatusCodeOK);
+  // The factory is not called for an invalid request: nothing would report the end of the handler it created.
   bool factoryCalled = false;
   const auto endpoint = WebSocketEndpoint::WithFactory([&factoryCalled](const HttpRequestView&) {
     factoryCalled = true;
@@ -933,9 +989,9 @@ TEST_F(UpgradeHandlerHarness, AcceptWebSocketUpgrade_DefaultHandlerWithoutFactor
   EXPECT_EQ(result.pErrorMessage, nullptr);
   ASSERT_NE(result.handler, nullptr);
   EXPECT_TRUE(result.handler->config().isServerSide);
-  const std::string_view response(result.response.data(), result.response.size());
+  const std::string_view response(result.response);
   EXPECT_TRUE(response.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
-  EXPECT_TRUE(response.ends_with("\r\n\r\n"));
+  EXPECT_TRUE(response.ends_with(http::DoubleCRLF));
   EXPECT_TRUE(response.contains(kExpectedWebSocketAccept));
 #ifdef AERONET_ENABLE_ZLIB
   EXPECT_TRUE(result.handler->hasCompression());
@@ -975,24 +1031,49 @@ TEST_F(UpgradeHandlerHarness, AcceptWebSocketUpgrade_EveryConnectionGetsTheCallb
   }
 }
 
+// The compression follows the configuration of the handler returned by the factory, not the one of the endpoint (made
+// to disagree with it here): negotiated and enabled by the handshake on a handler that supports it, whether or not the
+// factory already gave it the parameters, and neither negotiated nor enabled on one that does not.
 TEST_F(UpgradeHandlerHarness, AcceptWebSocketUpgrade_FactoryGetsRequestAndNegotiatedCompression) {
   ASSERT_EQ(parse(BuildRawHttp11("GET", "/ws/room",
                                  std::string(kUpgradeHeaders) + "Sec-WebSocket-Extensions: permessage-deflate\r\n")),
             http::StatusCodeOK);
-  std::string_view seenPath;
-  // The factory creates its handler without compression: the handshake enables the negotiated one.
-  const auto endpoint = WebSocketEndpoint::WithFactory([&seenPath](const HttpRequestView& req) {
-    seenPath = req.path();
-    return std::make_unique<websocket::WebSocketHandler>();
-  });
-
-  const auto result = acceptWebSocketUpgrade(endpoint);
-  ASSERT_EQ(result.status, upgrade::WebSocketAcceptResult::Status::Accepted);
-  ASSERT_NE(result.handler, nullptr);
-  EXPECT_EQ(seenPath, "/ws/room");
-  EXPECT_FALSE(result.response.empty());
 #ifdef AERONET_ENABLE_ZLIB
-  EXPECT_TRUE(result.handler->hasCompression());
+  for (const bool deflateEnabled : {false, true}) {
+    for (const bool paramsGivenByFactory : {false, true}) {
+#endif
+      std::string_view seenPath;
+      WebSocketEndpoint endpoint = WebSocketEndpoint::WithFactory([=, &seenPath](const HttpRequestView& req) {
+        seenPath = req.path();
+        websocket::WebSocketConfig websocketConfig;
+#ifdef AERONET_ENABLE_ZLIB
+        websocketConfig.deflateConfig.enabled = deflateEnabled;
+        websocket::DeflateNegotiatedParams deflateParams;
+        if (paramsGivenByFactory) {
+          deflateParams.serverMaxWindowBits = 15;
+        }
+        return std::make_unique<websocket::WebSocketHandler>(websocketConfig, websocket::WebSocketCallbacks(),
+                                                             deflateParams);
+#else
+    return std::make_unique<websocket::WebSocketHandler>(websocketConfig);
+#endif
+      });
+#ifdef AERONET_ENABLE_ZLIB
+      endpoint.config.deflateConfig.enabled = !deflateEnabled;
+#endif
+      const auto result = acceptWebSocketUpgrade(endpoint);
+      ASSERT_EQ(result.status, upgrade::WebSocketAcceptResult::Status::Accepted);
+      ASSERT_NE(result.handler, nullptr);
+      EXPECT_EQ(seenPath, "/ws/room");
+      EXPECT_FALSE(result.response.empty());
+#ifdef AERONET_ENABLE_ZLIB
+      // The 101 response advertises the extension if and only if the handler supports it (a client sends compressed
+      // frames once it was negotiated, which a handler without compression fails with a protocol error).
+      EXPECT_EQ(result.handler->hasCompression(), deflateEnabled) << "paramsGivenByFactory " << paramsGivenByFactory;
+      EXPECT_EQ(std::string_view(result.response).contains(websocket::SecWebSocketExtensions), deflateEnabled)
+          << "paramsGivenByFactory " << paramsGivenByFactory;
+    }
+  }
 #endif
 }
 

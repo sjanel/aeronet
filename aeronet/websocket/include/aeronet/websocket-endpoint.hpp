@@ -20,16 +20,20 @@ class HttpRequestView;
 /// Receives the upgrade request (path parameters included) to allow per-connection customization.
 /// The factory should configure callbacks before returning the handler. Returning nullptr refuses the upgrade, which
 /// is answered with 403 Forbidden.
+/// The factory is called for a valid upgrade request only. The configuration of its handler decides of the
+/// permessage-deflate compression: negotiated if the handler enables it, within its limits.
 using WebSocketHandlerFactory = std::function<std::unique_ptr<websocket::WebSocketHandler>(const HttpRequestView&)>;
 
 /// Simplified WebSocket endpoint that uses default configuration.
 /// Receives callbacks that will be invoked for all connections on this endpoint.
 struct WebSocketEndpoint {
-  /// Configuration for WebSocket connections on this endpoint.
+  /// Configuration for WebSocket connections on this endpoint, validated by Router::setWebSocket().
+  /// Used by the handlers of an endpoint without factory only: the handler created by a factory has its own
+  /// configuration, which alone decides of the compression.
   websocket::WebSocketConfig config;
 
   /// Factory function to create handlers for new connections.
-  /// If not set, uses CreateServerWebSocketHandler with default config.
+  /// If not set, each connection gets a handler with 'config' and no callbacks.
   WebSocketHandlerFactory factory;
 
   /// Subprotocols supported by this endpoint, in order of preference.

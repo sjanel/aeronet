@@ -1,6 +1,5 @@
 #pragma once
 
-#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string_view>
@@ -93,17 +92,6 @@ namespace upgrade {
 /// TLS). An opaque origin ("null") or an origin of another scheme is never the same origin.
 [[nodiscard]] bool IsSameOriginRequest(std::string_view origin, std::string_view host, bool secureConnection);
 
-std::size_t ComputeWebSocketUpgradeResponseSize(const UpgradeValidationResult& validationResult);
-
-/// Generate a raw 101 Switching Protocols response for WebSocket upgrade.
-///
-/// Returns the complete HTTP response as raw bytes, ready to be written to the socket.
-/// This bypasses HttpResponse because 101 responses require setting reserved headers
-/// (Connection, Upgrade) which normal response building disallows.
-///
-/// @param validationResult  Result from ValidateWebSocketUpgrade() (must be valid)
-void BuildWebSocketUpgradeResponse(const UpgradeValidationResult& validationResult, char* pData);
-
 /// Outcome of AcceptWebSocketUpgrade().
 struct WebSocketAcceptResult {
   enum class Status : uint8_t {
@@ -124,8 +112,10 @@ struct WebSocketAcceptResult {
 /// Perform the server side of the WebSocket opening handshake (RFC 6455 §4.2) for an upgrade request routed to an
 /// endpoint: validate it, create the handler of the connection (with the endpoint's factory, or its configuration
 /// without factory), enable the negotiated permessage-deflate compression on it, and build the 101 response.
+/// The factory is only called for a valid request. The compression is negotiated against the configuration of the
+/// handler it returns, so that the response offers the extension only if this handler enables it.
 /// @param request        The upgrade request, only given to the factory of the endpoint
-/// @param requestHeaders The headers of the request
+/// @param requestHeaders request headers, passed as parameter along with request which is forward declared
 /// @param sharedStreams  Streams shared by the connections of the event loop, used by the compression for the
 ///                       directions negotiated without context takeover. They must outlive the handler.
 [[nodiscard]] WebSocketAcceptResult AcceptWebSocketUpgrade(const HttpRequestView& request,

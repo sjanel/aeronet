@@ -190,9 +190,6 @@ class SpanRecorder {
   // Returns 'record', ended first if it was not, to the free list.
   void recycle(SpanRecord& record) noexcept;
 
-  // Whether every record of the pool is in the free list: no span is outstanding (checked at destruction).
-  [[nodiscard]] bool allSpansReleased() const noexcept;
-
   bool tryHandoff() noexcept;
 
   // Logs the spans dropped since the last call, if any.

@@ -1412,6 +1412,15 @@ TEST_F(RouterTest, SupportedMethodsOfAWebSocketEndpointAreGet) {
   EXPECT_EQ(router.supportedMethods(), static_cast<http::MethodBmp>(http::Method::GET));
   EXPECT_EQ(router.allowedMethods("/ws"), 0U);
 }
+
+// An endpoint with an invalid configuration is refused when it is registered, not by each of its upgrade requests.
+TEST_F(RouterTest, SetWebSocketRejectsAnInvalidConfig) {
+  WebSocketEndpoint endpoint;
+  endpoint.config.maxMessageSize = 0;
+  EXPECT_THROW(router.setWebSocket("/ws", std::move(endpoint)), std::invalid_argument);
+  EXPECT_EQ(router.supportedMethods(), 0U);
+  EXPECT_EQ(router.allowedMethods("/ws"), 0U);
+}
 #endif
 
 TEST_F(RouterTest, TrailingSlashEdgeCases) {

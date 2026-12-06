@@ -7,6 +7,9 @@ All notable changes to aeronet are documented in this file.
 ### Breaking changes
 
 - **At most 512 `deferWork()` functions run at once per server** (`HttpServerConfig::threadPool.maxThreads`, shared by the event loops of a `MultiHttpServer`): the next ones wait for a free thread. Raise it if more calls block at once, long polling clients for instance. See [Size the thread pool](guides/async-handlers.md#size-the-thread-pool-and-shed-the-excess-load).
+- **WebSocket compression follows the handler of a factory, not `WebSocketEndpoint::config`**: `permessage-deflate` is negotiated against the `deflateConfig` of the handler the factory returns, so set `deflateConfig.enabled = false` on it to disable compression (the `101` response then no longer offers the extension). `WithConfigAndCallbacks()` and the other helpers give the same configuration to both. A `WebSocketHandler` constructed with `DeflateNegotiatedParams` ignores them when its `deflateConfig.enabled` is `false`. See [Compression](protocols/websocket.md#compression-permessage-deflate).
+- **`Router::setWebSocket()` throws `std::invalid_argument` for an invalid `WebSocketEndpoint::config`** (a zero `maxMessageSize`, for instance) instead of failing at the first upgrade request. See [Configuration](protocols/websocket.md#configuration).
+- **`upgrade::ComputeWebSocketUpgradeResponseSize()` and `upgrade::BuildWebSocketUpgradeResponse()` are no longer public**: `upgrade::AcceptWebSocketUpgrade()` creates the handler and builds the `101` response.
 
 ### Performance
 
