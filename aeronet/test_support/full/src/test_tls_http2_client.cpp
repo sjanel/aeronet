@@ -32,6 +32,7 @@
 #include "aeronet/http2-frame-types.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/socket-ops.hpp"
 #include "aeronet/string-equal-ignore-case.hpp"
 #include "aeronet/sv-to-sv-map.hpp"
 #include "aeronet/toupperlower.hpp"
@@ -47,7 +48,7 @@ std::string_view TlsHttp2Client::Response::header(std::string_view name) const n
   return {};
 }
 
-TlsHttp2Client::TlsHttp2Client(uint16_t port, Http2Config config)
+TlsHttp2Client::TlsHttp2Client(uint16_t port, Http2Config config, bool tcpNoDelay)
     : _port(port),
       _tlsClient(port,
                  TlsClient::Options{
@@ -67,6 +68,12 @@ TlsHttp2Client::TlsHttp2Client(uint16_t port, Http2Config config)
   if (_tlsClient.negotiatedAlpn() != "h2") {
     log::error("ALPN negotiation failed: expected 'h2', got '{}'", _tlsClient.negotiatedAlpn());
     return;
+  }
+
+  // As most HTTP/2 clients: the preface, the acknowledgement of the SETTINGS and the requests are small writes, which
+  // Nagle's algorithm would hold until the delayed acknowledgement of the previous one (about 40 ms on Linux).
+  if (tcpNoDelay && !SetTcpNoDelay(_tlsClient.fd())) {
+    log::error("setsockopt(TCP_NODELAY) failed for the HTTP/2 client");
   }
 
   // Set up callbacks for response handling

@@ -50,7 +50,9 @@ class TlsHttp2Client {
   /// Constructor - connects to server and completes HTTP/2 handshake.
   /// @param port Server port
   /// @param config Optional HTTP/2 configuration
-  explicit TlsHttp2Client(uint16_t port, Http2Config config = {});
+  /// @param tcpNoDelay Set TCP_NODELAY on the connection, as HTTP/2 clients usually do. Without it, the small writes
+  ///        of the client wait for the delayed acknowledgement of the server (about 40 ms each on Linux).
+  explicit TlsHttp2Client(uint16_t port, Http2Config config = {}, bool tcpNoDelay = true);
 
   TlsHttp2Client(const TlsHttp2Client&) = delete;
   TlsHttp2Client(TlsHttp2Client&&) noexcept = delete;

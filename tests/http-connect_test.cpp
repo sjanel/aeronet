@@ -15,7 +15,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -581,20 +580,21 @@ TEST_F(HttpConnectDefaultConfig, SlowResolutionDoesNotBlockTheEventLoop) {
   ts.router().setPath(http::Method::GET, "/hello",
                       [](const HttpRequestView& req) { return req.makeResponse(http::StatusCodeOK, "world"); });
 
-  // A blocked event loop would answer the other connection after the resolution only, more than 1.2 s later.
-  test::GetAddrInfoDelayGuard getAddrInfoDelayGuard(1200);
-  const auto start = std::chrono::steady_clock::now();
+  // The resolution lasts until the test lets it complete: a blocked event loop would not serve the other connection
+  // meanwhile.
+  const test::GetAddrInfoHold getAddrInfoHold;
   test::sendAll(fd, "CONNECT localhost:" + std::to_string(echoSrv.port) + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  ASSERT_TRUE(test::WaitForHeldGetAddrInfoCalls(1));
 
   // Another connection is served while the CONNECT target is being resolved.
   const std::string hello = test::simpleGet(ts.port(), "/hello");
-  const auto helloElapsed = std::chrono::steady_clock::now() - start;
   EXPECT_TRUE(hello.starts_with("HTTP/1.1 200 ")) << hello;
-  EXPECT_LT(helloElapsed, 900ms);
+  // The CONNECT request is answered once its target is resolved, not before.
+  EXPECT_EQ(test::recvWithTimeout(fd, 50ms), "");
 
+  test::ReleaseGetAddrInfoCalls();
   const std::string head = RecvConnectResponseHead(fd, 5000ms);
   EXPECT_TRUE(head.starts_with("HTTP/1.1 200 ")) << head;
-  EXPECT_GE(std::chrono::steady_clock::now() - start, 1100ms);
 }
 
 TEST_F(HttpConnectDefaultConfig, UnresolvedTargetIsAnswered504AfterKeepAliveTimeout) {
@@ -786,12 +786,12 @@ TEST_F(HttpConnectDefaultConfig, ClientClosingWhileItsTargetConnectsCancelsTheTu
     test::ClientConnection leaving(ts.port());
     test::sendAll(leaving.fd(),
                   "CONNECT 127.0.0.1:" + std::to_string(target.port()) + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
-    std::this_thread::sleep_for(100ms);
+    ASSERT_TRUE(test::WaitForConnectionInProgress(target.port(), true, 5s));
   }
-  std::this_thread::sleep_for(100ms);
   EXPECT_TRUE(test::simpleGet(ts.port(), "/hello").starts_with("HTTP/1.1 200"));
-  // The connection in progress was closed with the client: it never comes, even once its SYN would be retransmitted.
-  EXPECT_THROW((void)target.release(1500ms), std::system_error);
+  // The connection in progress was closed with the client: it never comes, not even once its SYN would have been
+  // retransmitted (the kernel retransmits the SYN of a socket in progress only).
+  EXPECT_TRUE(test::WaitForConnectionInProgress(target.port(), false, 5s));
   ts.server.setMetricsCallback({});
   EXPECT_EQ(nbTunnels.load(), 0);
 }
@@ -811,7 +811,7 @@ TEST_F(HttpConnectDefaultConfig, ClientClosingWithItsRequestToAConnectingTargetI
   });
   EXPECT_TRUE(test::recvUntilClosed(blockerCnx.fd()).ends_with("blocked"));
   EXPECT_TRUE(test::WaitForPeerClose(fd, 500ms));
-  EXPECT_THROW((void)target.release(1500ms), std::system_error);
+  EXPECT_TRUE(test::WaitForConnectionInProgress(target.port(), false, 2s));
 }
 
 namespace {
@@ -868,7 +868,7 @@ TEST_F(HttpConnectDefaultConfig, FailureToStopWatchingThePendingClientClosesIt) 
   test::g_epoll_ctl_actions.push({-1, ENOMEM});
   ASSERT_NE(SendConnectToStalledTarget(fd, target), -1);
   EXPECT_EQ(test::recvUntilClosed(fd, 2s), "");
-  EXPECT_THROW((void)target.release(1500ms), std::system_error);
+  EXPECT_TRUE(test::WaitForConnectionInProgress(target.port(), false, 2s));
 }
 
 // Once connected, the connection to the target is only watched for its writability while bytes wait for it. A failure
@@ -909,7 +909,8 @@ TEST(HttpConnectStalledReader, RefusedTunnelIsClosedAfterKeepAliveTimeout) {
 
     test::sendAll(cnx.fd(), Format("GET /body HTTP/1.1\r\nHost: x\r\n\r\nCONNECT {}:{} HTTP/1.1\r\nHost: {}\r\n\r\n",
                                    host, target.port(), host));
-    std::this_thread::sleep_for(10 * kKeepAliveTimeout);  // reading nothing meanwhile
+    // Reading nothing meanwhile: the server closes the connection once keepAliveTimeout elapsed, long before the bound.
+    EXPECT_TRUE(test::WaitForPeerToLeaveEstablished(cnx.fd(), 10 * kKeepAliveTimeout));
     test::SetReceiveBufferSize(cnx.fd(), 65536);
     const test::ReceivedUntilEnd received = test::RecvUntilEnd(cnx.fd(), 1s);
     // Closed during the stall: the rest of the output, the 502 response included, was dropped.

@@ -965,6 +965,11 @@ struct SlowDownload {
   static constexpr uint32_t kWindowSize = 16U << 20U;
   static constexpr std::size_t kReadSize = 32UL << 10U;
   static constexpr int kReceiveBufferSize = 256 * 1024;
+  // The pause after each read: 5 ms, about 6 MB/s, for the tests whose timeouts (settingsTimeout, streamIdleTimeout)
+  // the download must outlast. The others, which only need the output of the server to wait for the socket, read
+  // about 5 times faster: the server still writes much faster than that.
+  static constexpr std::chrono::milliseconds kSlowPause{5};
+  static constexpr std::chrono::milliseconds kFastPause{1};
 
   struct Response {
     std::string status;
@@ -1003,14 +1008,14 @@ struct SlowDownload {
     }
   }
 
-  // Reads at most kReadSize 'nbReads' times, pausing 5 ms after each read, until the server sends a GOAWAY or closes
-  // the connection. Returns false in the latter cases.
+  // Reads at most kReadSize 'nbReads' times, pausing for 'pause' after each read, until the server sends a GOAWAY or
+  // closes the connection. Returns false in the latter cases.
   bool read(int nbReads) {
     for (int readPos = 0; readPos < nbReads; ++readPos) {
       if (!h2.receiveAtMost(kReadSize) || goAwayReceived) {
         return false;
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds{5});
+      std::this_thread::sleep_for(pause);
     }
     return true;
   }
@@ -1025,10 +1030,10 @@ struct SlowDownload {
     return true;
   }
 
-  // Reads at most kReadSize at a time, pausing 5 ms after each read, until the server closes the connection (or 10 s
-  // elapsed), acknowledging each read with a WINDOW_UPDATE frame, as a client granting back the credit of the data it
-  // consumed: the last ones reach the server once it wrote all its output. Returns true if the connection ended with an
-  // orderly close, not a reset (nor a timeout).
+  // Reads at most kReadSize at a time, pausing for 'pause' after each read, until the server closes the connection (or
+  // 10 s elapsed), acknowledging each read with a WINDOW_UPDATE frame, as a client granting back the credit of the data
+  // it consumed: the last ones reach the server once it wrote all its output. Returns true if the connection ended with
+  // an orderly close, not a reset (nor a timeout).
   bool readUntilClosedAcknowledgingEachRead() {
     const NativeHandle fd = h2.cnx.fd();
     // macOS: a write after a reset fails with EPIPE, not SIGPIPE.
@@ -1046,7 +1051,7 @@ struct SlowDownload {
       const auto out = h2.client.getPendingOutput();
       (void)SafeSend(fd, out.data(), out.size());
       h2.client.onOutputWritten(out.size());
-      std::this_thread::sleep_for(std::chrono::milliseconds{5});
+      std::this_thread::sleep_for(pause);
     }
     return false;
   }
@@ -1064,6 +1069,7 @@ struct SlowDownload {
 
   ManualH2cClient h2;
   std::map<uint32_t, Response> responses;
+  std::chrono::milliseconds pause{kSlowPause};
   bool goAwayReceived{false};
   ErrorCode goAwayErrorCode{ErrorCode::NoError};
 };
@@ -1103,6 +1109,7 @@ TEST(Http2Core, HalfCloseWhileTheOutputWaitsForTheSocketStillGetsTheWholeRespons
   SetSlowDownloadRoutes(server, file.filePath().string());
 
   SlowDownload download(server.port());
+  download.pause = SlowDownload::kFastPause;
   download.h2.sendRequest(1, http::Method::GET, "/file", true);
   download.waitForTheSocketToFill();
   // The client acknowledges the SETTINGS of the server: it has nothing more to write.
@@ -1129,6 +1136,7 @@ TEST(Http2Core, DownloadResetWhileTheOutputWaitsForTheSocketStopsBeforeItsEnd) {
   SetSlowDownloadRoutes(server, file.filePath().string());
 
   SlowDownload download(server.port());
+  download.pause = SlowDownload::kFastPause;
   download.h2.sendRequest(1, http::Method::GET, "/file", true);
   download.waitForTheSocketToFill();
   ASSERT_TRUE(download.read(4));
@@ -1217,6 +1225,7 @@ TEST(Http2Core, UploadGetsItsCreditAheadOfTheOutputOfAnotherStream) {
   SetSlowDownloadRoutes(server, file.filePath().string());
 
   SlowDownload download(server.port());
+  download.pause = SlowDownload::kFastPause;
   Http2Connection& client = download.h2.client;
   download.h2.queueRequest(1, http::Method::GET, "/file", true);
   download.h2.sendRequest(3, http::Method::POST, "/upload", false);
@@ -1269,6 +1278,7 @@ TEST(Http2Core, ConnectionClosedByTheServerLingersUntilItsClientReadTheWholeOutp
     SetSlowDownloadRoutes(server, file.filePath().string());
 
     SlowDownload download(server.port());
+    download.pause = SlowDownload::kFastPause;
     download.h2.sendRequest(1, http::Method::GET, "/file", true);
     download.waitForTheSocketToFill();
     if (drain) {
@@ -1455,11 +1465,12 @@ TEST(Http2Core, StalledReaderOfTheEndOfTheOutputIsClosedAfterKeepAliveTimeout) {
   for (SlowDownload* pClient : {&keepAliveClient, &closeClient}) {
     pClient->h2.sendRequest(1, http::Method::GET, "/body", true);
   }
-  std::this_thread::sleep_for(10 * kKeepAliveTimeout);
 
   for (const SlowDownload* pClient : {&keepAliveClient, &closeClient}) {
     SCOPED_TRACE(pClient == &keepAliveClient ? "keep-alive" : "keep-alive disabled");
     const NativeHandle fd = pClient->h2.cnx.fd();
+    // Reading nothing meanwhile: the server closes the connection once keepAliveTimeout elapsed, long before the bound.
+    EXPECT_TRUE(test::WaitForPeerToLeaveEstablished(fd, 10 * kKeepAliveTimeout));
     // Kept open, the whole response would come quickly.
     test::SetReceiveBufferSize(fd, 65536);
     const test::ReceivedUntilEnd received = test::RecvUntilEnd(fd, std::chrono::seconds{1});
@@ -1492,7 +1503,8 @@ TEST(Http2Core, FailedConnectionWhoseClientDoesNotReadIsClosedAfterKeepAliveTime
   frames.append(kPayload);
   const NativeHandle fd = download.h2.cnx.fd();
   test::sendAll(fd, std::string_view(reinterpret_cast<const char*>(frames.data()), frames.size()));
-  std::this_thread::sleep_for(10 * kKeepAliveTimeout);
+  // Reading nothing meanwhile: the server closes the connection once keepAliveTimeout elapsed, long before the bound.
+  EXPECT_TRUE(test::WaitForPeerToLeaveEstablished(fd, 10 * kKeepAliveTimeout));
 
   // Kept open, the rest of the output, with the GOAWAY, would come quickly.
   test::SetReceiveBufferSize(fd, 65536);
@@ -3954,7 +3966,9 @@ TEST(TlsHttp2Client, MultipleSequentialRequests) {
     return req.makeResponse("Request #" + std::to_string(requestCount) + ": " + std::string(req.path()));
   });
 
-  test::TlsHttp2Client client(ts.port());
+  // The one TLS HTTP/2 client left with Nagle's algorithm, as a client not setting TCP_NODELAY (each small write then
+  // waits for the delayed acknowledgement of the server, 40 ms on Linux): the others set it, which saves that time.
+  test::TlsHttp2Client client(ts.port(), Http2Config{}, /*tcpNoDelay=*/false);
   ASSERT_TRUE(client.isConnected());
 
   // Send multiple requests on the same connection
@@ -4061,6 +4075,7 @@ TEST(Http2Core, PingIsAcknowledgedAheadOfTheOutputOfAStream) {
   SetSlowDownloadRoutes(server, file.filePath().string());
 
   SlowDownload download(server.port());
+  download.pause = SlowDownload::kFastPause;
   download.h2.sendRequest(1, http::Method::GET, "/file", true);
   download.waitForTheSocketToFill();
   download.h2.client.sendPing(PingFrame{});

@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -572,6 +573,116 @@ bool PortIsFreeForPlainBind(uint16_t port) {
   addr.sin_addr.s_addr = htonl(INADDR_ANY);
   addr.sin_port = htons(port);
   return fd && ::bind(fd.fd(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0;
+}
+
+namespace {
+
+// States of the kernel table of the TCP sockets (include/net/tcp_states.h).
+constexpr uint8_t kTcpEstablished = 1;
+constexpr uint8_t kTcpSynSent = 2;
+
+struct TcpSocketEntry {
+  uint16_t localPort;
+  uint16_t remotePort;
+  uint8_t state;
+};
+
+bool ParseHex(std::string_view hex, unsigned int& value) {
+  const char* const end = hex.data() + hex.size();
+  // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage)
+  const auto [ptr, ec] = std::from_chars(hex.data(), end, value, 16);
+  return ec == std::errc{} && ptr == end;
+}
+
+// The TCP sockets of the host, IPv4 then IPv6 (a dual-stack socket is listed in the second table, which does not exist
+// on a kernel without IPv6).
+vector<TcpSocketEntry> ListTcpSockets() {
+  struct Table {
+    const char* path;
+    bool optional;
+  };
+  vector<TcpSocketEntry> sockets;
+  for (const auto [path, optional] : {Table{"/proc/net/tcp", false}, Table{"/proc/net/tcp6", true}}) {
+    std::ifstream table(path);
+    if (!table) {
+      if (optional) {
+        continue;
+      }
+      throw std::runtime_error(std::string("Cannot read ") + path);
+    }
+    std::string line;
+    std::getline(table, line);  // header
+    while (std::getline(table, line)) {
+      // "sl: local_address rem_address st ...", the addresses being "address:port", in hexadecimal.
+      std::string_view fields[4];
+      std::string_view rest(line);
+      for (std::string_view& field : fields) {
+        rest.remove_prefix(std::min(rest.find_first_not_of(' '), rest.size()));
+        const std::size_t end = std::min(rest.find(' '), rest.size());
+        field = rest.substr(0, end);
+        rest.remove_prefix(end);
+      }
+      unsigned int localPort = 0;
+      unsigned int remotePort = 0;
+      unsigned int state = 0;
+      if (ParseHex(fields[1].substr(fields[1].rfind(':') + 1U), localPort) &&
+          ParseHex(fields[2].substr(fields[2].rfind(':') + 1U), remotePort) && ParseHex(fields[3], state)) {
+        sockets.push_back(
+            {static_cast<uint16_t>(localPort), static_cast<uint16_t>(remotePort), static_cast<uint8_t>(state)});
+      }
+    }
+  }
+  return sockets;
+}
+
+uint16_t PortOf(const sockaddr_storage& addr) {
+  return ntohs(addr.ss_family == AF_INET6 ? reinterpret_cast<const sockaddr_in6&>(addr).sin6_port
+                                          : reinterpret_cast<const sockaddr_in&>(addr).sin_port);
+}
+
+// Polls 'reached' on the table of the sockets every ms until it holds or 'timeout' elapsed.
+template <class Reached>
+bool WaitForTcpTable(std::chrono::milliseconds timeout, Reached reached) {
+  for (const auto deadline = std::chrono::steady_clock::now() + timeout;; std::this_thread::sleep_for(1ms)) {
+    if (reached(ListTcpSockets())) {
+      return true;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+  }
+}
+
+}  // namespace
+
+bool WaitForPeerToLeaveEstablished(NativeHandle fd, std::chrono::milliseconds timeout) {
+  sockaddr_storage local{};
+  sockaddr_storage peer{};
+  if (!GetLocalAddress(fd, local) || !GetPeerAddress(fd, peer)) {
+    ThrowSystemError("Unable to get the addresses of the connection");
+  }
+  // The socket of the peer: its ports are the ones of 'fd', swapped.
+  const uint16_t peerPort = PortOf(peer);
+  const uint16_t localPort = PortOf(local);
+  const auto isPeer = [peerPort, localPort](const TcpSocketEntry& entry) {
+    return entry.localPort == peerPort && entry.remotePort == localPort;
+  };
+  // The kernel lists the connection as soon as it is established, whether the server accepted it or not.
+  if (!std::ranges::any_of(ListTcpSockets(), isPeer)) {
+    throw std::runtime_error("The connection is not listed in the kernel tables of the TCP sockets");
+  }
+  return WaitForTcpTable(timeout, [&isPeer](const vector<TcpSocketEntry>& sockets) {
+    return std::ranges::none_of(
+        sockets, [&isPeer](const TcpSocketEntry& entry) { return isPeer(entry) && entry.state == kTcpEstablished; });
+  });
+}
+
+bool WaitForConnectionInProgress(uint16_t port, bool inProgress, std::chrono::milliseconds timeout) {
+  return WaitForTcpTable(timeout, [port, inProgress](const vector<TcpSocketEntry>& sockets) {
+    return std::ranges::any_of(sockets, [port](const TcpSocketEntry& entry) {
+             return entry.remotePort == port && entry.state == kTcpSynSent;
+           }) == inProgress;
+  });
 }
 #endif
 
