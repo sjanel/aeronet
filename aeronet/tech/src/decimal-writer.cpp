@@ -8,42 +8,10 @@
 
 namespace aeronet {
 
-char* WriteU16(char* out, uint16_t val, uint8_t nbDigits) noexcept {
-  assert(nbDigits >= 1 && nbDigits <= 5);
-
-  const uint32_t v32 = static_cast<uint32_t>(val);
-  const uint32_t v1 = v32 / 100;         // 0..655
-  const uint32_t r1 = v32 - (v1 * 100);  // last two digits, 0..99
-  const uint32_t v2 = v1 / 100;          // 0..6   (ten-thousands digit)
-  const uint32_t r2 = v1 - (v2 * 100);   // thousands/hundreds, 0..99
-  switch (nbDigits) {
-    case 1:
-      out[0] = static_cast<char>('0' + v32);  // v < 10 here
-      break;
-    case 2:
-      write2(out, r1);  // r1 == v here
-      break;
-    case 3:
-      out[0] = static_cast<char>('0' + r2);  // r2 < 10 here
-      write2(out + 1, r1);
-      break;
-    case 4:
-      write2(out, r2);  // r2 < 100 here
-      write2(out + 2, r1);
-      break;
-    default:  // 5
-      out[0] = static_cast<char>('0' + v2);
-      write2(out + 1, r2);
-      write2(out + 3, r1);
-      break;
-  }
-  return out + nbDigits;
-}
-
 // Writes in base 10, padded with leading zeros to exactly len digits.
-char* WriteU32(char* out, uint32_t val, uint8_t nbDigits) noexcept {
+char* WriteU32(char* pOut, uint32_t val, uint8_t nbDigits) noexcept {
   assert(nbDigits >= ndigits(val));
-  char* ptr = out + nbDigits;
+  char* ptr = pOut + nbDigits;
   while (val >= 100) {
     ptr -= 2;
     write2(ptr, val % 100);
@@ -55,7 +23,7 @@ char* WriteU32(char* out, uint32_t val, uint8_t nbDigits) noexcept {
     ptr -= 2;
     write2(ptr, val);
   }
-  return out + nbDigits;
+  return pOut + nbDigits;
 }
 
 namespace {

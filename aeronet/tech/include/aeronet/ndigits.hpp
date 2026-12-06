@@ -64,8 +64,10 @@ constexpr std::uint8_t ndigits(std::signed_integral auto val) noexcept {
     return ndigits(static_cast<U>(val));
   }
 
-  // Use -(val+1) which is representable, then add 1 after casting to unsigned.
-  return ndigits(static_cast<U>(-(val + 1)) + 1U);
+  // Use -(val+1) which is representable, then add 1 after casting to unsigned. The sum is cast back to U: for a type
+  // narrower than int it is promoted to unsigned int, which would take the 32-bit path.
+  const U absVal = static_cast<U>(static_cast<U>(-(val + 1)) + 1U);
+  return ndigits(absVal);
 }
 
 }  // namespace aeronet
