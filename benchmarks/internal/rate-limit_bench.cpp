@@ -1,6 +1,7 @@
 #include <benchmark/benchmark.h>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -43,10 +44,10 @@ void BM_RateLimitExistingKey(benchmark::State& state) {
 }
 
 void BM_RateLimitInsertKeys(benchmark::State& state) {
-  const auto keyCount = static_cast<std::size_t>(state.range(0));
+  const auto keyCount = static_cast<uint32_t>(state.range(0));
   std::unique_ptr<std::string[]> keys = std::make_unique_for_overwrite<std::string[]>(keyCount);
   std::string* pArr = keys.get();
-  for (std::size_t keyIndex = 0; keyIndex < keyCount; ++keyIndex) {
+  for (uint32_t keyIndex = 0; keyIndex < keyCount; ++keyIndex) {
     pArr[keyIndex] = "client-" + std::to_string(keyIndex);
   }
 

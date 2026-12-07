@@ -65,3 +65,35 @@ The hooks are compiled when `AERONET_ENABLE_TEST_HOOKS` is `ON`, which is the de
 Unit tests of the components are in [test-transport_test.cpp](../../aeronet/sys/test/test-transport_test.cpp). Integration tests in [tests/network-fault-injection_test.cpp](../../tests/network-fault-injection_test.cpp) exercise partial reads and writes, simulated `EAGAIN`, connection resets, combined faults, TLS read-ahead, and pipelining under faults, against the full server.
 
 Simulated `EAGAIN` on reads does not combine with edge-triggered `epoll` in integration tests: when the transport reports no data although the socket still holds some, no new edge arrives to wake the server. Use it in unit tests without event loop, or simulate `EAGAIN` on writes, which works in both.
+
+## Fuzzing
+
+The fuzz tests of [fuzz/](../../fuzz/) use [FuzzTest](https://github.com/google/fuzztest): a `FUZZ_TEST` is a GoogleTest test whose arguments FuzzTest generates, and its body checks properties of the code for each of them. FuzzTest supports Clang on Linux only, and downloads abseil and re2: the fuzz tests are built only with [`AERONET_BUILD_FUZZ_TESTS`](../reference/configuration.md#build-products-and-developer-tools), which requires `AERONET_BUILD_TESTS` (they share its googletest). The assertions stay enabled whatever the build type: they are part of what the fuzz tests check.
+
+They run in two modes:
+
+- **Unit-test mode**, the default: `ctest` runs each fuzz executable (label `fuzz`), whose `FUZZ_TEST`s check their seeds, then random inputs for about a second each. CI runs them on its Clang AddressSanitizer leg.
+- **Fuzzing mode**, with `-D FUZZTEST_FUZZING_MODE=ON`: the aeronet libraries and the fuzz tests get coverage instrumentation and AddressSanitizer, and a `FUZZ_TEST` runs as long as asked, keeping the inputs that reach new code. It requires static libraries (`AERONET_BUILD_SHARED=OFF`): FuzzTest collects the coverage of a single module. The [nightly workflow](../../.github/workflows/fuzzing.yml) fuzzes each `FUZZ_TEST` for 10 minutes with [scripts/run-fuzz-tests.sh](../../scripts/run-fuzz-tests.sh), resuming from the corpus of the previous night (kept in the Actions cache), and uploads the failing inputs.
+
+```bash
+cmake -S . -B build-fuzz -G Ninja -D CMAKE_BUILD_TYPE=RelWithDebInfo \
+  -D CMAKE_C_COMPILER=clang -D CMAKE_CXX_COMPILER=clang++ \
+  -D AERONET_BUILD_FUZZ_TESTS=ON -D FUZZTEST_FUZZING_MODE=ON \
+  -D AERONET_ENABLE_ASAN=ON -D AERONET_ENABLE_ADDITIONAL_MEMORY_CHECKS=ON
+cmake --build build-fuzz --target aeronet-fuzz-tests
+build-fuzz/fuzz/http2-frame_fuzz --list_fuzz_tests
+build-fuzz/fuzz/http2-frame_fuzz --fuzz=Http2FrameHeaderFuzz.ParseThenWriteGivesSameBytes --fuzz_for=5m
+# All of them, 10 minutes each, the corpus in fuzz-corpus/ and the failing inputs in fuzz-crashes/
+scripts/run-fuzz-tests.sh build-fuzz 10m fuzz-corpus fuzz-crashes
+```
+
+A failing input is written to a file, which replays it: `FUZZTEST_REPLAY=<file> build-fuzz/fuzz/<executable> --gtest_filter=<Suite.Test>`. Its fix comes with a regular `TEST` of the module reproducing it, and the input as a seed of the `FUZZ_TEST` (`.WithSeeds()`).
+
+A fuzz test:
+
+- Runs in memory and deterministically: no socket, thread, clock or logging, so that an input always gives the same result.
+- Checks properties, not only the absence of crashes: a round trip (parse then serialize, build then parse), the same result for any split of the input into reads, an independent implementation as oracle, a bounded memory use.
+- Passes its input in a buffer of exactly its size, allocated on the heap, so that AddressSanitizer reports a read past its end.
+- Starts from seeds taken from the unit tests, and is added to [fuzz/CMakeLists.txt](../../fuzz/CMakeLists.txt) with `aeronet_add_fuzz_test()`.
+
+The first one, [http2-frame_fuzz.cpp](../../fuzz/http2/http2-frame_fuzz.cpp), checks the HTTP/2 frame header against a byte by byte decoding. The randomized tests of the unit tests (HPACK, request parsing, responses) stay: they run on every platform and compiler.

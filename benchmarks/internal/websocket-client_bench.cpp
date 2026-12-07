@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -54,6 +55,9 @@ class FrameServer {
  public:
   explicit FrameServer(std::string frames) : _frames(std::move(frames)) {
     _listenFd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (_listenFd < 0) {
+      throw std::runtime_error("unable to create socket");
+    }
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -83,8 +87,11 @@ class FrameServer {
  private:
   void serve() {
     const int fd = ::accept(_listenFd, nullptr, nullptr);
+    if (fd < 0) {
+      throw std::runtime_error("unable to accept");
+    }
     std::string head;
-    char buf[1 << 16];
+    char buf[1U << 16U];
     while (!head.contains("\r\n\r\n")) {
       const auto nbRead = ::recv(fd, buf, sizeof(buf), 0);
       if (nbRead <= 0) {
@@ -146,15 +153,17 @@ void BM_ReceiveTextMessages(benchmark::State& state) {
   int64_t nbMessages = 0;
   const auto result =
       client.connect(server.url(),
-                     {.onOpen = {},
-                      .onMessage =
-                          [](WebSocketConnection& cnx, std::span<const std::byte> message, bool isBinary) {
-                            benchmark::DoNotOptimize(message.data());
-                            benchmark::DoNotOptimize(isBinary);
-                            ++*static_cast<int64_t*>(cnx.userData());
-                          },
-                      .onPong = {},
-                      .onClose = {}},
+                     {
+                         .onOpen = {},
+                         .onMessage =
+                             [](WebSocketConnection& cnx, std::span<const std::byte> message, bool isBinary) {
+                               benchmark::DoNotOptimize(message.data());
+                               benchmark::DoNotOptimize(isBinary);
+                               ++*static_cast<int64_t*>(cnx.userData());
+                             },
+                         .onPong = {},
+                         .onClose = {},
+                     },
                      &nbMessages);
   if (!result) {
     state.SkipWithError(result.pErrorMessage);

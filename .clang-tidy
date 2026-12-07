@@ -35,7 +35,7 @@ CheckOptions:
   # A missing <chrono> neither: aeronet/chrono-lite.hpp provides its durations, time points and clocks at a fraction of
   # its compile time, but include-cleaner attributes all the standard chrono symbols to <chrono>.
   - key: misc-include-cleaner.IgnoreHeaders
-    value: "glaze/.*;openssl/.*;bits/.*;google/protobuf/.*;absl/.*;lexbor/.*;benchmark/.*;<chrono>"
+    value: "glaze/.*;openssl/.*;bits/.*;google/protobuf/.*;absl/.*;fuzztest/.*;lexbor/.*;benchmark/.*;<chrono>"
   # Google Benchmark registers benchmarks through static pointers whose initialization may throw.
   - key: bugprone-throwing-static-initialization.AllowedTypes
     value: '^const (::)?benchmark::Benchmark[[:space:]]*[*]$|^(::)?benchmark::Benchmark const[[:space:]]*[*]$'

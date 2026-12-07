@@ -27,7 +27,7 @@ namespace aeronet {
 
 namespace {
 class MinimalServerFixture : public benchmark::Fixture {
- protected:
+ public:
   void SetUp(const benchmark::State& state [[maybe_unused]]) override {
     stopFlag.store(false, std::memory_order_relaxed);
     server = std::make_unique<aeronet::SingleHttpServer>(aeronet::HttpServerConfig{}.withPort(0));
@@ -60,8 +60,6 @@ bool sendGet(uint16_t port) {
   return raw.contains(aeronet::http::DoubleCRLF);
 }
 
-}  // namespace
-
 BENCHMARK_F(MinimalServerFixture, GET_RoundTrip)(benchmark::State& state) {
   auto portNumber = server->port();
   for ([[maybe_unused]] auto iter : state) {
@@ -72,6 +70,9 @@ BENCHMARK_F(MinimalServerFixture, GET_RoundTrip)(benchmark::State& state) {
   }
   state.counters["port"] = static_cast<double>(portNumber);
 }
+
+}  // namespace
+
 }  // namespace aeronet
 
 BENCHMARK_MAIN();

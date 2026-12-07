@@ -593,6 +593,70 @@ if(AeronetFetchContentPackagesToMakeAvailable)
   endif()
 endif()
 
+# FuzzTest (AERONET_BUILD_FUZZ_TESTS), after googletest, populated above. Its own CMakeLists declares its dependencies
+# as git clones, googletest 1.17 included: the first declaration of a name wins, so the declarations below pin them to
+# archives (the versions of its cmake/BuildDependencies.cmake), and FuzzTest reuses the googletest of the tests.
+# EXCLUDE_FROM_ALL builds only what the fuzz tests link (not the antlr4 runtime of its grammar tools) and installs none
+# of them, SYSTEM keeps the warnings of aeronet out of their headers.
+if(AERONET_BUILD_FUZZ_TESTS)
+  FetchContent_Declare(
+    abseil-cpp
+    URL https://github.com/abseil/abseil-cpp/archive/refs/tags/20260526.0.tar.gz
+    URL_HASH SHA256=6e1aee535473414164bf83e4ebc40240dec71a4701f8a642d906e95bea1aea0c
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    EXCLUDE_FROM_ALL
+    SYSTEM
+  )
+  FetchContent_Declare(
+    re2
+    URL https://github.com/google/re2/archive/refs/tags/2025-11-05.tar.gz
+    URL_HASH SHA256=87f6029d2f6de8aa023654240a03ada90e876ce9a4676e258dd01ea4c26ffd67
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    EXCLUDE_FROM_ALL
+    SYSTEM
+  )
+  FetchContent_Declare(
+    antlr_cpp
+    URL https://www.antlr.org/download/antlr4-cpp-runtime-4.13.2-source.zip
+    URL_HASH SHA256=0ed13668906e86dbc0dcddf30fdee68c10203dea4e83852b4edb810821bee3c4
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    EXCLUDE_FROM_ALL
+    SYSTEM
+  )
+  FetchContent_Declare(
+    fuzztest
+    URL https://github.com/google/fuzztest/archive/refs/tags/2026-06-29.tar.gz
+    URL_HASH SHA256=f012eb72e85f0601e51495bcb1c9e9d14b92982f58e4643cfc08a534c4eca7a2
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    EXCLUDE_FROM_ALL
+    SYSTEM
+  )
+  # On by default, it registers a test whose executable is never built (EXCLUDE_FROM_ALL): ctest fails on it.
+  set(ANTLR_BUILD_CPP_TESTS OFF CACHE BOOL "" FORCE)
+  set(BUILD_SHARED_LIBS OFF)
+  FetchContent_MakeAvailable(fuzztest)
+  unset(BUILD_SHARED_LIBS)
+  # FuzzTest sets C++17 for itself and the dependencies it populates (its subdirectories). abseil picks its own
+  # absl::SourceLocation and orderings in C++17, the std ones from C++20: all in C++23, the standard of the fuzz tests,
+  # which call FuzzTest and abseil.
+  aeronet_set_dir_targets_properties("${fuzztest_SOURCE_DIR}" CXX_STANDARD 23)
+  # FuzzTest and re2 still call abseil functions deprecated by the abseil version FuzzTest pins (~120 warnings).
+  aeronet_add_options_to_dir_targets("${fuzztest_SOURCE_DIR}" -Wno-deprecated-declarations)
+  # AddressSanitizer changes the layout of the abseil hash tables (ABSL_SWISSTABLE_ENABLE_GENERATIONS): compiled with
+  # the fuzz tests but not with abseil, the inline functions of both disagree on it, and the flag registry crashes
+  # before main. The fuzzing mode instruments them all, AERONET_ENABLE_ASAN only the aeronet targets.
+  if(AERONET_ENABLE_ASAN)
+    aeronet_add_options_to_dir_targets("${fuzztest_SOURCE_DIR}" -fsanitize=address)
+  endif()
+
+  # Fuzzing mode (-D FUZZTEST_FUZZING_MODE=ON): coverage instrumentation and AddressSanitizer for the targets configured
+  # from here on, the aeronet libraries and the fuzz tests. FuzzTest sets them for its own dependencies, the ones
+  # populated above keep their flags.
+  fuzztest_setup_fuzzing_flags()
+  # The assertions are an oracle of the fuzz tests: kept whatever the build type (after its -DNDEBUG).
+  add_compile_options(-UNDEBUG)
+endif()
+
 # Create ZLIBNG::ZLIBNG interface library for zlib-ng (native mode), whether zlib-ng is installed or downloaded
 # (with vcpkg, nothing is downloaded).
 # zlib-ng 2.3+ provides ALIAS targets (zlib-ng::zlib, zlib-ng::zlibstatic),

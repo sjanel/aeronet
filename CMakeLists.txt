@@ -49,6 +49,8 @@ endif()
 option(AERONET_BUILD_EXAMPLES "Build example programs" ${PROJECT_IS_TOP_LEVEL})
 option(AERONET_BUILD_TESTS "Build tests" ${PROJECT_IS_TOP_LEVEL})
 option(AERONET_BUILD_BENCHMARKS "Build benchmark executables" ${AERONET_BUILD_BENCHMARKS_DEFAULT})
+# FuzzTest supports Clang on Linux only, and downloads abseil and re2: opt-in (docs/development/testing.md#fuzzing).
+option(AERONET_BUILD_FUZZ_TESTS "Build the fuzz tests of fuzz/ (FuzzTest, Clang on Linux)" OFF)
 
 set(AERONET_ENABLE_TEST_HOOKS_DEFAULT OFF)
 if(AERONET_BUILD_TESTS AND NOT CMAKE_BUILD_TYPE STREQUAL "Release")
@@ -119,6 +121,24 @@ endif()
 if(AERONET_ENABLE_ASAN AND AERONET_ENABLE_TSAN)
   message(FATAL_ERROR "AERONET_ENABLE_ASAN and AERONET_ENABLE_TSAN cannot be enabled together")
 endif()
+if(AERONET_BUILD_FUZZ_TESTS)
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    message(FATAL_ERROR "[aeronet] AERONET_BUILD_FUZZ_TESTS requires Clang on Linux, the only platform of FuzzTest")
+  endif()
+  # The fuzz tests share the googletest of the tests, and their helpers.
+  if(NOT AERONET_BUILD_TESTS)
+    message(FATAL_ERROR "[aeronet] AERONET_BUILD_FUZZ_TESTS requires AERONET_BUILD_TESTS")
+  endif()
+  # The fuzzing mode instruments the code with AddressSanitizer, and FuzzTest only collects the coverage of the first
+  # module (executable or shared library) that registers its counters.
+  if(FUZZTEST_FUZZING_MODE AND AERONET_ENABLE_TSAN)
+    message(FATAL_ERROR "[aeronet] FUZZTEST_FUZZING_MODE (AddressSanitizer) cannot be combined with AERONET_ENABLE_TSAN")
+  endif()
+  if(FUZZTEST_FUZZING_MODE AND AERONET_BUILD_SHARED)
+    message(FATAL_ERROR "[aeronet] FUZZTEST_FUZZING_MODE requires static libraries (AERONET_BUILD_SHARED=OFF): FuzzTest "
+                        "only collects the coverage of one module")
+  endif()
+endif()
 if(AERONET_ENABLE_PROTOBUF)
   if(NOT AERONET_PROTOBUF_RUNTIME MATCHES "^(full|lite)$")
     message(FATAL_ERROR "[aeronet] AERONET_PROTOBUF_RUNTIME must be 'full' or 'lite', not '${AERONET_PROTOBUF_RUNTIME}'")
@@ -174,6 +194,10 @@ endif()
 # Tests need the server.
 if(AERONET_BUILD_TESTS AND AERONET_ENABLE_HTTP_SERVER)
   add_subdirectory(tests)
+endif()
+
+if(AERONET_BUILD_FUZZ_TESTS)
+  add_subdirectory(fuzz)
 endif()
 
 if(AERONET_BUILD_MODULES)

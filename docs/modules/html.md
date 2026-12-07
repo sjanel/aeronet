@@ -248,7 +248,7 @@ An `HtmlDocument` and its elements must not be used from several threads at the 
 
 - Only elements have handles: text and comment nodes are read through `textContent()` and the serializations, written through `setTextContent()`, `insertAdjacentText()` and the HTML methods. The contents of a `<template>` are reached through `innerHtml()` and `setInnerHtml()` only, as they are not children in the DOM.
 - No node is freed before its document (see [Modifying the tree](#modifying-the-tree)).
-- With lexbor 3.0.1, an allocation failure inside lexbor can crash the process at a later allocation: the fixes are on its master branch, not released yet (see the [roadmap](../ROADMAP.md#html-parsing-and-javascript-pages-aeronet_enable_html-aeronet_enable_js)).
+- With lexbor 3.0.1, an allocation failure inside lexbor can crash the process at a later allocation: the fixes are on its master branch, not released yet (see the [roadmap](../ROADMAP.md#lexbor)).
 - Elements are nested at most 512 levels deep, at most 16 misnested formatting elements are recreated, an element gets at most 256 attributes from the parsing, and names crafted to collide in the hash tables of lexbor stop the parsing: see [Parsing limits](#parsing-limits).
 - No JavaScript (see [JavaScript pages](web.md), whose documents are parsed with scripting enabled) and no CSS cascade: `<noscript>` contents are parsed as markup, as by a browser with scripting disabled, and the style of an element is not computed.
 - `assignedJson()` finds literal assignments only, not data passed to function calls (`self.__next_f.push(...)`).

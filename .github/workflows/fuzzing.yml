@@ -1,0 +1,96 @@
+name: Fuzzing (nightly)
+
+# Fuzzes every FUZZ_TEST of fuzz/ in fuzzing mode (coverage-guided, AddressSanitizer + UndefinedBehaviorSanitizer),
+# resuming from the corpus of the previous run, kept in the Actions cache. The CI workflow only runs their seeds and a
+# second of random inputs each. See docs/development/testing.md#fuzzing.
+
+on:
+  schedule:
+    # Off the top of the hour: GitHub delays (or drops) scheduled runs most at minute 0.
+    - cron: '43 1 * * *'   # every day 01:43 UTC (runs on the default branch only)
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: 'Fuzzing time of each FUZZ_TEST (30s, 10m, 1h...)'
+        default: '10m'
+
+concurrency:
+  # One run at a time: each one resumes from the corpus saved by the previous one.
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  # Per-attempt limit (seconds) of scripts/retry.sh: a stalled FetchContent download is retried instead of freezing the job.
+  RETRY_TIMEOUT: 900
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  fuzz:
+    name: FuzzTest (clang-21, fuzzing mode)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Clang/LLVM toolchain
+        run: ./scripts/ci-apt-install.sh --llvm 21
+
+      # Static libraries (FuzzTest collects the coverage of a single module), optimized with the assertions kept
+      # (AERONET_BUILD_FUZZ_TESTS removes NDEBUG). Only the features with downloaded dependencies that the fuzz tests use.
+      - name: Configure (CMake)
+        run: |
+          ./scripts/retry.sh cmake -S . -B build -G Ninja \
+            -D CMAKE_BUILD_TYPE=RelWithDebInfo \
+            -D CMAKE_C_COMPILER=clang-21 \
+            -D CMAKE_CXX_COMPILER=clang++-21 \
+            -D AERONET_BUILD_TESTS=ON \
+            -D AERONET_BUILD_FUZZ_TESTS=ON \
+            -D FUZZTEST_FUZZING_MODE=ON \
+            -D AERONET_ENABLE_ASAN=ON \
+            -D AERONET_ENABLE_ADDITIONAL_MEMORY_CHECKS=ON \
+            -D AERONET_BUILD_EXAMPLES=OFF \
+            -D AERONET_BUILD_BENCHMARKS=OFF \
+            -D AERONET_ENABLE_OPENSSL=OFF \
+            -D AERONET_ENABLE_OPENTELEMETRY=OFF \
+            -D AERONET_ENABLE_PROTOBUF=OFF \
+            -D AERONET_ENABLE_GLAZE=OFF \
+            -D AERONET_ENABLE_HTML=OFF \
+            -D AERONET_ENABLE_JS=OFF
+
+      - name: Build
+        run: cmake --build build --target aeronet-fuzz-tests --parallel
+
+      - name: Restore corpus
+        uses: actions/cache/restore@v6
+        with:
+          path: fuzz-corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+
+      - name: Fuzz
+        id: fuzz
+        run: ./scripts/run-fuzz-tests.sh build "${{ inputs.duration || '10m' }}" fuzz-corpus fuzz-crashes
+
+      # Also after a failure: the corpus stays valid, and the next run resumes from it.
+      - name: Save corpus
+        if: ${{ !cancelled() && steps.fuzz.outcome != 'skipped' }}
+        uses: actions/cache/save@v6
+        with:
+          path: fuzz-corpus
+          key: fuzz-corpus-${{ github.run_id }}
+
+      - name: Upload failing inputs
+        if: ${{ failure() && steps.fuzz.outcome == 'failure' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-crashes-${{ github.run_id }}
+          path: fuzz-crashes
+          retention-days: 30
