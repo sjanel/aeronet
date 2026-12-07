@@ -7,6 +7,8 @@
 #include <type_traits>
 #include <utility>
 
+#include "aeronet/http-header-view.hpp"
+
 namespace aeronet::http {
 
 // Simple class holding a header name/value pair. The name and value are stored in a single contiguous dynamically
@@ -62,6 +64,9 @@ class Header {
 
   // Returns the value of the header as a string_view.
   [[nodiscard]] std::string_view value() const noexcept { return {_pData + _nameLength, _valueLength}; }
+
+  // NOLINTNEXTLINE(misc-explicit-constructor)
+  [[nodiscard]] operator http::HeaderView() const noexcept { return http::HeaderView{name(), value()}; }
 
   using trivially_relocatable = std::true_type;
 

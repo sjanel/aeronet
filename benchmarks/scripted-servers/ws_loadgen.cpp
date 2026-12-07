@@ -31,14 +31,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iomanip>
+#include <iostream>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #ifdef WS_LOADGEN_HAVE_ZLIB
+#include <zconf.h>
 #include <zlib.h>
 #endif
 
@@ -76,7 +80,7 @@ constexpr uint8_t kOpPong = 0xA;
 std::atomic<Phase> gPhase{Phase::Warmup};
 
 [[noreturn]] void Die(const char* msg) {
-  std::fprintf(stderr, "ws_loadgen: %s\n", msg);
+  std::cout << "ws loadgen: " << msg << '\n';
   std::exit(2);
 }
 
@@ -121,7 +125,7 @@ class Histogram {
 
  private:
   static constexpr std::size_t kSubBits = 4;
-  static constexpr std::size_t kNbBuckets = 64 << kSubBits;
+  static constexpr std::size_t kNbBuckets = 64U << kSubBits;
 
   static std::size_t Index(uint64_t value) {
     if (value < (1U << kSubBits)) {
@@ -202,7 +206,7 @@ std::string Deflate(std::string_view input) {
 }
 #endif
 
-std::vector<Payload> MakePayloads(const Options& opts, bool compressionNegotiated) {
+std::vector<Payload> MakePayloads(const Options& opts, [[maybe_unused]] bool compressionNegotiated) {
   std::vector<Payload> payloads;
   const auto add = [&](bool binary, uint32_t size) {
     Payload payload{MakePayloadBytes(opts, binary, size), {}, binary ? kOpBinary : kOpText, false};
@@ -211,8 +215,6 @@ std::vector<Payload> MakePayloads(const Options& opts, bool compressionNegotiate
       payload.bytes = Deflate(payload.bytes);
       payload.compressed = true;
     }
-#else
-    (void)compressionNegotiated;
 #endif
     payloads.push_back(std::move(payload));
   };
@@ -414,6 +416,7 @@ class Worker {
     if (conn.state == ConnState::Connecting) {
       int err = 0;
       socklen_t len = sizeof(err);  // NOLINT(misc-include-cleaner)
+      // NOLINTNEXTLINE(misc-include-cleaner)
       if ((mask & (EPOLLERR | EPOLLHUP)) != 0 || ::getsockopt(conn.fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0 ||
           err != 0) {
         fail(idx);
@@ -798,7 +801,7 @@ Options ParseOptions(int argc, char** argv) {
   Options opts;
   for (int argPos = 1; argPos < argc; ++argPos) {
     const std::string_view arg(argv[argPos]);
-    const auto next = [&]() -> std::string_view {
+    const auto next = [&] -> std::string_view {
       if (argPos + 1 >= argc) {
         Die("missing option value");
       }
@@ -842,10 +845,9 @@ Options ParseOptions(int argc, char** argv) {
         Die("unknown --mode (echo, ping, mix, churn)");
       }
     } else if (arg == "--help" || arg == "-h") {
-      std::printf(
-          "Usage: ws_loadgen [--host H] [--port P] [--path /ws] [-c connections] [-t threads] [-d duration]\n"
-          "                  [--warmup duration] [--mode echo|ping|mix|churn] [--payload-size N] [--binary]\n"
-          "                  [--json-payload] [--compress] [--pipeline N]\n");
+      std::cout << "Usage: ws_loadgen [--host H] [--port P] [--path /ws] [-c connections] [-t threads] [-d duration]\n"
+                   "                  [--warmup duration] [--mode echo|ping|mix|churn] [--payload-size N] [--binary]\n"
+                   "                  [--json-payload] [--compress] [--pipeline N]\n";
       std::exit(0);
     } else {
       Die("unknown option (see --help)");
@@ -904,14 +906,20 @@ int main(int argc, char** argv) {
     total.errors += stats.errors;
     total.compressionRefused += stats.compressionRefused;
   }
-  std::printf(
-      "{\"messages\":%llu,\"sessions\":%llu,\"errors\":%llu,\"duration_s\":%.3f,\"cpu_s\":%.3f,\"rate\":%.1f,"
-      "\"sessions_rate\":%.1f,\"compression_refused\":%llu,\"latency_us\":{\"avg\":%.1f,\"p50\":%.0f,\"p90\":%.0f,"
-      "\"p95\":%.0f,\"p99\":%.0f,\"max\":%llu}}\n",
-      static_cast<unsigned long long>(total.messages), static_cast<unsigned long long>(total.sessions),
-      static_cast<unsigned long long>(total.errors), elapsed, cpuS, static_cast<double>(total.messages) / elapsed,
-      static_cast<double>(total.sessions) / elapsed, static_cast<unsigned long long>(total.compressionRefused),
-      total.latency.avg(), total.latency.percentile(50), total.latency.percentile(90), total.latency.percentile(95),
-      total.latency.percentile(99), static_cast<unsigned long long>(total.latency.max()));
+  const auto oldFlags = std::cout.flags();
+  const auto oldPrecision = std::cout.precision();
+
+  std::cout << "{\"messages\":" << total.messages << ",\"sessions\":" << total.sessions
+            << ",\"errors\":" << total.errors << std::fixed << ",\"duration_s\":" << std::setprecision(3) << elapsed
+            << ",\"cpu_s\":" << cpuS << ",\"rate\":" << std::setprecision(1)
+            << static_cast<double>(total.messages) / elapsed
+            << ",\"sessions_rate\":" << static_cast<double>(total.sessions) / elapsed
+            << ",\"compression_refused\":" << total.compressionRefused << R"(,"latency_us":{"avg":)"
+            << total.latency.avg() << ",\"p50\":" << std::setprecision(0) << total.latency.percentile(50)
+            << ",\"p90\":" << total.latency.percentile(90) << ",\"p95\":" << total.latency.percentile(95)
+            << ",\"p99\":" << total.latency.percentile(99) << ",\"max\":" << total.latency.max() << "}}\n";
+
+  std::cout.flags(oldFlags);
+  std::cout.precision(oldPrecision);
   return 0;
 }

@@ -3,9 +3,10 @@
 #include <chrono>
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <span>
 #include <string>
 #include <string_view>
-#include <vector>
 
 #include "aeronet/rate-limit.hpp"
 
@@ -43,10 +44,10 @@ void BM_RateLimitExistingKey(benchmark::State& state) {
 
 void BM_RateLimitInsertKeys(benchmark::State& state) {
   const auto keyCount = static_cast<std::size_t>(state.range(0));
-  std::vector<std::string> keys;
-  keys.reserve(keyCount);
+  std::unique_ptr<std::string[]> keys = std::make_unique_for_overwrite<std::string[]>(keyCount);
+  std::string* pArr = keys.get();
   for (std::size_t keyIndex = 0; keyIndex < keyCount; ++keyIndex) {
-    keys.emplace_back("client-" + std::to_string(keyIndex));
+    pArr[keyIndex] = "client-" + std::to_string(keyIndex);
   }
 
   const RateLimitConfig config = MakeConfig(static_cast<std::uint32_t>(keyCount));
@@ -56,7 +57,7 @@ void BM_RateLimitInsertKeys(benchmark::State& state) {
     InMemoryTokenBucketRateLimitStore store(64U);
     state.ResumeTiming();
 
-    for (const std::string& key : keys) {
+    for (const std::string& key : std::span<const std::string>(pArr, keyCount)) {
       benchmark::DoNotOptimize(store.consume(key, now, config));
     }
   }
@@ -82,8 +83,9 @@ void BM_RateLimitInsertAtCapacity(benchmark::State& state) {
 void BM_RateLimitContended(benchmark::State& state) {
   static InMemoryTokenBucketRateLimitStore store(64U);
   static const RateLimitConfig config = MakeConfig(1024);
-  static constexpr std::string_view keys[]{"client-0", "client-1", "client-2", "client-3",
-                                           "client-4", "client-5", "client-6", "client-7"};
+  static constexpr std::string_view keys[]{
+      "client-0", "client-1", "client-2", "client-3", "client-4", "client-5", "client-6", "client-7",
+  };
   const auto now = Clock::time_point{};
   const auto key = keys[static_cast<std::size_t>(state.thread_index())];
   benchmark::DoNotOptimize(store.consume(key, now, config));

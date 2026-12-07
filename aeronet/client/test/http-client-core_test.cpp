@@ -46,7 +46,6 @@
 #include "aeronet/http-client-exception.hpp"
 #include "aeronet/http-client.hpp"
 #include "aeronet/http-constants.hpp"
-#include "aeronet/http-header.hpp"
 #include "aeronet/http-message.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request.hpp"
@@ -359,7 +358,7 @@ TEST_F(HttpClientE2ETest, MovedClientUsesItsOwnCompressionConfig) {
 TEST_F(HttpClientE2ETest, CopyConstructorShouldCopyConfig) {
   HttpClientConfig config;
   config.withHttpVersion(HttpVersionMode::Http1_1);
-  config.addGlobalHeader(http::Header{"x-custom", "value"});
+  config.addGlobalHeader({"x-custom", "value"});
 
   HttpClient client(std::move(config));
   HttpClient copiedClient(client);
@@ -372,7 +371,7 @@ TEST_F(HttpClientE2ETest, CopyConstructorShouldCopyConfig) {
 TEST_F(HttpClientE2ETest, CopyAssignmentShouldCopyConfig) {
   HttpClientConfig config;
   config.withHttpVersion(HttpVersionMode::Http1_1);
-  config.addGlobalHeader(http::Header{"x-custom", "value"});
+  config.addGlobalHeader({"x-custom", "value"});
 
   HttpClient client(std::move(config));
   HttpClient assignedClient;
@@ -890,7 +889,7 @@ TEST_F(HttpClientE2ETest, CredentialsOnlyFollowSameOriginRedirects) {
     HttpClientConfig cfg;
     cfg.withHttpVersion(versionMode);
     // Global headers are part of every request, and are dropped as well.
-    cfg.addGlobalHeader(http::Header(http::Cookie, "session=global"));
+    cfg.addGlobalHeader({http::Cookie, "session=global"});
     HttpClient client(cfg);
 
     auto crossReq = client.makeRequest(http::Method::GET, redirectOrigin + "/cross");
@@ -2234,7 +2233,7 @@ TEST_F(HttpClientCompressionE2E, ExplicitAcceptEncodingOverridesAutoAdvertise) {
 
 TEST_F(HttpClientCompressionE2E, GlobalAcceptEncodingSuppressesAutomaticHeader) {
   HttpClientConfig cfg;
-  cfg.addGlobalHeader(http::Header("AcCePt-EnCoDiNg", "identity"));
+  cfg.addGlobalHeader({"AcCePt-EnCoDiNg", "identity"});
   HttpClient client(cfg);
 
   auto resp = client.get(Url("/accept-encoding")).value();

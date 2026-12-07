@@ -32,6 +32,7 @@
 #include "aeronet/ndigits.hpp"
 #include "aeronet/static-file-handler.hpp"
 #include "aeronet/toupperlower.hpp"
+#include "aeronet/zerocopy-mode.hpp"
 #include "scripted-servers-helpers.hpp"
 
 using namespace aeronet;
@@ -92,7 +93,7 @@ int main(int argc, char* argv[]) {
   config.nbThreads = static_cast<decltype(config.nbThreads)>(benchCfg.numThreads);
   config.maxRequestsPerConnection = std::numeric_limits<uint32_t>::max();
   config.maxHeaderBytes = 256UL * 1024;  // 256KB headers for stress tests
-  config.maxBodyBytes = 64UL << 20;      // 64MB bodies for large body tests
+  config.maxBodyBytes = 64UL << 20U;     // 64MB bodies for large body tests
   config.globalHeaders.clear();          // No global headers
   config.compression.addVaryAcceptEncodingHeader = true;
   config.compression.minBytes = kCompressionMinBytes;  // Compress responses larger than 16 bytes

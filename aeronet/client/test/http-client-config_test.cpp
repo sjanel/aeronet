@@ -11,7 +11,6 @@
 #include "aeronet/client-protocol.hpp"
 #include "aeronet/encoding.hpp"
 #include "aeronet/http-constants.hpp"
-#include "aeronet/http-header.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request.hpp"
 #include "aeronet/http2-config.hpp"
@@ -26,9 +25,9 @@ namespace aeronet {
 
 TEST(HttpClientConfigTest, WithGlobalHeadersShouldReplaceAllList) {
   HttpClientConfig config;
-  config.withGlobalHeaders(vector<http::Header>{http::Header{"X-Valid", "value"}, http::Header{"X-Custom", "value"}});
+  config.withGlobalHeaders({{"X-Valid", "value"}, {"X-Custom", "value"}});
   EXPECT_EQ(config.globalHeaders.nbConcatenatedStrings(), 2U);
-  config.withGlobalHeaders(vector<http::Header>{http::Header{"X-Valid2", "value"}, http::Header{"X-Custom2", "value"}});
+  config.withGlobalHeaders({{"X-Valid2", "value"}, {"X-Custom2", "value"}});
   EXPECT_EQ(config.globalHeaders.nbConcatenatedStrings(), 2U);
   config.withGlobalHeaders({});
   EXPECT_TRUE(config.globalHeaders.empty());
@@ -103,13 +102,13 @@ TEST(HttpClientConfigTest, NoGlobalHeadersIsValidAndShouldNotAddDefaultOnes) {
 
 TEST(HttpClientConfigTest, AddGlobalHeader) {
   HttpClientConfig config;
-  config.addGlobalHeader(http::Header{"X-Test", "value"});
+  config.addGlobalHeader({"X-Test", "value"});
   EXPECT_NO_THROW(config.validate());
 }
 
 TEST(HttpClientConfigTest, HeaderKey1) {
   HttpClientConfig config;
-  config.withGlobalHeaders(vector<http::Header>{http::Header{"X-Valid", "value"}, http::Header{"X-Custom", "value"}});
+  config.withGlobalHeaders({{"X-Valid", "value"}, {"X-Custom", "value"}});
 
   EXPECT_NO_THROW(config.validate());
 }

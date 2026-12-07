@@ -3294,8 +3294,8 @@ TEST(Http2Streaming, MultipleCustomHeaders) {
 TEST(Http2Streaming, GlobalHeadersAreSent) {
   ts.server.postConfigUpdate([](HttpServerConfig& cfg) {
     cfg.withGlobalHeaders({});
-    cfg.addGlobalHeader(http::Header{"X-Global", "gvalue"});
-    cfg.addGlobalHeader(http::Header{"X-Custom", "global"});
+    cfg.addGlobalHeader({"X-Global", "gvalue"});
+    cfg.addGlobalHeader({"X-Custom", "global"});
   });
   ts.http().router().setPath(http::Method::GET, "/multi-hdr",
                              [](const HttpRequestView& /*req*/, HttpResponseWriter& writer) {
@@ -4236,9 +4236,9 @@ TEST(TlsHttp2Client, CustomHeaders) {
 TEST(TlsHttp2Client, GlobalHeadersAndDateAreInjected) {
   ts.server.postConfigUpdate([](HttpServerConfig& cfg) {
     cfg.withGlobalHeaders({});
-    cfg.addGlobalHeader(http::Header{"X-Global", "gvalue"});
-    cfg.addGlobalHeader(http::Header{"X-Another", "anothervalue"});
-    cfg.addGlobalHeader(http::Header{"X-Custom", "global"});
+    cfg.addGlobalHeader({"X-Global", "gvalue"});
+    cfg.addGlobalHeader({"X-Another", "anothervalue"});
+    cfg.addGlobalHeader({"X-Custom", "global"});
   });
 
   ts.setDefault([]([[maybe_unused]] const HttpRequestView& req) {
@@ -4268,8 +4268,8 @@ TEST(TlsHttp2Client, GlobalHeadersAndDateAreInjected) {
 TEST(TlsHttp2Client, MakeResponsePrefillsGlobalHeaders) {
   ts.server.postConfigUpdate([](HttpServerConfig& cfg) {
     cfg.withGlobalHeaders({});
-    cfg.addGlobalHeader(http::Header{"X-Global", "gvalue"});
-    cfg.addGlobalHeader(http::Header{"X-Another", "anothervalue"});
+    cfg.addGlobalHeader({"X-Global", "gvalue"});
+    cfg.addGlobalHeader({"X-Another", "anothervalue"});
   });
 
   ts.setDefault([](const HttpRequestView& req) {

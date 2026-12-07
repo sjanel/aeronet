@@ -1,14 +1,11 @@
 #include "aeronet/http-client-config.hpp"
 
-#include <algorithm>
 #include <limits>
-#include <span>
 #include <stdexcept>
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/client-protocol.hpp"
 #include "aeronet/concatenated-headers.hpp"
-#include "aeronet/http-header.hpp"
 #include "aeronet/http-method.hpp"
 
 #if !defined(AERONET_ENABLE_ZLIB) || !defined(AERONET_ENABLE_ZSTD) || !defined(AERONET_ENABLE_BROTLI)
@@ -16,14 +13,6 @@
 #endif
 
 namespace aeronet {
-
-HttpClientConfig& HttpClientConfig::withGlobalHeaders(std::span<const http::Header> headers) {
-  globalHeaders.clear();
-  std::ranges::for_each(headers, [this](const http::Header& header) {
-    globalHeaders.appendAsHttp1Header(header.name(), header.value());
-  });
-  return *this;
-}
 
 void HttpClientConfig::validate() const {
   const auto connectMs = connectTimeout.count();

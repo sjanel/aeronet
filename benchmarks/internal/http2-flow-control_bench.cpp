@@ -28,11 +28,11 @@
 #include "aeronet/http2-frame-types.hpp"
 #include "aeronet/http2-frame.hpp"
 #include "aeronet/http2-stream.hpp"
+#include "aeronet/log.hpp"
 #include "aeronet/memory-utils.hpp"
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/sv-buffer.hpp"
-#include "aeronet/sv-to-sv-map.hpp"
 #include "aeronet/vector.hpp"
 
 namespace aeronet::http2 {
@@ -380,7 +380,7 @@ void BM_ConnectionWindowUpdatesAheadOfOutput(benchmark::State& state) {
   }
   state.SetItemsProcessed(static_cast<int64_t>(state.iterations()) * static_cast<int64_t>(kNbRounds));
 }
-BENCHMARK(BM_ConnectionWindowUpdatesAheadOfOutput)->Arg(0)->Arg(1 << 20)->Arg(4 << 20)->ArgName("body");
+BENCHMARK(BM_ConnectionWindowUpdatesAheadOfOutput)->Arg(0)->Arg(1U << 20U)->Arg(4U << 20U)->ArgName("body");
 
 // A peer sends PING frames without reading the output: the next 16 KiB of it, ahead of which no acknowledgement goes,
 // hold the DATA frames of a response ("body" bytes), or only acknowledgements (the smallest frames) without it.
@@ -434,7 +434,7 @@ void BM_ConnectionPingFlood(benchmark::State& state) {
   }
   state.SetItemsProcessed(static_cast<int64_t>(state.iterations()) * static_cast<int64_t>(nbPings));
 }
-BENCHMARK(BM_ConnectionPingFlood)->ArgsProduct({{0, 1 << 20}, {100, 10000}})->ArgNames({"body", "pings"});
+BENCHMARK(BM_ConnectionPingFlood)->ArgsProduct({{0, 1U << 20U}, {100, 10000}})->ArgNames({"body", "pings"});
 
 // ---------------------------------------------------------------------------
 // Connection: responses with owned bodies, written per batch or after each response
@@ -664,7 +664,7 @@ class SinkConnectionBench {
       const auto result = _connection.processInput(input);
       if (result.bytesConsumed == 0 || result.action == Http2Connection::ProcessResult::Action::Error ||
           result.action == Http2Connection::ProcessResult::Action::GoAway) {
-        std::fprintf(stderr, "HTTP/2 connection stopped processing (action %d)\n", static_cast<int>(result.action));
+        log::critical("HTTP/2 connection stopped processing (action {})", static_cast<int>(result.action));
         std::abort();
       }
       input = input.subspan(result.bytesConsumed);
@@ -676,8 +676,8 @@ class SinkConnectionBench {
   // go on with frames that are ignored, and report the cost of ignoring them.
   void checkActiveStreams() const {
     if (_connection.activeStreamCount() != _nbActiveStreams) {
-      std::fprintf(stderr, "HTTP/2 connection has %u active streams instead of %u\n", _connection.activeStreamCount(),
-                   _nbActiveStreams);
+      log::critical("HTTP/2 connection has {} active streams instead of {}", _connection.activeStreamCount(),
+                    _nbActiveStreams);
       std::abort();
     }
   }
@@ -797,7 +797,7 @@ BENCHMARK(BM_ConnectionReceiveBody)->Arg(1024)->Arg(16384);
 class RandomStreamIds {
  public:
   explicit RandomStreamIds(uint32_t nbStreams) : _ids(kNbIds) {
-    std::mt19937 gen(20261114U);
+    std::mt19937 gen(20261114U);  // NOLINT(bugprone-random-generator-seed)
     for (uint32_t& id : _ids) {
       id = 1U + (2U * (static_cast<uint32_t>(gen()) % nbStreams));
     }

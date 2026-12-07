@@ -15,7 +15,6 @@
 #include <string_view>
 #include <thread>
 #include <utility>
-#include <vector>
 
 #include "aeronet/adaptive-poll-timeout.hpp"
 #include "aeronet/chrono-lite.hpp"
@@ -36,6 +35,7 @@
 #include "aeronet/test_util.hpp"
 #include "aeronet/transport-result.hpp"
 #include "aeronet/transport.hpp"
+#include "aeronet/vector.hpp"
 #include "aeronet/websocket-config.hpp"
 #include "aeronet/websocket-constants.hpp"
 #include "aeronet/websocket-endpoint.hpp"
@@ -103,11 +103,11 @@ std::span<const std::byte> AsBytes(std::string_view text) { return std::as_bytes
 
 // What the callbacks of a connection received: the user data of the connection.
 struct Events {
-  std::vector<std::string> messages;
-  std::vector<bool> binary;
-  std::vector<std::string> pongs;
+  vector<std::string> messages;
+  vector<bool> binary;
+  vector<std::string> pongs;
   std::string closeReason;
-  std::vector<bool> reconnectingInOnClose;
+  vector<bool> reconnectingInOnClose;
   WebSocketConnection* pForwardTo{nullptr};  // the connection to which onMessage forwards the messages, if any
   std::size_t bufferedAmountInOnClose{0};
   std::chrono::steady_clock::time_point lastOpen;
@@ -443,11 +443,11 @@ TEST_F(WebSocketClientTest, ManySmallMessagesInARow) {
   Events events;
   WebSocketConnectResult result = client.connect(url("/echo"), kRecording, &events);
   ASSERT_TRUE(result);
-  static constexpr int kNbMessages = 20000;
+  static constexpr uint32_t kNbMessages = 20000;
   EXPECT_TRUE(result.pConnection->sendText("burst:" + std::to_string(kNbMessages)));
   ASSERT_TRUE(PollUntil(client, [&events] { return events.messages.size() == kNbMessages; }));
-  for (int idx = 0; idx < kNbMessages; ++idx) {
-    ASSERT_EQ(events.messages[static_cast<std::size_t>(idx)], "m" + std::to_string(idx));
+  for (uint32_t idx = 0; idx < kNbMessages; ++idx) {
+    ASSERT_EQ(events.messages[idx], "m" + std::to_string(idx));
   }
 }
 
@@ -487,7 +487,7 @@ TEST_F(WebSocketClientTest, CallbacksSendOnAnotherConnection) {
   EXPECT_EQ(client.nbConnections(), 2U);
   EXPECT_TRUE(resultA.pConnection->sendText("one"));
   ASSERT_TRUE(PollUntil(client, [&eventsB] { return eventsB.messages.size() == 1; }));
-  EXPECT_EQ(eventsA.messages, std::vector<std::string>{"one"});
+  EXPECT_EQ(eventsA.messages, vector<std::string>{"one"});
   EXPECT_EQ(eventsB.messages[0], "from A: one");
 }
 
@@ -524,7 +524,7 @@ TEST_F(WebSocketClientTest, ThrowingCallbackEndsItsConnection) {
   EXPECT_TRUE(resultA.pConnection->sendText("burst:3"));
   ASSERT_TRUE(PollUntilACallbackThrows(client));
   EXPECT_EQ(client.nbConnections(), 1U);  // destroyed at once, without onClose
-  EXPECT_EQ(eventsA.messages, (std::vector<std::string>{"m0", "m1"}));
+  EXPECT_EQ(eventsA.messages, (vector<std::string>{"m0", "m1"}));
   EXPECT_EQ(eventsA.nbClose, 0);
 
   // The other connection carries on.
@@ -1227,7 +1227,7 @@ class ScriptedReadTransport final : public TransportBackend<ScriptedReadTranspor
     std::size_t holdBytes;
   };
 
-  ScriptedReadTransport(NativeHandle fd, std::vector<Step> steps) : _plain(fd), _steps(std::move(steps)) {}
+  ScriptedReadTransport(NativeHandle fd, vector<Step> steps) : _plain(fd), _steps(std::move(steps)) {}
 
   TransportResult read(char* buf, std::size_t len) {
     if (_nextStep < _steps.size()) {
@@ -1258,13 +1258,13 @@ class ScriptedReadTransport final : public TransportBackend<ScriptedReadTranspor
 
  private:
   PlainTransport _plain;
-  std::vector<Step> _steps;
-  std::size_t _nextStep{0};
+  vector<Step> _steps;
+  uint32_t _nextStep{0};
   std::string _held;
 };
 
 // Gives 'cnx' a ScriptedReadTransport on its socket, following 'steps'.
-void ScriptReads(WebSocketConnection& cnx, std::vector<ScriptedReadTransport::Step> steps) {
+void ScriptReads(WebSocketConnection& cnx, vector<ScriptedReadTransport::Step> steps) {
   WebSocketConnectionTest::SetTransport(
       cnx, Transport(std::make_unique<ScriptedReadTransport>(WebSocketConnectionTest::Fd(cnx), std::move(steps))));
 }
@@ -1315,7 +1315,7 @@ TEST(WebSocketClientScripted, TlsReadWaitingForWritabilityIsRetried) {
   // The second frame: TLS has to write first again, then the retried read returns the bytes held.
   sendSecond->release();
   ASSERT_TRUE(PollUntil(client, [&events] { return events.messages.size() == 2; }));
-  EXPECT_EQ(events.messages, (std::vector<std::string>{"first", "second"}));
+  EXPECT_EQ(events.messages, (vector<std::string>{"first", "second"}));
   EXPECT_EQ(WebSocketConnectionTest::Interest(cnx), kReadEvents);
   EXPECT_EQ(events.nbClose, 0);
 }
@@ -1526,7 +1526,7 @@ TEST_F(WebSocketClientTest, ConnectAsyncOpensInPoll) {
   EXPECT_TRUE(cnx.close());
   ASSERT_TRUE(PollUntil(client, [&client] { return client.nbConnections() == 0; }));
   EXPECT_EQ(events.closeCode, CloseCode::Normal);
-  EXPECT_EQ(events.reconnectingInOnClose, std::vector<bool>{false});
+  EXPECT_EQ(events.reconnectingInOnClose, vector<bool>{false});
   EXPECT_EQ(client.findConnection(id), nullptr);
 }
 
@@ -1557,7 +1557,7 @@ TEST_F(WebSocketClientTest, ConnectAsyncFailuresGoToOnClose) {
     EXPECT_EQ(events.closeReason, testCase.reason);
     EXPECT_EQ(events.handshakeError, testCase.error);
     EXPECT_EQ(events.handshakeStatus, testCase.status);
-    EXPECT_EQ(events.reconnectingInOnClose, std::vector<bool>{false});
+    EXPECT_EQ(events.reconnectingInOnClose, vector<bool>{false});
     EXPECT_EQ(client.findConnection(id), nullptr);
 
     // Without onMessage: receive() reports the failure.
@@ -1694,7 +1694,7 @@ TEST(WebSocketClientScripted, FailedWriteOfTheLastPassOpeningConnections) {
   ASSERT_TRUE(client.connect(RawUrl(second), forwarding, &forwarder));
 
   EXPECT_EQ(client.poll(0ms), 4U);  // the second one and the 3 opened
-  EXPECT_EQ(forwarder.messages, std::vector<std::string>{"forwarded"});
+  EXPECT_EQ(forwarder.messages, vector<std::string>{"forwarded"});
   EXPECT_EQ(spawner.nbClose, 1);
   EXPECT_EQ(spawner.closeReason, "connection error");
   ASSERT_TRUE(PollUntil(client, [&spawner] { return spawner.spawned.nbClose == 3; }));
@@ -1711,7 +1711,7 @@ TEST_F(WebSocketClientTest, ServerCloseFrameIsFollowedByAReconnection) {
   ASSERT_TRUE(PollUntil(client, [&events] { return events.nbOpen == 2; }));
   EXPECT_EQ(events.nbClose, 1);
   EXPECT_EQ(events.closeCode, CloseCode::GoingAway);
-  EXPECT_EQ(events.reconnectingInOnClose, std::vector<bool>{true});
+  EXPECT_EQ(events.reconnectingInOnClose, vector<bool>{true});
   EXPECT_EQ(events.handshakeStatus, http::StatusCode{0});  // a session end
   EXPECT_FALSE(cnx.reconnecting());
   EXPECT_TRUE(cnx.sendText("again"));
@@ -1722,7 +1722,7 @@ TEST_F(WebSocketClientTest, ServerCloseFrameIsFollowedByAReconnection) {
   EXPECT_TRUE(cnx.close());
   ASSERT_TRUE(PollUntil(client, [&client] { return client.nbConnections() == 0; }));
   EXPECT_EQ(events.nbOpen, 2);
-  EXPECT_EQ(events.reconnectingInOnClose, (std::vector<bool>{true, false}));
+  EXPECT_EQ(events.reconnectingInOnClose, (vector<bool>{true, false}));
 }
 
 TEST_F(WebSocketClientTest, MinConnectIntervalSpacesTheAttemptsToAHost) {
@@ -1781,7 +1781,7 @@ TEST(WebSocketClientScripted, MinConnectIntervalIgnoresAPlannedReconnection) {
   const auto start = std::chrono::steady_clock::now();
   ASSERT_TRUE(client.connect(RawUrl(server), kRecording, &lost));
   ASSERT_TRUE(PollUntil(client, [&lost] { return lost.nbClose == 1; }));
-  EXPECT_EQ(lost.reconnectingInOnClose, std::vector<bool>{true});  // in 10 s
+  EXPECT_EQ(lost.reconnectingInOnClose, vector<bool>{true});  // in 10 s
   // A new connection to the host goes between the first attempt and the reconnection, not after the latter.
   Events fresh;
   ASSERT_TRUE(client.connect(RawUrl(server), kRecording, &fresh));
@@ -1886,7 +1886,7 @@ TEST_F(WebSocketClientTest, PostsFromOtherThreads) {
       PollUntil(client, [&events] { return events.messages.size() == static_cast<std::size_t>(2 * kNbMessages); }));
   poster.join();
   int nextText = 0;
-  for (std::size_t pos = 0; pos < events.messages.size(); ++pos) {
+  for (uint32_t pos = 0; pos < events.messages.size(); ++pos) {
     if (!events.binary[pos]) {
       EXPECT_EQ(events.messages[pos], "t" + std::to_string(nextText++));
     }
@@ -2001,7 +2001,7 @@ TEST(WebSocketClientScripted, ReconnectsAfterTheConnectionIsLost) {
   EXPECT_EQ(events.nbOpen, 2);
   EXPECT_EQ(events.nbClose, 1);
   EXPECT_EQ(events.closeCode, CloseCode::AbnormalClosure);
-  EXPECT_EQ(events.reconnectingInOnClose, std::vector<bool>{true});
+  EXPECT_EQ(events.reconnectingInOnClose, vector<bool>{true});
   EXPECT_EQ(client.findConnection(pCnx->id()), pCnx);
   EXPECT_TRUE(pCnx->isOpen());
   EXPECT_FALSE(pCnx->reconnecting());
@@ -2029,7 +2029,7 @@ TEST(WebSocketClientScripted, RefusalsInRetryStatusesAreRetried) {
   client.connectAsync(RawUrl(server), kRecording, &events);
   ASSERT_TRUE(PollUntil(client, [&events] { return events.nbOpen == 1; }));
   EXPECT_EQ(events.nbClose, 2);
-  EXPECT_EQ(events.reconnectingInOnClose, (std::vector<bool>{true, true}));
+  EXPECT_EQ(events.reconnectingInOnClose, (vector<bool>{true, true}));
   EXPECT_EQ(events.handshakeStatus, http::StatusCodeTooManyRequests);
 }
 
@@ -2040,7 +2040,7 @@ TEST(WebSocketClientScripted, ReconnectionGivesUpAfterMaxAttempts) {
   client.connectAsync("ws://127.0.0.1:" + std::to_string(ClosedPort()) + "/", kRecording, &events);
   ASSERT_TRUE(PollUntil(client, [&client] { return client.nbConnections() == 0; }));
   EXPECT_EQ(events.nbClose, 3);
-  EXPECT_EQ(events.reconnectingInOnClose, (std::vector<bool>{true, true, false}));
+  EXPECT_EQ(events.reconnectingInOnClose, (vector<bool>{true, true, false}));
   EXPECT_EQ(events.handshakeError, HttpClientErrc::connectFailed);
   EXPECT_GE(std::chrono::steady_clock::now() - start, 30ms);  // 10 ms, then 20 ms
 }
@@ -2060,7 +2060,7 @@ TEST(WebSocketClientScripted, RefusalsNotInRetryStatusesAreNotRetried) {
     client.connectAsync(RawUrl(server), kRecording, &events);
     ASSERT_TRUE(PollUntil(client, [&client] { return client.nbConnections() == 0; })) << response;
     EXPECT_EQ(events.nbClose, 1) << response;
-    EXPECT_EQ(events.reconnectingInOnClose, std::vector<bool>{false}) << response;
+    EXPECT_EQ(events.reconnectingInOnClose, vector<bool>{false}) << response;
     EXPECT_NE(events.handshakeStatus, http::StatusCode{0}) << response;
   }
 }
@@ -2142,7 +2142,10 @@ TEST(WebSocketClientScripted, ReceiveReportsTheEndAfterTheLastMessages) {
                   ServerFrame(websocket::Opcode::Text, "last") + ServerFrame(websocket::Opcode::Close,
                                                                              "\x03\xe9"
                                                                              "bye"));
-    test::RecvHead(fd);  // the Close frame of the client, then the end
+    // The Close frame of the client (not an HTTP head: RecvHead would wait for the client to give up), then the server
+    // closes the connection, which ends the closing handshake at once instead of after closeTimeout.
+    std::string closeFrame;
+    EXPECT_GT(test::RecvAppend(fd, closeFrame, 64), 0);
   });
   WebSocketClient client(PlainConfig());
   WebSocketConnectResult result = client.connect(RawUrl(server), WebSocketClientCallbacks{});

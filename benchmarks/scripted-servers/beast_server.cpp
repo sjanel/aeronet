@@ -25,11 +25,11 @@
 #include <memory>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
-#include <vector>
 
 #ifdef AERONET_LINUX
 #include <sys/resource.h>
@@ -183,16 +183,16 @@ std::optional<ApiPatternParams> ParseApiPattern(std::string_view path) {
 struct BeastRuntimeState {
   explicit BeastRuntimeState(bench::BenchConfig config) : cfg(std::move(config)), staticDirPath(cfg.staticDir) {
     if (cfg.routeCount > 0) {
-      routeBodies.reserve(static_cast<std::size_t>(cfg.routeCount));
+      routeBodies = std::make_unique_for_overwrite<std::string[]>(cfg.routeCount);
       for (int routeIdx = 0; routeIdx < cfg.routeCount; ++routeIdx) {
-        routeBodies.emplace_back(std::format("route-{}", routeIdx));
+        routeBodies[routeIdx] = std::format("route-{}", routeIdx);
       }
     }
   }
 
   bench::BenchConfig cfg;
   std::filesystem::path staticDirPath;
-  std::vector<std::string> routeBodies;
+  std::unique_ptr<std::string[]> routeBodies;
 };
 
 std::optional<std::filesystem::path> ResolveStaticPath(const BeastRuntimeState& state, std::string_view requestPath) {
@@ -593,15 +593,15 @@ int main(int argc, char* argv[]) {
     std::cout << "HTTP endpoint and WebSocket endpoints registered at /ws-uncompressed and /ws-compressed\n";
     listener->Run();
 
-    std::vector<std::thread> workers;
-    workers.reserve(static_cast<std::size_t>(threadCount > 0 ? threadCount - 1 : 0));
-    for (uint32_t threadIdx = 1; threadIdx < threadCount; ++threadIdx) {
-      workers.emplace_back([&ioContext] { ioContext.run(); });
+    const uint32_t nbWorkers = static_cast<uint32_t>(threadCount > 0 ? threadCount - 1 : 0);
+    std::unique_ptr<std::thread[]> workers = std::make_unique_for_overwrite<std::thread[]>(nbWorkers);
+    for (uint32_t workerIdx = 0; workerIdx < nbWorkers; ++workerIdx) {
+      workers[workerIdx] = std::thread([&ioContext] { ioContext.run(); });
     }
 
     ioContext.run();
 
-    for (auto& worker : workers) {
+    for (auto& worker : std::span<std::thread>(workers.get(), nbWorkers)) {
       worker.join();
     }
   } catch (const std::exception& ex) {

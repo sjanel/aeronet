@@ -4,7 +4,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -15,7 +14,7 @@
 #include "aeronet/compression-config.hpp"
 #include "aeronet/concatenated-headers.hpp"
 #include "aeronet/decompression-config.hpp"
-#include "aeronet/http-header.hpp"
+#include "aeronet/http-header-view.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/safe-cast.hpp"
 #include "aeronet/tcp-no-delay-mode.hpp"
@@ -345,19 +344,8 @@ HttpServerConfig& HttpServerConfig::withInlineFileThresholdBytes(std::size_t byt
   return *this;
 }
 
-HttpServerConfig& HttpServerConfig::withGlobalHeaders(std::span<const http::Header> headers) {
-  if (headers.size() > kMaxGlobalHeaders) {
-    throw std::invalid_argument("too many global headers");
-  }
-  globalHeaders.clear();
-  std::ranges::for_each(headers, [this](const http::Header& header) {
-    globalHeaders.appendAsHttp1Header(header.name(), header.value());
-  });
-  return *this;
-}
-
-HttpServerConfig& HttpServerConfig::addGlobalHeader(const http::Header& header) {
-  globalHeaders.appendAsHttp1Header(header.name(), header.value());
+HttpServerConfig& HttpServerConfig::addGlobalHeader(const http::HeaderView& header) {
+  globalHeaders.appendAsHttp1Header(header.name, header.value);
   return *this;
 }
 

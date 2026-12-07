@@ -115,7 +115,14 @@ auto BuildDynamicTableWorkload() {
   for (std::size_t idx = 0; idx < kDynamicTableWorkloadSize; ++idx) {
     workload.names[idx] = "x-hpack-" + std::to_string(idx);
     // Alternate realistic short and long values. The varying entry sizes exercise single and multi-entry eviction.
-    const std::size_t valueSize = idx % 8U == 0U ? 128U : (idx % 3U == 0U ? 64U : 24U);
+    std::size_t valueSize;
+    if (idx % 8U == 0U) {
+      valueSize = 128U;
+    } else if (idx % 3U == 0U) {
+      valueSize = 64U;
+    } else {
+      valueSize = 24U;
+    }
     workload.values[idx].assign(valueSize, static_cast<char>('a' + (idx % 26U)));
   }
   return workload;
@@ -350,9 +357,9 @@ class IndexedDynamicTable {
 };
 
 // Pre-encoded blocks (built once, reused across iterations)
-const auto kSmallBlock = EncodeHeaderBlock(kSmallHeaders);
-const auto kMediumBlock = EncodeHeaderBlock(kMediumHeaders);
-const auto kLargeBlock = EncodeHeaderBlock(kLargeHeaders.hdrs);
+const auto kSmallBlock = EncodeHeaderBlock(kSmallHeaders);       // NOLINT(bugprone-throwing-static-initialization)
+const auto kMediumBlock = EncodeHeaderBlock(kMediumHeaders);     // NOLINT(bugprone-throwing-static-initialization)
+const auto kLargeBlock = EncodeHeaderBlock(kLargeHeaders.hdrs);  // NOLINT(bugprone-throwing-static-initialization)
 
 std::span<const std::byte> AsBytes(const RawBytes& rb) { return {rb.begin(), rb.size()}; }
 
@@ -945,10 +952,14 @@ void BM_HpackFindHeaderByTableSize(benchmark::State& state) {
 
   static const std::pair<std::string, std::string> queries[]{
       {std::string(table[0U].name()), std::string(table[0U].value())},
-      {std::string(table[static_cast<uint32_t>(middleIdx)].name()),
-       std::string(table[static_cast<uint32_t>(middleIdx)].value())},
-      {std::string(table[static_cast<uint32_t>(oldestIdx)].name()),
-       std::string(table[static_cast<uint32_t>(oldestIdx)].value())},
+      {
+          std::string(table[static_cast<uint32_t>(middleIdx)].name()),
+          std::string(table[static_cast<uint32_t>(middleIdx)].value()),
+      },
+      {
+          std::string(table[static_cast<uint32_t>(oldestIdx)].name()),
+          std::string(table[static_cast<uint32_t>(oldestIdx)].value()),
+      },
       {"x-hpack-not-present", "not-present"},
   };
 
@@ -969,11 +980,15 @@ BENCHMARK(BM_HpackFindHeaderByTableSize)->Arg(4096)->Arg(16384)->Arg(65536);
 
 void BM_HpackRoundTrip(benchmark::State& state) {
   const auto headerCount = static_cast<std::size_t>(state.range(0));
-  const auto headers =
-      headerCount <= std::size(kSmallHeaders)    ? std::span<const http::HeaderView>(kSmallHeaders, headerCount)
-      : headerCount <= std::size(kMediumHeaders) ? std::span<const http::HeaderView>(kMediumHeaders, headerCount)
-                                                 : std::span<const http::HeaderView>(kLargeHeaders.hdrs, headerCount);
+  std::span<const http::HeaderView> headers;
 
+  if (headerCount <= std::size(kSmallHeaders)) {
+    headers = std::span<const http::HeaderView>(kSmallHeaders, headerCount);
+  } else if (headerCount <= std::size(kMediumHeaders)) {
+    headers = std::span<const http::HeaderView>(kMediumHeaders, headerCount);
+  } else {
+    headers = std::span<const http::HeaderView>(kLargeHeaders.hdrs, headerCount);
+  }
   for ([[maybe_unused]] auto iter : state) {
     HpackEncoder encoder(4096, 4096);
     RawBytes encoded;
@@ -1026,10 +1041,14 @@ void BM_HpackDynamicTableLinearLookup(benchmark::State& state) {
   const auto oldestIdx = table.entryCount() - 1U;
   std::pair<std::string, std::string> queries[4]{
       {std::string(table[0U].name()), std::string(table[0U].value())},
-      {std::string(table[static_cast<uint32_t>(middleIdx)].name()),
-       std::string(table[static_cast<uint32_t>(middleIdx)].value())},
-      {std::string(table[static_cast<uint32_t>(oldestIdx)].name()),
-       std::string(table[static_cast<uint32_t>(oldestIdx)].value())},
+      {
+          std::string(table[static_cast<uint32_t>(middleIdx)].name()),
+          std::string(table[static_cast<uint32_t>(middleIdx)].value()),
+      },
+      {
+          std::string(table[static_cast<uint32_t>(oldestIdx)].name()),
+          std::string(table[static_cast<uint32_t>(oldestIdx)].value()),
+      },
       {"x-hpack-not-present", "not-present"},
   };
 

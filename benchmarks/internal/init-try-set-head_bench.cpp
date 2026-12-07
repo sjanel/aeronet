@@ -6,14 +6,18 @@
 #include <benchmark/benchmark.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "aeronet/header-line-parse.hpp"
+#include "aeronet/http-header-view.hpp"
 #include "aeronet/http-request-view.hpp"
+#include "aeronet/http-status-code.hpp"
 #include "aeronet/is-header-whitespace.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/search-crlf.hpp"
@@ -116,7 +120,7 @@ HeaderView ParseHeaderLine_CombinedAnyOf(const char* lineStart, const char* line
     return HeaderView{};
   }
   const std::string_view name = line.substr(0, colonPos);
-  if (std::any_of(name.begin(), name.end(), IsHeaderWhitespace)) {
+  if (std::ranges::any_of(name, IsHeaderWhitespace)) {
     return HeaderView{};
   }
   std::string_view value = line.substr(colonPos + 1);
@@ -331,11 +335,9 @@ DEFINE_END_TO_END_BENCH(EndToEnd_Scalar_short_names, ParseHeaderLine_ScalarLoop,
 DEFINE_END_TO_END_BENCH(EndToEnd_Prod_short_names, ParseHeaderLineTrimValue, NameHasWhitespace_AnyOf,
                         ShortNamesHeaders);
 
-}  // namespace
-
 // ================= Production HttpRequestView::initTrySetHead benchmark =================
 
-const std::string_view kRequestLines[]{
+constexpr std::string_view kRequestLines[]{
     "GET / HTTP/1.1\r\n",
     "GET /some-path HTTP/1.1\r\n",
     "GET /some-path?query=param HTTP/1.1\r\n",
@@ -357,7 +359,7 @@ const std::string_view kRequestLines[]{
 };
 
 // Longer request-targets, as seen for REST APIs and fingerprinted static assets: the request-target scans dominate.
-const std::string_view kLongTargetRequestLines[]{
+constexpr std::string_view kLongTargetRequestLines[]{
     "GET /api/v1/organizations/4f9c2a1e/projects/8812/builds/1234567/artifacts HTTP/1.1\r\n",
     "GET /api/v1/search?q=high+performance+http+server&page=3&per_page=50&sort=-updated_at HTTP/1.1\r\n",
     "GET /static/js/vendors-node_modules_react-dom_index_js.3f2a9c1b8e7d6f5a.chunk.js HTTP/1.1\r\n",
@@ -367,7 +369,7 @@ const std::string_view kLongTargetRequestLines[]{
 
 // Absolute-form request-targets (RFC 9112 §3.2.2), and the same requests in origin-form to compare with: the authority
 // is moved in front of the path, then the path and query are decoded, like the ones of an origin-form.
-const std::string_view kAbsoluteFormRequestLines[]{
+constexpr std::string_view kAbsoluteFormRequestLines[]{
     "GET http://example.com/ HTTP/1.1\r\n",
     "GET http://example.com HTTP/1.1\r\n",
     "GET http://example.com/some-path HTTP/1.1\r\n",
@@ -375,7 +377,7 @@ const std::string_view kAbsoluteFormRequestLines[]{
     "POST http://user@api.example.com:8443/this-is-a-very-long-path HTTP/1.1\r\n",
 };
 
-const std::string_view kOriginFormTwinRequestLines[]{
+constexpr std::string_view kOriginFormTwinRequestLines[]{
     "GET / HTTP/1.1\r\n",
     "GET / HTTP/1.1\r\n",
     "GET /some-path HTTP/1.1\r\n",
@@ -383,34 +385,37 @@ const std::string_view kOriginFormTwinRequestLines[]{
     "POST /this-is-a-very-long-path HTTP/1.1\r\n",
 };
 
-#define DEFINE_PRODUCTION_PARSE_BENCH(BenchName, RequestLines, HeaderSetFn)                                           \
-  void BenchName(benchmark::State& state) {                                                                           \
-    std::vector<std::string> requestLines;                                                                            \
-    requestLines.reserve(std::size(RequestLines));                                                                    \
-    for (auto line : RequestLines) {                                                                                  \
-      requestLines.push_back(MakeRequestHead(line, HeaderSetFn()));                                                   \
-    }                                                                                                                 \
-    /* initTrySetHead decodes the request-target in place: parse a fresh copy each time, like new socket bytes */     \
-    std::string workBuffer(std::ranges::max(requestLines, {}, &std::string::size).size(), '\0');                      \
-    auto request = HttpRequestViewTest::MakeRequest();                                                                \
-    RawChars tmpBuffer;                                                                                               \
-    uint64_t checksum = 0;                                                                                            \
-    uint32_t requestLineIdx = 0;                                                                                      \
-    for (auto st : state) {                                                                                           \
-      const std::string& requestHead = requestLines[requestLineIdx];                                                  \
-      std::memcpy(workBuffer.data(), requestHead.data(), requestHead.size());                                         \
-      auto status =                                                                                                   \
-          HttpRequestViewTest::ParseHead(request, std::span<char>(workBuffer.data(), requestHead.size()), tmpBuffer); \
-      benchmark::DoNotOptimize(status);                                                                               \
-      checksum += static_cast<uint16_t>(status);                                                                      \
-      benchmark::ClobberMemory();                                                                                     \
-      if (++requestLineIdx >= requestLines.size()) {                                                                  \
-        requestLineIdx = 0;                                                                                           \
-      }                                                                                                               \
-    }                                                                                                                 \
-    state.SetItemsProcessed(static_cast<int64_t>(state.iterations()) * static_cast<int64_t>(HeaderSetFn().size()));   \
-    state.counters["checksum"] = benchmark::Counter(static_cast<double>(checksum));                                   \
-  }                                                                                                                   \
+#define DEFINE_PRODUCTION_PARSE_BENCH(BenchName, RequestLines, HeaderSetFn)                                            \
+  void BenchName(benchmark::State& state) {                                                                            \
+    std::unique_ptr<std::string[]> requestLines =                                                                      \
+        std::make_unique_for_overwrite<std::string[]>(std::size(RequestLines));                                        \
+    for (uint32_t idx = 0; idx < std::size(RequestLines); ++idx) {                                                     \
+      requestLines[idx] = MakeRequestHead((RequestLines)[idx], HeaderSetFn());                                         \
+    }                                                                                                                  \
+    /* initTrySetHead decodes the request-target in place: parse a fresh copy each time, like new socket bytes */      \
+    std::string workBuffer(std::ranges::max(std::span<const std::string>(requestLines.get(), std::size(RequestLines)), \
+                                            {}, &std::string::size)                                                    \
+                               .size(),                                                                                \
+                           '\0');                                                                                      \
+    auto request = HttpRequestViewTest::MakeRequest();                                                                 \
+    RawChars tmpBuffer;                                                                                                \
+    uint64_t checksum = 0;                                                                                             \
+    uint32_t requestLineIdx = 0;                                                                                       \
+    for (auto st : state) {                                                                                            \
+      const std::string& requestHead = requestLines[requestLineIdx];                                                   \
+      std::memcpy(workBuffer.data(), requestHead.data(), requestHead.size());                                          \
+      auto status =                                                                                                    \
+          HttpRequestViewTest::ParseHead(request, std::span<char>(workBuffer.data(), requestHead.size()), tmpBuffer);  \
+      benchmark::DoNotOptimize(status);                                                                                \
+      checksum += static_cast<uint16_t>(status);                                                                       \
+      benchmark::ClobberMemory();                                                                                      \
+      if (++requestLineIdx >= std::size(RequestLines)) {                                                               \
+        requestLineIdx = 0;                                                                                            \
+      }                                                                                                                \
+    }                                                                                                                  \
+    state.SetItemsProcessed(static_cast<int64_t>(state.iterations()) * static_cast<int64_t>(HeaderSetFn().size()));    \
+    state.counters["checksum"] = benchmark::Counter(static_cast<double>(checksum));                                    \
+  }                                                                                                                    \
   BENCHMARK(BenchName)
 
 DEFINE_PRODUCTION_PARSE_BENCH(ProductionParse_minimal_requests, kRequestLines, MinimalRequestHeaders);
@@ -423,6 +428,8 @@ DEFINE_PRODUCTION_PARSE_BENCH(ProductionParse_absolute_form_minimal_requests, kA
                               MinimalRequestHeaders);
 DEFINE_PRODUCTION_PARSE_BENCH(ProductionParse_origin_form_twin_minimal_requests, kOriginFormTwinRequestLines,
                               MinimalRequestHeaders);
+
+}  // namespace
 
 }  // namespace aeronet::http
 

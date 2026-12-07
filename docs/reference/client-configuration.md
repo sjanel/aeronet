@@ -32,7 +32,7 @@ With Glaze, the configuration can also be loaded from the `client` section of a 
 | `httpVersion` / `withHttpVersion()` | Auto | `Auto` uses HTTPS ALPN when available and otherwise HTTP/1.1; `Http1_1` disables HTTP/2; `Http2` requires HTTP/2, including prior-knowledge h2c for plaintext. |
 | `http2` / `withHttp2Config()` | `Http2Config` defaults | Native HTTP/2 settings and flow-control limits. Server-only settings such as h2c, push, `settingsTimeout`, `pingInterval`, `pingTimeout`, `streamIdleTimeout`, and `maxResetStreams` do not affect a client; `maxStreamsPerConnection` bounds the streams of a pooled connection, and `indexRequestPath` (off by default) adds the request paths to the HPACK dynamic table, see [HTTP/2](../modules/http-client.md#http2). |
 | `tcpNoDelay` / `withTcpNoDelay[Mode]()` | Auto | Request/response traffic normally benefits from Auto/Enabled TCP_NODELAY. |
-| `globalHeaders` / `withGlobalHeaders()` / `addGlobalHeader()` | `user-agent: aeronet` | Headers supplied unless a request already provides a value. |
+| `globalHeaders` / `withGlobalHeaders()` / `addGlobalHeader()` | `user-agent: aeronet` | Headers supplied unless a request already provides a value. `withGlobalHeaders()` takes an initializer list, any range or an iterator pair of `http::Header` / `http::HeaderView`, and `addGlobalHeader()` an `http::Header` or `http::HeaderView`. |
 | `addTrailerHeader` | true | Add a `Trailer` header to requests that contain trailers. |
 | `minCapturedBodySize` / `withMinCapturedBodySize()` | 1 KiB | Fold small captured HTTP/1.1 bodies into the request head buffer. |
 

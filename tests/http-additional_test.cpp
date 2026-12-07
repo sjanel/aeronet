@@ -32,7 +32,6 @@
 #include "aeronet/file.hpp"
 #include "aeronet/format-lite.hpp"
 #include "aeronet/http-constants.hpp"
-#include "aeronet/http-header.hpp"
 #include "aeronet/http-helpers.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request-view.hpp"
@@ -1061,9 +1060,9 @@ TEST(HttpContentLength, PerRouteTimeoutDoesNotAffectFastRequests) {
 
 TEST(HttpContentLength, GlobalHeaders) {
   ts.postConfigUpdate([](HttpServerConfig& cfg) {
-    cfg.addGlobalHeader(http::Header{"X-Global", "gvalue"});
-    cfg.addGlobalHeader(http::Header{"X-Another", "anothervalue"});
-    cfg.addGlobalHeader(http::Header{"X-Custom", "global"});
+    cfg.addGlobalHeader({"X-Global", "gvalue"});
+    cfg.addGlobalHeader({"X-Another", "anothervalue"});
+    cfg.addGlobalHeader({"X-Custom", "global"});
   });
   ts.router().setDefault([](const HttpRequestView&) {
     HttpResponse respObj;
@@ -1083,9 +1082,9 @@ TEST(HttpContentLength, GlobalHeaders) {
 
 TEST(HttpMakeResponse, PrefillsGlobalHeadersHttp11) {
   ts.postConfigUpdate([](HttpServerConfig& cfg) {
-    cfg.addGlobalHeader(http::Header{"X-Global", "gvalue"});
-    cfg.addGlobalHeader(http::Header{"X-Another", "anothervalue"});
-    cfg.addGlobalHeader(http::Header{"X-Custom", "from-global"});
+    cfg.addGlobalHeader({"X-Global", "gvalue"});
+    cfg.addGlobalHeader({"X-Another", "anothervalue"});
+    cfg.addGlobalHeader({"X-Custom", "from-global"});
   });
 
   ts.router().setDefault([](const HttpRequestView& req) {

@@ -10,7 +10,6 @@
 #include <system_error>
 #include <thread>
 #include <utility>
-#include <vector>
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/cors-policy.hpp"
@@ -1263,13 +1262,13 @@ TEST(HttpAsyncHandlers, EventLoopsOfAMultiHttpServerShareItsThreadPool) {
   server.start();
 
   // Concurrent connections, spread over the event loops by the kernel: their work runs one at a time.
-  static constexpr int kNbClients = 8;
+  static constexpr uint32_t kNbClients = 8;
   const uint16_t port = server.port();
   std::atomic_int nbAnswered{0};
   {
-    std::vector<std::jthread> clients;
-    for (int clientNb = 0; clientNb < kNbClients; ++clientNb) {
-      clients.emplace_back([port, &nbAnswered] {
+    std::unique_ptr<std::jthread[]> clients = std::make_unique_for_overwrite<std::jthread[]>(kNbClients);
+    for (uint32_t clientNb = 0; clientNb < kNbClients; ++clientNb) {
+      clients[clientNb] = std::jthread([port, &nbAnswered] {
         if (test::simpleGet(port, "/work").ends_with("done")) {
           nbAnswered.fetch_add(1, std::memory_order_relaxed);
         }

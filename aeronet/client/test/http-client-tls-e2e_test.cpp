@@ -35,7 +35,6 @@
 #include <string_view>
 #include <thread>
 #include <utility>
-#include <vector>
 
 #include "aeronet/base-fd.hpp"
 #include "aeronet/chrono-lite.hpp"
@@ -538,9 +537,9 @@ TEST(HttpClientTlsTrustStoreTest, LoadExistingCaBundlesLoadsExistingLocationsAnd
   SslCtxPtr ctx(::SSL_CTX_new(TLS_method()), ::SSL_CTX_free);
   ASSERT_NE(ctx, nullptr);
 
-  const std::vector<const char*> existingFile{caPathStr.c_str()};
-  const std::vector<const char*> existingDir{caDirStr.c_str()};
-  const std::vector<const char*> missing{"/nonexistent/aeronet-no-such-ca.pem"};
+  const char* existingFile[]{caPathStr.c_str()};
+  const char* existingDir[]{caDirStr.c_str()};
+  const char* missing[]{"/nonexistent/aeronet-no-such-ca.pem"};
 
   EXPECT_TRUE(internal::LoadExistingCaBundles(ctx.get(), existingFile, {}));   // existing bundle file loads
   EXPECT_TRUE(internal::LoadExistingCaBundles(ctx.get(), {}, existingDir));    // existing directory loads
@@ -554,7 +553,7 @@ TEST(HttpClientTlsTrustStoreTest, LoadExistingCaBundlesSkipsFileThatExistsButHas
   SslCtxPtr ctx(::SSL_CTX_new(TLS_method()), ::SSL_CTX_free);
   ASSERT_NE(ctx.get(), nullptr);
 
-  const std::vector<const char*> garbageFile{garbagePathStr.c_str()};
+  const char* garbageFile[]{garbagePathStr.c_str()};
   EXPECT_FALSE(internal::LoadExistingCaBundles(ctx.get(), garbageFile, {}));  // file exists, but nothing loads
 }
 

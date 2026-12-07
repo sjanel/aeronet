@@ -9,7 +9,6 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 #include "aeronet/compression-config.hpp"
 #include "aeronet/compression-test-helpers.hpp"
@@ -386,7 +385,7 @@ TEST_P(ZlibEncoderDecoderTest, EmptyFinalChunkTellsWhetherTheStreamIsComplete) {
   for (const std::size_t split : {std::size_t{1}, std::size_t{7}, std::size_t{4096}}) {
     const test::FedStream fed = test::FeedNonFinal(*decoder.makeContext(), stream, split, kDecoderChunkSize);
     EXPECT_TRUE(fed.ok) << split;
-    EXPECT_EQ(fed.completeAt, std::vector<std::size_t>{stream.size()}) << split;
+    EXPECT_EQ(fed.completeAt, vector<std::size_t>{stream.size()}) << split;
     EXPECT_TRUE(std::string_view(fed.decoded) == payload) << split;
   }
   const test::FedStream truncated =
