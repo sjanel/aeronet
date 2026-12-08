@@ -29,6 +29,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -37,7 +38,6 @@
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/http-status-code.hpp"
-#include "aeronet/router.hpp"
 #include "aeronet/single-http-server.hpp"
 #include "aeronet/telemetry-config.hpp"
 #include "aeronet/tracing/tracer.hpp"
@@ -96,8 +96,11 @@ struct AllocationTotals {
 // Allocations of the calling thread, and of all the other threads not excluded.
 AllocationTotals CurrentAllocationTotals() noexcept {
   const ThreadAllocations& own = CurrentThreadAllocations();
-  AllocationTotals totals{own.nbAllocations.load(std::memory_order_relaxed),
-                          own.nbBytes.load(std::memory_order_relaxed), 0};
+  AllocationTotals totals{
+      own.nbAllocations.load(std::memory_order_relaxed),
+      own.nbBytes.load(std::memory_order_relaxed),
+      0,
+  };
   const std::size_t nbThreads = std::min(gNbCountedThreads.load(std::memory_order_relaxed), kMaxCountedThreads);
   for (std::size_t pos = 0; pos < nbThreads; ++pos) {
     const ThreadAllocations& counts = gThreadAllocations[pos];
@@ -180,8 +183,13 @@ struct RequestHead {
   std::string_view host;
 };
 
-constexpr RequestHead kRequestHeads[]{{"/ping", "localhost:8080"},
-                                      {"/api/v1/users/42/orders/17", "api.example.com:8443"}};
+constexpr RequestHead kRequestHeads[]{
+    {"/ping", "localhost:8080"},
+    {
+        "/api/v1/users/42/orders/17",
+        "api.example.com:8443",
+    },
+};
 
 // SpanRecorder::kSpansPerBatch: the recorder hands a batch off to its exporter thread as soon as it has that many
 // spans.

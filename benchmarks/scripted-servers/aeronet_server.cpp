@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <format>
 #include <iostream>
@@ -69,7 +70,7 @@ struct ClientBenchPayloads {
 /// Raise the soft file-descriptor limit to the hard limit so that benchmarks
 /// with many concurrent connections (and their associated file sends) do not
 /// hit EMFILE.
-void RaiseFileDescriptorLimit() {
+void RaiseFileDescriptorLimit() noexcept {
 #ifdef AERONET_LINUX
   struct rlimit rl{};
   if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < rl.rlim_max) {
@@ -81,13 +82,7 @@ void RaiseFileDescriptorLimit() {
 #endif
 }
 
-}  // namespace
-
-int main(int argc, char* argv[]) {
-  RaiseFileDescriptorLimit();
-
-  bench::BenchConfig benchCfg(8080, argc, argv);
-
+HttpServerConfig CreateConfig(const bench::BenchConfig& benchCfg) {
   HttpServerConfig config;
   config.port = benchCfg.port;
   config.nbThreads = static_cast<decltype(config.nbThreads)>(benchCfg.numThreads);
@@ -108,7 +103,7 @@ int main(int argc, char* argv[]) {
 #ifdef AERONET_ENABLE_OPENSSL
     if (benchCfg.certFile.empty() || benchCfg.keyFile.empty()) {
       std::cerr << "Error: --tls requires both --cert and --key\n";
-      return 1;
+      std::exit(1);
     }
     config.withTlsCertKey(benchCfg.certFile, benchCfg.keyFile);
     if (benchCfg.h2Enabled) {
@@ -117,10 +112,14 @@ int main(int argc, char* argv[]) {
     std::cout << "TLS enabled with cert=" << benchCfg.certFile << " key=" << benchCfg.keyFile << "\n";
 #else
     std::cerr << "Error: --tls requires aeronet built with OpenSSL (AERONET_ENABLE_OPENSSL=ON)\n";
-    return 1;
+    std::exit(1);
 #endif
   }
 
+  return config;
+}
+
+Router CreateRouter(const bench::BenchConfig& benchCfg) {
   RouterConfig routerConfig;
   routerConfig.trailingSlashPolicy = RouterConfig::TrailingSlashPolicy::Strict;
   Router router(std::move(routerConfig));
@@ -134,7 +133,7 @@ int main(int argc, char* argv[]) {
     auto compressed = bench::GzipCompress(payloads->compressBody);
     if (!compressed) {
       std::cerr << "Error: could not precompress the scripted-client benchmark payload\n";
-      return 1;
+      std::exit(1);
     }
     payloads->compressedBody = std::move(*compressed);
 #endif
@@ -430,19 +429,35 @@ int main(int argc, char* argv[]) {
 #endif
 #endif
 
-  std::cout << "aeronet benchmark server starting on port " << benchCfg.port << " with " << benchCfg.numThreads
-            << " threads\n";
+  return router;
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+  RaiseFileDescriptorLimit();
+
+  bench::BenchConfig benchCfg(8080, argc, argv);
+
+  try {
+    HttpServerConfig config = CreateConfig(benchCfg);
+
+    std::cout << "aeronet benchmark server starting on port " << benchCfg.port << " with " << benchCfg.numThreads
+              << " threads\n";
 #ifdef AERONET_ENABLE_HTTP2
-  std::cout << "HTTP/2 support: enabled (h2c=" << config.http2.enableH2c << ")\n";
+    std::cout << "HTTP/2 support: enabled (h2c=" << config.http2.enableH2c << ")\n";
 #else
-  std::cout << "HTTP/2 support: disabled (not compiled with AERONET_ENABLE_HTTP2)\n";
+    std::cout << "HTTP/2 support: disabled (not compiled with AERONET_ENABLE_HTTP2)\n";
 #endif
 
-  SignalHandler::Enable();
+    SignalHandler::Enable();
 
-  HttpServer server(std::move(config), std::move(router));
+    HttpServer server(std::move(config), CreateRouter(benchCfg));
 
-  server.run();  // Blocking call - will return on SIGINT/SIGTERM
+    server.run();  // Blocking call - will return on SIGINT/SIGTERM
+  } catch (const std::exception& ex) {
+    std::cerr << "exception caught in main: " << ex.what() << '\n';
+  }
 
   return 0;
 }

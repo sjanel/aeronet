@@ -18,6 +18,16 @@
         "custom.regex"
       ],
       "minimumReleaseAge": "3 days"
+    },
+    {
+      "description": "FuzzTest pins the abseil, re2 and antlr4 versions it is tested with: one PR updates them together.",
+      "matchDepNames": [
+        "google/fuzztest",
+        "abseil/abseil-cpp",
+        "google/re2",
+        "antlr/antlr4"
+      ],
+      "groupName": "FuzzTest and its dependencies"
     }
   ],
   "postUpgradeTasks": {
@@ -146,6 +156,59 @@
       "datasourceTemplate": "github-tags",
       "versioningTemplate": "semver",
       "autoReplaceStringTemplate": "{{{indentation}}}URL https://github.com/stephenberry/glaze/archive/refs/tags/v{{{newValue}}}.tar.gz"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^cmake\\/Dependencies\\.cmake$/"
+      ],
+      "matchStrings": [
+        "(?<indentation>[ \\t]*)URL https://github\\.com/google/fuzztest/archive/refs/tags/(?<currentValue>[^\\s/]+)\\.tar\\.gz"
+      ],
+      "depNameTemplate": "google/fuzztest",
+      "datasourceTemplate": "github-tags",
+      "versioningTemplate": "regex:^(?<major>\\d{4})-(?<minor>\\d{2})-(?<patch>\\d{2})$",
+      "autoReplaceStringTemplate": "{{{indentation}}}URL https://github.com/google/fuzztest/archive/refs/tags/{{{newValue}}}.tar.gz"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^cmake\\/Dependencies\\.cmake$/"
+      ],
+      "matchStrings": [
+        "(?<indentation>[ \\t]*)URL https://github\\.com/abseil/abseil-cpp/archive/refs/tags/(?<currentValue>[^\\s/]+)\\.tar\\.gz"
+      ],
+      "depNameTemplate": "abseil/abseil-cpp",
+      "datasourceTemplate": "github-tags",
+      "versioningTemplate": "regex:^(?<major>\\d{8})\\.(?<minor>\\d+)$",
+      "autoReplaceStringTemplate": "{{{indentation}}}URL https://github.com/abseil/abseil-cpp/archive/refs/tags/{{{newValue}}}.tar.gz"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^cmake\\/Dependencies\\.cmake$/"
+      ],
+      "matchStrings": [
+        "(?<indentation>[ \\t]*)URL https://github\\.com/google/re2/archive/refs/tags/(?<currentValue>[^\\s/]+)\\.tar\\.gz"
+      ],
+      "depNameTemplate": "google/re2",
+      "datasourceTemplate": "github-tags",
+      "versioningTemplate": "regex:^(?<major>\\d{4})-(?<minor>\\d{2})-(?<patch>\\d{2})$",
+      "autoReplaceStringTemplate": "{{{indentation}}}URL https://github.com/google/re2/archive/refs/tags/{{{newValue}}}.tar.gz"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^cmake\\/Dependencies\\.cmake$/"
+      ],
+      "matchStrings": [
+        "(?<indentation>[ \\t]*)URL https://www\\.antlr\\.org/download/antlr4-cpp-runtime-(?<currentValue>[^\\s/]+)-source\\.zip"
+      ],
+      "depNameTemplate": "antlr/antlr4",
+      "datasourceTemplate": "github-tags",
+      "extractVersionTemplate": "^v(?<version>.+)$",
+      "versioningTemplate": "semver",
+      "autoReplaceStringTemplate": "{{{indentation}}}URL https://www.antlr.org/download/antlr4-cpp-runtime-{{{newValue}}}-source.zip"
     }
   ]
 }

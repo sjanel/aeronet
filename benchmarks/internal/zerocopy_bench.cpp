@@ -9,15 +9,19 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <thread>
+
+#include "aeronet/zerocopy-mode.hpp"
 
 #ifdef AERONET_LINUX
 #include <sys/resource.h>
 #include <sys/socket.h>
-#include <sys/time.h>
 
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
+
+#include "aeronet/test_util.hpp"
 #endif
 
 #include "bench_util.hpp"
@@ -30,8 +34,10 @@ namespace {
 
 constexpr auto kPollInterval = 3ms;
 
+// NOLINTNEXTLINE(bugprone-throwing-static-initialization)
 aeronet::SingleHttpServer server{aeronet::HttpServerConfig{}.withPollInterval(kPollInterval)};
 
+// NOLINTNEXTLINE(bugprone-throwing-static-initialization)
 const int kInitOnce = [] {
   server.start();
   return 0;
@@ -39,7 +45,7 @@ const int kInitOnce = [] {
 
 // Parameterized server fixture supporting zerocopy mode configuration
 class ZerocopyServerFixture : public benchmark::Fixture {
- protected:
+ public:
   void SetUp(const benchmark::State& state) override {
     (void)kInitOnce;  // ensure server is started
     payloadSize = static_cast<std::size_t>(state.range(0));
@@ -73,8 +79,6 @@ class ZerocopyServerFixture : public benchmark::Fixture {
   std::size_t payloadSize{0};
   bench_util::ClientConnection client;
 };
-
-}  // namespace
 
 // Benchmark: measure request throughput for different payload sizes with zerocopy disabled/enabled
 BENCHMARK_DEFINE_F(ZerocopyServerFixture, LargeResponseRoundtrip)(benchmark::State& state) {
@@ -115,7 +119,6 @@ BENCHMARK_REGISTER_F(ZerocopyServerFixture, LargeResponseRoundtrip)
     ;
 
 #ifdef AERONET_LINUX
-namespace {
 
 constexpr std::size_t kStreamedBodySize = 8UL << 20U;
 
@@ -143,7 +146,7 @@ std::uint64_t CpuTimeUs(int who) {
 // behind the bytes the socket did not take. Reports the server CPU time per response (process CPU time minus the one
 // of this client thread), which includes the copies of this waiting output.
 class StreamingSlowReaderFixture : public benchmark::Fixture {
- protected:
+ public:
   void SetUp(const benchmark::State& state) override {
     (void)kInitOnce;  // ensure server is started
     const auto chunkSize = static_cast<std::size_t>(state.range(0));
@@ -196,8 +199,6 @@ class StreamingSlowReaderFixture : public benchmark::Fixture {
   bench_util::ClientConnection client;
 };
 
-}  // namespace
-
 BENCHMARK_DEFINE_F(StreamingSlowReaderFixture, ChunkedStreamToSlowReader)(benchmark::State& state) {
   std::uint64_t serverCpuUs = 0;
   const auto statsBefore = server.stats();
@@ -241,6 +242,8 @@ BENCHMARK_REGISTER_F(StreamingSlowReaderFixture, ChunkedStreamToSlowReader)
     ->Args({262144, 0})   // 256KB chunks, regular
     ->Args({262144, 1});  // 256KB chunks, zerocopy
 #endif
+
+}  // namespace
 
 }  // namespace aeronet
 

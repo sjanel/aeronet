@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -8,9 +9,8 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
-
-#include "aeronet/toupperlower.hpp"
 
 #ifdef AERONET_ENABLE_ZLIB
 #include <optional>
@@ -64,10 +64,22 @@ constexpr std::string GenerateRandomString(std::size_t length) {
   return result;
 }
 
+template <class T>
+void FromCharsOrExitFailure(const char* pArg, const char* pName, T& val) {
+  std::string_view sv(pArg);
+  const auto [ptr, err] = std::from_chars(sv.data(), sv.data() + sv.size(), val);
+  if (err != std::errc{} || ptr != sv.data() + sv.size()) {
+    std::cout << "ERROR: invalid " << pName << '\n';
+    std::exit(1);
+  }
+}
+
 inline int GetNumThreads() {
-  const char* envThreads = std::getenv("BENCH_THREADS");
-  if (envThreads != nullptr) {
-    return std::atoi(envThreads);
+  const char* pEnvThreads = std::getenv("BENCH_THREADS");
+  if (pEnvThreads != nullptr) {
+    int val;
+    FromCharsOrExitFailure(pEnvThreads, "env threads", val);
+    return val;
   }
   int hwThreads = static_cast<int>(std::thread::hardware_concurrency());
   return std::max(1, hwThreads / 2);
@@ -169,18 +181,18 @@ inline std::optional<std::string> GzipDecompress(std::string_view input) {
 #endif
 
 struct BenchConfig {
-  BenchConfig(uint16_t defaultPort, int argc, char* argv[])
+  BenchConfig(uint16_t defaultPort, int argc, char* argv[]) noexcept
       : port(defaultPort), numThreads(static_cast<uint32_t>(GetNumThreads())) {
     const char* envPort = std::getenv("BENCH_PORT");
     if (envPort != nullptr) {
-      port = static_cast<uint16_t>(std::atoi(envPort));
+      FromCharsOrExitFailure(envPort, "env port", port);
     }
     for (int argPos = 1; argPos < argc; ++argPos) {
       std::string_view arg(argv[argPos]);
       if (arg == "--port" && argPos + 1 < argc) {
-        port = static_cast<uint16_t>(std::atoi(argv[++argPos]));
+        FromCharsOrExitFailure(argv[++argPos], "port", port);
       } else if (arg == "--threads" && argPos + 1 < argc) {
-        numThreads = static_cast<uint32_t>(std::atoi(argv[++argPos]));
+        FromCharsOrExitFailure(argv[++argPos], "numThreads", numThreads);
       } else if (arg == "--tls") {
         tlsEnabled = true;
       } else if (arg == "--cert" && argPos + 1 < argc) {
@@ -194,7 +206,7 @@ struct BenchConfig {
       } else if (arg == "--static" && argPos + 1 < argc) {
         staticDir = argv[++argPos];
       } else if (arg == "--routes" && argPos + 1 < argc) {
-        routeCount = std::atoi(argv[++argPos]);
+        FromCharsOrExitFailure(argv[++argPos], "routes", routeCount);
       } else if (arg == "--help" || arg == "-h") {
         std::cout << "Usage: " << argv[0] << " [options]\n"
                   << "Options:\n"

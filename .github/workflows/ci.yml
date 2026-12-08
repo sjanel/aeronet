@@ -20,7 +20,7 @@ jobs:
     # Compiler, build type, then the names of the enabled options (a name referencing the matrix replaces the
     # positional value list GitHub appends by default).
     name: >-
-      ubuntu x86_64 (${{ matrix.compiler }} ${{ matrix.build }}${{ matrix.features == 'ON' && ', features' || '' }}${{ matrix.client == 'ON' && ', client' || '' }}${{ matrix.server == 'ON' && ', server' || '' }}${{ matrix.asan == 'ON' && ', asan' || '' }}${{ matrix.tsan == 'ON' && ', tsan' || '' }}${{ matrix.shared == 'ON' && ', shared' || '' }}${{ matrix.unity == 'ON' && ', unity' || '' }}${{ matrix.protobuf && format(', protobuf-{0}', matrix.protobuf) || '' }})
+      ubuntu x86_64 (${{ matrix.compiler }} ${{ matrix.build }}${{ matrix.features == 'ON' && ', features' || '' }}${{ matrix.client == 'ON' && ', client' || '' }}${{ matrix.server == 'ON' && ', server' || '' }}${{ matrix.asan == 'ON' && ', asan' || '' }}${{ matrix.tsan == 'ON' && ', tsan' || '' }}${{ matrix.shared == 'ON' && ', shared' || '' }}${{ matrix.unity == 'ON' && ', unity' || '' }}${{ matrix.fuzz == 'ON' && ', fuzz' || '' }}${{ matrix.protobuf && format(', protobuf-{0}', matrix.protobuf) || '' }})
     strategy:
       fail-fast: false
       matrix:
@@ -34,8 +34,9 @@ jobs:
           - { compiler: gcc-13, features: ON, client: ON, server: ON, build: Debug, asan: ON, tsan: OFF, protobuf: lite, shared: ON }
           - { compiler: clang-21, features: OFF, client: OFF, server: ON, build: Debug, asan: ON, tsan: OFF }
           # Also the unity build leg: a static helper or constant defined twice in the sources of a library
-          # breaks AERONET_UNITY_BUILD, which is only built here.
-          - { compiler: clang-21, features: ON, client: ON, server: ON, build: Debug, asan: ON, tsan: OFF, unity: ON }
+          # breaks AERONET_UNITY_BUILD, which is only built here. And the fuzz tests (FuzzTest, Clang on Linux), whose
+          # seeds and a second of random inputs per FUZZ_TEST run with the other tests (fuzzing: fuzzing.yml).
+          - { compiler: clang-21, features: ON, client: ON, server: ON, build: Debug, asan: ON, tsan: OFF, unity: ON, fuzz: ON }
           - { compiler: clang-21, features: ON, client: ON, server: ON, build: Debug, asan: OFF, tsan: ON }
           - { compiler: clang-21, features: ON, client: ON, server: OFF, build: Debug, asan: ON, tsan: OFF }
           # Release gets a single smoke leg here: Debug+ASAN is where bugs actually get
@@ -106,6 +107,7 @@ jobs:
             -D AERONET_ENABLE_TSAN=${{ matrix.tsan }} \
             -D AERONET_BUILD_SHARED=${{ matrix.shared || 'OFF' }} \
             -D AERONET_UNITY_BUILD=${{ matrix.unity || 'OFF' }} \
+            -D AERONET_BUILD_FUZZ_TESTS=${{ matrix.fuzz || 'OFF' }} \
             -D AERONET_ENABLE_ADDITIONAL_MEMORY_CHECKS=ON \
             -D AERONET_ENABLE_ASYNC_HANDLERS=${{ matrix.features }} \
             -D AERONET_ENABLE_GLAZE=${{ matrix.features }} \
