@@ -26,6 +26,7 @@
 #include "aeronet/http-codec.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-headers-view.hpp"
+#include "aeronet/http-message-common.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request.hpp"
 #include "aeronet/http-response.hpp"
@@ -392,7 +393,10 @@ class Http2ClientEngine : private EventSink {
       assert(!name.empty());
 
       if (name == http::ContentType) {
-        _contentType.assign(value);
+        // An invalid value is ignored, as by the HTTP/1.1 response parser: HttpResponse cannot hold it.
+        if (IsValidContentType(value)) {
+          _contentType.assign(value);
+        }
         continue;
       }
       if (name == http::ContentLength) {

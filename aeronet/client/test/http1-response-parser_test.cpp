@@ -500,6 +500,27 @@ TEST(ResponseParserTest, BareCRBeyondMaxResponseBytesIsTooLarge) {
   }
 }
 
+TEST(ResponseParserTest, InvalidContentTypeIsIgnored) {
+  // HttpResponse only holds valid Content-Type values: an invalid one is ignored, as if the header were absent.
+  for (const std::string_view contentType : {"a", "ab", "tex\xC8/plain"}) {
+    std::string raw = "HTTP/1.1 200 OK\r\ncontent-type: ";
+    raw.append(contentType);
+    raw.append("\r\ncontent-length: 4\r\n\r\nbody");
+    HttpResponse resp;
+    ASSERT_EQ(parseAll(raw, resp), Http1ResponseParser::Status::Complete) << contentType;
+    EXPECT_EQ(resp.bodyInMemory(), "body");
+    EXPECT_EQ(resp.headerValueOrEmpty(http::ContentType), http::ContentTypeApplicationOctetStream);
+
+    RawChars bodyBuf;
+    Http1ResponseParser parser(bodyBuf);
+    parser.reset(false, /*streamHead=*/true);
+    HttpResponse streamed;
+    std::string buf = raw;
+    ASSERT_EQ(parser.parse(buf, false, streamed, kMax), Http1ResponseParser::Status::HeadComplete);
+    EXPECT_TRUE(parser.contentType(buf).empty());
+  }
+}
+
 TEST(ResponseParserTest, HeadersNeedMoreWhenIncomplete) {
   HttpResponse resp;
   RawChars bodyBuf;
