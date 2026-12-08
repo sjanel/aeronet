@@ -2,8 +2,8 @@
 //
 // HTTP parsers search once for the request/status line and once per header, with the
 // end of the whole input buffer as the search limit. These benchmarks mirror that
-// access pattern and compare the generic and strict libc-backed production paths
-// with SSE2/AVX2 prototypes retained for periodic evaluation on representative CPUs.
+// access pattern and compare the production path with SSE2/AVX2 prototypes retained
+// for periodic evaluation on representative CPUs.
 // Bounded SSE2 variants scan only a short prefix before falling back to std::memchr;
 // the request corpora expose how strongly those fixed thresholds depend on line length.
 
@@ -12,6 +12,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iterator>
 #include <random>
 #include <string>
@@ -20,7 +21,6 @@
 #include <vector>
 
 #include "aeronet/compiler-config.hpp"
-#include "aeronet/memory-utils.hpp"
 #include "aeronet/search-crlf.hpp"
 
 #if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
@@ -43,10 +43,6 @@ struct Corpus {
 };
 
 AERONET_ALWAYS_INLINE SearchResult SearchCRLFProduction(const char* begin, const char* end) noexcept {
-  return aeronet::SearchCRLF(begin, end);
-}
-
-AERONET_ALWAYS_INLINE SearchResult SearchCRLFStrictProduction(const char* begin, const char* end) noexcept {
   return aeronet::SearchCRLF(begin, end);
 }
 
@@ -344,11 +340,6 @@ void BM_SearchCRLF_Production_FixedLineLength(benchmark::State& state) {
 }
 BENCHMARK(BM_SearchCRLF_Production_FixedLineLength)->AERONET_FIXED_LINE_LENGTHS;
 
-void BM_SearchCRLF_StrictProduction_FixedLineLength(benchmark::State& state) {
-  RunFixedLineLengthBenchmark<SearchCRLFStrictProduction>(state);
-}
-BENCHMARK(BM_SearchCRLF_StrictProduction_FixedLineLength)->AERONET_FIXED_LINE_LENGTHS;
-
 #ifdef AERONET_BENCH_HAS_SSE2
 void BM_SearchCRLF_SSE2_FixedLineLength(benchmark::State& state) { RunFixedLineLengthBenchmark<SearchCRLFSse2>(state); }
 BENCHMARK(BM_SearchCRLF_SSE2_FixedLineLength)->AERONET_FIXED_LINE_LENGTHS;
@@ -390,16 +381,6 @@ void BM_SearchCRLF_StringViewFind_LongHeaders(benchmark::State& state) {
   RunBenchmark<SearchCRLFStringViewFind>(state, LongHeaderCorpus());
 }
 BENCHMARK(BM_SearchCRLF_StringViewFind_LongHeaders);
-
-void BM_SearchCRLF_StrictProduction_TypicalRequests(benchmark::State& state) {
-  RunBenchmark<SearchCRLFStrictProduction>(state, TypicalCorpus());
-}
-BENCHMARK(BM_SearchCRLF_StrictProduction_TypicalRequests);
-
-void BM_SearchCRLF_StrictProduction_LongHeaders(benchmark::State& state) {
-  RunBenchmark<SearchCRLFStrictProduction>(state, LongHeaderCorpus());
-}
-BENCHMARK(BM_SearchCRLF_StrictProduction_LongHeaders);
 
 #ifdef AERONET_BENCH_HAS_SSE2
 template <std::size_t SsePrefixBytes>

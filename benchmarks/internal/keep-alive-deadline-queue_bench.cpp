@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 
 #include "aeronet/connection-state.hpp"
@@ -70,8 +71,7 @@ void RefreshConnections(DeadlineQueueSimulation& simulation, Clock::time_point n
     const auto connectionIndex = nextConnectionIndex;
     ConnectionState& connectionState = simulation.states[static_cast<ConnectionIndex>(connectionIndex)];
     connectionState.lastActivity = now;
-    simulation.queue.upsert(connectionState, static_cast<NativeHandle>(connectionIndex + 1),
-                            now + kKeepAliveTimeout);
+    simulation.queue.upsert(connectionState, static_cast<NativeHandle>(connectionIndex + 1), now + kKeepAliveTimeout);
     nextConnectionIndex = (nextConnectionIndex + 1) % statesSize;
   }
 }

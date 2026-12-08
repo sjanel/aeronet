@@ -16,6 +16,7 @@ All notable changes to aeronet are documented in this file.
 
 Found by the new fuzz tests.
 
+- **A request line with a NUL byte after a method** (`GET\0 /`) is answered `400`: it was served as `GET`.
 - **Empty query pairs are skipped** (`?&a=1&&b` gives `a=1` and `b=`), as by `URLSearchParams`: the key after an empty pair started with a NUL byte. See [Query parameters](guides/requests.md#query-parameters).
 
 ### Performance
