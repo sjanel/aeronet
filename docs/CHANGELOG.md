@@ -30,7 +30,7 @@ Found by the new fuzz tests, and by a review of their fixes.
 
 ### Others
 
-- **Fuzz tests** with [FuzzTest](https://github.com/google/fuzztest): new `AERONET_BUILD_FUZZ_TESTS` option (Clang on Linux), run briefly by CI and for longer every night. See [Fuzzing](development/testing.md#fuzzing).
+- **Fuzz tests** with [FuzzTest](https://github.com/google/fuzztest): new `AERONET_BUILD_FUZZ_TESTS` option (Clang on Linux), run briefly by CI and for longer every night: HTTP/2 frame header, HTTP/1.1 request heads, the whole HTTP/1.1 pipeline served in memory, the client response parser. See [Fuzzing](development/testing.md#fuzzing).
 
 ## [1.8.0] - 2026-12-04
 

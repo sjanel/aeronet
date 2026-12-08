@@ -100,9 +100,16 @@ A failing input is written to a file, which replays it: `FUZZTEST_REPLAY=<file> 
 
 A fuzz test:
 
-- Runs in memory and deterministically: no socket, thread, clock or logging, so that an input always gives the same result.
+- Runs in memory and deterministically: no network I/O, thread, clock or logging, so that an input always gives the same result.
 - Checks properties, not only the absence of crashes: a round trip (parse then serialize, build then parse), the same result for any split of the input into reads, an independent implementation as oracle, a bounded memory use.
 - Passes its input in a buffer of exactly its size, allocated on the heap, so that AddressSanitizer reports a read past its end.
-- Starts from seeds taken from the unit tests, and is added to [fuzz/CMakeLists.txt](../../fuzz/CMakeLists.txt) with `aeronet_add_fuzz_test()`.
+- Starts from seeds taken from the unit tests, mutated with the tokens of its protocol (`fuzz::Http1Dictionary()` in [http1-fuzz-dictionary.hpp](../../fuzz/http1/http1-fuzz-dictionary.hpp)), and is added to [fuzz/CMakeLists.txt](../../fuzz/CMakeLists.txt) with `aeronet_add_fuzz_test()`.
 
-The first one, [http2-frame_fuzz.cpp](../../fuzz/http2/http2-frame_fuzz.cpp), checks the HTTP/2 frame header against a byte by byte decoding. The randomized tests of the unit tests (HPACK, request parsing, responses) stay: they run on every platform and compiler.
+| Fuzz test | Code | Properties |
+| --- | --- | --- |
+| [http2-frame_fuzz.cpp](../../fuzz/http2/http2-frame_fuzz.cpp) | HTTP/2 frame header | Same as a byte by byte decoding, written back to the same bytes. |
+| [http1-request-head_fuzz.cpp](../../fuzz/http1/http1-request-head_fuzz.cpp) | `HttpRequestView::initTrySetHead()`, any `maxHeaderBytes` | Same status and request for any reads of the head, also once moved to another buffer while waiting for its body. A parsed head serialized back is parsed to the same request. |
+| [http1-pipeline_fuzz.cpp](../../fuzz/http1/http1-pipeline_fuzz.cpp) | The whole HTTP/1.1 pipeline through `Http1ProtocolLoopback`: framing, pipelining, trailers, decompression bombs, streaming and async handlers, under random limits | Same responses for any reads of a connection, unless a request waits for `100 Continue`. Every response parsed back by the client parser, with the status recorded by the server, none after a `Connection: close`. |
+| [http1-response-parser_fuzz.cpp](../../fuzz/http1/http1-response-parser_fuzz.cpp) | The client `Http1ResponseParser` | Same result for any reads of a response, a streamed body equal to the buffered one, decoded bodies bounded. |
+
+The randomized tests of the unit tests (HPACK, request parsing, responses) stay: they run on every platform and compiler.

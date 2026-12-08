@@ -19,3 +19,22 @@ endfunction()
 if(AERONET_ENABLE_HTTP2)
   aeronet_add_fuzz_test(http2-frame_fuzz http2/http2-frame_fuzz.cpp LIBRARIES aeronet_http2)
 endif()
+
+aeronet_add_fuzz_test(http1-request-head_fuzz http1/http1-request-head_fuzz.cpp
+                      LIBRARIES aeronet_http aeronet_basic_test_support)
+
+if(AERONET_ENABLE_HTTP_CLIENT)
+  aeronet_add_fuzz_test(http1-response-parser_fuzz http1/http1-response-parser_fuzz.cpp
+                        LIBRARIES aeronet_client aeronet_test_support)
+  set(_http1_response_parser_fuzz_tests http1-response-parser_fuzz)
+  if(AERONET_ENABLE_HTTP_SERVER)
+    # The server answers in memory (Http1ProtocolLoopback), its responses parsed by the client.
+    aeronet_add_fuzz_test(http1-pipeline_fuzz http1/http1-pipeline_fuzz.cpp
+                          LIBRARIES aeronet_protocol_loopback aeronet_client)
+    list(APPEND _http1_response_parser_fuzz_tests http1-pipeline_fuzz)
+  endif()
+  # Http1ResponseParser is internal to the client library.
+  foreach(_target IN LISTS _http1_response_parser_fuzz_tests)
+    target_include_directories(${_target} PRIVATE ${PROJECT_SOURCE_DIR}/aeronet/client/src)
+  endforeach()
+endif()
