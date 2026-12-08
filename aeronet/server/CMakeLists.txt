@@ -129,12 +129,9 @@ if(AERONET_BUILD_TESTS)
     target_include_directories(aeronet_protocol_loopback PUBLIC test)
     target_link_libraries(aeronet_protocol_loopback PUBLIC aeronet_server aeronet_test_support GTest::gtest)
 
-    AeronetAddUnitTest(
-        http1-protocol-loopback_test
-        test/http1-protocol-loopback_test.cpp
-        LIBRARIES
-        aeronet_protocol_loopback
-    )
+    foreach(_test http1-pipeline_test http1-protocol-loopback_test)
+        AeronetAddUnitTest(${_test} test/${_test}.cpp LIBRARIES aeronet_protocol_loopback)
+    endforeach()
 endif()
 
 if(AERONET_ENABLE_HTTP2 AND AERONET_BUILD_TESTS)
