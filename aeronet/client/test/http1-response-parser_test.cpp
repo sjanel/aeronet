@@ -485,6 +485,21 @@ TEST(ResponseParserTest, InvalidCRLFIsError) {
   EXPECT_EQ(st, Http1ResponseParser::Status::Error);
 }
 
+TEST(ResponseParserTest, BareCRBeyondMaxResponseBytesIsTooLarge) {
+  // Received in several reads, a response with a bare CR at index maxBytes is too large before the byte after it is
+  // received: received whole, it is too large as well.
+  static constexpr std::string_view kRaw = "HTTP/1.1 200 OK\rcontent-length: 4\r\n\r\nbody";
+  const std::size_t crPos = kRaw.find('\r');
+  for (const std::size_t maxBytes : {crPos - 1U, crPos}) {
+    HttpResponse resp;
+    EXPECT_EQ(parseAll(kRaw, resp, false, false, maxBytes), Http1ResponseParser::Status::TooLarge) << maxBytes;
+  }
+  for (const std::size_t maxBytes : {crPos + 1U, crPos + 2U}) {
+    HttpResponse resp;
+    EXPECT_EQ(parseAll(kRaw, resp, false, false, maxBytes), Http1ResponseParser::Status::Error) << maxBytes;
+  }
+}
+
 TEST(ResponseParserTest, HeadersNeedMoreWhenIncomplete) {
   HttpResponse resp;
   RawChars bodyBuf;

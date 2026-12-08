@@ -20,6 +20,7 @@ Found by the new fuzz tests.
 - **`maxHeaderBytes` counts the empty line ending the head**, as documented: heads 1 or 2 bytes over the limit were accepted.
 - **A request line with a NUL byte after a method** (`GET\0 /`) is answered `400`: it was served as `GET`.
 - **Empty query pairs are skipped** (`?&a=1&&b` gives `a=1` and `b=`), as by `URLSearchParams`: the key after an empty pair started with a NUL byte. See [Query parameters](guides/requests.md#query-parameters).
+- **HTTP client: the same error whatever the reads**: over HTTP/1.1, a response with a bare CR beyond `maxResponseBytes` fails with `responseTooLarge`, as when received in several reads: received at once, it failed with `malformedResponse`. See [Responses](modules/http-client.md#responses).
 
 ### Performance
 
