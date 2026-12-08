@@ -68,8 +68,8 @@ class Http1Pipeline {
   // (see ConnectionState::endHttp1Request()).
   void endRequest(ConnectionState& state, http::StatusCode status);
 
-  // Answers the request whose head is still being received after a read when its input exceeds maxHeaderBytes (414 if
-  // the end of its request line was not received, 431 otherwise) or its headerReadTimeout elapsed (408). Returns true
+  // Answers the request whose head is still being received after a read when the empty lines preceding it exceed
+  // maxHeaderBytes (431: the parsing of a head rejects it itself) or its headerReadTimeout elapsed (408). Returns true
   // if it was answered: the connection then closes.
   bool rejectIncompleteHead(ConnectionIt cnxIt);
 

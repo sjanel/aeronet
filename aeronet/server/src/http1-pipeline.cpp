@@ -728,16 +728,13 @@ bool Http1Pipeline::rejectIncompleteHead(ConnectionIt cnxIt) {
   // unparsed, are never taken for an incomplete head, and the error response does not queue behind another one.
   assert(!state.hasPendingOutputOrFile());
   if (!state.protocolHandler && state.parsingHeaders && state.inBuffer.size() > ctx.config.maxHeaderBytes) {
-    // Safety cap: prevent unbounded buffer growth while headers are still being received.
-    // Checked after the input processing so that a single read delivering headers + body together
-    // does not falsely trigger: initTrySetHead clears parsingHeaders once the request head is parsed.
-    // If we reach here, the header delimiter was not found and the buffer exceeds the header limit.
-    // The end of the request line itself was not found when none of the head was parsed, unless the input only holds
-    // empty lines waiting for it: its request-target is too long (RFC 9112 §3).
-    const bool isRequestLineIncomplete = state.pendingRequest.headParseState == HttpRequestView::HeadParseState::None &&
-                                         LeadingEmptyLinesSize(state.inBuffer) != kWaitForRequestLine;
-    emitSimpleError(
-        cnxIt, isRequestLineIncomplete ? http::StatusCodeURITooLong : http::StatusCodeRequestHeaderFieldsTooLarge, {});
+    // Safety cap: prevent unbounded buffer growth while headers are still being received. Checked after the input
+    // processing so that a single read delivering headers + body together does not falsely trigger: initTrySetHead
+    // clears parsingHeaders once the request head is parsed. A head received in part is parsed at each read, which
+    // rejects it once over the limit (telling 414 from 431, see HttpRequestView::initTrySetHead()): only empty lines
+    // waiting for a request line, which are not parsed, can exceed it here.
+    assert(LeadingEmptyLinesSize(state.inBuffer) == kWaitForRequestLine);
+    emitSimpleError(cnxIt, http::StatusCodeRequestHeaderFieldsTooLarge, {});
     return true;
   }
 

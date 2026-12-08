@@ -1,5 +1,6 @@
 #include "aeronet/search-crlf.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 
@@ -22,6 +23,12 @@ bool CanStillBeValidLines(const char* first, const char* last) noexcept {
     }
     first = pCR + http::CRLF.size();
   }
+}
+
+bool HasBareLineEndBeforeLimit(const char* pSectionFirst, const char* pLineFirst, const char* pLineEnd,
+                               std::size_t maxSectionBytes) noexcept {
+  const std::size_t scannedSize = std::min(static_cast<std::size_t>(pLineEnd - pSectionFirst), maxSectionBytes + 1U);
+  return !CanStillBeValidLines(pLineFirst, std::max(pLineFirst, pSectionFirst + scannedSize));
 }
 
 }  // namespace aeronet

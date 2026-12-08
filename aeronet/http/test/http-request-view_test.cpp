@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1311,6 +1312,42 @@ TEST_F(HttpRequestViewTest, RequestLineLongerThanTheHeadLimitIsUriTooLong) {
   // A new request after an error is parsed from its start.
   EXPECT_EQ(reqSet(BuildRaw("GET", "/fresh")), http::StatusCodeOK);
   EXPECT_EQ(req.path(), "/fresh");
+}
+
+// The bytes of a head count in their order, as when it is received in several reads: a bare CR or LF in its first
+// maxHeaderBytes + 1 bytes makes it malformed (400), after them the head is too large (414 for the request line, 431
+// for a header line), whether or not the end of the line was received. The status then does not depend on the reads
+// (found by the fuzz test Http1RequestHeadFuzz.SplitReadsParseLikeOneRead).
+TEST_F(HttpRequestViewTest, HeadLimitAndBareLineEndsCountInOrder) {
+  static constexpr std::size_t kLimit = 4096;  // of reqSet()
+  static constexpr std::string_view kRequestLineStart = "GET /";
+  static constexpr std::string_view kHeaderLineStart = "GET / HTTP/1.1\r\nHost: h\r\nX-A: ";
+
+  // A head starting with 'start', with 'byte' at 'pos', then more of the line, and 'end'.
+  const auto makeHead = [](std::string_view start, std::size_t pos, char byte, std::string_view end) {
+    std::string head(start);
+    head.append(pos - start.size(), 'a').append(1, byte).append(100, 'b').append(end);
+    return RawChars(std::string_view(head));
+  };
+  for (const auto& [start, end, tooLarge] :
+       {std::tuple{kRequestLineStart, std::string_view(" HTTP/1.1\r\nHost: h\r\n\r\n"), http::StatusCodeURITooLong},
+        std::tuple{kHeaderLineStart, std::string_view("\r\n\r\n"), http::StatusCodeRequestHeaderFieldsTooLarge}}) {
+    SCOPED_TRACE(start);
+    for (std::string_view rest : {end, std::string_view{}}) {  // line complete or not
+      EXPECT_EQ(reqSet(makeHead(start, kLimit, '\n', rest)), http::StatusCodeBadRequest);
+      EXPECT_EQ(reqSet(makeHead(start, kLimit + 1U, '\n', rest)), tooLarge);
+      EXPECT_EQ(reqSet(makeHead(start, kLimit - 1U, '\r', rest)), http::StatusCodeBadRequest);
+      EXPECT_EQ(reqSet(makeHead(start, kLimit, '\r', rest)), tooLarge);
+      EXPECT_EQ(reqSet(makeHead(start, 100, 'a', rest)), rest.empty() ? kNeedMoreData : http::StatusCodeOK);
+      EXPECT_EQ(reqSet(makeHead(start, kLimit + 1U, 'a', rest)), tooLarge);
+    }
+
+    // Received in two reads, the first ending after a bare LF within the limit.
+    inBuffer.clear();
+    headParseState = HeadParseState::None;
+    const RawChars head = makeHead(start, 200, '\n', end);
+    EXPECT_EQ(receiveAndParse(std::string_view(head).substr(0, 201)), http::StatusCodeBadRequest);
+  }
 }
 
 // The empty line ending the head counts toward maxHeaderBytes, as for the request line (found by the fuzz test
