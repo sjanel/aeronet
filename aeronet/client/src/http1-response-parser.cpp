@@ -308,6 +308,12 @@ Http1ResponseParser::Status Http1ResponseParser::parseBody(std::string_view buff
 Http1ResponseParser::Status Http1ResponseParser::parseChunkedBody(std::string_view buffer, bool eof,
                                                                   std::size_t maxResponseBytes) {
   // Chunk-size and trailer lines are never part of the body: an endless one must not grow the receive buffer forever.
+  // A line is too large when its first maxResponseBytes + 1 bytes do not hold its end, and only these bytes are parsed:
+  // whether received at once or not, a line has the same status.
+  const auto lineLast = [&buffer, this, maxResponseBytes] {
+    const std::size_t available = buffer.size() - _pos;
+    return buffer.data() + _pos + (available <= maxResponseBytes ? available : maxResponseBytes + 1U);
+  };
   const auto incompleteLine = [&buffer, this, eof, maxResponseBytes] {
     if (buffer.size() - _pos > maxResponseBytes) {
       return Status::TooLarge;
@@ -316,9 +322,8 @@ Http1ResponseParser::Status Http1ResponseParser::parseChunkedBody(std::string_vi
   };
   for (;;) {
     if (_state == State::BodyChunkSize) {
-      // No limit for the parser: incompleteLine() bounds the line, as it does the trailer lines.
       const http::ChunkSizeLine chunkLine =
-          http::ParseChunkSizeLine(buffer.data() + _pos, buffer.data() + buffer.size(), http::kNoChunkSizeLineLimit,
+          http::ParseChunkSizeLine(buffer.data() + _pos, lineLast(), http::kNoChunkSizeLineLimit,
                                    http::kNoChunkSizeLineLimit, http::ChunkSizeSyntax::Lenient);
       if (chunkLine.state == http::ChunkSizeLine::State::Rejected) {
         return Status::Error;
@@ -398,10 +403,11 @@ Http1ResponseParser::Status Http1ResponseParser::parseChunkedBody(std::string_vi
     // The three sub-states above each return or `continue`, so the only state left here is the trailer
     // block. Consume trailer lines until an empty line. Trailers are not surfaced.
     assert(_state == State::BodyChunkTrailers);
-    for (const char *const base = buffer.data(), *end = base + buffer.size();;) {
+    for (const char* const base = buffer.data();;) {
       const char* const first = base + _pos;
-      const char* const lineEnd = SearchCRLF(first, end);
-      if (lineEnd == end) {
+      const char* const last = lineLast();
+      const char* const lineEnd = SearchCRLF(first, last);
+      if (lineEnd == last) {
         return incompleteLine();
       }
       if (lineEnd[1] != '\n') {

@@ -21,7 +21,7 @@ Found by the new fuzz tests.
 - **A request line with a NUL byte after a method** (`GET\0 /`) is answered `400`: it was served as `GET`.
 - **Empty query pairs are skipped** (`?&a=1&&b` gives `a=1` and `b=`), as by `URLSearchParams`: the key after an empty pair started with a NUL byte. See [Query parameters](guides/requests.md#query-parameters).
 - **HTTP client: an invalid `Content-Type` in a response is ignored** (HTTP/1.1 and HTTP/2), the body being `application/octet-stream`: `std::invalid_argument` was thrown. See [Responses](modules/http-client.md#responses).
-- **HTTP client: the same error whatever the reads**: over HTTP/1.1, a response with a bare CR beyond `maxResponseBytes` fails with `responseTooLarge`, as when received in several reads: received at once, it failed with `malformedResponse`. See [Responses](modules/http-client.md#responses).
+- **HTTP client: the same error whatever the reads**: over HTTP/1.1, a response with a bare CR beyond `maxResponseBytes`, or with a chunk-size or trailer line longer than `maxResponseBytes + 1` bytes, fails with `responseTooLarge`, as when received in several reads: received at once, it failed with `malformedResponse` or was accepted. See [Responses](modules/http-client.md#responses).
 
 ### Performance
 

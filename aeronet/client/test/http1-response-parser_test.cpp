@@ -44,6 +44,23 @@ Http1ResponseParser::Status parseAll(std::string_view raw, HttpResponse& resp, b
   return ParseCopy(parser, raw, eof, resp, maxBytes);
 }
 
+// The status of 'raw' received byte by byte: the first one other than NeedMore.
+Http1ResponseParser::Status ParseByteByByte(std::string_view raw, std::size_t maxBytes) {
+  RawChars bodyBuf;
+  Http1ResponseParser parser(bodyBuf);
+  parser.reset(false);
+  HttpResponse resp;
+  std::string received;
+  for (const char ch : raw) {
+    received.push_back(ch);
+    const Http1ResponseParser::Status status = parser.parse(received, /*eof=*/false, resp, maxBytes);
+    if (status != Http1ResponseParser::Status::NeedMore) {
+      return status;
+    }
+  }
+  return Http1ResponseParser::Status::NeedMore;
+}
+
 }  // namespace
 
 TEST(ResponseParserTest, SimpleContentLength) {
@@ -498,6 +515,34 @@ TEST(ResponseParserTest, BareCRBeyondMaxResponseBytesIsTooLarge) {
     HttpResponse resp;
     EXPECT_EQ(parseAll(kRaw, resp, false, false, maxBytes), Http1ResponseParser::Status::Error) << maxBytes;
   }
+}
+
+TEST(ResponseParserTest, ChunkedLinesBeyondMaxResponseBytesAreTooLarge) {
+  // A chunk-size or trailer line is too large when its first maxBytes + 1 bytes do not hold its end (CRLF included),
+  // and malformed when they hold an invalid byte: received whole or byte by byte, a response has the same status.
+  static constexpr std::size_t kMaxBytes = 64;
+  using enum Http1ResponseParser::Status;
+  const auto check = [](std::string_view body, Http1ResponseParser::Status expected) {
+    const std::string raw = std::string("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n").append(body);
+    HttpResponse resp;
+    EXPECT_EQ(parseAll(raw, resp, false, false, kMaxBytes), expected) << body;
+    EXPECT_EQ(ParseByteByByte(raw, kMaxBytes), expected) << body;
+  };
+  // A chunk-size line "1;e...e" whose CR is at index kMaxBytes - 1, then kMaxBytes.
+  const std::string ext(kMaxBytes - 3U, 'e');
+  check(std::string("1;").append(ext).append("\r\nx\r\n0\r\n\r\n"), Complete);
+  check(std::string("1;").append(ext).append("e\r\nx\r\n0\r\n\r\n"), TooLarge);
+  check(std::string("1;").append(ext).append("\rx\r\nx\r\n0\r\n\r\n"), Error);
+  check(std::string("1;").append(ext).append("e\rx\r\nx\r\n0\r\n\r\n"), TooLarge);
+  // ... and a control character at index kMaxBytes, then kMaxBytes + 1.
+  check(std::string("1;").append(ext).append("e\x01\r\nx\r\n0\r\n\r\n"), Error);
+  check(std::string("1;").append(ext).append("ee\x01\r\nx\r\n0\r\n\r\n"), TooLarge);
+  // A trailer line "x-t: v...v" whose CR is at index kMaxBytes - 1, then kMaxBytes, after a first trailer line.
+  const std::string trailer = std::string("0\r\nx-a: 1\r\nx-t: ").append(kMaxBytes - 6U, 'v');
+  check(std::string(trailer).append("\r\n\r\n"), Complete);
+  check(std::string(trailer).append("v\r\n\r\n"), TooLarge);
+  check(std::string(trailer).append("\rx\r\n\r\n"), Error);
+  check(std::string(trailer).append("v\rx\r\n\r\n"), TooLarge);
 }
 
 TEST(ResponseParserTest, InvalidContentTypeIsIgnored) {
