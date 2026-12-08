@@ -14,7 +14,7 @@ All notable changes to aeronet are documented in this file.
 
 ### Bug fixes
 
-Found by the new fuzz tests.
+Found by the new fuzz tests, and by a review of their fixes.
 
 - **Requests answered the same way whatever their reads**: a head over `maxHeaderBytes` is malformed (`400`) for a bare CR or LF in its first `maxHeaderBytes + 1` bytes, too large (`414`, `431`) otherwise, and the same holds for the trailers of a chunked body (with the same `400` message). Both depended on where the reads cut the request. See [Line endings](guides/requests.md#line-endings).
 - **`maxHeaderBytes` counts the empty line ending the head**, as documented: heads 1 or 2 bytes over the limit were accepted.
@@ -22,6 +22,7 @@ Found by the new fuzz tests.
 - **Empty query pairs are skipped** (`?&a=1&&b` gives `a=1` and `b=`), as by `URLSearchParams`: the key after an empty pair started with a NUL byte. See [Query parameters](guides/requests.md#query-parameters).
 - **HTTP client: an invalid `Content-Type` in a response is ignored** (HTTP/1.1 and HTTP/2), the body being `application/octet-stream`: `std::invalid_argument` was thrown. See [Responses](modules/http-client.md#responses).
 - **HTTP client: the same error whatever the reads**: over HTTP/1.1, a response with a bare CR beyond `maxResponseBytes`, or with a chunk-size or trailer line longer than `maxResponseBytes + 1` bytes, fails with `responseTooLarge`, as when received in several reads: received at once, it failed with `malformedResponse` or was accepted. See [Responses](modules/http-client.md#responses).
+- **HTTP client: the framing of a chunked response is bounded**: received whole, its chunk-size lines (with their extensions) and trailers may take up to `maxResponseBytes` plus 5 bytes per byte of data, as on the server, then fail with `responseTooLarge`: endless trailer lines made the client buffer them without limit. See [Responses](modules/http-client.md#responses).
 
 ### Performance
 
