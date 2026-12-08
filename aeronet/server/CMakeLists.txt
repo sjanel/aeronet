@@ -117,13 +117,27 @@ AeronetAddUnitTest(
     aeronet_basic_test_support
 )
 
+if(AERONET_BUILD_TESTS)
+    # The loopbacks serving a connection of a server context in memory (test/http1-protocol-loopback.hpp,
+    # test/http2-protocol-loopback.hpp), shared by the protocol tests and the fuzz tests, compiled once: an object
+    # library, as their gtest assertions must report to the gtest of each executable.
+    add_library(aeronet_protocol_loopback OBJECT test/test-server-context.cpp test/http1-protocol-loopback.cpp)
+    if(AERONET_ENABLE_HTTP2)
+        target_sources(aeronet_protocol_loopback PRIVATE test/http2-protocol-loopback.cpp)
+    endif()
+    AeronetSetProjectProperties(aeronet_protocol_loopback)
+    target_include_directories(aeronet_protocol_loopback PUBLIC test)
+    target_link_libraries(aeronet_protocol_loopback PUBLIC aeronet_server aeronet_test_support GTest::gtest)
+
+    AeronetAddUnitTest(
+        http1-protocol-loopback_test
+        test/http1-protocol-loopback_test.cpp
+        LIBRARIES
+        aeronet_protocol_loopback
+    )
+endif()
+
 if(AERONET_ENABLE_HTTP2 AND AERONET_BUILD_TESTS)
-    # The loopback shared by the Http2ProtocolHandler tests (test/http2-protocol-loopback.hpp), compiled once: an
-    # object library, as its gtest assertions must report to the gtest of each test executable.
-    add_library(aeronet_http2_protocol_loopback OBJECT test/http2-protocol-loopback.cpp)
-    AeronetSetProjectProperties(aeronet_http2_protocol_loopback)
-    target_include_directories(aeronet_http2_protocol_loopback PUBLIC test)
-    target_link_libraries(aeronet_http2_protocol_loopback PUBLIC aeronet_server aeronet_test_support GTest::gtest)
 
     # One executable per theme.
     set(_http2_protocol_handler_tests
@@ -138,7 +152,7 @@ if(AERONET_ENABLE_HTTP2 AND AERONET_BUILD_TESTS)
         list(APPEND _http2_protocol_handler_tests http2-protocol-handler-async_test)
     endif()
     foreach(_test IN LISTS _http2_protocol_handler_tests)
-        AeronetAddUnitTest(${_test} test/${_test}.cpp LIBRARIES aeronet_http2_protocol_loopback)
+        AeronetAddUnitTest(${_test} test/${_test}.cpp LIBRARIES aeronet_protocol_loopback)
     endforeach()
 endif()
 

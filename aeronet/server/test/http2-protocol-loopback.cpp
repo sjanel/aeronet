@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <ctime>
 #include <initializer_list>
 #include <iterator>
 #include <memory>
@@ -29,7 +28,6 @@
 #include "aeronet/http2-frame-types.hpp"
 #include "aeronet/http2-frame.hpp"
 #include "aeronet/http2-protocol-handler.hpp"
-#include "aeronet/internal/date-header-cache.hpp"
 #include "aeronet/internal/server-context.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/raw-bytes.hpp"
@@ -52,9 +50,6 @@
 
 namespace aeronet::http2 {
 namespace {
-
-// The wall clock of the tests: kCachedDate, in seconds since the epoch.
-std::time_t CachedDateSeconds(std::time_t* /*unused*/) { return 784111777; }
 
 template <class OutputSource>
 vector<std::byte> DrainOutputOf(OutputSource& source, std::size_t maxChunks) {
@@ -107,15 +102,6 @@ HttpServerConfig MakeLoopServerConfig(uint32_t maxOutboundBufferBytes, const Htt
 }
 
 }  // namespace
-
-TestServerContext::TestServerContext(HttpServerConfig config, Router router)
-    : ServerContext(std::move(config), std::move(router)) {
-  dateHeader = ::aeronet::internal::DateHeaderCache(&CachedDateSeconds);
-#ifdef AERONET_ENABLE_ASYNC_HANDLERS
-  // As the first run of a server.
-  ensureThreadPool();
-#endif
-}
 
 bool HasHeader(const HeaderEvent& ev, std::string_view name, std::string_view value) {
   return std::ranges::any_of(ev.headers, [&](const auto& kv) { return kv.first == name && kv.second == value; });
