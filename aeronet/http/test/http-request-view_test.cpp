@@ -1544,6 +1544,31 @@ TEST_F(HttpRequestViewTest, EmptyAndMissingValues) {
   EXPECT_EQ(req.queryParams().at(""), "v");  // last occurrence retained
 }
 
+// Empty pairs are skipped, as by URLSearchParams: a leading '&' used to make the following key start with the NUL
+// separator of the decoded pairs (found by the fuzz test Http1RequestHeadFuzz.ParsedHeadSerializesBack).
+TEST_F(HttpRequestViewTest, QueryParamsSkipEmptyPairs) {
+  ASSERT_EQ(reqSet(BuildRaw("GET", "/p?&a=1&&b&=c&&")), http::StatusCodeOK);
+  vector<http::HeaderView> seen;
+  for (auto [key, value] : req.queryParamsRange()) {
+    seen.emplace_back(key, value);
+  }
+  ASSERT_EQ(seen.size(), 3U);
+  EXPECT_EQ(seen[0].name, "a");
+  EXPECT_EQ(seen[0].value, "1");
+  EXPECT_EQ(seen[1].name, "b");
+  EXPECT_EQ(seen[1].value, "");
+  EXPECT_EQ(seen[2].name, "");
+  EXPECT_EQ(seen[2].value, "c");
+  EXPECT_EQ(req.queryParamValueOrEmpty("a"), "1");
+  EXPECT_EQ(req.queryParams().size(), 3U);
+
+  for (std::string_view target : {"/p?&", "/p?&&&", "/p?"}) {
+    ASSERT_EQ(reqSet(BuildRaw("GET", target)), http::StatusCodeOK) << target;
+    EXPECT_EQ(req.queryParamsRange().begin(), req.queryParamsRange().end()) << target;
+    EXPECT_TRUE(req.queryParams().empty()) << target;
+  }
+}
+
 TEST_F(HttpRequestViewTest, QueryParamsRangeDuplicateKeysPreservedOrder) {
   auto st = reqSet(BuildRaw("GET", "/p?x=1&x=2&x=3"));
   ASSERT_EQ(st, http::StatusCodeOK);

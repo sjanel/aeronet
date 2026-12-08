@@ -54,7 +54,7 @@ Tests: `BareLf*`, `ShortInputThatCannotStartARequestIsRejectedWithoutWaiting` an
 
 ### Query parameters
 
-The query string is decoded once: `%XX` escapes are decoded and `+` becomes a space, in keys and values. A parameter without `=` has an empty value. A malformed escape is kept literally rather than rejected.
+The query string is decoded once: `%XX` escapes are decoded and `+` becomes a space, in keys and values. A parameter without `=` has an empty value, and empty pairs (`?&a=1&&b`) are skipped, as by `URLSearchParams` (`QueryParamsSkipEmptyPairs` in [http-request-view_test.cpp](../../aeronet/http/test/http-request-view_test.cpp)). A malformed escape is kept literally rather than rejected.
 
 - `queryParams()` and `queryParamValue(key)` look parameters up by key. When a key appears several times, the last occurrence wins.
 - `queryParamsRange()` iterates over all parameters in their order, duplicates included, for parameters that are lists (`?tag=a&tag=b`).

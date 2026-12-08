@@ -12,6 +12,12 @@ All notable changes to aeronet are documented in this file.
 - **`upgrade::ComputeWebSocketUpgradeResponseSize()` and `upgrade::BuildWebSocketUpgradeResponse()` are no longer public**: `upgrade::AcceptWebSocketUpgrade()` creates the handler and builds the `101` response.
 - **`HttpServerConfig::withGlobalHeaders()` no longer throws for more than 256 headers**: `validate()` does, when the server is constructed. It now takes any range (or iterator pair) of `http::Header` or `http::HeaderView` instead of a `std::span<const http::Header>`, as `HttpClientConfig::withGlobalHeaders()` and `addGlobalHeader()` do (the client one never threw). See [Global headers](guides/responses.md#global-headers) and the [client configuration](reference/client-configuration.md).
 
+### Bug fixes
+
+Found by the new fuzz tests.
+
+- **Empty query pairs are skipped** (`?&a=1&&b` gives `a=1` and `b=`), as by `URLSearchParams`: the key after an empty pair started with a NUL byte. See [Query parameters](guides/requests.md#query-parameters).
+
 ### Performance
 
 - **`deferWork()` runs on a thread pool** instead of starting a thread per call: about 2 µs of event loop time per call instead of 10 to 15, and no allocation. 2.3 to 3.9 times more requests per second on a trivial deferred handler, 1.9 to 2.3 times with 1 ms of blocking on one core. Threads start on demand, are reused (`thread_local` values persist) and stop after `threadPool.idleThreadTimeout` (10 s) without work. Past `threadPool.maxQueuedTasks` waiting functions (no limit by default), `co_await` throws `std::system_error` (`std::errc::resource_unavailable_try_again`), to answer `503`. See [Performance](guides/async-handlers.md#performance).
