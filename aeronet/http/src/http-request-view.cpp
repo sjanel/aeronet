@@ -444,6 +444,19 @@ AERONET_NOINLINE SvToSvMap::iterator SetHost(SvToSvMap& headers, std::string_vie
   return headers.insert_or_assign(http::Host, authority).first;
 }
 
+// Status of the head starting at pHeadFirst whose line [pLineFirst, pLineEnd) cannot be waited for: incomplete
+// (pLineEnd is then the end of the input) with a bare CR or LF, or in a head longer than maxHeadersBytes. The bytes
+// count in their order, as when the head is received in several reads: a bare CR or LF in the first maxHeadersBytes + 1
+// bytes of the head makes it malformed (400), the input reaching the limit first, it is too large (tooLargeStatus: 414
+// for the request line, 431 for a header line). The status then does not depend on the reads. Out of line: rare, it
+// would otherwise be inlined in the parsing of every request head.
+AERONET_NOINLINE http::StatusCode HeadLineErrorStatus(const char* pHeadFirst, const char* pLineFirst,
+                                                      const char* pLineEnd, uint32_t maxHeadersBytes,
+                                                      http::StatusCode tooLargeStatus) noexcept {
+  return HasBareLineEndBeforeLimit(pHeadFirst, pLineFirst, pLineEnd, maxHeadersBytes) ? http::StatusCodeBadRequest
+                                                                                      : tooLargeStatus;
+}
+
 // Status for a request line whose method is not one we implement.
 // 501 only if the method is a valid token AND the rest of the line has no control byte
 // (bare LF/CR, NUL, HT...), so the answer matches what a split read would give.
@@ -485,8 +498,11 @@ http::StatusCode HttpRequestView::initTrySetHead(std::span<char> inBuffer, HeadP
   } else {
     char* pLineLast = SearchCRLF(pFirst, pLast);
     if (pLineLast == pLast || pLineLast[1] != '\n') {
-      // Not complete yet, or with a bare CR: waited for only if more input can still make it valid.
-      return CanStillBeValidLines(pFirst, pLast) ? kStatusNeedMoreData : http::StatusCodeBadRequest;
+      // Not complete yet, or with a bare CR: waited for only if more input can still make it valid, within the limit.
+      if (inBuffer.size() <= maxHeadersBytes && CanStillBeValidLines(pFirst, pLast)) {
+        return kStatusNeedMoreData;
+      }
+      return HeadLineErrorStatus(pFirst, pFirst, pLast, maxHeadersBytes, http::StatusCodeURITooLong);
     }
     if (static_cast<std::size_t>(pLineLast - pFirst) < http::kHttpReqLineMinLen - http::CRLF.size()) [[unlikely]] {
       return http::StatusCodeBadRequest;
@@ -495,7 +511,7 @@ http::StatusCode HttpRequestView::initTrySetHead(std::span<char> inBuffer, HeadP
     // almost only of the request-target, is bounded by the size limit of the head, with the empty line that ends it:
     // no head with a longer request line fits. The header lines are bounded by the same limit (431).
     if (maxHeadersBytes < static_cast<uint64_t>(pLineLast - pFirst) + http::DoubleCRLF.size()) [[unlikely]] {
-      return http::StatusCodeURITooLong;
+      return HeadLineErrorStatus(pFirst, pFirst, pLineLast, maxHeadersBytes, http::StatusCodeURITooLong);
     }
 
     uint64_t start;
@@ -588,7 +604,11 @@ http::StatusCode HttpRequestView::initTrySetHead(std::span<char> inBuffer, HeadP
   while (pFirst < pLast) {
     char* pLineLast = SearchCRLF(pFirst, pLast);
     if (pLineLast == pLast || pLineLast[1] != '\n') {
-      return CanStillBeValidLines(pFirst, pLast) ? needMoreData(pFirst) : http::StatusCodeBadRequest;
+      if (inBuffer.size() <= maxHeadersBytes && CanStillBeValidLines(pFirst, pLast)) {
+        return needMoreData(pFirst);
+      }
+      return HeadLineErrorStatus(inBuffer.data(), pFirst, pLast, maxHeadersBytes,
+                                 http::StatusCodeRequestHeaderFieldsTooLarge);
     }
     if (pLineLast == pFirst) {
       // we are pointing to a CRLF (empty line) - end of headers
@@ -597,7 +617,8 @@ http::StatusCode HttpRequestView::initTrySetHead(std::span<char> inBuffer, HeadP
     }
     // The head, with the empty line ending it, must fit the limit, as for the request line.
     if (maxHeadersBytes < static_cast<uint64_t>(pLineLast - inBuffer.data()) + http::DoubleCRLF.size()) {
-      return http::StatusCodeRequestHeaderFieldsTooLarge;
+      return HeadLineErrorStatus(inBuffer.data(), pFirst, pLineLast, maxHeadersBytes,
+                                 http::StatusCodeRequestHeaderFieldsTooLarge);
     }
 
     const auto [nameView, valueView] = http::ParseHeaderLineTrimValue(pFirst, pLineLast);

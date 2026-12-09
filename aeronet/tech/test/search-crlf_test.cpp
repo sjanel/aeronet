@@ -156,4 +156,21 @@ TEST(MemoryUtilsSearchCRLF, CanStillBeValidLinesOfSeveralLines) {
   EXPECT_FALSE(CanStillBeValid(lines + "X-Last: \rz"));
 }
 
+TEST(MemoryUtilsSearchCRLF, HasBareLineEndBeforeLimit) {
+  // A section of 8 bytes at most: its first 9 bytes are scanned, from its last line (the lines before it are valid).
+  static constexpr std::size_t kMax = 8;
+  const auto bareBeforeLimit = [](std::string_view section, std::size_t lineStart) {
+    return HasBareLineEndBeforeLimit(section.data(), section.data() + lineStart, section.data() + section.size(), kMax);
+  };
+  EXPECT_FALSE(bareBeforeLimit("abcdefghijkl", 0));
+  EXPECT_TRUE(bareBeforeLimit("abcdefgh\nijk", 0));   // LF at index 8: the 9th byte
+  EXPECT_FALSE(bareBeforeLimit("abcdefghi\njk", 0));  // LF at index 9: the section exceeded its limit before
+  EXPECT_TRUE(bareBeforeLimit("abcdefg\rijk", 0));    // bare CR at index 7
+  EXPECT_FALSE(bareBeforeLimit("abcdefgh\rjk", 0));   // CR at index 8: its LF could follow, once over the limit
+  EXPECT_FALSE(bareBeforeLimit("ab\r\ncdefgh\nij", 4));
+  EXPECT_TRUE(bareBeforeLimit("ab\r\ncd\nefghij", 4));
+  // A line starting beyond the limit, the section exceeding it with the lines before: nothing of it is scanned.
+  EXPECT_FALSE(bareBeforeLimit("abcdefgh\r\n\n", 10));
+}
+
 }  // namespace aeronet

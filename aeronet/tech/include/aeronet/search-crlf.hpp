@@ -25,4 +25,11 @@ namespace aeronet {
 // right away, not once its head times out. Out of line: only needed when a line is incomplete or malformed.
 [[nodiscard]] bool CanStillBeValidLines(const char* first, const char* last) noexcept;
 
+// Whether a head or trailer section starting at pSectionFirst, longer than maxSectionBytes, has a bare CR or LF in its
+// first maxSectionBytes + 1 bytes, its lines before [pLineFirst, pLineEnd) being valid. Received in several reads, it
+// would be rejected for it before exceeding its limit: it is malformed (400) then, too large (414, 431) otherwise,
+// whatever the reads. Out of line: only for a section that cannot be accepted.
+[[nodiscard]] bool HasBareLineEndBeforeLimit(const char* pSectionFirst, const char* pLineFirst, const char* pLineEnd,
+                                             std::size_t maxSectionBytes) noexcept;
+
 }  // namespace aeronet
