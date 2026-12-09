@@ -366,6 +366,7 @@ class LoopbackHttp2Transport final : public TransportBackend<LoopbackHttp2Transp
     InterimThenOk,
     EmptyData,
     NoContentType,
+    InvalidContentType,
     EarlyResponse,
     EarlyResponseThenNoErrorReset,
     ResetNoErrorBeforeResponseEnd,
@@ -483,6 +484,15 @@ class LoopbackHttp2Transport final : public TransportBackend<LoopbackHttp2Transp
       case ResponseMode::NoContentType: {
         static constexpr std::byte kBody[]{std::byte{'r'}, std::byte{'a'}, std::byte{'w'}};
         EXPECT_EQ(_server.sendHeaders(streamId, http::StatusCodeOK, HeadersView{}, false), http2::ErrorCode::NoError);
+        EXPECT_EQ(_server.sendData(streamId, kBody, true), http2::ErrorCode::NoError);
+        break;
+      }
+      case ResponseMode::InvalidContentType: {
+        static constexpr std::byte kBody[]{std::byte{'r'}, std::byte{'a'}, std::byte{'w'}};
+        RawChars headers;
+        headers.append("content-type: a\r\n");
+        EXPECT_EQ(_server.sendHeaders(streamId, http::StatusCodeOK, HeadersView(headers), false),
+                  http2::ErrorCode::NoError);
         EXPECT_EQ(_server.sendData(streamId, kBody, true), http2::ErrorCode::NoError);
         break;
       }
@@ -912,21 +922,25 @@ TEST(HttpClientHttp2TransportTest, InterimHeadersAndEmptyDataCompleteSuccessfull
   }
 }
 
-TEST(HttpClientHttp2TransportTest, MissingContentTypeDefaultsToOctetStream) {
-  HttpClientConfig config;
-  config.withHttpVersion(HttpVersionMode::Http2);
-  HttpClient client(config);
-  HttpRequest req = MakeFinalizedHttp2Request(client);
-  LoopbackHttp2Transport transport(config.http2, LoopbackHttp2Transport::ResponseMode::NoContentType);
-  internal::ClientConnection connection(config);
-  bool requestSent = false;
+TEST(HttpClientHttp2TransportTest, MissingOrInvalidContentTypeDefaultsToOctetStream) {
+  // HttpResponse only holds valid Content-Type values: an invalid one is ignored, as if the field were absent.
+  for (const auto responseMode : {LoopbackHttp2Transport::ResponseMode::NoContentType,
+                                  LoopbackHttp2Transport::ResponseMode::InvalidContentType}) {
+    HttpClientConfig config;
+    config.withHttpVersion(HttpVersionMode::Http2);
+    HttpClient client(config);
+    HttpRequest req = MakeFinalizedHttp2Request(client);
+    LoopbackHttp2Transport transport(config.http2, responseMode);
+    internal::ClientConnection connection(config);
+    bool requestSent = false;
 
-  auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+    auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
 
-  ASSERT_TRUE(result);
-  EXPECT_EQ(result->bodyInMemory(), "raw");
-  EXPECT_TRUE(result->hasBodyCaptured());
-  EXPECT_EQ(result->headerValueOrEmpty(http::ContentType), http::ContentTypeApplicationOctetStream);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->bodyInMemory(), "raw");
+    EXPECT_TRUE(result->hasBodyCaptured());
+    EXPECT_EQ(result->headerValueOrEmpty(http::ContentType), http::ContentTypeApplicationOctetStream);
+  }
 }
 
 TEST(HttpClientHttp2TransportTest, EarlyResponseResetsUnfinishedUpload) {

@@ -13,6 +13,7 @@
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-header-is-valid.hpp"
 #include "aeronet/http-header-value-reverse-tokens-iterator.hpp"
+#include "aeronet/http-message-common.hpp"
 #include "aeronet/http-message.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-status-code.hpp"
@@ -432,7 +433,7 @@ Http1ResponseParser::Status Http1ResponseParser::parseResponse(std::span<char> b
       // No complete line yet. Everything buffered so far is head bytes (the body can only begin after the
       // empty line we have not seen), so bound the buffer itself: otherwise a peer streaming an endless
       // header line keeps `_pos` pinned at the line start and grows the receive buffer without limit.
-      if (buffer.size() > maxResponseBytes) {
+      if (maxResponseBytes < buffer.size()) {
         return Status::TooLarge;
       }
       return eof ? EofInLine(std::string_view(lineBegin, bufferEnd)) : Status::NeedMore;
@@ -440,6 +441,7 @@ Http1ResponseParser::Status Http1ResponseParser::parseResponse(std::span<char> b
     if (lineEnd[1] != '\n') {
       // A bare CR. Received in several reads, the response would be too large before the byte after it is received if
       // that byte is beyond maxResponseBytes: the status does not depend on the reads.
+      // NOLINTNEXTLINE(modernize-use-integer-sign-comparison)
       return static_cast<std::size_t>(lineEnd - bufferBegin) < maxResponseBytes ? Status::Error : Status::TooLarge;
     }
     const std::string_view line(lineBegin, lineEnd);
@@ -512,9 +514,13 @@ Http1ResponseParser::Status Http1ResponseParser::parseResponse(std::span<char> b
     // locally rather than stored. Every other header, including otherwise-reserved ones such as Connection, Date,
     // Trailer and Upgrade, keeps its value. Names have already been normalized to lower-case above.
     if (name == http::ContentType) {
-      // Remember where the value sits in the buffer instead of copying it; it is resolved at install time.
-      _contentTypeOff = static_cast<std::size_t>(value.data() - buffer.data());
-      _contentTypeLen = value.size();
+      // Remember where the value sits in the buffer instead of copying it; it is resolved at install time. HttpResponse
+      // only holds the values aeronet could send: an invalid one (obs-text, shorter than a media type) is ignored, the
+      // body then being application/octet-stream as without Content-Type (RFC 9110 §8.3).
+      if (IsValidContentType(value)) {
+        _contentTypeOff = static_cast<std::size_t>(value.data() - buffer.data());
+        _contentTypeLen = value.size();
+      }
     } else if (name == http::ContentLength) {
       if (_headerFlags.hasContentLength) {
         // Repeated header keys are equivalent to a single header with comma-separated values (RFC 9110 §5.3),
