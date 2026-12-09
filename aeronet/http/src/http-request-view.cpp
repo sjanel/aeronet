@@ -579,7 +579,8 @@ http::StatusCode HttpRequestView::initTrySetHead(std::span<char> inBuffer, HeadP
     _headers.clear();
     pFirst = pLineLast + http::CRLF.size();
     if (pFirst == pLast) {
-      // need more data - the headers are not complete yet
+      // need more data - the headers are not complete yet (the request line fits the limit with the empty line)
+      assert(inBuffer.size() <= maxHeadersBytes);
       return needMoreData(pFirst);
     }
   }
@@ -594,7 +595,8 @@ http::StatusCode HttpRequestView::initTrySetHead(std::span<char> inBuffer, HeadP
       foundEmptyLine = true;
       break;
     }
-    if (maxHeadersBytes < static_cast<uint64_t>(pLineLast - inBuffer.data()) + http::CRLF.size()) {
+    // The head, with the empty line ending it, must fit the limit, as for the request line.
+    if (maxHeadersBytes < static_cast<uint64_t>(pLineLast - inBuffer.data()) + http::DoubleCRLF.size()) {
       return http::StatusCodeRequestHeaderFieldsTooLarge;
     }
 
@@ -621,7 +623,12 @@ http::StatusCode HttpRequestView::initTrySetHead(std::span<char> inBuffer, HeadP
 
   if (!foundEmptyLine) {
     // The loop exited because first >= last after advancing past the last header's CRLF,
-    // without finding the empty line that terminates the header section.
+    // without finding the empty line that terminates the header section. The lines fitted the limit with the empty line
+    // when parsed, but a head parsed in part is parsed again from its next line: maxHeaderBytes may have been lowered
+    // since (a configuration update), with no new line to check it against.
+    if (maxHeadersBytes < inBuffer.size() + http::CRLF.size()) [[unlikely]] {
+      return http::StatusCodeRequestHeaderFieldsTooLarge;
+    }
     return needMoreData(pFirst);
   }
 

@@ -173,8 +173,8 @@ class HttpRequestViewTest : public ::testing::Test {
   }
 
   // Attempts to parse the head received so far, without receiving more of it.
-  http::StatusCode parseReceived() {
-    auto ret = req.initTrySetHead(inBuffer, headParseState, headTmpBuffer, 4096U, true, nullptr);
+  http::StatusCode parseReceived(uint32_t maxHeaderBytes = 4096U) {
+    auto ret = req.initTrySetHead(inBuffer, headParseState, headTmpBuffer, maxHeaderBytes, true, nullptr);
     if (ret == http::StatusCodeOK) {
       req.finalizeBeforeHandlerCall({});
     }
@@ -1311,6 +1311,31 @@ TEST_F(HttpRequestViewTest, RequestLineLongerThanTheHeadLimitIsUriTooLong) {
   // A new request after an error is parsed from its start.
   EXPECT_EQ(reqSet(BuildRaw("GET", "/fresh")), http::StatusCodeOK);
   EXPECT_EQ(req.path(), "/fresh");
+}
+
+// The empty line ending the head counts toward maxHeaderBytes, as for the request line (found by the fuzz test
+// Http1RequestHeadFuzz.SplitReadsParseLikeOneRead).
+TEST_F(HttpRequestViewTest, HeadLimitCountsTheEmptyLine) {
+  static constexpr std::size_t kLimit = 4096;  // of reqSet()
+  const auto headOfSize = [](std::size_t size) {
+    std::string head("GET / HTTP/1.1\r\nHost: h\r\nX-A: ");
+    head.append(size - head.size() - http::DoubleCRLF.size(), 'v').append(http::DoubleCRLF);
+    return RawChars(std::string_view(head));
+  };
+  EXPECT_EQ(reqSet(headOfSize(kLimit)), http::StatusCodeOK);
+  EXPECT_EQ(reqSet(headOfSize(kLimit + 1U)), http::StatusCodeRequestHeaderFieldsTooLarge);
+  EXPECT_EQ(reqSet(headOfSize(kLimit + 2U)), http::StatusCodeRequestHeaderFieldsTooLarge);
+}
+
+// A head received in part is parsed again from its next line: when maxHeaderBytes was lowered meanwhile (a
+// configuration update), the lines parsed with the previous limit must still fit the new one with the empty line, even
+// when no new line was received to check it against.
+TEST_F(HttpRequestViewTest, HeadParsedInPartIsCheckedAgainstALoweredLimit) {
+  static constexpr std::string_view kPartialHead = "GET / HTTP/1.1\r\nHost: h\r\nX-A: 1\r\n";
+  static constexpr auto kFittingLimit = static_cast<uint32_t>(kPartialHead.size() + http::CRLF.size());
+  ASSERT_EQ(receiveAndParse(kPartialHead), kNeedMoreData);
+  EXPECT_EQ(parseReceived(kFittingLimit), kNeedMoreData);
+  EXPECT_EQ(parseReceived(kFittingLimit - 1U), http::StatusCodeRequestHeaderFieldsTooLarge);
 }
 
 TEST_F(HttpRequestViewTest, HeadWaitingForBodyIsNotParsedAgain) {
