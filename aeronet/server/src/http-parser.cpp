@@ -44,6 +44,11 @@ constexpr bool ExceedsLimit(std::size_t current, std::size_t size, std::size_t l
 // input for a body within maxBodyBytes.
 constexpr std::size_t kMaxChunkFramingBytesPerDataByte = 5;
 
+// The bodies of the 400 responses to a chunk data not followed by its CRLF, and to a trailer section with a bare CR or
+// LF.
+constexpr std::string_view kMalformedChunkCRLF = "Malformed chunk CRLF";
+constexpr std::string_view kMalformedTrailerLine = "Malformed trailer line";
+
 // Collects in 'chunks' the data of the chunks of the body in 'input' starting at the offset 'pos', up to its
 // last-chunk. The body was validated while it was received: only its framing is read again.
 void CollectChunks(std::span<const char> input, std::size_t pos, StringViewBuffer& chunks) {
@@ -187,7 +192,10 @@ Http1Pipeline::BodyDecodeStatus Http1Pipeline::decodeChunkedBody(ConnectionIt cn
       // A single byte follows the data (or the last-chunk, followed by the trailers or an empty line): a bare LF, as
       // the CR of a CRLF would be.
       if (chunkSize < availableBytes && pInputBeg[dataPos + chunkSize] == '\n') {
-        emitSimpleError(cnxIt, http::StatusCodeBadRequest, "Malformed chunk CRLF");
+        // After the last-chunk, the start of the trailer section, rejected as by decodeTrailers() when the bytes after
+        // it are received with it.
+        emitSimpleError(cnxIt, http::StatusCodeBadRequest,
+                        chunkSize == 0 ? kMalformedTrailerLine : kMalformedChunkCRLF);
         return BodyDecodeStatus::Error;
       }
       return BodyDecodeStatus::NeedMore;
@@ -216,7 +224,7 @@ Http1Pipeline::BodyDecodeStatus Http1Pipeline::decodeChunkedBody(ConnectionIt cn
     bodySize += chunkSize;
     pos = dataPos + chunkSize;
     if (std::memcmp(pInputBeg + pos, http::CRLF.data(), http::CRLF.size()) != 0) {
-      emitSimpleError(cnxIt, http::StatusCodeBadRequest, "Malformed chunk CRLF");
+      emitSimpleError(cnxIt, http::StatusCodeBadRequest, kMalformedChunkCRLF);
       return BodyDecodeStatus::Error;
     }
     pos += http::CRLF.size();
@@ -331,10 +339,21 @@ Http1Pipeline::BodyDecodeStatus Http1Pipeline::decodeTrailers(ConnectionIt cnxIt
 
   // Validate trailers and find the end position
   std::size_t tempPos = pos;
+  // The trailer lines count toward maxHeaderBytes with their CRLF, the final empty line does not. The bytes count in
+  // their order, as when the trailers are received in several reads: a bare CR or LF in the first maxHeaderBytes + 1
+  // bytes of the trailers makes them malformed (400), the input reaching the limit first, too large (431). The status
+  // then does not depend on the reads.
   const std::size_t maxTrailerSize = _pCtx->config.maxHeaderBytes;
+  const auto rejectTooLargeTrailers = [&](const char* pLineStart, const char* pLineEnd) {
+    if (HasBareLineEndBeforeLimit(pTrailerStart, pLineStart, pLineEnd, maxTrailerSize)) {
+      emitSimpleError(cnxIt, http::StatusCodeBadRequest, kMalformedTrailerLine);
+    } else {
+      emitSimpleError(cnxIt, http::StatusCodeRequestHeaderFieldsTooLarge);
+    }
+    return BodyDecodeStatus::Error;
+  };
   while (true) {
-    // The trailer lines count toward maxHeaderBytes with their CRLF, the final empty line does not. Only the bytes
-    // before the current line are counted: the input may hold the requests pipelined behind this one.
+    // Only the bytes before the current line are counted: the input may hold the requests pipelined behind this one.
     char* const pLineStart = pInputBeg + tempPos;
     if (pLineStart > pTrailerStart + maxTrailerSize) {
       emitSimpleError(cnxIt, http::StatusCodeRequestHeaderFieldsTooLarge);
@@ -343,17 +362,16 @@ Http1Pipeline::BodyDecodeStatus Http1Pipeline::decodeTrailers(ConnectionIt cnxIt
 
     char* const pLineLast = SearchCRLF(pLineStart, pLast);
     if (pLineLast == pLast || pLineLast[1] != '\n') {
-      // Not complete yet, or with a bare CR: waited for only if more input can still make it valid.
-      if (!CanStillBeValidLines(pLineStart, pLast)) {
-        emitSimpleError(cnxIt, http::StatusCodeBadRequest, "Malformed trailer line");
-        return BodyDecodeStatus::Error;
-      }
-      // The trailers are bounded whether their line ends are received or not: a client could otherwise make the server
-      // buffer (and parse again at each read) a trailer line without end, without limit. The received bytes of the
-      // current line count, unless they are the CR of the final empty line: the limit does not depend on the reads.
+      // Not complete yet, or with a bare CR. The trailers are bounded whether their line ends are received or not: a
+      // client could otherwise make the server buffer (and parse again at each read) a trailer line without end,
+      // without limit. The received bytes of the current line count, unless they are the CR of the final empty line.
       const bool finalLineStarted = pLast - pLineStart == 1 && *pLineStart == '\r';
       if (!finalLineStarted && pLast > pTrailerStart + maxTrailerSize) {
-        emitSimpleError(cnxIt, http::StatusCodeRequestHeaderFieldsTooLarge);
+        return rejectTooLargeTrailers(pLineStart, pLast);
+      }
+      // Waited for only if more input can still make it valid.
+      if (!CanStillBeValidLines(pLineStart, pLast)) {
+        emitSimpleError(cnxIt, http::StatusCodeBadRequest, kMalformedTrailerLine);
         return BodyDecodeStatus::Error;
       }
       return BodyDecodeStatus::NeedMore;
@@ -365,10 +383,18 @@ Http1Pipeline::BodyDecodeStatus Http1Pipeline::decodeTrailers(ConnectionIt cnxIt
       break;
     }
 
+    // Received in several reads, a line whose CR is beyond the limit would exceed it before being complete.
+    if (pLineLast >= pTrailerStart + maxTrailerSize) {
+      return rejectTooLargeTrailers(pLineStart, pLineLast + 1);
+    }
+
     // Parse trailer field: name:value
     const auto [nameView, valueView] = http::ParseHeaderLineTrimValue(pLineStart, pLineLast);
     if (!http::IsValidHeaderName(nameView) || !http::IsValidReceivedHeaderValue(valueView)) {
-      emitSimpleError(cnxIt, http::StatusCodeBadRequest, "Malformed / invalid trailer header");
+      // A bare LF is rejected as such, as when the CRLF ending its line is not received with it.
+      emitSimpleError(
+          cnxIt, http::StatusCodeBadRequest,
+          CanStillBeValidLines(pLineStart, pLineLast) ? "Malformed / invalid trailer header" : kMalformedTrailerLine);
       return BodyDecodeStatus::Error;
     }
 

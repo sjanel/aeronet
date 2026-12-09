@@ -16,7 +16,7 @@ All notable changes to aeronet are documented in this file.
 
 Found by the new fuzz tests.
 
-- **Request heads answered the same way whatever their reads**: a head over `maxHeaderBytes` is malformed (`400`) for a bare CR or LF in its first `maxHeaderBytes + 1` bytes, too large (`414`, `431`) otherwise. It depended on where the reads cut the request. See [Line endings](guides/requests.md#line-endings).
+- **Requests answered the same way whatever their reads**: a head over `maxHeaderBytes` is malformed (`400`) for a bare CR or LF in its first `maxHeaderBytes + 1` bytes, too large (`414`, `431`) otherwise, and the same holds for the trailers of a chunked body (with the same `400` message). Both depended on where the reads cut the request. See [Line endings](guides/requests.md#line-endings).
 - **`maxHeaderBytes` counts the empty line ending the head**, as documented: heads 1 or 2 bytes over the limit were accepted.
 - **A request line with a NUL byte after a method** (`GET\0 /`) is answered `400`: it was served as `GET`.
 - **Empty query pairs are skipped** (`?&a=1&&b` gives `a=1` and `b=`), as by `URLSearchParams`: the key after an empty pair started with a NUL byte. See [Query parameters](guides/requests.md#query-parameters).

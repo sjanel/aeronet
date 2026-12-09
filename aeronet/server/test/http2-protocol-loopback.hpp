@@ -30,6 +30,7 @@
 #include "aeronet/telemetry-config.hpp"
 #include "aeronet/tunnel-bridge.hpp"
 #include "aeronet/vector.hpp"
+#include "test-server-context.hpp"
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 #include <coroutine>
@@ -43,13 +44,8 @@
 // that build their requests and read their responses.
 namespace aeronet::http2 {
 
-// The Date header of the responses of the tests.
-inline constexpr std::string_view kCachedDate = "Sun, 06 Nov 1994 08:49:37 GMT";
-
-// The server context of the handlers of the tests, whose Date header is kCachedDate.
-struct TestServerContext : ::aeronet::internal::ServerContext {
-  explicit TestServerContext(HttpServerConfig config = HttpServerConfig(), Router router = Router());
-};
+using ::aeronet::test::kCachedDate;
+using ::aeronet::test::TestServerContext;
 
 // A HEADERS frame (and its CONTINUATION frames) received by the client.
 struct HeaderEvent {

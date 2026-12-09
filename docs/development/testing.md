@@ -66,6 +66,15 @@ Unit tests of the components are in [test-transport_test.cpp](../../aeronet/sys/
 
 Simulated `EAGAIN` on reads does not combine with edge-triggered `epoll` in integration tests: when the transport reports no data although the socket still holds some, no new edge arrives to wake the server. Use it in unit tests without event loop, or simulate `EAGAIN` on writes, which works in both.
 
+## In-memory protocol loopbacks
+
+Two loopbacks of `aeronet/server/test/` (object library `aeronet_protocol_loopback`) serve a connection of a server context in memory, without server thread nor network, deterministically:
+
+- `test::Http1ProtocolLoopback` ([http1-protocol-loopback.hpp](../../aeronet/server/test/http1-protocol-loopback.hpp)): the bytes fed by the test reach the HTTP/1.1 pipeline (`Http1Pipeline`) through a `TestTransport`, read and served as by the event loop of a `SingleHttpServer` (input deferred by the fairness budget and lingering close included), and `takeOutput()` returns what the server wrote. The time does not move and the responses are written at once: no timeout, no file response, no protocol switch (WebSocket, `CONNECT` tunnel). Feeding a request in every possible reads takes milliseconds: tests in [http1-pipeline_test.cpp](../../aeronet/server/test/http1-pipeline_test.cpp) and [http1-protocol-loopback_test.cpp](../../aeronet/server/test/http1-protocol-loopback_test.cpp).
+- `http2::Http2ProtocolLoopback` ([http2-protocol-loopback.hpp](../../aeronet/server/test/http2-protocol-loopback.hpp)): an `Http2ProtocolHandler` connected to an HTTP/2 client connection, for the `http2-protocol-handler*_test` executables.
+
+Their server context (`test::TestServerContext`) is that of a started server (per-route limits clamped to the global ones) answering with a fixed `Date` header (`test::kCachedDate`).
+
 ## Fuzzing
 
 The fuzz tests of [fuzz/](../../fuzz/) use [FuzzTest](https://github.com/google/fuzztest): a `FUZZ_TEST` is a GoogleTest test whose arguments FuzzTest generates, and its body checks properties of the code for each of them. FuzzTest supports Clang on Linux only, and downloads abseil and re2: the fuzz tests are built only with [`AERONET_BUILD_FUZZ_TESTS`](../reference/configuration.md#build-products-and-developer-tools), which requires `AERONET_BUILD_TESTS` (they share its googletest). The assertions stay enabled whatever the build type: they are part of what the fuzz tests check.
