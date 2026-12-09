@@ -36,6 +36,7 @@
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/sv-to-sv-map.hpp"
 #include "aeronet/tracing/tracer.hpp"
+#include "aeronet/url-decode.hpp"
 
 #ifdef AERONET_ENABLE_PROTOBUF
 #include "aeronet/http-protobuf-common.hpp"
@@ -323,6 +324,7 @@ class HttpRequestView {
   //  - Percent escapes decoded independently for key & value; malformed/incomplete escapes left verbatim.
   //  - '+' translated to space (' ') in values.
   //  - Missing '=' => value = "". Empty key allowed ("=val" -> key="", value="val").
+  //  - Empty pairs are skipped ("&a=1&&b&" -> a=1, b=), as by URLSearchParams.
   //  - Duplicate keys preserved in order.
   struct QueryParam {
     std::string_view key;
@@ -340,7 +342,9 @@ class HttpRequestView {
 
       iterator() noexcept = default;
 
-      iterator(const char* begKey, const char* endFullQuery) : _begKey(begKey), _endFullQuery(endFullQuery) {}
+      iterator(const char* begKey, const char* endFullQuery) : _begKey(begKey), _endFullQuery(endFullQuery) {
+        skipEmptyPairs();
+      }
 
       QueryParam operator*() const;
 
@@ -359,6 +363,13 @@ class HttpRequestView {
 
      private:
       void advance();
+
+      // Moves _begKey to the first pair not empty from it (_endFullQuery if none).
+      void skipEmptyPairs() noexcept {
+        while (_begKey != _endFullQuery && *_begKey == url::kNewPairSep) {
+          ++_begKey;
+        }
+      }
 
       const char* _begKey{};
       const char* _endFullQuery{};

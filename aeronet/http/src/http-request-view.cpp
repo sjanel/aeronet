@@ -87,14 +87,12 @@ bool HttpRequestView::deferToThreadPool(ThreadPoolTask& task, std::exception_ptr
 #endif
 
 void HttpRequestView::QueryParamRange::iterator::advance() {
-  _begKey = std::find(_begKey + 1, _endFullQuery, url::kNewPairSep);
-  if (_begKey != _endFullQuery) {
-    ++_begKey;
-  }
+  _begKey = std::find(_begKey, _endFullQuery, url::kNewPairSep);
+  skipEmptyPairs();
 }
 
 HttpRequestView::QueryParam HttpRequestView::QueryParamRange::iterator::operator*() const {
-  const char* pComma = std::find(_begKey + 1, _endFullQuery, url::kNewPairSep);
+  const char* pComma = std::find(_begKey, _endFullQuery, url::kNewPairSep);
   const char* pEqual = std::find(_begKey, pComma, url::kNewKeyValueSep);
   const char* pKeyEnd = (pEqual == pComma) ? pComma : pEqual;
 
