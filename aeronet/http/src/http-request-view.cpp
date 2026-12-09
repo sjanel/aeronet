@@ -252,14 +252,13 @@ constexpr uint8_t LeadingMatchIndex(uint64_t mask) noexcept {
   }
 }
 
-// Mask keeping only the first `n` memory bytes (first[0..n)) of a
-// memcpy-loaded word, for 0 < n < 8.
+// Mask keeping only the first `sz` memory bytes (first[0..sz)) of a memcpy-loaded word, for 0 < sz <= 8.
 constexpr uint64_t FirstNBytesMask(uint8_t sz) noexcept {
-  assert(sz > 0 && sz < 8);
+  assert(sz > 0 && sz <= 8);
   if constexpr (kLE) {
-    return (uint64_t{1} << (sz * 8U)) - 1;
+    return ~uint64_t{0} >> ((8U - sz) * 8U);
   } else {
-    return ~uint64_t{0} << ((8U - sz) * 8);
+    return ~uint64_t{0} << ((8U - sz) * 8U);
   }
 }
 
@@ -304,13 +303,15 @@ struct MethodCodes {
 constexpr MethodCodes kMethodCodes = [] {
   MethodCodes codes{};
 
-  // Packs a literal (<= 8 chars) into a uint64_t, as a memcpy of its bytes would on this platform.
+  // Packs a method followed by its space (<= 8 chars) into a uint64_t, as a memcpy of its bytes would on this platform.
+  // With the space, a method token only matches the method itself, not one of its prefixes followed by NUL bytes:
+  // "GET\0 /" would otherwise match the zero bytes packed after GET.
   constexpr auto pack = [](http::MethodIdx methodIdx) {
     uint64_t word = 0;
 
     // Bit-shift for the i-th memory byte (i=0 == first[0]) inside a uint64_t
     // built via memcpy on this platform's native endianness.
-    constexpr auto byteShift = [](uint8_t idx) {
+    constexpr auto byteShift = [](std::size_t idx) {
       if constexpr (kLE) {
         return 8U * idx;
       } else {
@@ -318,10 +319,11 @@ constexpr MethodCodes kMethodCodes = [] {
       }
     };
 
-    for (uint8_t idx = 0; idx < http::MethodIdxToStr(methodIdx).size(); ++idx) {
-      word |= uint64_t{static_cast<uint8_t>(http::MethodIdxToStr(methodIdx)[idx])} << byteShift(idx);
+    const std::string_view method = http::MethodIdxToStr(methodIdx);
+    for (std::size_t idx = 0; idx < method.size(); ++idx) {
+      word |= uint64_t{static_cast<uint8_t>(method[idx])} << byteShift(idx);
     }
-    return word;
+    return word | (uint64_t{' '} << byteShift(static_cast<uint8_t>(method.size())));
   };
 
   for (http::MethodIdx methodIdx = 0; methodIdx < http::kNbMethods; ++methodIdx) {
@@ -516,8 +518,8 @@ http::StatusCode HttpRequestView::initTrySetHead(std::span<char> inBuffer, HeadP
       // request line starting with a space: empty method token
       return http::StatusCodeBadRequest;
     }
-    // RFC 9110 §9.1: the method token is case-sensitive.
-    const uint64_t candidate = start & FirstNBytesMask(methodLen);
+    // RFC 9110 §9.1: the method token is case-sensitive. It is compared with its space.
+    const uint64_t candidate = start & FirstNBytesMask(static_cast<uint8_t>(methodLen + 1U));
 
     const auto methodIt = std::ranges::find(kMethodCodes.codes, candidate);
     if (methodIt == std::end(kMethodCodes.codes)) [[unlikely]] {
@@ -554,7 +556,7 @@ http::StatusCode HttpRequestView::initTrySetHead(std::span<char> inBuffer, HeadP
 
     // rebaseHeadViews() locates the head from the path, decoded in place where the request-target starts, or just after
     // the authority of an absolute-form one.
-    assert(_pPath == inBuffer.data() + methodLen + 1 + _authorityLength);
+    assert(_pPath == inBuffer.data() + pathOffsetInHead());
 
     pFirst = pNextSep + 1;
 

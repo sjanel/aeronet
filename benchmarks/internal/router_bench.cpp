@@ -7,6 +7,7 @@
 
 #include <benchmark/benchmark.h>
 
+#include <cstdint>
 #include <random>
 #include <string>
 #include <string_view>
@@ -23,7 +24,7 @@ namespace {
 
 using http::Method;
 
-std::mt19937_64 gen;
+std::mt19937_64 gen;  // NOLINT(bugprone-throwing-static-initialization,bugprone-random-generator-seed)
 
 // Trivial handler returning a fixed response
 HttpResponse OkHandler([[maybe_unused]] const HttpRequestView& req) { return HttpResponse("OK"); }
@@ -56,8 +57,6 @@ struct RouterWithRoutes {
   vector<MethodAndPath> paths;
   Router router;
 };
-
-}  // namespace
 
 // -----------------------------------------------------------------------------
 // Fixture: Literal-only routes (e.g., /api/v1/users, /health, /metrics)
@@ -551,6 +550,8 @@ BENCHMARK_F(MethodLookupFixture, MatchRandomPaths)(benchmark::State& st) {
     benchmark::DoNotOptimize(result);
   }
 }
+
+}  // namespace
 
 }  // namespace aeronet
 

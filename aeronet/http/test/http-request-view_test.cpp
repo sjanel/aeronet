@@ -831,6 +831,18 @@ TEST_F(HttpRequestViewTest, MethodIsCaseSensitive) {
   }
 }
 
+// A method followed by NUL bytes is not the method: it is not a token (found by the fuzz tests of the request head,
+// whose views were shifted once moved to another buffer, the path not being where the method locates it).
+TEST_F(HttpRequestViewTest, MethodFollowedByNulBytesIsRejected) {
+  using namespace std::string_view_literals;
+  for (std::string_view method : {"GET\0"sv, "GET\0\0\0\0"sv, "PUT\0\0"sv, "HEAD\0"sv, "PATCH\0\0"sv}) {
+    EXPECT_EQ(reqSet(BuildRaw(method, "/")), http::StatusCodeBadRequest) << method.size();
+  }
+  for (std::string_view method : {"GETS"sv, "OPTIONSX"sv}) {
+    EXPECT_EQ(reqSet(BuildRaw(method, "/")), http::StatusCodeNotImplemented) << method;
+  }
+}
+
 TEST_F(HttpRequestViewTest, EmptyMethodIsRejected) {
   EXPECT_EQ(reqSet(BuildRaw("", "/")), http::StatusCodeBadRequest);
   EXPECT_EQ(reqSet(RawChars("  GET / HTTP/1.1\r\nHost: h\r\n\r\n")), http::StatusCodeBadRequest);
