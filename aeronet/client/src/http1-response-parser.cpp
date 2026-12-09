@@ -438,7 +438,9 @@ Http1ResponseParser::Status Http1ResponseParser::parseResponse(std::span<char> b
       return eof ? EofInLine(std::string_view(lineBegin, bufferEnd)) : Status::NeedMore;
     }
     if (lineEnd[1] != '\n') {
-      return Status::Error;
+      // A bare CR. Received in several reads, the response would be too large before the byte after it is received if
+      // that byte is beyond maxResponseBytes: the status does not depend on the reads.
+      return static_cast<std::size_t>(lineEnd - bufferBegin) < maxResponseBytes ? Status::Error : Status::TooLarge;
     }
     const std::string_view line(lineBegin, lineEnd);
     _pos = static_cast<std::size_t>(lineEnd - bufferBegin) + http::CRLF.size();
