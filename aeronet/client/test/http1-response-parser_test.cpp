@@ -44,6 +44,31 @@ Http1ResponseParser::Status parseAll(std::string_view raw, HttpResponse& resp, b
   return ParseCopy(parser, raw, eof, resp, maxBytes);
 }
 
+// The status of 'raw' received byte by byte: the first one other than NeedMore.
+Http1ResponseParser::Status ParseByteByByte(std::string_view raw, std::size_t maxBytes) {
+  RawChars bodyBuf;
+  Http1ResponseParser parser(bodyBuf);
+  parser.reset(false);
+  HttpResponse resp;
+  std::string received;
+  for (const char ch : raw) {
+    received.push_back(ch);
+    const Http1ResponseParser::Status status = parser.parse(received, /*eof=*/false, resp, maxBytes);
+    if (status != Http1ResponseParser::Status::NeedMore) {
+      return status;
+    }
+  }
+  return Http1ResponseParser::Status::NeedMore;
+}
+
+// Expects the status of the chunked response whose chunks are 'chunks', received whole and byte by byte.
+void ExpectChunkedStatus(std::string_view chunks, std::size_t maxBytes, Http1ResponseParser::Status expected) {
+  const std::string raw = std::string("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n").append(chunks);
+  HttpResponse resp;
+  EXPECT_EQ(parseAll(raw, resp, false, false, maxBytes), expected) << chunks;
+  EXPECT_EQ(ParseByteByByte(raw, maxBytes), expected) << chunks;
+}
+
 }  // namespace
 
 TEST(ResponseParserTest, SimpleContentLength) {
@@ -498,6 +523,56 @@ TEST(ResponseParserTest, BareCRBeyondMaxResponseBytesIsTooLarge) {
     HttpResponse resp;
     EXPECT_EQ(parseAll(kRaw, resp, false, false, maxBytes), Http1ResponseParser::Status::Error) << maxBytes;
   }
+}
+
+TEST(ResponseParserTest, ChunkedLinesBeyondMaxResponseBytesAreTooLarge) {
+  // A chunk-size or trailer line is too large when its first maxBytes + 1 bytes do not hold its end (CRLF included),
+  // and malformed when they hold an invalid byte: received whole or byte by byte, a response has the same status. The
+  // chunk carries enough data for the framing to stay within its own bound (ChunkedFramingOfABufferedBodyIsBounded).
+  static constexpr std::size_t kMaxBytes = 64;
+  using enum Http1ResponseParser::Status;
+  const auto check = [](std::string_view chunks, Http1ResponseParser::Status expected) {
+    ExpectChunkedStatus(chunks, kMaxBytes, expected);
+  };
+  // A chunk-size line "a;e...e" whose CR is at index kMaxBytes - 1, then kMaxBytes.
+  const std::string sizeLine = std::string("a;").append(kMaxBytes - 3U, 'e');
+  static constexpr std::string_view kRest = "\r\n0123456789\r\n0\r\n\r\n";
+  check(std::string(sizeLine).append(kRest), Complete);
+  check(std::string(sizeLine).append("e").append(kRest), TooLarge);
+  check(std::string(sizeLine).append("\rx").append(kRest), Error);
+  check(std::string(sizeLine).append("e\rx").append(kRest), TooLarge);
+  // ... and a control character at index kMaxBytes, then kMaxBytes + 1.
+  check(std::string(sizeLine).append("e\x01").append(kRest), Error);
+  check(std::string(sizeLine).append("ee\x01").append(kRest), TooLarge);
+  // A trailer line "x-t: v...v" whose CR is at index kMaxBytes - 1, then kMaxBytes, after a first trailer line.
+  const std::string trailer = std::string("a\r\n0123456789\r\n0\r\nx-a: 1\r\nx-t: ").append(kMaxBytes - 6U, 'v');
+  check(std::string(trailer).append("\r\n\r\n"), Complete);
+  check(std::string(trailer).append("v\r\n\r\n"), TooLarge);
+  check(std::string(trailer).append("\rx\r\n\r\n"), Error);
+  check(std::string(trailer).append("v\rx\r\n\r\n"), TooLarge);
+}
+
+TEST(ResponseParserTest, ChunkedFramingOfABufferedBodyIsBounded) {
+  // Received whole (not streamed), the framing of a chunked body (chunk-size lines, CRLFs, trailers) may take maxBytes
+  // plus 5 bytes per byte of data, as on the server: endless short trailer lines, or chunk extensions, cannot grow the
+  // receive buffer without limit. Received whole or byte by byte, a response has the same status.
+  static constexpr std::size_t kMaxBytes = 64;
+  using enum Http1ResponseParser::Status;
+  const auto repeated = [](std::string_view part, int count, std::string_view end) {
+    std::string chunks;
+    for (int idx = 0; idx < count; ++idx) {
+      chunks.append(part);
+    }
+    return chunks.append(end);
+  };
+  // One byte per chunk: 5 bytes of framing per byte of data, for a body within maxBytes.
+  ExpectChunkedStatus(repeated("1\r\nx\r\n", 60, "0\r\n\r\n"), kMaxBytes, Complete);
+  // With an extension, 7 bytes per byte: from the 31st chunk-size line, the framing exceeds its bound.
+  ExpectChunkedStatus(repeated("1;e\r\nx\r\n", 30, "0\r\n\r\n"), kMaxBytes, Complete);
+  ExpectChunkedStatus(repeated("1;e\r\nx\r\n", 31, "0\r\n\r\n"), kMaxBytes, TooLarge);
+  // Trailer lines of 8 bytes after an empty body: the 8th one exceeds the bound.
+  ExpectChunkedStatus(repeated("x-a: 1\r\n", 7, "\r\n").insert(0, "0\r\n"), kMaxBytes, Complete);
+  ExpectChunkedStatus(repeated("x-a: 1\r\n", 8, "\r\n").insert(0, "0\r\n"), kMaxBytes, TooLarge);
 }
 
 TEST(ResponseParserTest, InvalidContentTypeIsIgnored) {

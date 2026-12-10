@@ -1,8 +1,10 @@
 #include "http1-response-parser.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <charconv>
 #include <cstddef>
+#include <limits>
 #include <span>
 #include <string_view>
 #include <system_error>
@@ -308,23 +310,45 @@ Http1ResponseParser::Status Http1ResponseParser::parseBody(std::string_view buff
 Http1ResponseParser::Status Http1ResponseParser::parseChunkedBody(std::string_view buffer, bool eof,
                                                                   std::size_t maxResponseBytes) {
   // Chunk-size and trailer lines are never part of the body: an endless one must not grow the receive buffer forever.
-  const auto incompleteLine = [&buffer, this, eof, maxResponseBytes] {
-    if (buffer.size() - _pos > maxResponseBytes) {
+  // A line starting at _pos is too large when its first lineLimit() + 1 bytes do not hold its end, and only these bytes
+  // are parsed: whether received at once or not, a line has the same status.
+  const auto lineLimit = [this, maxResponseBytes] -> std::size_t {
+    if (_streaming) {
+      return maxResponseBytes;  // the framing parsed is discarded with the delivered pieces (see discardStreamed())
+    }
+    // Buffered, the framing stays in the receive buffer with the data until the end of the response. As on the server,
+    // it may take up to maxResponseBytes plus kMaxChunkFramingBytesPerDataByte bytes per byte of data: endless short
+    // trailer lines, or chunk extensions, cannot grow the receive buffer without limit either.
+    static constexpr std::size_t kNoLimit = std::numeric_limits<std::size_t>::max();
+    static constexpr std::size_t kPerDataByte = http::kMaxChunkFramingBytesPerDataByte;
+    const auto dataBytes = static_cast<std::size_t>(_bodyBuf.size());
+    const std::size_t framingBytes = _pos - _bodyStart - dataBytes;
+    const std::size_t framingLimit = dataBytes > (kNoLimit - maxResponseBytes) / kPerDataByte
+                                         ? kNoLimit
+                                         : maxResponseBytes + (kPerDataByte * dataBytes);
+    return framingBytes < framingLimit ? std::min(maxResponseBytes, framingLimit - framingBytes) : 0;
+  };
+  const auto lineLast = [&buffer, this](std::size_t limit) {
+    const std::size_t available = buffer.size() - _pos;
+    return buffer.data() + _pos + (available <= limit ? available : limit + 1U);
+  };
+  const auto incompleteLine = [&buffer, this, eof](std::size_t limit) {
+    if (buffer.size() - _pos > limit) {
       return Status::TooLarge;
     }
     return eof ? EofInLine(buffer.substr(_pos)) : Status::NeedMore;
   };
   for (;;) {
     if (_state == State::BodyChunkSize) {
-      // No limit for the parser: incompleteLine() bounds the line, as it does the trailer lines.
+      const std::size_t limit = lineLimit();
       const http::ChunkSizeLine chunkLine =
-          http::ParseChunkSizeLine(buffer.data() + _pos, buffer.data() + buffer.size(), http::kNoChunkSizeLineLimit,
+          http::ParseChunkSizeLine(buffer.data() + _pos, lineLast(limit), http::kNoChunkSizeLineLimit,
                                    http::kNoChunkSizeLineLimit, http::ChunkSizeSyntax::Lenient);
       if (chunkLine.state == http::ChunkSizeLine::State::Rejected) {
         return Status::Error;
       }
       if (chunkLine.state == http::ChunkSizeLine::State::Incomplete) {
-        return incompleteLine();
+        return incompleteLine(limit);
       }
       _pos += chunkLine.size;
       if (chunkLine.chunkSize == 0) {
@@ -398,11 +422,13 @@ Http1ResponseParser::Status Http1ResponseParser::parseChunkedBody(std::string_vi
     // The three sub-states above each return or `continue`, so the only state left here is the trailer
     // block. Consume trailer lines until an empty line. Trailers are not surfaced.
     assert(_state == State::BodyChunkTrailers);
-    for (const char *const base = buffer.data(), *end = base + buffer.size();;) {
+    for (const char* const base = buffer.data();;) {
+      const std::size_t limit = lineLimit();
       const char* const first = base + _pos;
-      const char* const lineEnd = SearchCRLF(first, end);
-      if (lineEnd == end) {
-        return incompleteLine();
+      const char* const last = lineLast(limit);
+      const char* const lineEnd = SearchCRLF(first, last);
+      if (lineEnd == last) {
+        return incompleteLine(limit);
       }
       if (lineEnd[1] != '\n') {
         return Status::Error;

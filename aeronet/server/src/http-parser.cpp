@@ -37,13 +37,6 @@ constexpr bool ExceedsLimit(std::size_t current, std::size_t size, std::size_t l
   return size > limit || current > limit - size;
 }
 
-// The framing of a chunked body (its chunk-size lines with their extensions, and the CRLF ending the data of each
-// chunk) may take, beyond maxHeaderBytes, this many bytes per byte of data received: the framing of a body sent one
-// byte per chunk ("1\r\nX\r\n"), which streams can legitimately do. The body is buffered as received until it ends:
-// without such a bound, the chunk extensions (ignored, RFC 9112 §7.1.1) could make the server buffer any amount of
-// input for a body within maxBodyBytes.
-constexpr std::size_t kMaxChunkFramingBytesPerDataByte = 5;
-
 // The bodies of the 400 responses to a chunk data not followed by its CRLF, and to a trailer section with a bare CR or
 // LF.
 constexpr std::string_view kMalformedChunkCRLF = "Malformed chunk CRLF";
@@ -181,7 +174,7 @@ Http1Pipeline::BodyDecodeStatus Http1Pipeline::decodeChunkedBody(ConnectionIt cn
     // twice maxHeaderBytes.
     if (ExceedsLimit(bodySize, chunkSize, maxBodyBytes) ||
         (decompressFromChunks && ExceedsLimit(bodySize, chunkSize, _pCtx->config.decompression.maxCompressedBytes)) ||
-        dataPos - bodyStart - bodySize > maxLineSize + (kMaxChunkFramingBytesPerDataByte * bodySize)) {
+        dataPos - bodyStart - bodySize > maxLineSize + (http::kMaxChunkFramingBytesPerDataByte * bodySize)) {
       emitSimpleError(cnxIt, http::StatusCodePayloadTooLarge);
       return BodyDecodeStatus::Error;
     }

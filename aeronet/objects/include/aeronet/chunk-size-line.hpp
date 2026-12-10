@@ -35,6 +35,13 @@ struct ChunkSizeLine {
 // Lifts a limit of ParseChunkSizeLine().
 inline constexpr std::size_t kNoChunkSizeLineLimit = std::numeric_limits<std::size_t>::max();
 
+// The framing of a chunked body (its chunk-size lines with their extensions, the CRLF ending the data of each chunk,
+// and for a client its trailers) may take, beyond a fixed limit, this many bytes per byte of data received: the framing
+// of a body sent one byte per chunk ("1\r\nX\r\n"), which streams can legitimately do. A body is buffered as received
+// until it ends: without such a bound, the chunk extensions (ignored, RFC 9112 §7.1.1) could make its receiver buffer
+// any amount of input for a body within its limit.
+inline constexpr std::size_t kMaxChunkFramingBytesPerDataByte = 5;
+
 // Parses the chunk-size line starting at pFirst, whose bytes received so far end at pLast. Chunk extensions are
 // validated and ignored.
 // The line is rejected as soon as it holds a byte that no continuation can make valid (a bare CR or LF, misplaced
