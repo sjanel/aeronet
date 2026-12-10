@@ -1,0 +1,107 @@
+#pragma once
+
+#include <string>
+#include <vector>
+
+namespace aeronet::fuzz {
+
+// Tokens of HTTP/1.1 messages (requests and responses), for the dictionaries of the string domains of the HTTP/1.1
+// fuzz tests (fuzztest::String().WithDictionary()): the mutations insert them as a whole, which reaches the code behind
+// the comparisons of the parsers sooner than single bytes.
+inline std::vector<std::string> Http1Dictionary() {
+  return {
+      // request line
+      "GET",
+      "HEAD",
+      "POST",
+      "PUT",
+      "DELETE",
+      "CONNECT",
+      "OPTIONS",
+      "TRACE",
+      "PATCH",
+      " HTTP/1.1\r\n",
+      " HTTP/1.0\r\n",
+      "HTTP/1.",
+      "HTTP/2.0",
+      "http://",
+      "https://",
+      "//",
+      "*",
+      "/",
+      "?",
+      "&",
+      "=",
+      "#",
+      "@",
+      "+",
+      "%",
+      "%25",
+      "%2F",
+      "%00",
+      "%1F",
+      "%20",
+      ":443",
+      "[::1]",
+      // status line
+      "HTTP/1.1 200 OK\r\n",
+      "HTTP/1.0 ",
+      " 100 Continue\r\n",
+      " 101 Switching Protocols\r\n",
+      " 204 ",
+      " 304 ",
+      // framing
+      "\r\n",
+      "\r\n\r\n",
+      ": ",
+      " ",
+      "\t",
+      ",",
+      ";",
+      "\"",
+      "0\r\n\r\n",
+      "\r\n0\r\n",
+      "ffffffffffffffff",
+      // header fields and values
+      "Host: ",
+      "Content-Length: ",
+      "Transfer-Encoding: ",
+      "chunked",
+      "Connection: ",
+      "close",
+      "keep-alive",
+      "Upgrade",
+      "Cookie: ",
+      "User-Agent: ",
+      "Accept: ",
+      "Accept-Encoding: ",
+      "Content-Encoding: ",
+      "gzip",
+      "deflate",
+      "br",
+      "zstd",
+      "identity",
+      "Expect: ",
+      "100-continue",
+      "Authorization: ",
+      "Range: ",
+      "bytes=",
+      "If-None-Match: ",
+      "Trailer: ",
+      "TE: ",
+      "trailers",
+      "Origin: ",
+      "Via: ",
+      "Content-Type: ",
+      "Location: ",
+      "Date: ",
+      "Server: ",
+      "Set-Cookie: ",
+      "Vary: ",
+      "Sec-WebSocket-Key: ",
+      "websocket",
+      "h2c",
+  };
+}
+
+}  // namespace aeronet::fuzz

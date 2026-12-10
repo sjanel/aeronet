@@ -48,6 +48,7 @@
 #include "aeronet/http-header-view.hpp"
 #include "aeronet/http-helpers.hpp"
 #include "aeronet/http-method.hpp"
+#include "aeronet/http-request-view-test-access.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/http-version.hpp"
@@ -189,32 +190,9 @@ class HttpRequestViewTest : public ::testing::Test {
     req.finalizeBeforeHandlerCall({});
   }
 
-  // What the parsing of a head produced, to compare the parsing of the same head received in several parts.
-  struct HeadSnapshot {
-    bool operator==(const HeadSnapshot&) const = default;
+  using HeadSnapshot = test::HttpRequestViewTestAccess::HeadSnapshot;
 
-    http::Method method{http::Method::GET};
-    http::Version version;
-    std::string path;
-    std::string authority;
-    std::vector<std::pair<std::string, std::string>> queryParams;
-    std::vector<std::pair<std::string, std::string>> headers;
-    std::size_t headSpanSize{};
-  };
-
-  [[nodiscard]] HeadSnapshot snapshot() const {
-    HeadSnapshot ret{
-        req.method(), req.version(), std::string(req.path()), std::string(req.authority()), {}, {}, req.headSpanSize(),
-    };
-    for (const auto& [key, value] : req.queryParamsRange()) {
-      ret.queryParams.emplace_back(key, value);
-    }
-    for (const auto& [name, value] : req.headers()) {
-      ret.headers.emplace_back(name, value);
-    }
-    std::ranges::sort(ret.headers);
-    return ret;
-  }
+  [[nodiscard]] HeadSnapshot snapshot() const { return test::HttpRequestViewTestAccess::Snapshot(req); }
 
   // Helpers that exercise private internals via friendship with HttpRequestView.
   void setBodyAccessAggregated() { req._bodyAccessMode = HttpRequestView::BodyAccessMode::Aggregated; }
@@ -3153,10 +3131,12 @@ TEST_F(HttpRequestViewTest, BodyAsYamlReturnsBadRequestOnParseError) {
 
 namespace {
 
+using HeadField = test::HttpRequestViewTestAccess::Field;
+
 // A head made of a valid request line and Host, then fields of a few names, repeated, some of them empty, with random
 // optional whitespace around their values. 'expected' receives the value a recipient combining the non-empty values of
 // a name in their order gets (RFC 9110 §5.3), with the separator aeronet documents for it.
-std::string HeadWithRepeatedFields(FuzzRng& rng, std::vector<std::pair<std::string, std::string>>& expected) {
+std::string HeadWithRepeatedFields(FuzzRng& rng, std::vector<HeadField>& expected) {
   struct Field {
     std::string_view name;
     std::string_view lowerName;
@@ -3194,7 +3174,7 @@ std::string HeadWithRepeatedFields(FuzzRng& rng, std::vector<std::pair<std::stri
   head.append("\r\n");
   for (std::size_t fieldPos = 0; fieldPos < std::size(kFields); ++fieldPos) {
     if (seen[fieldPos]) {
-      expected.emplace_back(kFields[fieldPos].lowerName, values[fieldPos]);
+      expected.emplace_back(std::string(kFields[fieldPos].lowerName), values[fieldPos]);
     }
   }
   std::ranges::sort(expected);
@@ -3235,7 +3215,7 @@ constexpr std::string_view kAuditHeads[]{
 
 // The value of each field must be the combination of the non-empty values of its lines, in their order.
 TEST_F(HttpRequestViewTest, AuditRepeatedFieldsAreCombinedInOrder) {
-  std::vector<std::pair<std::string, std::string>> expected;
+  std::vector<HeadField> expected;
   std::size_t nbWrongHeads = 0;
   for (uint64_t seed = 0; seed < 2000; ++seed) {
     FuzzRng rng(seed + 7000000);
@@ -3285,7 +3265,7 @@ TEST_F(HttpRequestViewTest, AuditHeadParsingDoesNotDependOnReads) {
   };
 
   std::vector<std::string> heads(std::begin(kAuditHeads), std::end(kAuditHeads));
-  std::vector<std::pair<std::string, std::string>> unused;
+  std::vector<HeadField> unused;
   for (uint64_t seed = 0; seed < 150; ++seed) {
     FuzzRng rng(seed + 8000000);
     heads.push_back(HeadWithRepeatedFields(rng, unused));
