@@ -7,7 +7,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <deque>
 #include <limits>
 #include <memory>
 #include <random>
@@ -17,6 +16,7 @@
 #include <utility>
 
 #include "aeronet/city-hash.hpp"
+#include "aeronet/hpack-model.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-header-view.hpp"
 #include "aeronet/is-header-whitespace.hpp"
@@ -2421,45 +2421,6 @@ TEST(HpackHuffman, RoundTripsMixedLengthStrings) {
 // symbol under test at every bit position of strings long enough for both phases.
 namespace {
 
-// The bits of a Huffman string, written MSB first.
-class HuffmanBitWriter {
- public:
-  void append(uint32_t code, uint32_t nbBits) {
-    for (uint32_t bit = nbBits; bit != 0; --bit) {
-      appendBit(((code >> (bit - 1U)) & 1U) != 0);
-    }
-  }
-
-  void appendRepeated(uint32_t code, uint32_t nbBits, std::size_t count) {
-    for (std::size_t idx = 0; idx < count; ++idx) {
-      append(code, nbBits);
-    }
-  }
-
-  // Number of bits needed to complete the last byte.
-  [[nodiscard]] uint32_t nbMissingBits() const noexcept { return static_cast<uint32_t>((8U - (_nbBits % 8U)) % 8U); }
-
-  // Complete the last byte with 1s, as the EOS prefix a valid string ends with.
-  [[nodiscard]] vector<uint8_t> finish() {
-    append(0xFFU, nbMissingBits());
-    return _bytes;
-  }
-
- private:
-  void appendBit(bool set) {
-    if (_nbBits % 8U == 0) {
-      _bytes.push_back(0);
-    }
-    if (set) {
-      _bytes.back() = static_cast<uint8_t>(_bytes.back() | (0x80U >> (_nbBits % 8U)));
-    }
-    ++_nbBits;
-  }
-
-  vector<uint8_t> _bytes;
-  std::size_t _nbBits{0};
-};
-
 // RFC 7541 Appendix B.
 constexpr uint32_t kHuffmanCodeA = 0x3;  // 'a', 5 bits
 constexpr uint32_t kHuffmanCodeABits = 5;
@@ -3240,16 +3201,6 @@ namespace {
 
 using AuditError = HpackDecoder::DecodeResult::Error;
 
-// The bytes of a hex dump without spaces, as the RFC prints its examples.
-vector<uint8_t> FromHex(std::string_view hex) {
-  const auto nibble = [](char ch) { return static_cast<uint32_t>(ch <= '9' ? ch - '0' : ch - 'a' + 10); };
-  vector<uint8_t> bytes;
-  for (std::size_t pos = 0; pos + 1U < hex.size(); pos += 2U) {
-    bytes.push_back(static_cast<uint8_t>((nibble(hex[pos]) << 4U) | nibble(hex[pos + 1U])));
-  }
-  return bytes;
-}
-
 // Check that a block was decoded to exactly these fields, pseudo-header fields included.
 void ExpectFields(const HpackDecoder::DecodeResult& result, std::span<const http::HeaderView> fields) {
   ASSERT_TRUE(result.isSuccess()) << static_cast<int>(result.error);
@@ -3372,30 +3323,6 @@ constexpr http::HeaderView kResponseTable3[]{
 };
 
 constexpr uint32_t kResponseExamplesTableSize = 256;
-
-// C.4.1 to C.4.3.
-constexpr std::string_view kRequestsWithHuffmanHex[]{
-    "828684418cf1e3c2e5f23a6ba0ab90f4ff",
-    "828684be5886a8eb10649cbf",
-    "828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf",
-};
-
-// C.5.1 to C.5.3.
-constexpr std::string_view kResponsesWithoutHuffmanHex[]{
-    "4803333032580770726976617465611d4d6f6e2c203231204f637420323031332032303a31333a323120474d546e1768747470733a"
-    "2f2f7777772e6578616d706c652e636f6d",
-    "4803333037c1c0bf",
-    "88c1611d4d6f6e2c203231204f637420323031332032303a31333a323220474d54c05a04677a69707738666f6f3d4153444a4b4851"
-    "4b425a584f5157454f50495541585157454f49553b206d61782d6167653d333630303b2076657273696f6e3d31",
-};
-
-// C.6.1 to C.6.3.
-constexpr std::string_view kResponsesWithHuffmanHex[]{
-    "488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3",
-    "4883640effc1c0bf",
-    "88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdfcd5b3960d5af2708"
-    "7f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007",
-};
 
 }  // namespace
 
@@ -4219,366 +4146,7 @@ TEST(HpackAudit, EncoderEvictionBelowTheLookupIndexThreshold) {
   ASSERT_TRUE(decoder.decode(block).isSuccess());
 }
 
-// ---- The encoder, read by a decoder model written from RFC 7541 alone
-
-namespace {
-
-// RFC 7541 Appendix B, generated from the text of the RFC: the code and its number of bits for each symbol, EOS last.
-struct RfcHuffmanCode {
-  uint32_t code;
-  uint8_t nbBits;
-};
-
-constexpr RfcHuffmanCode kRfcHuffmanCodes[]{
-    {0x1ff8, 13},    {0x7fffd8, 23},   {0xfffffe2, 28}, {0xfffffe3, 28}, {0xfffffe4, 28},  {0xfffffe5, 28},
-    {0xfffffe6, 28}, {0xfffffe7, 28},  {0xfffffe8, 28}, {0xffffea, 24},  {0x3ffffffc, 30}, {0xfffffe9, 28},
-    {0xfffffea, 28}, {0x3ffffffd, 30}, {0xfffffeb, 28}, {0xfffffec, 28}, {0xfffffed, 28},  {0xfffffee, 28},
-    {0xfffffef, 28}, {0xffffff0, 28},  {0xffffff1, 28}, {0xffffff2, 28}, {0x3ffffffe, 30}, {0xffffff3, 28},
-    {0xffffff4, 28}, {0xffffff5, 28},  {0xffffff6, 28}, {0xffffff7, 28}, {0xffffff8, 28},  {0xffffff9, 28},
-    {0xffffffa, 28}, {0xffffffb, 28},  {0x14, 6},       {0x3f8, 10},     {0x3f9, 10},      {0xffa, 12},
-    {0x1ff9, 13},    {0x15, 6},        {0xf8, 8},       {0x7fa, 11},     {0x3fa, 10},      {0x3fb, 10},
-    {0xf9, 8},       {0x7fb, 11},      {0xfa, 8},       {0x16, 6},       {0x17, 6},        {0x18, 6},
-    {0x0, 5},        {0x1, 5},         {0x2, 5},        {0x19, 6},       {0x1a, 6},        {0x1b, 6},
-    {0x1c, 6},       {0x1d, 6},        {0x1e, 6},       {0x1f, 6},       {0x5c, 7},        {0xfb, 8},
-    {0x7ffc, 15},    {0x20, 6},        {0xffb, 12},     {0x3fc, 10},     {0x1ffa, 13},     {0x21, 6},
-    {0x5d, 7},       {0x5e, 7},        {0x5f, 7},       {0x60, 7},       {0x61, 7},        {0x62, 7},
-    {0x63, 7},       {0x64, 7},        {0x65, 7},       {0x66, 7},       {0x67, 7},        {0x68, 7},
-    {0x69, 7},       {0x6a, 7},        {0x6b, 7},       {0x6c, 7},       {0x6d, 7},        {0x6e, 7},
-    {0x6f, 7},       {0x70, 7},        {0x71, 7},       {0x72, 7},       {0xfc, 8},        {0x73, 7},
-    {0xfd, 8},       {0x1ffb, 13},     {0x7fff0, 19},   {0x1ffc, 13},    {0x3ffc, 14},     {0x22, 6},
-    {0x7ffd, 15},    {0x3, 5},         {0x23, 6},       {0x4, 5},        {0x24, 6},        {0x5, 5},
-    {0x25, 6},       {0x26, 6},        {0x27, 6},       {0x6, 5},        {0x74, 7},        {0x75, 7},
-    {0x28, 6},       {0x29, 6},        {0x2a, 6},       {0x7, 5},        {0x2b, 6},        {0x76, 7},
-    {0x2c, 6},       {0x8, 5},         {0x9, 5},        {0x2d, 6},       {0x77, 7},        {0x78, 7},
-    {0x79, 7},       {0x7a, 7},        {0x7b, 7},       {0x7ffe, 15},    {0x7fc, 11},      {0x3ffd, 14},
-    {0x1ffd, 13},    {0xffffffc, 28},  {0xfffe6, 20},   {0x3fffd2, 22},  {0xfffe7, 20},    {0xfffe8, 20},
-    {0x3fffd3, 22},  {0x3fffd4, 22},   {0x3fffd5, 22},  {0x7fffd9, 23},  {0x3fffd6, 22},   {0x7fffda, 23},
-    {0x7fffdb, 23},  {0x7fffdc, 23},   {0x7fffdd, 23},  {0x7fffde, 23},  {0xffffeb, 24},   {0x7fffdf, 23},
-    {0xffffec, 24},  {0xffffed, 24},   {0x3fffd7, 22},  {0x7fffe0, 23},  {0xffffee, 24},   {0x7fffe1, 23},
-    {0x7fffe2, 23},  {0x7fffe3, 23},   {0x7fffe4, 23},  {0x1fffdc, 21},  {0x3fffd8, 22},   {0x7fffe5, 23},
-    {0x3fffd9, 22},  {0x7fffe6, 23},   {0x7fffe7, 23},  {0xffffef, 24},  {0x3fffda, 22},   {0x1fffdd, 21},
-    {0xfffe9, 20},   {0x3fffdb, 22},   {0x3fffdc, 22},  {0x7fffe8, 23},  {0x7fffe9, 23},   {0x1fffde, 21},
-    {0x7fffea, 23},  {0x3fffdd, 22},   {0x3fffde, 22},  {0xfffff0, 24},  {0x1fffdf, 21},   {0x3fffdf, 22},
-    {0x7fffeb, 23},  {0x7fffec, 23},   {0x1fffe0, 21},  {0x1fffe1, 21},  {0x3fffe0, 22},   {0x1fffe2, 21},
-    {0x7fffed, 23},  {0x3fffe1, 22},   {0x7fffee, 23},  {0x7fffef, 23},  {0xfffea, 20},    {0x3fffe2, 22},
-    {0x3fffe3, 22},  {0x3fffe4, 22},   {0x7ffff0, 23},  {0x3fffe5, 22},  {0x3fffe6, 22},   {0x7ffff1, 23},
-    {0x3ffffe0, 26}, {0x3ffffe1, 26},  {0xfffeb, 20},   {0x7fff1, 19},   {0x3fffe7, 22},   {0x7ffff2, 23},
-    {0x3fffe8, 22},  {0x1ffffec, 25},  {0x3ffffe2, 26}, {0x3ffffe3, 26}, {0x3ffffe4, 26},  {0x7ffffde, 27},
-    {0x7ffffdf, 27}, {0x3ffffe5, 26},  {0xfffff1, 24},  {0x1ffffed, 25}, {0x7fff2, 19},    {0x1fffe3, 21},
-    {0x3ffffe6, 26}, {0x7ffffe0, 27},  {0x7ffffe1, 27}, {0x3ffffe7, 26}, {0x7ffffe2, 27},  {0xfffff2, 24},
-    {0x1fffe4, 21},  {0x1fffe5, 21},   {0x3ffffe8, 26}, {0x3ffffe9, 26}, {0xffffffd, 28},  {0x7ffffe3, 27},
-    {0x7ffffe4, 27}, {0x7ffffe5, 27},  {0xfffec, 20},   {0xfffff3, 24},  {0xfffed, 20},    {0x1fffe6, 21},
-    {0x3fffe9, 22},  {0x1fffe7, 21},   {0x1fffe8, 21},  {0x7ffff3, 23},  {0x3fffea, 22},   {0x3fffeb, 22},
-    {0x1ffffee, 25}, {0x1ffffef, 25},  {0xfffff4, 24},  {0xfffff5, 24},  {0x3ffffea, 26},  {0x7ffff4, 23},
-    {0x3ffffeb, 26}, {0x7ffffe6, 27},  {0x3ffffec, 26}, {0x3ffffed, 26}, {0x7ffffe7, 27},  {0x7ffffe8, 27},
-    {0x7ffffe9, 27}, {0x7ffffea, 27},  {0x7ffffeb, 27}, {0xffffffe, 28}, {0x7ffffec, 27},  {0x7ffffed, 27},
-    {0x7ffffee, 27}, {0x7ffffef, 27},  {0x7fffff0, 27}, {0x3ffffee, 26}, {0x3fffffff, 30},
-};
-static_assert(std::size(kRfcHuffmanCodes) == 257U);
-
-// RFC 7541 Appendix A, generated from the text of the RFC.
-constexpr http::HeaderView kRfcStaticTable[]{
-    {":authority", ""},
-    {":method", "GET"},
-    {":method", "POST"},
-    {":path", "/"},
-    {":path", "/index.html"},
-    {":scheme", "http"},
-    {":scheme", "https"},
-    {":status", "200"},
-    {":status", "204"},
-    {":status", "206"},
-    {":status", "304"},
-    {":status", "400"},
-    {":status", "404"},
-    {":status", "500"},
-    {"accept-charset", ""},
-    {"accept-encoding", "gzip, deflate"},
-    {"accept-language", ""},
-    {"accept-ranges", ""},
-    {"accept", ""},
-    {"access-control-allow-origin", ""},
-    {"age", ""},
-    {"allow", ""},
-    {"authorization", ""},
-    {"cache-control", ""},
-    {"content-disposition", ""},
-    {"content-encoding", ""},
-    {"content-language", ""},
-    {"content-length", ""},
-    {"content-location", ""},
-    {"content-range", ""},
-    {"content-type", ""},
-    {"cookie", ""},
-    {"date", ""},
-    {"etag", ""},
-    {"expect", ""},
-    {"expires", ""},
-    {"from", ""},
-    {"host", ""},
-    {"if-match", ""},
-    {"if-modified-since", ""},
-    {"if-none-match", ""},
-    {"if-range", ""},
-    {"if-unmodified-since", ""},
-    {"last-modified", ""},
-    {"link", ""},
-    {"location", ""},
-    {"max-forwards", ""},
-    {"proxy-authenticate", ""},
-    {"proxy-authorization", ""},
-    {"range", ""},
-    {"referer", ""},
-    {"refresh", ""},
-    {"retry-after", ""},
-    {"server", ""},
-    {"set-cookie", ""},
-    {"strict-transport-security", ""},
-    {"transfer-encoding", ""},
-    {"user-agent", ""},
-    {"vary", ""},
-    {"via", ""},
-    {"www-authenticate", ""},
-};
-static_assert(std::size(kRfcStaticTable) == 61U);
-
-// A field decoded by the model, with the representation it came in.
-struct ModelField {
-  enum class Representation : uint8_t { Indexed, WithIndexing, WithoutIndexing, NeverIndexed };
-
-  std::string name;
-  std::string value;
-  Representation representation;
-  uint64_t nameIndex;  // 0 for a literal name
-};
-
-// An HPACK decoder following the text of RFC 7541 and sharing nothing with the library: Huffman strings decoded bit
-// by bit from the table of the RFC, the dynamic table as a deque of strings, no HTTP validation. It also checks what
-// §4.2 requires from an encoder when the maximum size of the table changes between two blocks.
-class ModelHpackDecoder {
- public:
-  explicit ModelHpackDecoder(std::size_t maxTableSize) : _maxTableSize(maxTableSize), _limit(maxTableSize) {
-    // The code as a binary tree: a node per prefix of a code, the symbol at its leaf.
-    _nodes.emplace_back();
-    for (std::size_t symbol = 0; symbol < std::size(kRfcHuffmanCodes); ++symbol) {
-      uint32_t node = 0;
-      for (uint32_t bit = kRfcHuffmanCodes[symbol].nbBits; bit != 0; --bit) {
-        const std::size_t side = (kRfcHuffmanCodes[symbol].code >> (bit - 1U)) & 1U;
-        if (_nodes[node].next[side] == 0) {
-          _nodes[node].next[side] = static_cast<uint32_t>(_nodes.size());
-          _nodes.emplace_back();
-        }
-        node = _nodes[node].next[side];
-      }
-      _nodes[node].symbol = static_cast<int32_t>(symbol);
-    }
-  }
-
-  // A new SETTINGS_HEADER_TABLE_SIZE was acknowledged.
-  void setLimit(std::size_t limit) {
-    _limit = limit;
-    _smallestLimit = std::min(_smallestLimit, limit);
-  }
-
-  // Decode a block. Returns false on a decoding error, or if the encoder did not signal a reduced table size.
-  [[nodiscard]] bool decode(std::span<const std::byte> block, vector<ModelField>& fields) {
-    _data = block;
-    _pos = 0;
-    fields.clear();
-    bool fieldSeen = false;
-    std::size_t smallestUpdate = std::numeric_limits<std::size_t>::max();
-    while (_pos < _data.size()) {
-      const uint8_t firstByte = byteAt(_pos);
-      if ((firstByte & 0xE0U) == 0x20U) {
-        uint64_t size;
-        if (fieldSeen || !readInteger(5, size) || size > _limit) {
-          return false;
-        }
-        smallestUpdate = std::min(smallestUpdate, static_cast<std::size_t>(size));
-        _maxTableSize = static_cast<std::size_t>(size);
-        evict(0);
-        continue;
-      }
-      if (!fieldSeen) {
-        fieldSeen = true;
-        // §4.2: a table size reduced since the last block must have been signaled by now, with its smallest value.
-        if (_smallestLimit < _maxTableSizeAtLastBlock && smallestUpdate > _smallestLimit) {
-          return false;
-        }
-        if (_maxTableSize > _limit) {
-          return false;
-        }
-      }
-      ModelField field;
-      if ((firstByte & 0x80U) != 0) {
-        uint64_t index;
-        if (!readInteger(7, index) || index == 0 || !lookup(index, field.name, &field.value)) {
-          return false;
-        }
-        field.representation = ModelField::Representation::Indexed;
-        field.nameIndex = index;
-      } else {
-        const bool withIndexing = (firstByte & 0xC0U) == 0x40U;
-        if (withIndexing) {
-          field.representation = ModelField::Representation::WithIndexing;
-        } else if ((firstByte & 0xF0U) == 0x10U) {
-          field.representation = ModelField::Representation::NeverIndexed;
-        } else {
-          field.representation = ModelField::Representation::WithoutIndexing;
-        }
-        if (!readInteger(withIndexing ? 6 : 4, field.nameIndex)) {
-          return false;
-        }
-        if (field.nameIndex == 0 ? !readString(field.name) : !lookup(field.nameIndex, field.name, nullptr)) {
-          return false;
-        }
-        if (!readString(field.value)) {
-          return false;
-        }
-        if (withIndexing) {
-          // §4.4: evict until the entry fits, an entry larger than the table emptying it.
-          const std::size_t entrySize = field.name.size() + field.value.size() + 32U;
-          evict(entrySize);
-          if (entrySize <= _maxTableSize) {
-            _entries.emplace_front(field.name, field.value);
-            _tableSize += entrySize;
-          }
-        }
-      }
-      fields.push_back(std::move(field));
-    }
-    if (fieldSeen) {
-      _maxTableSizeAtLastBlock = _maxTableSize;
-      _smallestLimit = _limit;
-    }
-    return true;
-  }
-
-  [[nodiscard]] const std::deque<std::pair<std::string, std::string>>& entries() const noexcept { return _entries; }
-  [[nodiscard]] std::size_t tableSize() const noexcept { return _tableSize; }
-  [[nodiscard]] std::size_t maxTableSize() const noexcept { return _maxTableSize; }
-
- private:
-  struct HuffmanNode {
-    uint32_t next[2]{};  // 0 (the root, never a child): no code with this prefix
-    int32_t symbol{-1};
-  };
-
-  [[nodiscard]] uint8_t byteAt(std::size_t pos) const { return static_cast<uint8_t>(_data[pos]); }
-
-  // §5.1, with the pseudocode of the RFC.
-  bool readInteger(uint32_t prefixBits, uint64_t& value) {
-    const uint64_t prefixMax = (uint64_t{1} << prefixBits) - 1U;
-    value = byteAt(_pos++) & prefixMax;
-    if (value < prefixMax) {
-      return true;
-    }
-    for (uint32_t shift = 0; shift < 56U; shift += 7U) {
-      if (_pos == _data.size()) {
-        return false;
-      }
-      const uint8_t byte = byteAt(_pos++);
-      value += static_cast<uint64_t>(byte & 0x7FU) << shift;
-      if ((byte & 0x80U) == 0) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  // §5.2.
-  bool readString(std::string& str) {
-    if (_pos == _data.size()) {
-      return false;
-    }
-    const bool huffman = (byteAt(_pos) & 0x80U) != 0;
-    uint64_t length;
-    if (!readInteger(7, length) || length > _data.size() - _pos) {
-      return false;
-    }
-    const std::size_t end = _pos + static_cast<std::size_t>(length);
-    if (!huffman) {
-      str.assign(reinterpret_cast<const char*>(_data.data()) + _pos, static_cast<std::size_t>(length));
-      _pos = end;
-      return true;
-    }
-    uint32_t node = 0;
-    uint32_t nbBits = 0;  // of the symbol being read
-    bool onlyOnes = true;
-    for (; _pos < end; ++_pos) {
-      for (uint32_t bit = 8; bit != 0; --bit) {
-        const std::size_t side = (static_cast<uint32_t>(byteAt(_pos)) >> (bit - 1U)) & 1U;
-        node = _nodes[node].next[side];
-        if (node == 0) {
-          return false;  // not a code
-        }
-        ++nbBits;
-        onlyOnes = onlyOnes && side == 1U;
-        if (_nodes[node].symbol >= 0) {
-          if (_nodes[node].symbol == 256) {
-            return false;  // EOS in the string
-          }
-          str.push_back(static_cast<char>(_nodes[node].symbol));
-          node = 0;
-          nbBits = 0;
-          onlyOnes = true;
-        }
-      }
-    }
-    // A padding of less than 8 bits, the most significant bits of EOS (1s).
-    return nbBits < 8U && onlyOnes;
-  }
-
-  // §2.3.3.
-  bool lookup(uint64_t index, std::string& name, std::string* pValue) const {
-    if (index <= std::size(kRfcStaticTable)) {
-      name = kRfcStaticTable[index - 1U].name;
-      if (pValue != nullptr) {
-        *pValue = kRfcStaticTable[index - 1U].value;
-      }
-      return true;
-    }
-    index -= std::size(kRfcStaticTable) + 1U;
-    if (index >= _entries.size()) {
-      return false;
-    }
-    name = _entries[static_cast<std::size_t>(index)].first;
-    if (pValue != nullptr) {
-      *pValue = _entries[static_cast<std::size_t>(index)].second;
-    }
-    return true;
-  }
-
-  // §4.3, §4.4: evict the oldest entries until 'room' more bytes fit.
-  void evict(std::size_t room) {
-    while (!_entries.empty() && _tableSize + room > _maxTableSize) {
-      _tableSize -= _entries.back().first.size() + _entries.back().second.size() + 32U;
-      _entries.pop_back();
-    }
-  }
-
-  vector<HuffmanNode> _nodes;
-  std::deque<std::pair<std::string, std::string>> _entries;
-  std::span<const std::byte> _data;
-  std::size_t _pos{0};
-  std::size_t _tableSize{0};
-  std::size_t _maxTableSize;
-  std::size_t _maxTableSizeAtLastBlock{_maxTableSize};
-  std::size_t _limit;
-  std::size_t _smallestLimit{_limit};
-};
-
-void ExpectSameTable(const HpackDynamicTable& table, const ModelHpackDecoder& model) {
-  ASSERT_EQ(table.entryCount(), model.entries().size());
-  ASSERT_EQ(table.currentSizeBytes(), model.tableSize());
-  ASSERT_EQ(table.maxSizeBytes(), model.maxTableSize());
-  for (std::size_t idx = 0; idx < model.entries().size(); ++idx) {
-    ASSERT_EQ(table[static_cast<uint32_t>(idx)].name(), model.entries()[idx].first) << idx;
-    ASSERT_EQ(table[static_cast<uint32_t>(idx)].value(), model.entries()[idx].second) << idx;
-  }
-}
-
-}  // namespace
+// ---- The encoder, read by a decoder model written from RFC 7541 alone (aeronet/hpack-model.hpp)
 
 // The model decodes the examples of the RFC: it is a decoder of its own.
 TEST(HpackAudit, ModelDecoderDecodesAppendixC) {
@@ -4739,7 +4307,7 @@ TEST(HpackAudit, EncoderBlocksAreDecodedByTheModelUnderTableSizeChanges) {
         ASSERT_EQ(static_cast<int>(representation), 1 + static_cast<int>(fields[idx].mode)) << fields[idx].name;
       }
     }
-    ASSERT_NO_FATAL_FAILURE(ExpectSameTable(encoder.dynamicTable(), model)) << message;
+    ASSERT_EQ(TableDifference(encoder.dynamicTable(), model), "") << message;
     nbEvictingBlocks += model.entries().size() < entryCountBefore ? 1U : 0U;
 
     // The decoder of the library reads the same fields, and keeps the same table.
@@ -4757,7 +4325,7 @@ TEST(HpackAudit, EncoderBlocksAreDecodedByTheModelUnderTableSizeChanges) {
         ASSERT_EQ(result.decodedHeaders.headers.at(field.name), field.value) << field.name;
       }
     }
-    ASSERT_NO_FATAL_FAILURE(ExpectSameTable(decoder.dynamicTable(), model)) << message;
+    ASSERT_EQ(TableDifference(decoder.dynamicTable(), model), "") << message;
   }
   // The run went through evictions and size updates.
   EXPECT_GT(nbEvictingBlocks, 100U);
@@ -4820,7 +4388,7 @@ TEST(HpackAudit, IndexingPolicyAsSeenByTheModel) {
     for (const auto& [name, value] : model.entries()) {
       EXPECT_TRUE(name == "cookie" || name == "content-type" || name == "date" || name == "x-custom") << name;
     }
-    ASSERT_NO_FATAL_FAILURE(ExpectSameTable(encoder.dynamicTable(), model));
+    ASSERT_EQ(TableDifference(encoder.dynamicTable(), model), "");
   }
 }
 
@@ -4832,16 +4400,6 @@ TEST(HpackAudit, IndexingPolicyAsSeenByTheModel) {
 // not shorter than the raw one. The model reads and writes one bit at a time: they are compared on every small length.
 
 namespace {
-
-// The Huffman string of 'str', from the table of the RFC.
-vector<uint8_t> RfcHuffmanString(std::string_view str) {
-  HuffmanBitWriter writer;
-  for (const char ch : str) {
-    const RfcHuffmanCode code = kRfcHuffmanCodes[static_cast<uint8_t>(ch)];
-    writer.append(code.code, code.nbBits);
-  }
-  return writer.finish();
-}
 
 // Decode a field whose value is the given Huffman string with the decoder and with the model: the same strings are
 // refused, and the same value is decoded from the others.

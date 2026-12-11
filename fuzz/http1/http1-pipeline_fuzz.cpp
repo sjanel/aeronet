@@ -2,7 +2,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -19,23 +18,16 @@
 #include "aeronet/http-codec.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-method.hpp"
-#include "aeronet/http-request-view.hpp"
-#include "aeronet/http-response-writer.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/http-status-code.hpp"
-#include "aeronet/path-handlers.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/request-metrics.hpp"
-#include "aeronet/router.hpp"
 #include "aeronet/toupperlower.hpp"
+#include "fuzz-router.hpp"
 #include "http1-fuzz-dictionary.hpp"
 #include "http1-protocol-loopback.hpp"
 #include "http1-response-parser.hpp"
-
-#ifdef AERONET_ENABLE_ASYNC_HANDLERS
-#include "aeronet/request-task.hpp"
-#endif
 
 namespace aeronet {
 namespace {
@@ -74,69 +66,6 @@ HttpServerConfig MakeConfig(const ServerSetup& setup) {
   config.decompression.streamingDecompressionThresholdBytes = kStreamingDecompressionThreshold;
   config.validate();
   return config;
-}
-
-// A header or trailer field of a request, sorted by name then value.
-struct FieldView {
-  auto operator<=>(const FieldView&) const = default;
-
-  std::string_view name;
-  std::string_view value;
-};
-
-// What the server parsed of a request: its method, target, header fields and trailers (sorted), and body.
-std::string Describe(const HttpRequestView& req, std::string_view body) {
-  std::string out(http::MethodToStr(req.method()));
-  out.append(" ").append(req.path());
-  for (const auto& [key, value] : req.queryParamsRange()) {
-    out.append(" q:").append(key).append("=").append(value);
-  }
-  std::vector<FieldView> fields;
-  const auto appendSorted = [&fields, &out](const auto& fieldRange, std::string_view prefix) {
-    fields.clear();
-    for (const auto& [name, value] : fieldRange) {
-      fields.emplace_back(name, value);
-    }
-    std::ranges::sort(fields);
-    for (const FieldView& field : fields) {
-      out.append(prefix).append(field.name).append(":").append(field.value);
-    }
-  };
-  appendSorted(req.headers(), " h:");
-  appendSorted(req.trailers(), " t:");
-  out.append(" b:").append(body);
-  return out;
-}
-
-// The routes of the fuzzed server, answering what they parsed of their requests: a handler, a streaming handler and an
-// async handler reading its body as it is received.
-Router FuzzRouter() {
-  Router router;
-  router.setPath(http::kAllMethods, "/echo",
-                 [](const HttpRequestView& req) { return HttpResponse(Describe(req, req.body())); });
-  router.setPath(http::kAllMethods, "/stream",
-                 StreamingHandler{[](const HttpRequestView& req, HttpResponseWriter& writer) {
-                   const std::string description = Describe(req, req.body());
-                   writer.status(http::StatusCodeOK);
-                   writer.writeBody(std::string_view(description).substr(0, description.size() / 2U));
-                   writer.writeBody(std::string_view(description).substr(description.size() / 2U));
-                   writer.trailerAddLine("x-size", std::string_view(std::to_string(description.size())));
-                   writer.end();
-                 }});
-#ifdef AERONET_ENABLE_ASYNC_HANDLERS
-  router.setPath(http::kAllMethods, "/async", [](HttpRequestView& req) -> RequestTask<HttpResponse> {
-    std::string body;
-    while (req.hasMoreBody()) {
-      const std::string_view chunk = co_await req.readBodyAsync();
-      if (chunk.empty()) {
-        break;
-      }
-      body.append(chunk);
-    }
-    co_return HttpResponse(Describe(req, body));
-  });
-#endif
-  return router;
 }
 
 // A final response, as the server records it: its status, and whether its request is a HEAD one (without content).
@@ -233,7 +162,7 @@ std::vector<ParsedResponse> ParseOutput(std::string_view output, const std::vect
 // connection.
 ServedConnection Serve(std::string_view input, const std::vector<uint16_t>& readSizes, const ServerSetup& setup) {
   ServedConnection served;
-  test::Http1ProtocolLoopback loop(MakeConfig(setup), FuzzRouter());
+  test::Http1ProtocolLoopback loop(MakeConfig(setup), fuzz::FuzzRouter());
   loop.ctx.callbacks.metrics = [&served](const RequestMetrics& metrics) {
     served.events.push_back({.status = metrics.status, .headRequest = metrics.method == http::Method::HEAD});
   };
@@ -310,7 +239,7 @@ constexpr ServerSetup kDefaultSetup{
 };
 
 // Requests of the unit tests (pipelined, chunked with trailers, compressed, expecting 100 Continue, malformed,
-// smuggling attempts), each of them to the routes of FuzzRouter().
+// smuggling attempts), each of them to the routes of fuzz::FuzzRouter().
 std::vector<std::string> RequestSeeds() {
   std::vector<std::string> seeds{
       "GET /echo?a=1&b= HTTP/1.1\r\nHost: h\r\n\r\nHEAD /echo HTTP/1.1\r\nHost: h\r\n\r\n"

@@ -8,6 +8,8 @@ add_custom_target(aeronet-fuzz-tests)
 # each. Without a corpus database (~/.cache/fuzztest by default), ctest does not depend on earlier fuzzing sessions.
 function(aeronet_add_fuzz_test name)
   AeronetAddExecutable(${name} ${ARGN})
+  # The helpers shared by the fuzz tests (fuzz-router.hpp).
+  target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   link_fuzztest(${name})
   add_dependencies(aeronet-fuzz-tests ${name})
   add_test(NAME ${name} COMMAND ${name} --corpus_database=)
@@ -18,6 +20,14 @@ endfunction()
 
 if(AERONET_ENABLE_HTTP2)
   aeronet_add_fuzz_test(http2-frame_fuzz http2/http2-frame_fuzz.cpp LIBRARIES aeronet_http2)
+  # The HPACK model of the unit tests (aeronet/hpack-model.hpp) is the oracle.
+  aeronet_add_fuzz_test(hpack_fuzz http2/hpack_fuzz.cpp LIBRARIES aeronet_http2 aeronet_test_support)
+  aeronet_add_fuzz_test(http2-connection_fuzz http2/http2-connection_fuzz.cpp LIBRARIES aeronet_http2
+                        aeronet_test_support)
+  if(AERONET_ENABLE_HTTP_SERVER)
+    # The server answers in memory, as in the Http2ProtocolHandler tests.
+    aeronet_add_fuzz_test(http2-pipeline_fuzz http2/http2-pipeline_fuzz.cpp LIBRARIES aeronet_protocol_loopback)
+  endif()
 endif()
 
 aeronet_add_fuzz_test(http1-request-head_fuzz http1/http1-request-head_fuzz.cpp
