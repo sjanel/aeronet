@@ -251,36 +251,9 @@ jobs:
             libjsoncpp-dev uuid-dev libssl-dev libcurl4-openssl-dev \
             libprotobuf-dev protobuf-compiler llvm-23 llvm-23-tools
 
-      - name: Configure with Clang source-based coverage flags
+      - name: Configure with the coverage preset
         run: |
-          ./scripts/retry.sh cmake -S . -B ${BUILD_DIR} -G Ninja \
-            -D CMAKE_BUILD_TYPE=Debug \
-            -D AERONET_BUILD_TESTS=ON \
-            -D AERONET_ENABLE_TEST_HOOKS=ON \
-            -D AERONET_BUILD_EXAMPLES=OFF \
-            -D AERONET_BUILD_BENCHMARKS=OFF \
-            -D AERONET_ENABLE_ASAN=OFF \
-            -D AERONET_ENABLE_ADDITIONAL_MEMORY_CHECKS=OFF \
-            -D AERONET_ENABLE_CLANG_TIDY=OFF \
-            -D AERONET_ENABLE_GLAZE=ON \
-            -D AERONET_ENABLE_PROTOBUF=ON \
-            -D AERONET_ENABLE_HTML=ON \
-            -D AERONET_ENABLE_JS=ON \
-            -D AERONET_ENABLE_HTTP2=ON \
-            -D AERONET_ENABLE_BROTLI=ON \
-            -D AERONET_ENABLE_ZLIB=ON \
-            -D AERONET_ENABLE_ZSTD=ON \
-            -D AERONET_ENABLE_OPENTELEMETRY=ON \
-            -D AERONET_ENABLE_OPENSSL=ON \
-            -D AERONET_ENABLE_SPDLOG=ON \
-            -D AERONET_ENABLE_WEBSOCKET=ON \
-            -D AERONET_ENABLE_HTTP_CLIENT=ON \
-            -D AERONET_ENABLE_ASYNC_HANDLERS=ON \
-            -D CMAKE_C_COMPILER=clang-23 \
-            -D CMAKE_CXX_COMPILER=clang++-23 \
-            -D CMAKE_C_FLAGS="-DNDEBUG -fprofile-instr-generate -fcoverage-mapping -O0 -fno-omit-frame-pointer" \
-            -D CMAKE_CXX_FLAGS="-DNDEBUG -fprofile-instr-generate -fcoverage-mapping -O0 -fno-omit-frame-pointer" \
-            -D CMAKE_EXE_LINKER_FLAGS="-fprofile-instr-generate"
+          ./scripts/retry.sh cmake --preset coverage -B ${BUILD_DIR}
 
       - name: Build (coverage)
         run: cmake --build ${BUILD_DIR} --parallel
@@ -288,7 +261,8 @@ jobs:
       - name: Run unit tests (coverage)
         run: |
           # Use LLVM profile file per-process. Pattern will create one .profraw per test process
-          export LLVM_PROFILE_FILE="${{ github.workspace }}/coverage-%p.profraw"
+          # %m: each shared library embeds its own profile runtime and writes its own profile at exit
+          export LLVM_PROFILE_FILE="${{ github.workspace }}/coverage-%p-%m.profraw"
           ctest --test-dir ${BUILD_DIR} --timeout 60 -j --output-on-failure
 
       - name: Merge profile data and generate coverage reports
@@ -311,6 +285,10 @@ jobs:
           for ((i = 1; i < ${#COVERAGE_BINARIES[@]}; ++i)); do
             OBJECT_ARGS+=( -object "${COVERAGE_BINARIES[i]}" )
           done
+          # The library code lives in the shared libraries, not in the test binaries
+          while IFS= read -r lib; do
+            OBJECT_ARGS+=( -object "$lib" )
+          done < <(find aeronet -name 'libaeronet_*.so' -type f | sort)
 
           # Ignore patterns: test files, test_support, CompilerId, _deps, and generated protobuf
           IGNORE='(/test/|_test\.cpp$|test_support|CompilerId|_deps|generated/|static-string-view-helpers.hpp|internal/city_impl.hpp|internal/flat_hash_map.hpp|internal/bytell_hash_map.hpp|internal/city.hpp)'
