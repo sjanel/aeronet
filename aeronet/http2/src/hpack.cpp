@@ -745,25 +745,18 @@ bool HpackDynamicTable::add(std::string_view name, std::string_view value, std::
       return false;
     }
 
-    http::Header newEntry;
-    do {
-      http::Header evicted = evict();
-      if (newEntry.empty()) {
-        // reuse memory from the evicted entry to avoid a new malloc/free pair (name may be its name: a literal field
-        // whose name refers to the oldest entry)
-        newEntry = http::Header(std::move(evicted), name, value);
-      }
-    } while (_maxSizeBytes < _currentSizeBytes + entrySize);
-
-    // Add the entry after the eviction(s).
-    _entries.emplace_back(std::move(newEntry), tag);
+    // The new entry reuses the buffer of the oldest one, avoiding a malloc / free pair (name may be its name: a literal
+    // field whose name refers to the oldest entry). It is built before the other evictions, which free buffers that
+    // name may point into (RFC 7541 §4.4), and that never reach it: it fits in the table on its own.
+    _entries.emplace_back(evict(), name, value, tag);
+    _currentSizeBytes += entrySize;
+    while (_maxSizeBytes < _currentSizeBytes) {
+      evict();
+    }
   } else {
-    // Fast path (no eviction), construct then noexcept-move into the vector. Using push_back (noexcept move) instead of
-    // emplace_back avoids exception-handling code around the malloc inside the constructor, producing tighter codegen.
-    _entries.push_back(Entry{http::Header(name, value), tag});
+    _entries.emplace_back(name, value, tag);
+    _currentSizeBytes += entrySize;
   }
-
-  _currentSizeBytes += entrySize;
 
   return true;
 }

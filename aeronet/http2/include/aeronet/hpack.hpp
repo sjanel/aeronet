@@ -6,6 +6,7 @@
 #include <span>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 
 #include "aeronet/compiler-config.hpp"
 #include "aeronet/flat-hash-map.hpp"
@@ -83,8 +84,18 @@ class HpackDynamicTable {
   // instead would mean inserting at the front, which relocates every live entry on every single add.
   // Only the 16-byte Header handles move (with their tag); the name/value buffers they point at never do, so
   // string_views handed out by the decoder stay valid across add(), evict() and compact().
+  //
+  // add() constructs the new entry in place, in _entries: a Header built aside and moved there is read back right after
+  // its constructor wrote it, and the 64-bit load of its two 32-bit lengths cannot be forwarded from their two stores
+  // (store-to-load forwarding failure: the load waits until they reach the cache).
   struct Entry {
     using trivially_relocatable = amc::is_trivially_relocatable<http::Header>::type;
+
+    Entry(std::string_view name, std::string_view value, std::size_t tag) : header(name, value), tag(tag) {}
+
+    // Takes over the buffer of 'evicted' (see http::Header(Header&&, std::string_view, std::string_view)).
+    Entry(http::Header&& evicted, std::string_view name, std::string_view value, std::size_t tag)
+        : header(std::move(evicted), name, value), tag(tag) {}
 
     http::Header header;
     std::size_t tag;
