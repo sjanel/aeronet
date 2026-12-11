@@ -770,7 +770,7 @@ void Http1Pipeline::emitSimpleError(ConnectionIt cnxIt, http::StatusCode statusC
 
   // Answered: its header or body read timeout must not close the connection before the error response, queued behind
   // the output waiting for the socket, is written (keepAliveTimeout bounds that wait, see
-  // ConnectionIo::enableWritableInterest()).
+  // ConnectionMaintenance::closeExpiredKeepAliveConnections()).
   ctx.maintenance.stopHeaderReadTimer(state);
   ctx.maintenance.endRequestTimers(state);
   state.requestDrainAndClose();

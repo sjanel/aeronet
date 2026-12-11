@@ -197,7 +197,8 @@ void TunnelManager::refuseHttp1Tunnel(NativeHandle clientFd, std::size_t consume
   state.inBuffer.erase_front(consumedBytes);
   // Its response may wait for the socket, queued behind the responses to the requests pipelined before it: the
   // keep-alive deadline, removed while the tunnel was pending, bounds that wait again (see
-  // ConnectionIo::enableWritableInterest()). A client that never reads would keep the connection forever otherwise.
+  // ConnectionMaintenance::closeExpiredKeepAliveConnections()). A client that never reads would keep the connection
+  // forever otherwise.
   _ctx.maintenance.refreshKeepAliveDeadline(cnxIt);
   // Closed once its response is written (see SingleHttpServer::resumeDeferredInput()), not right away: the event or the
   // resolution refusing the tunnel would not expect it.

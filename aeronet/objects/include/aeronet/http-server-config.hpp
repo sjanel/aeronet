@@ -266,12 +266,12 @@ struct HttpServerConfig {
   // Slowloris / header read timeout mitigation
   // ===========================================
 
-  // Idle timeout for keep-alive connections (duration to wait for next request after previous response is fully
-  // sent). Once exceeded the server proactively closes the connection. It also bounds the time a response (buffered or
-  // a file) waits for a client that stopped reading it, keep-alive enabled or not: the connection is closed after
-  // keepAliveTimeout without any write progress. A client reading slowly but steadily is never closed. The open streams
-  // of an HTTP/2 connection have their own timeout instead (Http2Config::streamIdleTimeout).
-  // At least 1 ms. Default: 5000 ms.
+  // Idle timeout of a connection: duration to wait for its next request after the previous response is fully sent, for
+  // its first one after the accept, or for the next bytes of a partially received request. Once exceeded the server
+  // proactively closes the connection, keep-alive enabled or not. It also bounds the time a response (buffered or a
+  // file) waits for a client that stopped reading it: the connection is closed after keepAliveTimeout without any write
+  // progress. A client reading slowly but steadily is never closed. The open streams of an HTTP/2 connection have their
+  // own timeout instead (Http2Config::streamIdleTimeout). At least 1 ms. Default: 5000 ms.
   std::chrono::milliseconds keepAliveTimeout{std::chrono::milliseconds{5000}};
 
   // Maximum duration allowed to fully receive the HTTP/1.1 request headers (request line + headers + CRLFCRLF),
