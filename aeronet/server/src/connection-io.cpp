@@ -539,10 +539,8 @@ bool ConnectionIo::enableWritableInterest(ConnectionIt cnxIt) {
     state.waitingWritable = true;
     ++_nbWritableConnections;
     ++ctx.stats.deferredWriteEvents;
-    // The output now waits for its client: keepAliveTimeout bounds the time it may wait without progress, even when
-    // keep-alive is disabled (no deadline is armed then, and a client that never reads would keep its drain close
-    // pending forever).
-    ctx.maintenance.refreshKeepAliveDeadline(cnxIt);
+    // The output now waits for its client: the keep-alive deadline of the connection bounds the time it may wait
+    // without progress (see ConnectionMaintenance::closeExpiredKeepAliveConnections()).
     return true;
   }
   // Cannot register for EPOLLOUT so buffered data will never be flushed.

@@ -843,6 +843,41 @@ TEST(HttpKeepAlive, SlowSynchronousHandlerDoesNotExpireItsConnection) {
   });
 }
 
+// keepAliveTimeout bounds the idleness of a connection with keep-alive disabled too, the read timeouts being disabled
+// by default: a client that does not send its request, or stalls in its head or its body, is closed, and does not hold
+// a drain forever.
+TEST(HttpKeepAlive, DisabledKeepAliveStillClosesIdleConnections) {
+  test::TestServer server(HttpServerConfig{}.withKeepAliveMode(false).withKeepAliveTimeout(100ms));
+  server.router().setDefault([](const HttpRequestView& req) { return req.makeResponse(req.body()); });
+
+  std::vector<test::ClientConnection> clients;
+  for (const std::string_view sent : {
+           std::string_view{},
+           std::string_view{"GET / HTTP/1.1\r\nho"},
+           std::string_view{"POST / HTTP/1.1\r\nhost: x\r\ncontent-length: 10\r\n\r\nabc"},
+       }) {
+    clients.emplace_back(server.port());
+    test::sendAll(clients.back().fd(), sent);
+  }
+  EXPECT_TRUE(test::DrainEndsWithin(server.server, 10s));
+  for (const test::ClientConnection& client : clients) {
+    EXPECT_TRUE(test::WaitForPeerClose(client.fd(), 1s));
+  }
+}
+
+// A configuration update disabling keep-alive does not keep the idle connections forever.
+TEST(HttpKeepAlive, IdleConnectionClosesAfterAnUpdateDisablingKeepAlive) {
+  ts.router().setDefault([](const HttpRequestView& req) { return HttpResponse(Format("ECHO{}", req.path())); });
+  test::ClientConnection cnx(port);
+  test::sendAll(cnx.fd(), "GET /one HTTP/1.1\r\nhost: x\r\n\r\n");
+  ASSERT_TRUE(test::recvWithTimeout(cnx.fd()).contains("ECHO/one"));
+
+  // In this order: with keep-alive still enabled, the short timeout would close the connection before the update.
+  auto keepAliveModeScope = makeKeepAliveModeScope(false);
+  auto timeoutScope = makeKeepAliveTimeoutScope(100ms);
+  EXPECT_TRUE(test::WaitForPeerClose(cnx.fd(), 10s));
+}
+
 TEST(HttpKeepAlive, EmptyBodyResponseCarriesContentLengthZeroAndReusesConnection) {
   // An empty-body response must declare Content-Length: 0 so a keep-alive client can frame the (zero-length)
   // body immediately and reuse the connection, instead of waiting for the idle timeout / connection close.

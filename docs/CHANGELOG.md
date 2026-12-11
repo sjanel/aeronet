@@ -14,6 +14,8 @@ All notable changes to aeronet are documented in this file.
 
 ### Bug fixes
 
+- **`keepAliveTimeout` closes idle HTTP/1.1 connections with `enableKeepAlive` set to `false` too**: a connection that did not send its request, or stalled in its head or body, was kept forever (the read timeouts are disabled by default), as were the idle connections of a configuration update disabling keep-alive, and a drain without deadline never ended. See [Connections and keep-alive](guides/server-lifecycle.md#connections-and-keep-alive).
+
 Found by the new fuzz tests, and by a review of their fixes.
 
 - **Requests answered the same way whatever their reads**: a head over `maxHeaderBytes` is malformed (`400`) for a bare CR or LF in its first `maxHeaderBytes + 1` bytes, too large (`414`, `431`) otherwise, and the same holds for the trailers of a chunked body (with the same `400` message). Both depended on where the reads cut the request. See [Line endings](guides/requests.md#line-endings).

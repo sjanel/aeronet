@@ -16,8 +16,6 @@ void SingleHttpServer::installHttp2Handler(NativeHandle clientFd, ConnectionStat
   // The header read timer bounds the reception of an HTTP/1.1 request head: the one started for the request expected
   // since the accept (or since the first bytes of the preface) does not apply to the HTTP/2 connection.
   _ctx.maintenance.stopHeaderReadTimer(state);
-  // Persistent from now on, even with keep-alive disabled (no deadline is armed then), and maybe without another event.
-  _ctx.maintenance.refreshKeepAliveDeadline(_ctx.connections.iterator(clientFd));
 }
 
 }  // namespace aeronet
