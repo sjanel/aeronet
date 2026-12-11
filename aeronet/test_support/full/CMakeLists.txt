@@ -5,7 +5,7 @@ if(NOT AERONET_ENABLE_OPENSSL)
 endif()
 
 if(NOT AERONET_ENABLE_HTTP2)
-    list(REMOVE_ITEM AERONET_FULL_TEST_SUPPORT_SRC_LIST src/test_tls_http2_client.cpp)
+    list(REMOVE_ITEM AERONET_FULL_TEST_SUPPORT_SRC_LIST src/hpack-model.cpp src/test_tls_http2_client.cpp)
 endif()
 
 if(NOT AERONET_ENABLE_HTTP_SERVER)

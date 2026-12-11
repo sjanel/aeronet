@@ -129,7 +129,7 @@ None of these gains is proven: measure before changing code.
   - **Infrastructure**: done ([Fuzzing](development/testing.md#fuzzing)): unit-test mode in CI, fuzzing nightly, first target the HTTP/2 frame header.
   - **Properties** beyond crashes: same result for any split of the input into reads, round trips, bounded buffers. Each finding becomes a regression test.
   - **HTTP/1.1**: done: `initTrySetHead`, the whole `Http1Pipeline` through the in-memory `Http1ProtocolLoopback`, client `Http1ResponseParser`. 8 bugs fixed.
-  - **HTTP/2**: frame parsers, HPACK (round trip, nghttp2 as oracle), `Http2Connection::processInput` with structured frame sequences (flow control, stream limits, flood bounds), `Http2ProtocolLoopback`.
+  - **HTTP/2**: done: frame parsers, HPACK against the RFC 7541 model of the unit tests, `Http2Connection` as server and client with structured frame sequences, the whole server through `Http2ProtocolHandler`. Next: h2c with prior knowledge, nghttp2 as a second HPACK oracle.
   - **WebSocket**: `ParseFrame`, UTF-8 against a scalar reference, `WebSocketHandler::processInput` (fragmentation, permessage-deflate bombs), upgrade handshakes.
   - **Later**: HTTP/1.1 vs HTTP/2 parity, multipart, Range, cookies, JWT, SIMD vs scalar kernels, OSS-Fuzz.
 
