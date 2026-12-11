@@ -215,7 +215,7 @@ class SingleHttpServer {
   // - Exceptions escaping the callback are caught and ignored to preserve server stability.
   void setParserErrorCallback(ParserErrorCallback cb);
 
-  // Install a callback invoked after completing each request (including errors).
+  // Install a callback invoked after completing each request (including errors, once its head is parsed).
   // Semantics:
   //   - Callback is executed in the server's event loop thread after the response
   //     has been fully sent.

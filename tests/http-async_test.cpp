@@ -1509,6 +1509,33 @@ TEST(HttpAsyncHandlers, HandlerThrowingWhenCalledBeforeItsBodyGoesThroughThePipe
   EXPECT_EQ(metricsBytesIn.load(), 0U);
 }
 
+// Recorded once: not again when the abandoned handler completes.
+TEST(HttpAsyncHandlers, TimedOutHandlerIsCountedInTheRequestMetrics) {
+  // Before the server, which waits for the deferred work when destroyed.
+  std::atomic_bool allow{false};
+  std::string recorded;
+  {
+    test::TestServer server{HttpServerConfig{}.withPollInterval(5ms)};
+    server.server.setMetricsCallback([&recorded](const RequestMetrics& metrics) {
+      recorded.append(Format("{} {} {}\n", metrics.path, metrics.status, metrics.bytesIn));
+    });
+    server.router()
+        .setPath(http::Method::POST, "/slow",
+                 [&allow](HttpRequestView& req) -> RequestTask<HttpResponse> {
+                   co_await req.deferWork([&allow] { WaitFor(allow); });
+                   co_return HttpResponse("late");
+                 })
+        .timeout(50ms);
+
+    test::ClientConnection client(server.port());
+    test::sendAll(client.fd(), PostHead("/slow", 10) + "abc");
+    const std::string resp = test::recvUntilClosed(client.fd(), std::chrono::seconds{3});
+    EXPECT_TRUE(resp.starts_with("HTTP/1.1 408")) << resp;
+    allow.store(true, std::memory_order_release);
+  }
+  EXPECT_EQ(recorded, "/slow 408 0\n");
+}
+
 // keepAliveTimeout bounds a stalled upload as on a synchronous route, whether the handler awaits the body or already
 // completed (it is then answered once its body is received).
 TEST(HttpAsyncHandlers, StalledUploadIsClosedByTheKeepAliveTimeout) {

@@ -5,9 +5,14 @@
 #include <string_view>
 #include <utility>
 
+#include "aeronet/chrono-lite.hpp"
+#include "aeronet/format-lite.hpp"
+#include "aeronet/http-method.hpp"
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-server-config.hpp"
+#include "aeronet/http-status-code.hpp"
+#include "aeronet/request-metrics.hpp"
 #include "aeronet/router.hpp"
 #include "http1-protocol-loopback.hpp"
 
@@ -47,6 +52,14 @@ std::string ServeAnyReads(std::string_view input, const HttpServerConfig& config
   loop.closeClient();
   EXPECT_EQ(loop.takeOutput(), whole) << "byte by byte";
   return whole;
+}
+
+// Records the metrics of the requests of the connection, a line each.
+void RecordMetrics(test::Http1ProtocolLoopback& loop, std::string& recorded) {
+  loop.ctx.callbacks.metrics = [&recorded](const RequestMetrics& metrics) {
+    recorded.append(Format("{} {} {} agent={} in={} reused={}\n", http::MethodToStr(metrics.method), metrics.path,
+                           metrics.status, metrics.userAgent, metrics.bytesIn, metrics.reusedConnection ? 1 : 0));
+  };
 }
 
 constexpr std::string_view kChunkedHead = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
@@ -94,6 +107,61 @@ TEST(Http1PipelineTest, TrailersOverTheLimitAreRejectedTheSameWayWhateverTheRead
   // So is an invalid trailer line too long, whether its end is received or not.
   EXPECT_TRUE(ServeAnyReads(std::string(kChunkedHead).append("0\r\nx b: ").append(200, 'v').append("\r\n\r\n"), config)
                   .starts_with("HTTP/1.1 431"));
+}
+
+// A request answered by an error is recorded once its head is parsed.
+TEST(Http1PipelineTest, ErrorsAreRecordedInTheRequestMetrics) {
+  static constexpr struct {
+    std::string_view request;  // after its Host and User-Agent headers
+    http::StatusCode status;
+  } kCases[]{
+      {"Content-Length: 17\r\n\r\n", http::StatusCodePayloadTooLarge},
+      {"Content-Length: 1x\r\n\r\n", http::StatusCodeBadRequest},
+      {"Expect: something\r\n\r\n", http::StatusCodeExpectationFailed},
+      {"Transfer-Encoding: gzip, chunked\r\n\r\n", http::StatusCodeNotImplemented},
+      {"Transfer-Encoding: chunked\r\n\r\nzz\r\n", http::StatusCodeBadRequest},
+      {"Transfer-Encoding: chunked\r\n\r\n11\r\n", http::StatusCodePayloadTooLarge},
+  };
+  for (const auto& [request, status] : kCases) {
+    SCOPED_TRACE(request);
+    test::Http1ProtocolLoopback loop(HttpServerConfig{}.withMaxBodyBytes(16), EchoBodyRouter());
+    std::string recorded;
+    RecordMetrics(loop, recorded);
+    loop.feed(Format("GET /first HTTP/1.1\r\nHost: x\r\n\r\nPOST /error HTTP/1.1\r\nHost: x\r\nUser-Agent: ua\r\n{}",
+                     request));
+    EXPECT_EQ(recorded, Format("GET /first 200 agent= in=0 reused=0\nPOST /error {} agent=ua in=0 reused=1\n", status));
+  }
+}
+
+// The request view then holds the previous request.
+TEST(Http1PipelineTest, RejectedHeadsAreNotRecordedInTheRequestMetrics) {
+  for (const std::string_view head : {"GET  HTTP/1.1\r\nHost: x\r\n\r\n", "GET / HTTP/1.1\r\n\r\n", "GET\n"}) {
+    SCOPED_TRACE(head);
+    test::Http1ProtocolLoopback loop(HttpServerConfig{}, EchoBodyRouter());
+    std::string recorded;
+    RecordMetrics(loop, recorded);
+    loop.feed("GET /first HTTP/1.1\r\nHost: x\r\n\r\n");
+    loop.feed(head);
+    EXPECT_TRUE(loop.takeOutput().contains("HTTP/1.1 400"));
+    EXPECT_EQ(recorded, "GET /first 200 agent= in=0 reused=0\n");
+  }
+}
+
+// The head moved since it was parsed: the request served before it was erased from the input buffer.
+TEST(Http1PipelineTest, BodyReadTimeoutIsRecordedWithItsRequest) {
+  test::Http1ProtocolLoopback loop(
+      HttpServerConfig{}.withBodyReadTimeout(std::chrono::seconds{1}).withKeepAliveTimeout(std::chrono::hours{2}),
+      EchoBodyRouter());
+  loop.ctx.connections.now = std::chrono::steady_clock::now();
+  std::string recorded;
+  RecordMetrics(loop, recorded);
+  loop.feed(
+      "GET /first HTTP/1.1\r\nHost: x\r\n\r\n"
+      "POST /stalled HTTP/1.1\r\nHost: x\r\nUser-Agent: ua\r\nContent-Length: 10\r\n\r\nabc");
+  loop.ctx.connections.now += std::chrono::hours{1};
+  loop.ctx.maintenance.sweepIdleConnections();
+  EXPECT_TRUE(loop.takeOutput().contains("HTTP/1.1 408"));
+  EXPECT_EQ(recorded, "GET /first 200 agent= in=0 reused=0\nPOST /stalled 408 agent=ua in=0 reused=1\n");
 }
 
 }  // namespace aeronet::internal

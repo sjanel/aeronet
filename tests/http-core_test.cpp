@@ -6019,6 +6019,44 @@ TEST(HttpBodyReadTimeout, AppliesToPipelinedRequest) {
   EXPECT_TRUE(resp.ends_with("got 0123456789")) << resp;
 }
 
+// The read timers of a request received in part behind another one start once the latter is answered.
+TEST(HttpReadTimeouts, DoNotCountTheHandlerOfTheRequestPipelinedBefore) {
+  static constexpr std::chrono::milliseconds kReadTimeout{100};
+  using TimePoint = std::chrono::steady_clock::time_point;
+  std::atomic<TimePoint> handlerEnd;
+  std::atomic<TimePoint> timeoutTime;
+  test::TestServer server(HttpServerConfig{}.withHeaderReadTimeout(kReadTimeout).withBodyReadTimeout(kReadTimeout));
+  server.router().setDefault([&handlerEnd](const HttpRequestView& req) {
+    std::this_thread::sleep_for(kReadTimeout + 50ms);
+    handlerEnd.store(std::chrono::steady_clock::now());
+    return req.makeResponse("ok");
+  });
+  server.server.setParserErrorCallback(
+      [&timeoutTime](http::StatusCode) { timeoutTime.store(std::chrono::steady_clock::now()); });
+
+  static constexpr std::string_view kPostLine = "POST /next HTTP/1.1\r\nHost: x\r\nContent-Length: 20000\r\n";
+  const std::string large(2UL * HttpServerConfig{}.minReadChunkBytes, 'a');  // received in several reads of an event
+  const std::string partialRequests[]{
+      "GE",
+      "GET /next HTTP/1.1\r\nHo",
+      Format("{}\r\n01234", kPostLine),
+      Format("{}\r\n{}", kPostLine, large),
+      // Head received in several reads too.
+      Format("{}X-Large: {}\r\n\r\n{}", kPostLine, std::string_view(large).substr(0, 5000), large),
+  };
+  for (const std::string& partialRequest : partialRequests) {
+    SCOPED_TRACE(partialRequest.substr(0, 100));
+    test::ClientConnection cnx(server.port());
+    test::sendAll(cnx.fd(), Format("GET /slow HTTP/1.1\r\nHost: x\r\n\r\n{}", partialRequest));
+    const test::ReceivedUntilEnd received = test::RecvUntilEnd(cnx.fd(), 4s);
+    EXPECT_TRUE(received.data.starts_with("HTTP/1.1 200")) << received.data;
+    EXPECT_TRUE(received.data.contains("HTTP/1.1 408")) << received.data;
+    EXPECT_EQ(received.end, test::ReceivedUntilEnd::End::Closed);
+    EXPECT_GE((timeoutTime.load() - handlerEnd.load()).count(), TimePoint::duration(kReadTimeout - 1ms).count());
+  }
+  server.server.setParserErrorCallback({});
+}
+
 // Same for the per-route request timeout, enforced by the maintenance sweep: here the body of the pipelined request
 // never comes.
 TEST(HttpRouteTimeout, AppliesToPipelinedRequest) {
