@@ -2,6 +2,7 @@
 
 #include <cassert>
 #include <cstdint>
+#include <utility>
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/connection-state.hpp"
@@ -77,10 +78,12 @@ class ConnectionMaintenance {
       startHeaderReadTimer(state);
     }
     if (state.waitingForBody) {
-      state.bodyLastActivityMs = static_cast<uint32_t>(
-          std::chrono::duration_cast<std::chrono::milliseconds>(now - state.headerStartTp).count());
+      RecordBodyProgress(state, now);
     }
   }
+
+  // Restarts from now the header or body read timer of a request received in part behind the ones just answered.
+  static void RestartReadTimer(ConnectionState& state) noexcept;
 
   void clearRequestDeadline(ConnectionState& state) noexcept {
     if (state.requestDeadlineMs != ConnectionState::kInactiveRelativeMs) {
@@ -146,6 +149,15 @@ class ConnectionMaintenance {
   void sweepIdleConnections();
 
  private:
+  // Body read progress at 'time', ignored if older than the last one ('time' may precede RestartReadTimer()).
+  static void RecordBodyProgress(ConnectionState& state, std::chrono::steady_clock::time_point time) noexcept {
+    const auto progressMs = std::chrono::duration_cast<std::chrono::milliseconds>(time - state.headerStartTp).count();
+    if (state.bodyLastActivityMs == ConnectionState::kInactiveRelativeMs ||
+        std::cmp_greater(progressMs, state.bodyLastActivityMs)) {
+      state.bodyLastActivityMs = progressMs > 0 ? static_cast<uint32_t>(progressMs) : 0U;
+    }
+  }
+
   // trackBodyReception() of a body awaited, or still awaited.
   void updateBodyReception(ConnectionState& state, bool bodyReady) noexcept;
 

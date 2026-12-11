@@ -341,8 +341,17 @@ void ConnectionMaintenance::updateBodyReception(ConnectionState& state, bool bod
     ++_sweepState.bodyReadConnections;
     state.waitingForBody = true;
   }
-  state.bodyLastActivityMs = static_cast<uint32_t>(
-      std::chrono::duration_cast<std::chrono::milliseconds>(state.lastActivity - state.headerStartTp).count());
+  RecordBodyProgress(state, state.lastActivity);
+}
+
+void ConnectionMaintenance::RestartReadTimer(ConnectionState& state) noexcept {
+  assert(state.parsingHeaders || state.waitingForBody);
+  const auto now = std::chrono::steady_clock::now();
+  if (state.parsingHeaders) {
+    state.headerStartTp = now;
+  } else {
+    RecordBodyProgress(state, now);
+  }
 }
 
 void ConnectionMaintenance::trackRequestDeadline(ConnectionState& state,

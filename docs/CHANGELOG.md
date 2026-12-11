@@ -15,6 +15,7 @@ All notable changes to aeronet are documented in this file.
 ### Bug fixes
 
 - **`keepAliveTimeout` closes idle HTTP/1.1 connections with `enableKeepAlive` set to `false` too**: a connection that did not send its request, or stalled in its head or body, was kept forever (the read timeouts are disabled by default), as were the idle connections of a configuration update disabling keep-alive, and a drain without deadline never ended. See [Connections and keep-alive](guides/server-lifecycle.md#connections-and-keep-alive).
+- **`headerReadTimeout` and `bodyReadTimeout` no longer count the handler of the previous pipelined request**: a request received in part behind a slow one was answered `408` at once. See [Limits and timeouts](guides/requests.md#limits-and-timeouts).
 
 Found by the new fuzz tests, and by a review of their fixes.
 

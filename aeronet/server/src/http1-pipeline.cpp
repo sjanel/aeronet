@@ -28,6 +28,7 @@
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/http-version.hpp"
 #include "aeronet/https-redirect.hpp"
+#include "aeronet/internal/connection-maintenance.hpp"
 #include "aeronet/internal/server-context.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/memory-utils-sv.hpp"
@@ -195,6 +196,7 @@ bool Http1Pipeline::serveRequests(ConnectionIt cnxIt) {
   ConsumedInputRAII consumedInput(state.inBuffer);
   // The responses are batched until the last request of the input (see ConnectionIo::batchOutputOf()).
   ctx.io.batchOutputOf(&state);
+  bool startedReadTimer = false;
   do {
     std::span<char> input = consumedInput.remaining();
     // Do not parse the next pipelined request while a file is being sent, or while output waits for the socket: the
@@ -238,6 +240,7 @@ bool Http1Pipeline::serveRequests(ConnectionIt cnxIt) {
     // for the socket (above): its client is not responsible for that time.
     if (state.headerStartTp.time_since_epoch().count() == 0) {
       ctx.maintenance.startHeaderReadTimer(state);
+      startedReadTimer = true;
     }
     // If we don't have enough bytes for the minimum request line, wait for more data, unless they can no longer start
     // one (a bare CR or LF): answered right away, like the start of a longer head, not once a timeout expires.
@@ -382,6 +385,10 @@ bool Http1Pipeline::serveRequests(ConnectionIt cnxIt) {
 #endif
   } while (!state.isAnyCloseRequested());
 
+  // Started at the last activity, before the handlers run by this call.
+  if (startedReadTimer && (state.parsingHeaders || state.waitingForBody)) {
+    ConnectionMaintenance::RestartReadTimer(state);
+  }
   return state.isAnyCloseRequested();
 }
 
