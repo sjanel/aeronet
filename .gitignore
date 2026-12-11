@@ -15,6 +15,7 @@ benchmarks/scripted-servers/static/large.bin
 ws-results/
 
 # IDE / editor
+CMakeUserPresets.json
 .idea/
 .vscode/
 

@@ -94,7 +94,6 @@ None of these gains is proven: measure before changing code.
 ### Medium priority
 
 - **Cold file reads** block the whole event loop for 80 µs to 0.8 ms per page-cache miss: [design notes](#asynchronous-reads-of-cold-files).
-- **HPACK dynamic table insertion stall**: with indexed fields whose value changes each response, `HpackDynamicTable::add()` is 1.3% of retired ops but 9% of cycles (Zen 5, h2c). The cost sits right after the `Header` constructor reusing the evicted buffer, with no realloc. Check in order: building the entry in place in `_entries`, sampling skid (IBS), the memmove of `evict()`. Judge with `BM_HpackEncodeResponsesOverflowingDynamicTable`, `http_bench2-request`, then `/headers` end to end.
 - **HTTP/2 stream lookup and layout**: benchmark lookup, DATA / WINDOW_UPDATE and close churn from 1 to 10k streams, then choose between the flat hash map, a recent-stream cache, denser indexing and a hot / cold split.
 - **TCP cork policy**: count packets and syscalls with and without `TcpCorkGuard`. Without `TCP_NODELAY` nothing is corked, so files above `inlineFileThresholdBytes` can wait 40 ms for an ACK. Corking them removed the waits up to 140 KB, but gave 64 KiB files a p99 of 36 ms (1.1 ms without): understand that first.
 

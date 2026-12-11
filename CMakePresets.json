@@ -1,0 +1,182 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "dev",
+      "hidden": true,
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "AERONET_BUILD_SHARED": "ON"
+      }
+    },
+    {
+      "name": "no-bench-frameworks",
+      "hidden": true,
+      "cacheVariables": {
+        "AERONET_BENCH_ENABLE_OATPP": "OFF",
+        "AERONET_BENCH_ENABLE_DROGON": "OFF",
+        "AERONET_BENCH_ENABLE_HTTPLIB": "OFF",
+        "AERONET_BENCH_ENABLE_PISTACHE": "OFF",
+        "AERONET_BENCH_ENABLE_CROW": "OFF",
+        "AERONET_BENCH_ENABLE_BEAST": "OFF",
+        "AERONET_BENCH_ENABLE_UWEBSOCKETS": "OFF"
+      }
+    },
+    {
+      "name": "debug",
+      "displayName": "Debug",
+      "inherits": [
+        "no-bench-frameworks",
+        "dev"
+      ],
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "AERONET_BUILD_BENCHMARKS": "ON"
+      }
+    },
+    {
+      "name": "minimal",
+      "displayName": "Debug - optional features off",
+      "inherits": "debug",
+      "binaryDir": "${sourceDir}/build-off",
+      "cacheVariables": {
+        "AERONET_ENABLE_SPDLOG": "OFF",
+        "AERONET_ENABLE_OPENSSL": "OFF",
+        "AERONET_ENABLE_BROTLI": "OFF",
+        "AERONET_ENABLE_ZLIB": "OFF",
+        "AERONET_ENABLE_ZSTD": "OFF",
+        "AERONET_ENABLE_OPENTELEMETRY": "OFF",
+        "AERONET_ENABLE_GLAZE": "OFF",
+        "AERONET_ENABLE_PROTOBUF": "OFF",
+        "AERONET_ENABLE_HTML": "OFF",
+        "AERONET_ENABLE_WEBSOCKET": "OFF",
+        "AERONET_ENABLE_HTTP2": "OFF",
+        "AERONET_ENABLE_ASYNC_HANDLERS": "OFF"
+      }
+    },
+    {
+      "name": "asan",
+      "displayName": "Debug - Address/UB sanitizers",
+      "inherits": "dev",
+      "binaryDir": "${sourceDir}/build-asan",
+      "cacheVariables": {
+        "AERONET_ENABLE_ASAN": "ON",
+        "AERONET_ENABLE_ADDITIONAL_MEMORY_CHECKS": "ON",
+        "AERONET_BUILD_BENCHMARKS": "OFF"
+      }
+    },
+    {
+      "name": "tidy",
+      "displayName": "Debug - clang-tidy (needs Clang)",
+      "inherits": "debug",
+      "binaryDir": "${sourceDir}/build-tidy",
+      "cacheVariables": {
+        "AERONET_ENABLE_CLANG_TIDY": "ON"
+      }
+    },
+    {
+      "name": "release",
+      "displayName": "Release",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "AERONET_BUILD_TESTS": "OFF",
+        "AERONET_BUILD_EXAMPLES": "OFF"
+      }
+    },
+    {
+      "name": "profiling",
+      "displayName": "Release - symbols and frame pointers",
+      "description": "Release with debug symbols and frame pointers, for Linux perf",
+      "inherits": [
+        "no-bench-frameworks",
+        "release"
+      ],
+      "binaryDir": "${sourceDir}/build-profiling",
+      "cacheVariables": {
+        "CMAKE_C_FLAGS": "-g -fno-omit-frame-pointer",
+        "CMAKE_CXX_FLAGS": "-g -fno-omit-frame-pointer",
+        "AERONET_BUILD_SHARED": "ON",
+        "AERONET_BUILD_BENCHMARKS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "debug",
+      "configurePreset": "debug"
+    },
+    {
+      "name": "minimal",
+      "configurePreset": "minimal"
+    },
+    {
+      "name": "asan",
+      "configurePreset": "asan"
+    },
+    {
+      "name": "tidy",
+      "configurePreset": "tidy"
+    },
+    {
+      "name": "release",
+      "configurePreset": "release"
+    },
+    {
+      "name": "profiling",
+      "configurePreset": "profiling"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "debug",
+      "configurePreset": "debug",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "timeout": 30
+      }
+    },
+    {
+      "name": "minimal",
+      "configurePreset": "minimal",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "timeout": 30
+      }
+    },
+    {
+      "name": "asan",
+      "configurePreset": "asan",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "timeout": 30
+      }
+    },
+    {
+      "name": "tidy",
+      "configurePreset": "tidy",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "timeout": 30
+      }
+    }
+  ]
+}
