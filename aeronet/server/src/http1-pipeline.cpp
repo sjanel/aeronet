@@ -403,6 +403,7 @@ AERONET_ALWAYS_INLINE Http1Pipeline::LoopAction Http1Pipeline::readHead(Connecti
   http::StatusCode statusCode = http::StatusCodeOK;
   if (headWaitingForBody) {
     request.resumeHeadWaitingForBody(input);
+    headParseState = HttpRequestView::HeadParseState::None;
   } else {
     // The previous request ended: nothing of it is pending, only the parsing of this head may have started.
     assert(OnlyHeadParsingPending(state.pendingRequest));
@@ -774,6 +775,7 @@ void Http1Pipeline::emitSimpleError(ConnectionIt cnxIt, http::StatusCode statusC
   }
 
   ConnectionState& state = ctx.connections.connectionState(cnxIt);
+  const bool headParsed = !state.parsingHeaders;
 
   // Answered: its header or body read timeout must not close the connection before the error response, queued behind
   // the output waiting for the socket, is written (keepAliveTimeout bounds that wait, see
@@ -781,7 +783,16 @@ void Http1Pipeline::emitSimpleError(ConnectionIt cnxIt, http::StatusCode statusC
   ctx.maintenance.stopHeaderReadTimer(state);
   ctx.maintenance.endRequestTimers(state);
   state.requestDrainAndClose();
-  state.endHttp1Request(statusCode);
+  if (!headParsed) {
+    // Not recorded: the request still holds the previous one.
+    state.endHttp1Request(statusCode);
+    return;
+  }
+  if (state.pendingRequest.headParseState == HttpRequestView::HeadParseState::WaitingForBody) {
+    // Timed out between two reads of its body: its head may have moved since it was parsed.
+    state.request.resumeHeadWaitingForBody(state.inBuffer);
+  }
+  endRequest(state, statusCode);
 }
 
 void Http1Pipeline::emitHttpsRedirect(ConnectionIt cnxIt) {
