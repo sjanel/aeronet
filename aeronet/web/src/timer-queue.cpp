@@ -46,7 +46,13 @@ int32_t TimerQueue::add(JSValueConst callback, std::span<const JSValueConst> arg
   int32_t id = 0;
   do {  // the ids of the pending timers stay unique once they wrapped around
     id = _nextId;
-    _nextId = _nextId == std::numeric_limits<int32_t>::max() ? 1 : _nextId + 1;
+    if (_nextId == std::numeric_limits<int32_t>::max()) {
+      // Discard cleared slots before their ids can be reused.
+      removeStaleSlots();
+      _nextId = 1;
+    } else {
+      ++_nextId;
+    }
   } while (_timers.contains(id));
 
   const uint32_t nesting = _nesting + 1;
@@ -114,13 +120,16 @@ void TimerQueue::clear(int32_t id) noexcept {
 
   erase(timerIt);
 
-  // Each slot is a pending timer or a cleared one: those of the cleared timers are dropped once they are too many
-  // (clearTimeout(setTimeout(...)) in a loop).
-  if (_queue.size() > (2 * _timers.size()) + kMaxStaleSlots) {
-    const auto stale = std::ranges::remove_if(_queue, [this](const Slot& slot) { return !_timers.contains(slot.id); });
-    _queue.erase(stale.begin(), stale.end());
-    std::ranges::make_heap(_queue, kLater);
+  // An id at or beyond the next one can be reused before the next wrap. Its slot must not survive that reuse.
+  if (id >= _nextId || _queue.size() > (2 * _timers.size()) + kMaxStaleSlots) {
+    removeStaleSlots();
   }
+}
+
+void TimerQueue::removeStaleSlots() noexcept {
+  const auto stale = std::ranges::remove_if(_queue, [this](const Slot& slot) { return !_timers.contains(slot.id); });
+  _queue.erase(stale.begin(), stale.end());
+  std::ranges::make_heap(_queue, kLater);
 }
 
 bool TimerQueue::takeNext(TimerTask& task) {

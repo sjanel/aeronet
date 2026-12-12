@@ -254,14 +254,24 @@ TEST_F(WebSocketClientTest, ConnectsSendsFromOnOpenAndCloses) {
   EXPECT_EQ(&cnx.client(), &client);
   EXPECT_EQ(cnx.userData(), &events);
   EXPECT_TRUE(cnx.isOpen());
+  EXPECT_TRUE(cnx.sendBinary({}));
+  EXPECT_TRUE(cnx.sendPing({}));
   EXPECT_EQ(client.nbConnections(), 1U);
 
-  ASSERT_TRUE(PollUntil(client, [&events] { return events.messages.size() == 1; }));
+  ASSERT_TRUE(PollUntil(client, [&events] { return events.messages.size() >= 2 && !events.pongs.empty(); }));
+  ASSERT_EQ(events.messages.size(), 2U);
+  ASSERT_EQ(events.binary.size(), 2U);
+  ASSERT_EQ(events.pongs.size(), 1U);
   EXPECT_EQ(events.messages[0], "hello");
   EXPECT_FALSE(events.binary[0]);
+  EXPECT_TRUE(events.messages[1].empty());
+  EXPECT_TRUE(events.binary[1]);
+  EXPECT_TRUE(events.pongs[0].empty());
 
   EXPECT_TRUE(cnx.close(CloseCode::Normal, "done"));
   EXPECT_FALSE(cnx.isOpen());
+  EXPECT_FALSE(cnx.sendBinary({}));
+  EXPECT_FALSE(cnx.sendPing({}));
   EXPECT_FALSE(cnx.sendText("too late"));
   EXPECT_FALSE(cnx.close());
   ASSERT_TRUE(PollUntil(client, [&client] { return client.nbConnections() == 0; }));
