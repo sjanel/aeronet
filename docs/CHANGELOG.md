@@ -22,6 +22,7 @@ All notable changes to aeronet are documented in this file.
 
 ### Bug fixes
 
+- **Web pages: reusing a timer ID after wraparound no longer runs its new timer early** when the old timer was cleared. See [Timers](modules/web.md#timers).
 - **Web pages: `type` of an input or a button is its keyword**, as in browsers: `"Checkbox"` is `"checkbox"` and an unknown value is the default (`"text"`, `"submit"`). See [What the scripts can use](modules/web.md#what-the-scripts-can-use).
 - **`keepAliveTimeout` closes idle HTTP/1.1 connections with `enableKeepAlive` set to `false` too**: a connection that did not send its request, or stalled in its head or body, was kept forever (the read timeouts are disabled by default), as were the idle connections of a configuration update disabling keep-alive, and a drain without deadline never ended. See [Connections and keep-alive](guides/server-lifecycle.md#connections-and-keep-alive).
 - **`headerReadTimeout` and `bodyReadTimeout` no longer count the handler of the previous pipelined request**: a request received in part behind a slow one was answered `408` at once. See [Limits and timeouts](guides/requests.md#limits-and-timeouts).

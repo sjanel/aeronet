@@ -75,6 +75,8 @@ class TimerQueue {
   void resetNesting() noexcept { _nesting = 0; }
 
  private:
+  friend struct TimerQueueTestAccess;
+
   struct Timer {
     JSValue callback;
     vector<JSValue> args;
@@ -101,6 +103,7 @@ class TimerQueue {
 
   void schedule(int32_t id, int64_t due);
   void erase(Timers::iterator timerIt) noexcept;
+  void removeStaleSlots() noexcept;
 
   Timers _timers;
   vector<Slot> _queue;

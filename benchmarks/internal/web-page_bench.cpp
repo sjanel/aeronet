@@ -141,6 +141,9 @@ BENCHMARK(BM_BindingGetter);
 void BM_BindingMethod(benchmark::State& state) { RunLoop(state, "n += body.hasAttribute('id')"); }
 BENCHMARK(BM_BindingMethod);
 
+void BM_TimerCancellation(benchmark::State& state) { RunLoop(state, "clearTimeout(setTimeout(() => {}, 1))"); }
+BENCHMARK(BM_TimerCancellation);
+
 void BM_TagName(benchmark::State& state) { RunLoop(state, "n += body.tagName.length"); }
 BENCHMARK(BM_TagName);
 

@@ -37,7 +37,9 @@ endif()
 AeronetAddUnitTest(
     web-engine_test
     test/web-engine_test.cpp
+    test/timer-queue_test.cpp
     src/js-engine.cpp
+    src/timer-queue.cpp
     LIBRARIES
     qjs
     aeronet_tech
