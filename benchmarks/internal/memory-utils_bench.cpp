@@ -149,9 +149,7 @@ std::vector<std::string> MakeHttpishStrings() {
   std::uniform_int_distribution<int> methodLen(3, 7);   // GET .. OPTIONS
   std::uniform_int_distribution<int> chr('a', 'z');
 
-  auto clamp = [](double value, int lo, int hi) {
-    return std::clamp(static_cast<int>(value), lo, hi);
-  };
+  auto clamp = [](double value, int lo, int hi) { return std::clamp(static_cast<int>(value), lo, hi); };
 
   for (std::size_t i = 0; i < kCount; ++i) {
     int len = 0;
@@ -175,7 +173,7 @@ std::vector<std::string> MakeHttpishStrings() {
   return out;
 }
 
-const std::vector<std::string> kHttpStrings = MakeHttpishStrings();
+const std::vector<std::string> kHttpStrings = MakeHttpishStrings();  // NOLINT(bugprone-throwing-static-initialization)
 
 // ---------------------------------------------------------------------------
 // Benchmarks

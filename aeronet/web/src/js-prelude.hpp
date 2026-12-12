@@ -32,6 +32,10 @@ enum class LazyPrelude : uint8_t {
   View,
   // Intl, which QuickJS-ng does not have: en-US formatting.
   Intl,
+  // Range, DOMParser, DOMImplementation, NodeFilter, NodeIterator, Attr, NamedNodeMap, and the members of the nodes
+  // that use them: createRange(), createNodeIterator(), implementation, attributes, getAttributeNode(),
+  // removeAttributeNode().
+  Documents,
 };
 
 // The source of the lazy part 'part', null-terminated at size().

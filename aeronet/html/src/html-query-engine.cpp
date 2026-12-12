@@ -22,7 +22,7 @@ HtmlQueryEngine::Query::Query(HtmlQueryEngine& engine, Depth depth) : _engine(en
   ++engine._depth;
 }
 
-const lxb_css_selector_list_t* HtmlQueryEngine::Query::parse(std::string_view selector) {
+lxb_css_selector_list_t* HtmlQueryEngine::Query::parse(std::string_view selector) {
   if (!_engine._parser.pParser) {
     CssSelectorsPtr pCssSelectors = MakeCssSelectors();
     _engine._parser = MakeCssParser();

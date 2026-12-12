@@ -126,7 +126,9 @@ WebClient& WebClient::operator=(WebClient&& other) {
 WebClient::~WebClient() = default;
 
 std::expected<WebPage, WebErrc> WebClient::navigate(std::string_view url, const NavigateOptions& options) {
-  const CssSelector selector = options.untilSelector.empty() ? CssSelector() : CssSelector(options.untilSelector);
+  if (!options.untilSelector.empty()) {
+    const CssSelector valid(options.untilSelector);  // throws when it is not, before any request
+  }
   const SteadyClock::time_point deadline = internal::DeadlineIn(options.timeout);
   internal::UrlResolver resolver;
   RawChars32 target(resolver.resolve({}, url));
@@ -141,7 +143,7 @@ std::expected<WebPage, WebErrc> WebClient::navigate(std::string_view url, const 
       return std::unexpected(pPage.error());
     }
     internal::Page& page = **pPage;
-    const internal::Page::Outcome outcome = page.run(selector.empty() ? nullptr : &selector, options.until, deadline);
+    const internal::Page::Outcome outcome = page.run(options.untilSelector, options.until, deadline);
     if (!outcome.navigate) {
       return WebPage(std::move(*pPage));
     }

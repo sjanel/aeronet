@@ -924,8 +924,10 @@ TEST(HttpClientHttp2TransportTest, InterimHeadersAndEmptyDataCompleteSuccessfull
 
 TEST(HttpClientHttp2TransportTest, MissingOrInvalidContentTypeDefaultsToOctetStream) {
   // HttpResponse only holds valid Content-Type values: an invalid one is ignored, as if the field were absent.
-  for (const auto responseMode : {LoopbackHttp2Transport::ResponseMode::NoContentType,
-                                  LoopbackHttp2Transport::ResponseMode::InvalidContentType}) {
+  for (const auto responseMode : {
+           LoopbackHttp2Transport::ResponseMode::NoContentType,
+           LoopbackHttp2Transport::ResponseMode::InvalidContentType,
+       }) {
     HttpClientConfig config;
     config.withHttpVersion(HttpVersionMode::Http2);
     HttpClient client(config);

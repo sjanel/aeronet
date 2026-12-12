@@ -223,6 +223,22 @@ constexpr LowerAsciiKey kForbiddenRequestHeaders[]{
     "via",
 };
 
+// Whether the header lines 'lines' (see HeaderLines) are those of a prefetch: a request of 'Purpose' or 'Sec-Purpose'
+// "prefetch" (with parameters for a prerender), a hint that browsers may ignore too.
+[[nodiscard]] bool IsPrefetch(std::string_view lines) noexcept {
+  static constexpr std::string_view kPrefetch = "prefetch";
+  std::string_view name;
+  std::string_view value;
+  HeaderLines headers(lines);
+  while (headers.next(name, value)) {
+    if ((name == "purpose" || name == "sec-purpose") &&
+        CaseInsensitiveEqual(value.substr(0, kPrefetch.size()), kPrefetch)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // The headers that override the method of a request for some servers.
 constexpr std::string_view kMethodOverrideHeaders[]{"x-http-method", "x-http-method-override", "x-method-override"};
 
@@ -341,6 +357,11 @@ JSValue MakeRequest(JSContext* pCtx, JSValueConst* argv, RequestUse use, JSValue
   const JsString lines(pCtx, argv[kHeaders]);
   if (lines.failed()) {
     return JS_EXCEPTION;
+  }
+  if (IsPrefetch(lines.view())) {
+    // Refused at once, without counting in WebClientConfig::maxRequests: a page prefetches its visible links, here all
+    // of them (see IntersectionObserver), and their responses would fill the memory of its scripts for nothing.
+    return JS_ThrowTypeError(pCtx, "aeronet: prefetches are not sent");
   }
   const BodyBytes bodyBytes(pCtx, argv[kBody]);  // runs no script
   if (bodyBytes.failed()) {
@@ -617,11 +638,19 @@ JSValue Send(Page& page, RequestQueue::Request& request, const char*& error) {
 }
 
 JSValue Queue(Page& page, RequestQueue::Request&& request, JSValueConst callback) {
+  if (!page.requests().admit(page.session().config.maxRequests)) {
+    return JS_ThrowTypeError(page.context(),
+                             "aeronet: the scripts of the document exceed WebClientConfig::maxRequests");
+  }
   const int32_t id = page.requests().add(std::move(request), callback);
   return id == 0 ? JS_ThrowOutOfMemory(page.context()) : JS_NewInt32(page.context(), id);
 }
 
 JSValue SendNow(Page& page, RequestQueue::Request&& request, JSValueConst /*callback*/) {
+  if (!page.requests().admit(page.session().config.maxRequests)) {
+    return JS_ThrowDOMException(page.context(), "NetworkError",
+                                "aeronet: the scripts of the document exceed WebClientConfig::maxRequests");
+  }
   const char* error = nullptr;
   const JSValue record = Send(page, request, error);
   return JS_IsNull(record) ? JS_ThrowDOMException(page.context(), "NetworkError", "%s", error) : record;
@@ -631,10 +660,6 @@ JSValue SendNow(Page& page, RequestQueue::Request&& request, JSValueConst /*call
 // response record, or null and the reason of a network error. Returns its id, for cancelRequest().
 JSValue Request(JSContext* pCtx, JSValueConst /*self*/, [[maybe_unused]] int argc, JSValueConst* argv) {
   assert(argc > kRequestArgCount);
-  Page& page = Page::Of(pCtx);
-  if (!page.requests().admit(page.session().config.maxRequests)) {
-    return JS_ThrowTypeError(pCtx, "aeronet: the scripts of the document exceed WebClientConfig::maxRequests");
-  }
   return MakeRequest(pCtx, argv, &Queue, argv[kCallback]);
 }
 
@@ -642,11 +667,6 @@ JSValue Request(JSContext* pCtx, JSValueConst /*self*/, [[maybe_unused]] int arg
 // XMLHttpRequest) and returns its response record. Throws a NetworkError for a network error.
 JSValue RequestSync(JSContext* pCtx, JSValueConst /*self*/, [[maybe_unused]] int argc, JSValueConst* argv) {
   assert(argc >= kRequestArgCount);
-  Page& page = Page::Of(pCtx);
-  if (!page.requests().admit(page.session().config.maxRequests)) {
-    return JS_ThrowDOMException(pCtx, "NetworkError",
-                                "aeronet: the scripts of the document exceed WebClientConfig::maxRequests");
-  }
   return MakeRequest(pCtx, argv, &SendNow, JS_UNDEFINED);
 }
 

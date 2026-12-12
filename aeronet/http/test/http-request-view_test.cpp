@@ -1307,9 +1307,10 @@ TEST_F(HttpRequestViewTest, HeadLimitAndBareLineEndsCountInOrder) {
     head.append(pos - start.size(), 'a').append(1, byte).append(100, 'b').append(end);
     return RawChars(std::string_view(head));
   };
-  for (const auto& [start, end, tooLarge] :
-       {std::tuple{kRequestLineStart, std::string_view(" HTTP/1.1\r\nHost: h\r\n\r\n"), http::StatusCodeURITooLong},
-        std::tuple{kHeaderLineStart, std::string_view("\r\n\r\n"), http::StatusCodeRequestHeaderFieldsTooLarge}}) {
+  for (const auto& [start, end, tooLarge] : {
+           std::tuple{kRequestLineStart, std::string_view(" HTTP/1.1\r\nHost: h\r\n\r\n"), http::StatusCodeURITooLong},
+           std::tuple{kHeaderLineStart, std::string_view("\r\n\r\n"), http::StatusCodeRequestHeaderFieldsTooLarge},
+       }) {
     SCOPED_TRACE(start);
     for (std::string_view rest : {end, std::string_view{}}) {  // line complete or not
       EXPECT_EQ(reqSet(makeHead(start, kLimit, '\n', rest)), http::StatusCodeBadRequest);

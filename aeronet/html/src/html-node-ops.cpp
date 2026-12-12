@@ -8,6 +8,7 @@
 #include <lexbor/dom/interfaces/comment.h>
 #include <lexbor/dom/interfaces/document.h>
 #include <lexbor/dom/interfaces/document_fragment.h>
+#include <lexbor/dom/interfaces/document_type.h>
 #include <lexbor/dom/interfaces/element.h>
 #include <lexbor/dom/interfaces/node.h>
 #include <lexbor/dom/interfaces/text.h>
@@ -123,6 +124,19 @@ lxb_dom_node_t* NewDocumentFragment(lxb_dom_node_t* pNode) {
   return &CheckCreated(lxb_dom_document_create_document_fragment(pNode->owner_document))->node;
 }
 
+lxb_dom_node_t* CreatedDocumentOf(lxb_dom_node_t* pNode) noexcept {
+  const lxb_dom_node_t* pPageDocument = &pNode->owner_document->node;
+  while (true) {
+    if (IsTemplateContents(pNode)) {
+      pNode = &reinterpret_cast<lxb_dom_document_fragment_t*>(pNode)->host->node;
+    } else if (pNode->parent != nullptr) {
+      pNode = pNode->parent;
+    } else {
+      return pNode->type == LXB_DOM_NODE_TYPE_DOCUMENT && pNode != pPageDocument ? pNode : nullptr;
+    }
+  }
+}
+
 lxb_dom_node_t* NewElementNs(lxb_dom_node_t* pNode, std::string_view namespaceUri, std::string_view qualifiedName) {
   const std::size_t colon = qualifiedName.find(':');
   const std::string_view localName = colon == std::string_view::npos ? qualifiedName : qualifiedName.substr(colon + 1);
@@ -199,6 +213,104 @@ lxb_dom_node_t* CloneNode(lxb_dom_node_t* pNode, bool deep, ClonedFn onCloned, v
     }
   }
   return pCopy;
+}
+
+namespace {
+
+// The text of pStr, empty when null.
+std::string_view View(const lexbor_str_t* pStr) noexcept {
+  return pStr == nullptr ? std::string_view{}
+                         : std::string_view(reinterpret_cast<const char*>(pStr->data), pStr->length);
+}
+
+// Names are compared by their identifiers, those of their document.
+bool SameName(const lxb_dom_node_t& lhs, const lxb_dom_node_t& rhs) noexcept {
+  return lhs.local_name == rhs.local_name && lhs.ns == rhs.ns;
+}
+
+bool SameAttribute(const lxb_dom_attr_t& lhs, const lxb_dom_attr_t& rhs) noexcept {
+  return SameName(lhs.node, rhs.node) && View(lhs.value) == View(rhs.value);
+}
+
+bool HaveSameAttributes(const lxb_dom_element_t& lhs, const lxb_dom_element_t& rhs) noexcept {
+  // Most often in the same order.
+  const lxb_dom_attr_t* pLhs = lhs.first_attr;
+  const lxb_dom_attr_t* pRhs = rhs.first_attr;
+  while (pLhs != nullptr && pRhs != nullptr && SameAttribute(*pLhs, *pRhs)) {
+    pLhs = pLhs->next;
+    pRhs = pRhs->next;
+  }
+  // The names of an element are distinct: with as many attributes left in both, each one needs its equal in the other.
+  const lxb_dom_attr_t* pFirstRhs = pRhs;
+  for (; pLhs != nullptr && pRhs != nullptr; pLhs = pLhs->next, pRhs = pRhs->next) {
+    const lxb_dom_attr_t* pEqual = pFirstRhs;
+    while (pEqual != nullptr && !SameAttribute(*pLhs, *pEqual)) {
+      pEqual = pEqual->next;
+    }
+    if (pEqual == nullptr) {
+      return false;
+    }
+  }
+  return pLhs == nullptr && pRhs == nullptr;
+}
+
+// Whether lhs and rhs are equal without their children.
+bool SameNode(const lxb_dom_node_t& lhs, const lxb_dom_node_t& rhs) noexcept {
+  if (lhs.type != rhs.type) {
+    return false;
+  }
+  switch (lhs.type) {
+    case LXB_DOM_NODE_TYPE_ELEMENT:
+      return SameName(lhs, rhs) && lhs.prefix == rhs.prefix &&
+             HaveSameAttributes(reinterpret_cast<const lxb_dom_element_t&>(lhs),
+                                reinterpret_cast<const lxb_dom_element_t&>(rhs));
+    case LXB_DOM_NODE_TYPE_TEXT:
+    case LXB_DOM_NODE_TYPE_CDATA_SECTION:
+    case LXB_DOM_NODE_TYPE_COMMENT:
+      return View(&reinterpret_cast<const lxb_dom_character_data_t&>(lhs).data) ==
+             View(&reinterpret_cast<const lxb_dom_character_data_t&>(rhs).data);
+    case LXB_DOM_NODE_TYPE_DOCUMENT_TYPE: {
+      const auto& lhsType = reinterpret_cast<const lxb_dom_document_type_t&>(lhs);
+      const auto& rhsType = reinterpret_cast<const lxb_dom_document_type_t&>(rhs);
+      return lhsType.name == rhsType.name && View(&lhsType.public_id) == View(&rhsType.public_id) &&
+             View(&lhsType.system_id) == View(&rhsType.system_id);
+    }
+    default:
+      return true;  // documents and document fragments: their children
+  }
+}
+
+}  // namespace
+
+bool NodesEqual(const lxb_dom_node_t* pNode, const lxb_dom_node_t* pOther) noexcept {
+  // The two subtrees are walked together, in pre-order.
+  const lxb_dom_node_t* pTop = pNode;
+  while (SameNode(*pNode, *pOther)) {
+    if ((pNode->first_child == nullptr) != (pOther->first_child == nullptr)) {
+      return false;
+    }
+    if (pNode->first_child != nullptr) {
+      pNode = pNode->first_child;
+      pOther = pOther->first_child;
+      continue;
+    }
+    while (pNode != pTop && pNode->next == nullptr) {
+      if (pOther->next != nullptr) {
+        return false;
+      }
+      pNode = pNode->parent;
+      pOther = pOther->parent;
+    }
+    if (pNode == pTop) {
+      return true;
+    }
+    if (pOther->next == nullptr) {
+      return false;
+    }
+    pNode = pNode->next;
+    pOther = pOther->next;
+  }
+  return false;
 }
 
 void SetNodeData(lxb_dom_node_t* pNode, std::string_view data) {

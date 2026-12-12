@@ -25,6 +25,7 @@
 #include "js-dom.hpp"
 #include "js-engine.hpp"
 #include "js-prelude.hpp"
+#include "node-iterators.hpp"
 #include "page.hpp"
 #include "web-url.hpp"
 
@@ -435,6 +436,9 @@ struct LazyGlobal {
 constexpr LazyGlobal kLazyGlobals[]{
     {"AbortController", LazyPrelude::Network},
     {"AbortSignal", LazyPrelude::Network},
+    {"Attr", LazyPrelude::Documents},
+    {"DOMImplementation", LazyPrelude::Documents},
+    {"DOMParser", LazyPrelude::Documents},
     {"DOMRect", LazyPrelude::View},
     {"DOMRectReadOnly", LazyPrelude::View},
     {"HTMLCollection", LazyPrelude::View},
@@ -444,8 +448,12 @@ constexpr LazyGlobal kLazyGlobals[]{
     {"Intl", LazyPrelude::Intl},
     {"MediaQueryList", LazyPrelude::View},
     {"MutationObserver", LazyPrelude::View},
+    {"NamedNodeMap", LazyPrelude::Documents},
+    {"NodeFilter", LazyPrelude::Documents},
+    {"NodeIterator", LazyPrelude::Documents},
     {"NodeList", LazyPrelude::View},
     {"ProgressEvent", LazyPrelude::Network},
+    {"Range", LazyPrelude::Documents},
     {"Request", LazyPrelude::Network},
     {"ResizeObserver", LazyPrelude::View},
     {"ResizeObserverEntry", LazyPrelude::View},
@@ -621,6 +629,9 @@ const JSCFunctionListEntry kPreludeNatives[]{
     JS_CFUNC_DEF("setUrl", 1, &JsMethod<SetUrl>),
     JS_CFUNC_DEF("resolveUrl", 1, &JsMethod<ResolveUrlNative>),
     JS_CFUNC_DEF("replaceAll", 2, &JsMethod<ReplaceAll>),
+    JS_CFUNC_DEF("parseFragment", 2, &JsMethod<ParseFragment>),
+    JS_CFUNC_DEF("parseDocument", 1, &JsMethod<ParseDocument>),
+    JS_CFUNC_DEF("newIteratorPosition", 1, &JsMethod<NewIteratorPosition>),
 };
 
 // --- Installation ---

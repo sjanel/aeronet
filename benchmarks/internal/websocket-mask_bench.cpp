@@ -24,9 +24,9 @@ constexpr aeronet::websocket::MaskingKey kKey = 0xDEADBEEFU;
 
 auto MakePayload(std::size_t sz) {
   auto data = std::make_unique_for_overwrite<std::byte[]>(sz);
-  std::mt19937_64 rng(0xC0FFEE);
+  std::mt19937_64 rng(0xC0FFEE);  // NOLINT(bugprone-random-generator-seed)
   for (std::size_t i = 0; i < sz; ++i) {
-    data[i] = static_cast<std::byte>(rng() & 0xFF);
+    data[i] = static_cast<std::byte>(rng() & 0xFFU);
   }
   return data;
 }

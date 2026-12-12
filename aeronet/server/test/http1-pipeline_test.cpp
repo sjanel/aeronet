@@ -3,7 +3,6 @@
 #include <cstddef>
 #include <string>
 #include <string_view>
-#include <utility>
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/format-lite.hpp"

@@ -12,6 +12,7 @@
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/router.hpp"
+#include "test-server-context.hpp"
 
 namespace aeronet::test {
 namespace {
@@ -19,7 +20,7 @@ namespace {
 // A route echoing the method, the path and the body of its requests.
 Router EchoRouter() {
   Router router;
-  router.setPath(http::MethodBmp(http::Method::GET) | http::Method::POST, "/echo", [](const HttpRequestView& req) {
+  router.setPath(http::Method::GET | http::Method::POST, "/echo", [](const HttpRequestView& req) {
     std::string body(http::MethodToStr(req.method()));
     body.append(" ").append(req.path()).append(" ").append(req.body());
     return HttpResponse(body);

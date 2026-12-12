@@ -7,6 +7,7 @@
 
 #include <curl/curl.h>
 
+#include <cstddef>
 #include <mutex>
 #include <string>
 
@@ -27,10 +28,16 @@ class CurlSession {
  public:
   CurlSession(const ClientBenchConfig& cfg, const ScenarioSpec& spec) : _spec(spec), _url(cfg.baseUrl + spec.path) {
     EnsureGlobalInit();
-    _handle = curl_easy_init();
+    _handle = curl_easy_init();  // NOLINT(misc-include-cleaner)
     _headers = curl_slist_append(_headers, ("Accept-Encoding: " + spec.acceptEncoding).c_str());
     for (const auto& [name, value] : spec.requestHeaders) {
-      _headers = curl_slist_append(_headers, (name + ": " + value).c_str());
+      std::string concatenatedHeaderLine;
+      concatenatedHeaderLine.reserve(name.size() + 2U + value.size());
+      concatenatedHeaderLine.append(name);
+      concatenatedHeaderLine += ": ";
+      concatenatedHeaderLine.append(value);
+
+      _headers = curl_slist_append(_headers, concatenatedHeaderLine.c_str());
     }
 
     curl_easy_setopt(_handle, CURLOPT_URL, _url.c_str());
@@ -75,7 +82,7 @@ class CurlSession {
 
   ~CurlSession() {
     if (_handle != nullptr) {
-      curl_easy_cleanup(_handle);
+      curl_easy_cleanup(_handle);  // NOLINT(misc-include-cleaner)
     }
     if (_headers != nullptr) {
       curl_slist_free_all(_headers);
@@ -85,7 +92,7 @@ class CurlSession {
   long doRequest() {
     _received = 0;
     _body.clear();
-    if (curl_easy_perform(_handle) != CURLE_OK) {
+    if (curl_easy_perform(_handle) != CURLE_OK) {  // NOLINT(misc-include-cleaner)
       return -1;
     }
     return _spec.decode ? aeronet::bench::GunzipDecodedSize(_body) : static_cast<long>(_received);

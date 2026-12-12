@@ -446,8 +446,8 @@ TEST_F(WebDomTest, PreludeElementHelpers) {
             R"(["none","red","red","","display: none; empty: ;",true])");
   EXPECT_EQ(eval("style.cssText = 'x'; document.body.style = 'color: blue'; document.body.getAttribute('style')"),
             R"("color: blue")");
-  EXPECT_EQ(eval("document.getElementById('second').attributes"),
-            R"([{"name":"id","localName":"id","value":"second"},{"name":"class","localName":"class","value":"b"}])");
+  EXPECT_EQ(eval("Array.from(document.getElementById('second').attributes, attr => [attr.name, attr.value])"),
+            R"([["id","second"],["class","b"]])");
 
   // Reflected attributes, URLs resolved against the base URL.
   EXPECT_EQ(eval("const link = document.createElement('a'); link.href = 'page.html'; link.title = 't';"
@@ -751,6 +751,15 @@ TEST_F(WebDomTest, DocumentPositions) {
   EXPECT_EQ(errorName("b.isSameNode()"), R"("TypeError")");
   EXPECT_EQ(errorName("b.isSameNode({})"), R"("TypeError")");
   EXPECT_EQ(errorName("b.compareDocumentPosition({})"), R"("TypeError")");
+}
+
+TEST_F(WebDomTest, IsEqualNode) {
+  EXPECT_EQ(eval("const meta = (name, content) => Object.assign(document.createElement('meta'), {name, content});"
+                 "[meta('a', 'b').isEqualNode(meta('a', 'b')), meta('a', 'b').isEqualNode(meta('a', 'c')),"
+                 "document.body.isEqualNode(document.body.cloneNode(true)), document.body.isEqualNode(null)]"),
+            "[true,false,true,false]");
+  EXPECT_EQ(errorName("document.body.isEqualNode()"), R"("TypeError")");
+  EXPECT_EQ(errorName("document.body.isEqualNode({})"), R"("TypeError")");
 }
 
 TEST_F(WebDomTest, NoLayout) {
