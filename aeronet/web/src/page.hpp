@@ -13,7 +13,6 @@
 
 #include "aeronet/address-space.hpp"
 #include "aeronet/chrono-lite.hpp"
-#include "aeronet/css-selector.hpp"
 #include "aeronet/html-document.hpp"
 #include "aeronet/html-element.hpp"
 #include "aeronet/http-client.hpp"
@@ -26,12 +25,14 @@
 #include "aeronet/web-constants.hpp"
 #include "aeronet/web-page.hpp"
 #include "document-url.hpp"
+#include "form-controls.hpp"
 #include "html-node-ops.hpp"
 #include "js-dom.hpp"
 #include "js-engine.hpp"
 #include "js-prelude.hpp"
 #include "memory-budget.hpp"
 #include "module-map.hpp"
+#include "node-iterators.hpp"
 #include "rejection-tracker.hpp"
 #include "request-queue.hpp"
 #include "script-queue.hpp"
@@ -72,16 +73,20 @@ class SessionLink {
 // the document.
 class SelectorWatch {
  public:
-  void watch(const CssSelector* pSelector) noexcept { _pSelector = pSelector; }
+  // 'selector', empty for none, is valid.
+  void watch(std::string_view selector) noexcept { _selector = selector; }
 
-  // A script changed the tree or an attribute.
+  // A script changed the tree, an attribute or a checked control.
   void touch() noexcept { ++_version; }
 
-  // Whether 'document' changed since the last check, and the selector now matches one of its elements.
-  [[nodiscard]] bool changedAndMatches(const HtmlDocument& document);
+  // Whether the selector matches an element of the document.
+  [[nodiscard]] bool matches(lxb_dom_node* pDocumentNode, const CheckedControls& checkedControls) const;
+
+  // Whether the document changed since the last check, and the selector now matches one of its elements.
+  [[nodiscard]] bool changedAndMatches(lxb_dom_node* pDocumentNode, const CheckedControls& checkedControls);
 
  private:
-  const CssSelector* _pSelector{};
+  std::string_view _selector;
   uint64_t _version{};
   uint64_t _checkedVersion{};
 };
@@ -117,9 +122,9 @@ class Page {
 
   // --- Page loop (page.cpp) ---
 
-  // Checks pSelector (can be null), runs the scripts and events of the document, then its timers, until 'until', a
-  // match of pSelector, a navigation or 'deadline'.
-  Outcome run(const CssSelector* pSelector, LoadState until, SteadyClock::time_point deadline);
+  // Checks 'selector' (valid, empty for none), runs the scripts and events of the document, then its timers, until
+  // 'until', a match of 'selector', a navigation or 'deadline'.
+  Outcome run(std::string_view selector, LoadState until, SteadyClock::time_point deadline);
 
   // The URL of the navigation that ended run().
   [[nodiscard]] RawChars32 takeNavigation() noexcept { return std::move(_pendingNavigation); }
@@ -188,32 +193,64 @@ class Page {
   [[nodiscard]] JSValueConst lazyGlobals() const noexcept { return _lazyGlobals.get(); }
   void setLazyGlobals(JsValue lazyGlobals) noexcept { _lazyGlobals = std::move(lazyGlobals); }
 
-  // A script changed the tree or an attribute: the selector of run() is checked again after the task.
+  // A script changed the tree, an attribute or a checked control: the selector of run() is checked again after the
+  // task.
   void touchDom() noexcept { _selector.touch(); }
 
-  // Whether pNode is in the document (DOM "connected").
+  // Takes pNode, with its descendants, out of the tree, for a script: the caller calls touchDom().
+  void removeNode(lxb_dom_node* pNode) noexcept {
+    _nodeIterators.removing(pNode);
+    _formControls.removing(pNode);
+    RemoveNode(pNode);
+  }
+
+  // A script is about to remove the children of pParent.
+  void removingChildren(lxb_dom_node* pParent) noexcept {
+    _nodeIterators.removingChildren(pParent);
+    _formControls.removingChildren(pParent);
+  }
+
+  // The positions of the NodeIterator objects.
+  [[nodiscard]] NodeIterators& nodeIterators() noexcept { return _nodeIterators; }
+
+  // Whether scripts created other documents (DOMParser, createHTMLDocument()): the root of a node then tells its
+  // document.
+  [[nodiscard]] bool hasInertDocuments() const noexcept { return _hasInertDocuments; }
+  void setHasInertDocuments() noexcept { _hasInertDocuments = true; }
+
+  // Whether pNode is in the document of the page (DOM "connected", but for the documents that scripts create).
   [[nodiscard]] bool connected(const lxb_dom_node* pNode) const noexcept;
 
   // pElement was created by a script (createElement(), createElementNS()): a script element runs once connected.
   void elementCreated(lxb_dom_node* pElement) { _scripts.elementCreated(pElement); }
 
-  // Whether a script element created by a script has not started: cloneNode() reports its copies to nodeCloned() only
-  // then.
-  [[nodiscard]] bool hasCreatedScripts() const noexcept { return _scripts.hasCreated(); }
+  // Whether some nodes have a state that their copies share (a script element created by a script and not started, a
+  // form control changed by one): cloneNode() reports its copies to nodeCloned() only then.
+  [[nodiscard]] bool copiesNodeStates() const noexcept { return _scripts.hasCreated() || !_formControls.empty(); }
 
   // pCopy was cloned from pSource by a script (cloneNode(), each node of a deep copy).
-  void nodeCloned(const lxb_dom_node* pSource, lxb_dom_node* pCopy) { _scripts.cloned(pSource, pCopy); }
+  void nodeCloned(const lxb_dom_node* pSource, lxb_dom_node* pCopy);
 
   // A script inserted the nodes from pFirst to pEnd (excluded, null for after the last one), siblings: the tree
   // changed, and the scripts that scripts created among them and their descendants start once connected (HTML "prepare
   // the script element"), also their parent when it is such a script ("a node is inserted into the script element"),
   // after them. An inline script runs now, before this returns, an external one is fetched and run as a task. Returns
   // false when an uncatchable error (the deadline, memory exhaustion) stopped an inline one, or when the page cannot
-  // hold the copy of one to run as a task (an out of memory error): the error is pending, for the native function that
-  // inserted the nodes to fail with it, so that it stops the script that called it too.
+  // hold the copy of one to run as a task or the state of a form control (an out of memory error): the error is
+  // pending, for the native function that inserted the nodes to fail with it, so that it stops the script that called
+  // it too.
   [[nodiscard]] bool nodesInserted(lxb_dom_node* pFirst, lxb_dom_node* pEnd) {
     touchDom();
-    return !_scripts.hasCreated() || startInsertedScripts(pFirst, pEnd);
+    return controlsInserted(pFirst, pEnd) && (!_scripts.hasCreated() || startInsertedScripts(pFirst, pEnd));
+  }
+
+  // FormControls::inserted(), the out of memory error pending on failure.
+  [[nodiscard]] bool controlsInserted(lxb_dom_node* pFirst, const lxb_dom_node* pEnd) {
+    if (_formControls.inserted(pFirst, pEnd)) {
+      return true;
+    }
+    JS_ThrowOutOfMemory(context());
+    return false;
   }
 
   // A script changed the children, the text or the src of pElement: a script element created by a script, connected,
@@ -290,6 +327,9 @@ class Page {
 
   // The requests of the scripts not sent yet (fetch(), XMLHttpRequest).
   [[nodiscard]] RequestQueue& requests() noexcept { return _requests; }
+
+  // The state that the scripts gave to the form controls.
+  [[nodiscard]] FormControls& formControls() noexcept { return _formControls; }
 
   // The native memory that the scripts make the page hold.
   [[nodiscard]] MemoryBudget& memory() noexcept { return _memory; }
@@ -420,6 +460,8 @@ class Page {
   RawChars _textBuffer;     // see textBuffer()
   std::string _htmlBuffer;  // the buffer type of HtmlElement
   MemoryBudget _memory;
+  FormControls _formControls{_memory};
+  NodeIterators _nodeIterators;
   SelectorWatch _selector;
   lxb_dom_node* _pDocumentNode;
   JSClassID _firstNodeClass{};
@@ -428,6 +470,7 @@ class Page {
   StopReason _stopReason{StopReason::StateReached};
   ReadyState _readyState{ReadyState::Loading};
   AddressSpace _addressSpace;
+  bool _hasInertDocuments{false};
 
   // Last: destroyed first, with every JavaScript value, before the document whose nodes the wrappers point to.
   JsEngine _engine;

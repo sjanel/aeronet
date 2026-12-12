@@ -25,6 +25,15 @@ class Page;
 // otherwise, the HierarchyRequestError thrown). Throws a TypeError when 'parent' or 'node' is not a node.
 JSValue ReplaceAll(JSContext* pCtx, JSValueConst self, int argc, JSValueConst* argv);
 
+// parseFragment(context, html), a native helper of the prelude for Range.createContextualFragment(): a document
+// fragment of the nodes parsed from the string 'html' in the context of the node 'context' (see NewParsedFragment()),
+// whose scripts run once inserted.
+JSValue ParseFragment(JSContext* pCtx, JSValueConst self, int argc, JSValueConst* argv);
+
+// parseDocument(html), a native helper of the prelude for DOMParser and createHTMLDocument(): a document of no page
+// (see NewInertDocument()), whose scripts do not run.
+JSValue ParseDocument(JSContext* pCtx, JSValueConst self, int argc, JSValueConst* argv);
+
 // The HTML element interfaces (HTMLMediaElement, HTMLAnchorElement...), installed on the first lookup of their name on
 // the window (see InstallWindow()). Their elements have the prototype of HTMLElement: an interface recognizes them by
 // its Symbol.hasInstance.

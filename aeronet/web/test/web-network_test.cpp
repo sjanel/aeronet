@@ -587,6 +587,42 @@ TEST(WebNetworkTest, MaxRequests) {
             R"("async 4"])");
 }
 
+// The prefetches fail at once, without a request and out of maxRequests (their count is 1 here).
+TEST(WebNetworkTest, PrefetchesAreNotSent) {
+  WebClientConfig config = Config();
+  config.maxRequests = 1;
+  WebClient client(config);
+  const int before = gCounted;
+  EXPECT_EQ(Out(client, R"(
+    const prefetch = headers => fetch('/api?count=1', { headers }).then(r => r.status, e => [e.name, e.message]);
+    Promise.all([prefetch({ Purpose: 'prefetch' }), prefetch({ 'x-a': '1', 'Sec-Purpose': 'Prefetch;prerender' })])
+      .then(results => {
+        out = results;
+        const xhr = new XMLHttpRequest();
+        xhr.onerror = async () => {
+          out.push('xhr ' + xhr.readyState);
+          // Other values and headers are those of an ordinary request.
+          out.push(await fetch('/api?count=1', { headers: { purpose: 'pre', 'x-purpose': 'prefetch' } })
+            .then(r => r.status, e => e.message));
+        };
+        xhr.open('GET', '/api?count=1');
+        xhr.setRequestHeader('purpose', 'prefetch');
+        xhr.send();
+      }))"),
+            R"([["TypeError","aeronet: prefetches are not sent"],["TypeError","aeronet: prefetches are not sent"],)"
+            R"("xhr 4",200])");
+  EXPECT_EQ(gCounted, before + 1);
+  // A synchronous one throws.
+  EXPECT_EQ(Out(client, R"(
+    const xhr = new XMLHttpRequest();
+    xhr.open('GET', '/api?count=1', false);
+    xhr.setRequestHeader('Sec-Purpose', 'prefetch');
+    try { xhr.send(); } catch (e) { out = [e instanceof DOMException, e.name, e.message, xhr.readyState, xhr.status]; }
+    )"),
+            R"([true,"NetworkError","aeronet: prefetches are not sent",4,0])");
+  EXPECT_EQ(gCounted, before + 1);
+}
+
 // Endless requests stop at the deadline of the navigation.
 TEST(WebNetworkTest, EndlessRequestsStopAtTheDeadline) {
   WebClientConfig config = Config();

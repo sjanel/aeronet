@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <new>
 #include <stdexcept>
@@ -24,6 +25,7 @@
 #include "aeronet/cctype.hpp"
 #include "aeronet/html-document.hpp"
 #include "aeronet/html-element.hpp"
+#include "aeronet/string-equal-ignore-case.hpp"
 #include "aeronet/toupperlower.hpp"
 #include "html-node-access.hpp"
 #include "html-node-ops.hpp"
@@ -84,6 +86,99 @@ void RemoveChildren(lxb_dom_node_t* pParent) noexcept {
   }
 }
 
+// The quirks mode of a created document (see NewInertDocument()): kept in the prefix of its node, which has none.
+void SetCompatMode(lxb_dom_node_t* pCreated, lxb_dom_document_cmode_t mode) noexcept { pCreated->prefix = mode; }
+
+lxb_dom_document_cmode_t CompatMode(const lxb_dom_node_t* pCreated) noexcept {
+  return static_cast<lxb_dom_document_cmode_t>(pCreated->prefix);
+}
+
+// Gives the document of a page the modes of a document created by its scripts, if any, while a fragment is parsed for
+// it: its quirks mode, and no scripting, read by the tree builder for <noscript>.
+class ParsingModes {
+ public:
+  ParsingModes(lxb_html_document_t* pPage, const lxb_dom_node_t* pCreated) noexcept
+      : _pPage(pPage), _compatMode(pPage->dom_document.compat_mode), _scripting(lxb_html_document_scripting(pPage)) {
+    if (pCreated != nullptr) {
+      pPage->dom_document.compat_mode = CompatMode(pCreated);
+      lxb_html_document_scripting_set(pPage, false);
+    }
+  }
+
+  ParsingModes(const ParsingModes&) = delete;
+  ParsingModes& operator=(const ParsingModes&) = delete;
+  ParsingModes(ParsingModes&&) = delete;
+  ParsingModes& operator=(ParsingModes&&) = delete;
+
+  ~ParsingModes() {
+    _pPage->dom_document.compat_mode = _compatMode;
+    lxb_html_document_scripting_set(_pPage, _scripting);
+  }
+
+ private:
+  lxb_html_document_t* _pPage;
+  lxb_dom_document_cmode_t _compatMode;
+  bool _scripting;
+};
+
+// ParseHtmlFragment() for the tree of pNode, in the modes of its document.
+lxb_dom_node_t* ParseForTreeOf(lxb_dom_node_t* pNode, std::uintptr_t contextTag, std::uintptr_t contextNs,
+                               std::string_view html) {
+  const ParsingModes modes(HtmlDocumentOf(pNode), internal::CreatedDocumentOf(pNode));
+  return internal::ParseHtmlFragment(HtmlDocumentOf(pNode), contextTag, contextNs, html);
+}
+
+// 'html' parsed in the context of 'context' (see ParseHtmlFragment()): that of a <body> for an <html> element and for
+// the nodes other than elements, as insertAdjacentHTML() and Range.createContextualFragment() do.
+lxb_dom_node_t* ParseInContext(lxb_dom_node_t& context, std::string_view html) {
+  const bool bodyContext =
+      context.type != LXB_DOM_NODE_TYPE_ELEMENT || (context.local_name == LXB_TAG_HTML && context.ns == LXB_NS_HTML);
+  return ParseForTreeOf(&context, bodyContext ? static_cast<std::uintptr_t>(LXB_TAG_BODY) : context.local_name,
+                        bodyContext ? static_cast<std::uintptr_t>(LXB_NS_HTML) : context.ns, html);
+}
+
+// The position of the last character of the comment ("<!--") at the start of 'html', npos when it does not end.
+std::size_t CommentEnd(std::string_view html) noexcept {
+  // "<!-->" and "<!--->" are whole comments, "--!>" also ends one.
+  for (std::size_t pos = html.find("--", 2); pos != std::string_view::npos; pos = html.find("--", pos + 1)) {
+    const std::string_view end = html.substr(pos + 2, 2);
+    if (end.starts_with('>')) {
+      return pos + 2;
+    }
+    if (end == "!>" && pos >= 4) {
+      return pos + 3;
+    }
+  }
+  return std::string_view::npos;
+}
+
+// The quirks mode of a document of the markup 'html', from its doctype (HTML "initial" insertion mode).
+lxb_dom_document_cmode_t CompatModeOf(std::string_view html) {
+  static constexpr std::string_view kHtmlDoctype = "<!doctype html>";
+  static constexpr std::string_view kDoctype = kHtmlDoctype.substr(0, 9);
+  while (true) {
+    html.remove_prefix(static_cast<std::size_t>(std::ranges::find_if_not(html, IsAsciiWhitespace) - html.begin()));
+    if (CaseInsensitiveEqual(html.substr(0, kHtmlDoctype.size()), kHtmlDoctype)) {
+      return LXB_DOM_DOCUMENT_CMODE_NO_QUIRKS;
+    }
+    // Before the doctype: the comments, and what is read as one ("<?xml ... ?>").
+    if (!html.starts_with("<!") && !html.starts_with("<?")) {
+      return LXB_DOM_DOCUMENT_CMODE_QUIRKS;
+    }
+    const bool comment = html.starts_with("<!--");
+    const std::size_t end = comment ? CommentEnd(html) : html.find('>');
+    if (end == std::string_view::npos) {
+      return LXB_DOM_DOCUMENT_CMODE_QUIRKS;
+    }
+    if (!comment && CaseInsensitiveEqual(html.substr(0, kDoctype.size()), kDoctype)) {
+      // An older doctype: lexbor has the list of those of each mode.
+      const HtmlDocument document(html.substr(0, end + 1), "text/html; charset=utf-8");
+      return HtmlNodeAccess::Node(document)->owner_document->compat_mode;
+    }
+    html.remove_prefix(end + 1);
+  }
+}
+
 // A text node of 'text' out of the tree, or null if 'text' is empty.
 lxb_dom_node_t* CreateTextNode(lxb_dom_node_t* pNode, std::string_view text) {
   return text.empty() ? nullptr : internal::NewTextNode(pNode, text);
@@ -95,6 +190,30 @@ void AssertTreeCanChange([[maybe_unused]] lxb_dom_node_t* pNode) noexcept {
 }
 
 }  // namespace
+
+namespace internal {
+
+lxb_dom_node_t* NewParsedFragment(lxb_dom_node_t* pContext, std::string_view html) {
+  lxb_dom_node_t* pFragment = NewDocumentFragment(pContext);
+  InsertFragment(ParseInContext(*pContext, html), {pFragment, nullptr});
+  return pFragment;
+}
+
+lxb_dom_node_t* NewInertDocument(lxb_dom_node_t* pNode, std::string_view html) {
+  // Not a lexbor document, whose nodes would not be those of the page: a node of the same shape, with the type that the
+  // DOM reads.
+  lxb_dom_node_t* pDocument = NewDocumentFragment(pNode);
+  pDocument->type = LXB_DOM_NODE_TYPE_DOCUMENT;
+  SetCompatMode(pDocument, CompatModeOf(html));
+  // The fragment of an <html> element is a document: its <html> tag sets the attributes of the root, and its <head> and
+  // <body> are created. Its doctype is ignored.
+  lxb_dom_node_t* pRoot = ParseForTreeOf(pDocument, LXB_TAG_HTML, LXB_NS_HTML, html);
+  RemoveNode(pRoot);  // lexbor sets its parent to the document of pNode, which does not have it as child
+  InsertNode(pDocument, pRoot, nullptr);
+  return pDocument;
+}
+
+}  // namespace internal
 
 // DOM "valid element local name". Each byte of a UTF-8 sequence is non-ASCII, as the code point it encodes.
 bool HtmlDocument::IsValidElementName(std::string_view localName) noexcept {
@@ -176,7 +295,7 @@ void HtmlElement::setTextContent(std::string_view text) {
 
 void HtmlElement::setInnerHtml(std::string_view html) {
   AssertTreeCanChange(Checked(_pNode));
-  lxb_dom_node_t* pFragment = internal::ParseHtmlFragment(HtmlDocumentOf(_pNode), _pNode->local_name, _pNode->ns, html);
+  lxb_dom_node_t* pFragment = ParseForTreeOf(_pNode, _pNode->local_name, _pNode->ns, html);
   lxb_dom_node_t* pParent = internal::ChildrenParent(_pNode);
   RemoveChildren(pParent);
   InsertFragment(pFragment, {pParent, nullptr});
@@ -185,16 +304,7 @@ void HtmlElement::setInnerHtml(std::string_view html) {
 void HtmlElement::insertAdjacentHtml(HtmlInsertPosition position, std::string_view html) {
   AssertTreeCanChange(Checked(_pNode));
   const InsertionPoint point = ResolvePosition(_pNode, position);
-  // The fragment parsing algorithm of insertAdjacentHTML takes a <body> for an <html> context, and for a document
-  // fragment (the contents of a template).
-  const lxb_dom_node_t& context = *point.pParent;
-  const bool bodyContext =
-      context.type != LXB_DOM_NODE_TYPE_ELEMENT || (context.local_name == LXB_TAG_HTML && context.ns == LXB_NS_HTML);
-  InsertFragment(
-      internal::ParseHtmlFragment(HtmlDocumentOf(_pNode),
-                                  bodyContext ? static_cast<std::uintptr_t>(LXB_TAG_BODY) : context.local_name,
-                                  bodyContext ? static_cast<std::uintptr_t>(LXB_NS_HTML) : context.ns, html),
-      point);
+  InsertFragment(ParseInContext(*point.pParent, html), point);
 }
 
 void HtmlElement::insertAdjacentElement(HtmlInsertPosition position, HtmlElement element) {

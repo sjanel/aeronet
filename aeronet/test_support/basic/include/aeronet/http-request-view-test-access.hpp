@@ -3,7 +3,6 @@
 #include <gtest/gtest-printers.h>
 
 #include <algorithm>
-#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <ostream>

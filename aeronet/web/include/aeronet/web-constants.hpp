@@ -4,6 +4,6 @@
 
 namespace aeronet::internal {
 
-inline constexpr std::size_t kNbLazyPreludes = 3;
+inline constexpr std::size_t kNbLazyPreludes = 4;
 
 }

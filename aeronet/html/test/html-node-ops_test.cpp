@@ -34,6 +34,40 @@
 namespace aeronet::internal {
 namespace {
 
+// The node of the first element matching 'selector' in 'doc'.
+lxb_dom_node_t* NodeOf(const HtmlDocument& doc, std::string_view selector) {
+  return HtmlNodeAccess::Node(doc.querySelector(selector));
+}
+
+constexpr CheckedControls kNoneChecked{[](lxb_dom_node_t*, const void*, CheckedNodes&) {}, nullptr};
+
+// The elements of class "on" are checked, as those that a script of a page checked: twice, which is allowed.
+constexpr CheckedControls kClassOnChecked{
+    [](lxb_dom_node_t* pScope, const void*, CheckedNodes& nodes) {
+      const auto add = [&nodes](lxb_dom_node_t* pNode) {
+        if (pNode->type == LXB_DOM_NODE_TYPE_ELEMENT && HtmlNodeAccess::Element(pNode).attribute("class") == "on") {
+          nodes.push_back(pNode);
+          nodes.push_back(pNode);
+        }
+        return true;
+      };
+      add(pScope);
+      WalkDescendants(pScope, add);
+    },
+    nullptr,
+};
+
+// The ids of the matches of 'selector' under pRoot, with kClassOnChecked.
+std::string MatchingIds(lxb_dom_node_t* pRoot, std::string_view selector) {
+  std::string ids;
+  const auto collect = [](HtmlElement element, void* pIds) {
+    static_cast<std::string*>(pIds)->append(element.attribute("id"));
+    return true;
+  };
+  EXPECT_TRUE(VisitMatches(pRoot, selector, kClassOnChecked, collect, &ids)) << selector;
+  return ids;
+}
+
 // Resolved by a new resolver.
 std::string ResolveUrl(std::string_view base, std::string_view input) {
   UrlResolver resolver;
@@ -145,10 +179,10 @@ TEST(HtmlVisitMatchesTest, StopsWhenTheCallbackReturnsFalse) {
     state.ids.append(element.attribute("id"));
     return state.ids.size() < state.limit;
   };
-  EXPECT_TRUE(VisitMatches(HtmlNodeAccess::Node(doc), "p", collect, &visit));
+  EXPECT_TRUE(VisitMatches(HtmlNodeAccess::Node(doc), "p", kNoneChecked, collect, &visit));
   EXPECT_EQ(visit.ids, "ab");
   visit = {{}, 10};
-  EXPECT_TRUE(VisitMatches(HtmlNodeAccess::Node(doc.body()), "p", collect, &visit));
+  EXPECT_TRUE(VisitMatches(HtmlNodeAccess::Node(doc.body()), "p", kNoneChecked, collect, &visit));
   EXPECT_EQ(visit.ids, "abc");
 }
 
@@ -159,12 +193,91 @@ TEST(HtmlVisitMatchesTest, InvalidSelectorIsAStatus) {
     ++*static_cast<int*>(pCalls);
     return true;
   };
-  EXPECT_FALSE(VisitMatches(HtmlNodeAccess::Node(doc), "p[", count, &calls));
-  EXPECT_FALSE(VisitMatches(HtmlNodeAccess::Node(doc), "", count, &calls));
+  EXPECT_FALSE(VisitMatches(HtmlNodeAccess::Node(doc), "p[", kNoneChecked, count, &calls));
+  EXPECT_FALSE(VisitMatches(HtmlNodeAccess::Node(doc), "", kNoneChecked, count, &calls));
   EXPECT_EQ(calls, 0);
   // The query engine of the document still works after an invalid selector.
-  EXPECT_TRUE(VisitMatches(HtmlNodeAccess::Node(doc), "p", count, &calls));
+  EXPECT_TRUE(VisitMatches(HtmlNodeAccess::Node(doc), "p", kNoneChecked, count, &calls));
   EXPECT_EQ(calls, 1);
+}
+
+// :checked is the state of the controls of the page, whatever their attributes.
+TEST(HtmlVisitMatchesTest, CheckedControls) {
+  HtmlDocument doc(
+      "<form id=f><input id=a class=on><input id=b type=checkbox checked><p id=p><input id=c class=on name=n><b "
+      "id=d></b></p></form>");
+  struct Case {
+    std::string_view selector;
+    std::string_view ids;
+  };
+  for (const Case& test : {
+           Case{":checked", "ac"},
+           {"input:checked", "ac"},
+           {"b, :checked", "acd"},
+           {"input:not(:checked)", "b"},
+           {":is(b, :where(:checked))", "acd"},
+           {":not(:is(form, p, b, :checked))", "b"},
+           {"#a:checked + input", "b"},
+           {"#b:checked + p", ""},
+           {":checked ~ p > :checked", "c"},
+           {"p:has(:checked)", "p"},
+           {"p:has(> b:checked)", ""},
+           {":nth-child(1 of :checked)", "ac"},
+           {":nth-last-child(1 of :is(#b, :checked))", "bc"},
+           {":nth-child(2)", "bd"},
+           {"input:nth-of-type(1):checked", "ac"},
+           {"[checked]", "b"},
+           {":checked[name]", "c"},
+           {":checked:empty", "ac"},
+       }) {
+    EXPECT_EQ(MatchingIds(NodeOf(doc, "#f")->parent, test.selector), test.ids) << test.selector;
+  }
+  // From an element too: its ancestors and siblings count.
+  EXPECT_EQ(MatchingIds(NodeOf(doc, "#p"), "#a:checked ~ p > :checked"), "c");
+  EXPECT_EQ(MatchingIds(NodeOf(doc, "#p"), ":checked"), "c");
+  // Their attributes are left as they were.
+  EXPECT_EQ(doc.querySelector("#a").outerHtml(), R"(<input id="a" class="on">)");
+  EXPECT_FALSE(doc.querySelector("#c").hasAttribute(" checked"));
+  EXPECT_EQ(doc.querySelectorAll(":checked").size(), 1U);  // by the attribute
+}
+
+TEST(HtmlVisitMatchesTest, DeeplyNestedChecked) {
+  HtmlDocument doc("<input id=a class=on><input id=b>");
+  std::string selector;
+  constexpr int kDepth = 100;
+  for (int depth = 0; depth < kDepth; ++depth) {
+    selector += ":is(i, :not(";
+  }
+  selector += ":checked";
+  for (int depth = 0; depth < kDepth; ++depth) {
+    selector += "), u)";
+  }
+  EXPECT_EQ(MatchingIds(HtmlNodeAccess::Node(doc.body()), selector), "a");
+}
+
+// :root is that of the document of the search.
+TEST(HtmlVisitMatchesTest, RootOfACreatedDocument) {
+  HtmlDocument doc("<html id=page><p id=p>");
+  lxb_dom_node_t* pPage = HtmlNodeAccess::Node(doc);
+  lxb_dom_node_t* pCreated =
+      NewInertDocument(pPage, "<html id=created><p id=q><template id=t><b id=b></b></template></p></html>");
+  EXPECT_EQ(MatchingIds(pCreated, ":root"), "created");
+  EXPECT_EQ(MatchingIds(pCreated, ":root p"), "q");
+  EXPECT_EQ(MatchingIds(pCreated, "p:not(:root)"), "q");
+  EXPECT_EQ(MatchingIds(pPage, ":root"), "page");
+  EXPECT_EQ(MatchingIds(pPage, ":root p"), "p");
+  lxb_dom_node_t* pRoot = DocumentElementOf(pCreated);
+  EXPECT_EQ(MatchSelector(pRoot, ":root", kNoneChecked, false).pElement, pRoot);
+  EXPECT_EQ(MatchSelector(BodyOf(pCreated), ":root", kNoneChecked, true).pElement, pRoot);
+  lxb_dom_node_t* pPageRoot = DocumentElementOf(pPage);
+  EXPECT_EQ(MatchSelector(pPageRoot, ":root", kNoneChecked, false).pElement, pPageRoot);
+  // The document is also that of the contents of its templates, and none that of a detached tree.
+  lxb_dom_node_t* pTemplate = HtmlNodeAccess::Node(HtmlNodeAccess::Element(pRoot).querySelector("template"));
+  EXPECT_EQ(CreatedDocumentOf(ChildrenParent(pTemplate)->first_child), pCreated);
+  EXPECT_EQ(CreatedDocumentOf(pCreated), pCreated);
+  EXPECT_EQ(CreatedDocumentOf(NodeOf(doc, "#p")), nullptr);
+  EXPECT_EQ(CreatedDocumentOf(pPage), nullptr);
+  EXPECT_EQ(CreatedDocumentOf(CloneNode(pRoot, false)), nullptr);
 }
 
 TEST(HtmlAdjacentInsertionPointTest, DomPoints) {
@@ -315,11 +428,6 @@ TEST(HtmlDecodeScriptTest, ByteOrderMarkWins) {
   EXPECT_EQ(Decode(std::string_view("\xFE\xFF\0x", 4), "text/javascript", "windows-1252"), "x");
 }
 
-// The node of the first element matching 'selector' in 'doc'.
-lxb_dom_node_t* NodeOf(const HtmlDocument& doc, std::string_view selector) {
-  return HtmlNodeAccess::Node(doc.querySelector(selector));
-}
-
 // Whether pRoot or one of its descendants (not those of the template contents) has a user pointer.
 bool HasUserPointer(lxb_dom_node_t* pRoot) {
   bool found = pRoot->user != nullptr;
@@ -390,6 +498,161 @@ TEST(HtmlCloneNodeTest, DeepTrees) {
   EXPECT_EQ(NodesMemory(pCopy, nullptr), NodesMemory(pRoot, nullptr));
 }
 
+TEST(HtmlNewParsedFragmentTest, ContextOfTheNode) {
+  const HtmlDocument doc("<table><tbody id=rows></tbody></table>");
+  const auto parsed = [](lxb_dom_node_t* pContext) {
+    const lxb_dom_node_t* pFragment = NewParsedFragment(pContext, "<tr><td>x</td></tr>");
+    EXPECT_EQ(pFragment->type, LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT);
+    EXPECT_EQ(pFragment->parent, nullptr);
+    EXPECT_EQ(pFragment->first_child->parent, pFragment);
+    return pFragment->first_child->type;
+  };
+  // The tags of a table row are ignored out of a table.
+  EXPECT_EQ(parsed(NodeOf(doc, "#rows")), LXB_DOM_NODE_TYPE_ELEMENT);
+  EXPECT_EQ(parsed(NodeOf(doc, "body")), LXB_DOM_NODE_TYPE_TEXT);
+  EXPECT_EQ(parsed(NodeOf(doc, "html")), LXB_DOM_NODE_TYPE_TEXT);
+  EXPECT_EQ(parsed(HtmlNodeAccess::Node(doc)), LXB_DOM_NODE_TYPE_TEXT);
+  EXPECT_EQ(NewParsedFragment(NodeOf(doc, "body"), "")->first_child, nullptr);
+}
+
+TEST(HtmlNewInertDocumentTest, ElementsOfTheDocument) {
+  HtmlDocument doc = HtmlNodeAccess::ParseWithScripting("<title>page</title><p id=p>", {});
+  lxb_dom_node_t* pPage = HtmlNodeAccess::Node(doc);
+  lxb_dom_node_t* pDocument = NewInertDocument(
+      pPage, "<!DOCTYPE html><html lang=en><title>other</title><noscript><p>x</p></noscript></html><!--end-->");
+  EXPECT_EQ(pDocument->type, LXB_DOM_NODE_TYPE_DOCUMENT);
+  EXPECT_EQ(pDocument->parent, nullptr);
+  EXPECT_EQ(DocumentElementOf(pDocument)->parent, pDocument);
+  EXPECT_EQ(HtmlNodeAccess::Element(DocumentElementOf(pDocument)).attribute("lang"), "en");
+  // Without scripting, the <p> of the <noscript> ends the <head>.
+  EXPECT_EQ(HtmlNodeAccess::Element(HeadOf(pDocument)).textContent(), "other");
+  EXPECT_EQ(HtmlNodeAccess::Element(BodyOf(pDocument)).innerHtml(), "<p>x</p>");  // the last comment is out of the root
+  // The document of the page is untouched, and parses with scripting still.
+  EXPECT_EQ(doc.querySelector("title").textContent(), "page");
+  EXPECT_EQ(HeadOf(pPage), HtmlNodeAccess::Node(doc.head()));
+  doc.querySelector("#p").setInnerHtml("<noscript><b>x</b></noscript>");
+  EXPECT_FALSE(doc.querySelector("b"));
+  // A frameset is a body.
+  EXPECT_EQ(HtmlNodeAccess::Element(BodyOf(NewInertDocument(pPage, "<frameset></frameset>"))).tagName(), "frameset");
+}
+
+// The doctype of its markup decides its mode: a table closes the paragraphs, except in quirks mode.
+TEST(HtmlNewInertDocumentTest, ModeOfTheDocument) {
+  constexpr std::string_view kNoQuirks = "<p>a</p><table></table>";
+  constexpr std::string_view kQuirks = "<p>a<table></table></p>";
+  constexpr std::string_view kXhtml =
+      R"("-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd")";
+  struct Case {
+    std::string prefix;
+    std::string_view body;
+  };
+  for (const std::string_view pageDoctype : {"", "<!DOCTYPE html>"}) {
+    HtmlDocument doc(std::string(pageDoctype) + "<p id=p>");
+    const std::string_view pageBody = pageDoctype.empty() ? kQuirks : kNoQuirks;
+    for (const Case& test : {
+             Case{"<!DOCTYPE html>", kNoQuirks},
+             {"<!doctype HTML>", kNoQuirks},
+             {" \n<!-- a > b --><!--><!---><!--x--!>\t<!DOCTYPE html>", kNoQuirks},
+             {"<?xml version=\"1.0\"?><!DOCTYPE html>", kNoQuirks},
+             {"<!bogus><!DOCTYPE  html SYSTEM 'about:legacy-compat'>", kNoQuirks},
+             {Format("<!DOCTYPE html PUBLIC {}>", kXhtml), kNoQuirks},
+             {"", kQuirks},
+             {"text<!DOCTYPE html>", kQuirks},
+             {"<html><!DOCTYPE html>", kQuirks},
+             {"<!DOCTYPE other>", kQuirks},
+             {"<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 3.2 Final//EN\">", kQuirks},
+         }) {
+      lxb_dom_node_t* pDocument = NewInertDocument(HtmlNodeAccess::Node(doc), test.prefix + "<p>a<table></table>");
+      HtmlElement body = HtmlNodeAccess::Element(BodyOf(pDocument));
+      EXPECT_TRUE(body.innerHtml().ends_with(test.body)) << test.prefix << ": " << body.innerHtml();
+      // The fragments parsed in its tree too, without scripting. Those of the page keep its mode.
+      body.setInnerHtml("<p>a<table></table>");
+      EXPECT_EQ(body.innerHtml(), test.body) << test.prefix;
+      body.setInnerHtml("<noscript><i></i></noscript>");
+      EXPECT_TRUE(body.querySelector("i")) << test.prefix;
+      body.insertAdjacentHtml(HtmlInsertPosition::BeforeEnd, "<noscript><u></u></noscript>");
+      EXPECT_TRUE(body.querySelector("u")) << test.prefix;
+      doc.body().setInnerHtml("<p>a<table></table>");
+      EXPECT_EQ(doc.body().innerHtml(), pageBody) << test.prefix;
+    }
+  }
+  // Markup without end.
+  HtmlDocument doc("<p>");
+  for (const std::string_view html :
+       {"<!--", "<!-- --", "<!---!>", "<!--x--!", "<!DOCTYPE html", "<?", "<!", "<", " "}) {
+    lxb_dom_node_t* pDocument = NewInertDocument(HtmlNodeAccess::Node(doc), html);
+    EXPECT_TRUE(BodyOf(pDocument) != nullptr) << html;
+  }
+}
+
+TEST(HtmlNodesEqualTest, TheirDescendantsAndAttributes) {
+  HtmlDocument doc(kCloneHtml);
+  lxb_dom_node_t* pSource = NodeOf(doc, "#src");
+  EXPECT_TRUE(NodesEqual(pSource, pSource));
+  EXPECT_FALSE(NodesEqual(pSource, CloneNode(pSource, false)));
+  EXPECT_FALSE(NodesEqual(CloneNode(pSource, false), pSource));
+
+  // Each change of a copy makes it different, both ways.
+  const auto differsAfter = [pSource](auto change) {
+    lxb_dom_node_t* pCopy = CloneNode(pSource, true);
+    if (!NodesEqual(pSource, pCopy) || !NodesEqual(pCopy, pSource)) {
+      return false;
+    }
+    change(HtmlNodeAccess::Element(pCopy));
+    return !NodesEqual(pSource, pCopy) && !NodesEqual(pCopy, pSource);
+  };
+  EXPECT_TRUE(differsAfter([](HtmlElement copy) { copy.setAttribute("data-x", "2"); }));
+  EXPECT_TRUE(differsAfter([](HtmlElement copy) { copy.setAttribute("data-y", "1"); }));
+  EXPECT_TRUE(differsAfter([](HtmlElement copy) { copy.removeAttribute("id"); }));
+  EXPECT_TRUE(differsAfter([](HtmlElement copy) { copy.removeAttribute("data-x"); }));
+  EXPECT_TRUE(differsAfter([](HtmlElement copy) {
+    copy.removeAttribute("data-x");
+    copy.setAttribute("data-y", "1");
+  }));
+  EXPECT_TRUE(differsAfter([](HtmlElement copy) { SetNodeData(HtmlNodeAccess::Node(copy)->first_child, "other"); }));
+  EXPECT_TRUE(differsAfter([](HtmlElement copy) { copy.querySelector("b").setTextContent("other"); }));
+  EXPECT_TRUE(differsAfter([](HtmlElement copy) { copy.querySelector("b").setTextContent(""); }));
+  EXPECT_TRUE(differsAfter([](HtmlElement copy) { copy.querySelector("b").remove(); }));
+  EXPECT_TRUE(differsAfter([](HtmlElement copy) { copy.querySelector("template").remove(); }));
+  EXPECT_TRUE(differsAfter([](HtmlElement copy) { copy.insertAdjacentText(HtmlInsertPosition::BeforeEnd, "last"); }));
+  EXPECT_TRUE(differsAfter(
+      [](HtmlElement copy) { copy.querySelector("b").insertAdjacentHtml(HtmlInsertPosition::BeforeEnd, "<i></i>"); }));
+
+  // Not the contents of the templates, as they are not their children.
+  lxb_dom_node_t* pCopy = CloneNode(pSource, true);
+  HtmlNodeAccess::Element(pCopy).querySelector("template").setInnerHtml("other");
+  EXPECT_TRUE(NodesEqual(pSource, pCopy));
+}
+
+TEST(HtmlNodesEqualTest, NamesAndTypes) {
+  const HtmlDocument doc(
+      "<!DOCTYPE html><div id=list><p a=1 b=2 c=3></p><p b=2 c=3 a=1></p><p a=1 c=3 b=4></p><p a=1 b=2 d=3></p>"
+      "<b a=1 b=2 c=3></b><a></a><svg><a></a></svg><i x></i><i x=''></i><!--t-->t</div>");
+  lxb_dom_node_t* pList = NodeOf(doc, "#list");
+  const auto child = [pList](int index) {
+    lxb_dom_node_t* pChild = pList->first_child;
+    for (; index > 0; --index) {
+      pChild = pChild->next;
+    }
+    return pChild;
+  };
+  EXPECT_TRUE(NodesEqual(child(0), child(1)));                // the same attributes in another order
+  EXPECT_FALSE(NodesEqual(child(0), child(2)));               // another value
+  EXPECT_FALSE(NodesEqual(child(0), child(3)));               // another name
+  EXPECT_FALSE(NodesEqual(child(0), child(4)));               // another tag
+  EXPECT_FALSE(NodesEqual(child(5), child(6)->first_child));  // another namespace
+  EXPECT_TRUE(NodesEqual(child(7), child(8)));
+  EXPECT_FALSE(NodesEqual(child(9), child(10)));  // a comment and a text
+  EXPECT_FALSE(NodesEqual(NewElementNs(pList, "urn:x", "p:name"), NewElementNs(pList, "urn:x", "q:name")));
+  EXPECT_TRUE(NodesEqual(NewElementNs(pList, "urn:x", "p:name"), NewElementNs(pList, "urn:x", "p:name")));
+
+  EXPECT_TRUE(NodesEqual(NewDocumentFragment(pList), NewDocumentFragment(pList)));
+  const lxb_dom_node_t* pDoctype = HtmlNodeAccess::Node(doc)->first_child;
+  ASSERT_EQ(pDoctype->type, LXB_DOM_NODE_TYPE_DOCUMENT_TYPE);
+  EXPECT_TRUE(NodesEqual(pDoctype, CloneNode(HtmlNodeAccess::Node(doc)->first_child, false)));
+  EXPECT_TRUE(NodesEqual(HtmlNodeAccess::Node(doc), HtmlNodeAccess::Node(doc)));
+}
+
 TEST(HtmlNewElementNsTest, Namespaces) {
   HtmlDocument doc("<p></p><svg><circle/></svg>");
   lxb_dom_node_t* pSvg = NewElementNs(NodeOf(doc, "p"), "http://www.w3.org/2000/svg", "svg");
@@ -409,14 +672,14 @@ TEST(HtmlNewElementNsTest, Namespaces) {
 TEST(HtmlMatchSelectorTest, ElementAndAncestors) {
   HtmlDocument doc("<div class=a><p id=p><b id=b>x</b></p></div>");
   lxb_dom_node_t* pBold = NodeOf(doc, "#b");
-  SelectorMatch match = MatchSelector(pBold, "div > p b", false);
+  SelectorMatch match = MatchSelector(pBold, "div > p b", kNoneChecked, false);
   EXPECT_TRUE(match.valid);
   EXPECT_EQ(match.pElement, pBold);
-  EXPECT_EQ(MatchSelector(pBold, "p", false).pElement, nullptr);
-  EXPECT_EQ(MatchSelector(pBold, "p", true).pElement, NodeOf(doc, "#p"));
-  EXPECT_EQ(MatchSelector(pBold, ".a, #p", true).pElement, NodeOf(doc, "#p"));
-  EXPECT_EQ(MatchSelector(pBold, "section", true).pElement, nullptr);
-  match = MatchSelector(pBold, "p >", true);
+  EXPECT_EQ(MatchSelector(pBold, "p", kNoneChecked, false).pElement, nullptr);
+  EXPECT_EQ(MatchSelector(pBold, "p", kNoneChecked, true).pElement, NodeOf(doc, "#p"));
+  EXPECT_EQ(MatchSelector(pBold, ".a, #p", kNoneChecked, true).pElement, NodeOf(doc, "#p"));
+  EXPECT_EQ(MatchSelector(pBold, "section", kNoneChecked, true).pElement, nullptr);
+  match = MatchSelector(pBold, "p >", kNoneChecked, true);
   EXPECT_FALSE(match.valid);
   EXPECT_EQ(match.pElement, nullptr);
 }
@@ -437,10 +700,46 @@ TEST(HtmlCloneNodeTest, MemoryExhaustion) {
       });
 }
 
+TEST(HtmlNewParsedFragmentTest, MemoryExhaustion) {
+  test::ExpectBadAllocOnEachAllocation(kCloneHtml, [](HtmlDocument& doc) {
+    EXPECT_NE(NewParsedFragment(NodeOf(doc, "#src"), "<p a=b>x</p>")->first_child, nullptr);
+  });
+}
+
+TEST(HtmlNewInertDocumentTest, MemoryExhaustion) {
+  for (int successfulAllocs = 0, failures = 1; failures != 0; ++successfulAllocs) {
+    HtmlDocument doc = HtmlNodeAccess::ParseWithScripting("<p id=p>", {});
+    failures = 0;
+    test::FailNextMalloc(successfulAllocs, 1);
+    try {
+      EXPECT_NE(NewInertDocument(HtmlNodeAccess::Node(doc), "<!DOCTYPE html><html a=b><p>x</p>"), nullptr);
+    } catch (const std::bad_alloc&) {
+      ++failures;
+    }
+    test::ResetToSysMalloc();
+    // The document of the page has its modes again: quirks, and scripting.
+    doc.querySelector("#p").setInnerHtml("<b></b>");
+    doc.body().setInnerHtml("<p>a<table></table></p><p id=p></p>");
+    EXPECT_EQ(doc.body().innerHtml(), "<p>a<table></table></p><p id=\"p\"></p>");
+    doc.querySelector("#p").setInnerHtml("<noscript><b>x</b></noscript>");
+    EXPECT_FALSE(doc.querySelector("b"));
+    ASSERT_LT(successfulAllocs, 10000);
+  }
+}
+
 TEST(HtmlMatchSelectorTest, MemoryExhaustion) {
   test::ExpectBadAllocOnEachAllocation("<div><p><b>x</b></p></div>", [](HtmlDocument& doc) {
-    EXPECT_EQ(MatchSelector(NodeOf(doc, "b"), "div > p", true).pElement, NodeOf(doc, "p"));
+    EXPECT_EQ(MatchSelector(NodeOf(doc, "b"), "div > p", kNoneChecked, true).pElement, NodeOf(doc, "p"));
   });
+}
+
+TEST(HtmlVisitMatchesTest, MemoryExhaustion) {
+  test::ExpectBadAllocOnEachAllocation(
+      "<p><input id=a class=on><input id=b></p>",
+      [](HtmlDocument& doc) { EXPECT_EQ(MatchingIds(HtmlNodeAccess::Node(doc), "p > :checked"), "a"); },
+      [](const HtmlDocument& doc) {
+        EXPECT_EQ(doc.querySelector("p").innerHtml(), R"(<input id="a" class="on"><input id="b">)");
+      });
 }
 
 TEST(HtmlNewElementNsTest, MemoryExhaustion) {

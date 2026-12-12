@@ -37,10 +37,10 @@ void RemoveSharedMemory(JSContext* pCtx) noexcept {
 
 }  // namespace
 
-bool RegisterJsClass(JSContext* pCtx, JSClassID classId, const char* name,
-                     const JSClassExoticMethods* pExotic) noexcept {
+bool RegisterJsClass(JSContext* pCtx, JSClassID classId, const char* name, const JSClassExoticMethods* pExotic,
+                     JSClassFinalizer* finalizer) noexcept {
   // The exotic methods are not modified by QuickJS: the field is not const for historical reasons.
-  const JSClassDef def{name, nullptr, nullptr, nullptr, const_cast<JSClassExoticMethods*>(pExotic)};
+  const JSClassDef def{name, finalizer, nullptr, nullptr, const_cast<JSClassExoticMethods*>(pExotic)};
   if (JS_NewClass(JS_GetRuntime(pCtx), classId, &def) < 0) {
     JS_ThrowOutOfMemory(pCtx);
     return false;
@@ -48,10 +48,11 @@ bool RegisterJsClass(JSContext* pCtx, JSClassID classId, const char* name,
   return true;
 }
 
-JSClassID NewClass(JSContext* pCtx, const char* name, const JSClassExoticMethods* pExotic) noexcept {
+JSClassID NewClass(JSContext* pCtx, const char* name, const JSClassExoticMethods* pExotic,
+                   JSClassFinalizer* finalizer) noexcept {
   JSClassID classId = 0;
   JS_NewClassID(JS_GetRuntime(pCtx), &classId);
-  return RegisterJsClass(pCtx, classId, name, pExotic) ? classId : 0;
+  return RegisterJsClass(pCtx, classId, name, pExotic, finalizer) ? classId : 0;
 }
 
 const char* NonStringToUtf8(JSContext* pCtx, JSValueConst value, std::size_t& size) noexcept {

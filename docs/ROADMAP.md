@@ -66,19 +66,17 @@ Sorted by category, then by priority.
 
 #### HTML and JavaScript pages ([#738](https://github.com/sjanel/aeronet/issues/738))
 
-- **Next.js sites**: scripts empty a server-rendered page (seen on a Nintendo Store product page, Next.js 16.4.1). The first four items restore its content; in order of impact:
-  1. `HTMLSelectElement.options`, `selectedIndex`, `selectedOptions`, `multiple`, `selected`, `defaultSelected` (also `defaultValue` and `defaultChecked` of `<input>`): React reads them, and the `TypeError` unmounts the whole root;
-  2. `Node.isEqualNode()`, called by the head manager of the pages router;
-  3. fail prefetches at once (`Purpose` / `Sec-Purpose: prefetch`): `IntersectionObserver` reports everything as visible, and about a hundred prefetches exhaust `maxScriptMemory`;
-  4. a minimal `Range` with `createContextualFragment()` (used by the OneTrust cookie banner), `document.implementation.createHTMLDocument()`, `DOMParser`;
-  5. locale data in `Intl` (a CLDR subset, optional): the en-US formats cause hydration mismatches;
-  6. not needed by that page: `document.scripts`, `forms`, `images`, `links`, `createTreeWalker()`, `window.getSelection()`.
+- **Next.js sites**, in order of impact:
+  1. `ReadableStream`: the app router hydrates from one (seen on nextjs.org), without it the page stays as rendered by the server. Its prefetches have their own header, `Next-Router-Prefetch`;
+  2. locale data in `Intl` (a CLDR subset, optional): the en-US formats cause hydration mismatches;
+  3. `document.scripts`, `forms`, `images`, `links`, `createTreeWalker()`, `window.getSelection()`, the content operations of `Range`;
+  4. `childNodes` returning the same list while the node does not change: DOMPurify removes the forms without it.
 - **Web APIs**:
   - `MutationObserver` records (it never calls back), `WebPage::waitForSelector()`;
-  - default actions of clicks and form input (links, checkboxes, submission), which need `POST` navigations and a form `value` apart from the attribute;
+  - default actions of clicks and form input (links, checkboxes, submission), which need `POST` navigations;
   - import maps, JSON modules, `crossorigin` credentials of `import()`;
   - `redirect: 'manual'` and `'error'`, a preflight cache;
-  - `Blob`, `FormData`, streams (`Response.body`).
+  - `Blob`, `FormData`, the other streams (`Response.body`).
 - **JavaScript in the Conan package**: contribute a QuickJS-ng recipe to Conan Center, or support Bellard's QuickJS.
 - **Initial GC threshold**: a larger one saves 30 µs on the first use of the network APIs, but lets garbage grow near `maxScriptMemory`.
 - **CDP driver** (optional): drive Chrome or Lightpanda over the [WebSocket client](protocols/websocket-client.md).

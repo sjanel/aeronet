@@ -431,6 +431,30 @@ TEST(WebAppTest, ReactSynchronousRenders) {
   EXPECT_TRUE(page.uncaughtErrors().empty()) << page.uncaughtErrors()[0];
 }
 
+// React sets the options of a <select>, and reads the value and the default value of its inputs: an error there
+// unmounts the whole root.
+TEST(WebAppTest, ReactFormControls) {
+  const std::string html =
+      "<div id=root></div><script src=/react/react.production.min.js></script>"
+      "<script src=/react/react-dom.production.min.js></script><script>"
+      "const e = React.createElement, options = ['s', 'm', 'l'].map(x => e('option', {key: x, value: x}, x));"
+      "function Form() { const [size, setSize] = React.useState('m'); window.setSize = setSize;"
+      "  return e('form', null, e('select', {id: 'size', value: size, onChange() {}}, options),"
+      "    e('select', {id: 'tags', multiple: true, defaultValue: ['s', 'l']}, options),"
+      "    e('input', {id: 'text', value: size, onChange() {}}), e('input', {id: 'free', defaultValue: 'd'}),"
+      "    e('input', {id: 'box', type: 'checkbox', checked: size === 'l', onChange() {}}),"
+      "    e('textarea', {id: 'area', defaultValue: 'some text'})); }"
+      "ReactDOM.flushSync(() => ReactDOM.createRoot(document.getElementById('root')).render(e(Form)));"
+      "const byId = id => document.getElementById(id);"
+      "const state = () => [byId('size').value, byId('tags').selectedOptions.map(o => o.value), byId('text').value,"
+      "  byId('free').value, byId('box').checked, byId('area').value];"
+      "log = [state()]; ReactDOM.flushSync(() => setSize('l')); log.push(state());</script>";
+  WebClient client;
+  WebPage page = test::Navigate(client, Page(html));
+  EXPECT_EQ(Log(page), R"([["m",["s","l"],"m","d",false,"some text"],["l",["s","l"],"l","d",true,"some text"]])");
+  EXPECT_TRUE(page.uncaughtErrors().empty()) << page.uncaughtErrors()[0];
+}
+
 TEST(WebAppTest, IntersectionObserverReportsEverythingVisible) {
   WebClient client;
   WebPage page = test::Navigate(

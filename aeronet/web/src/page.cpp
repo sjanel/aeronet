@@ -25,7 +25,6 @@
 #include "aeronet/cctype.hpp"
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/client-connection.hpp"
-#include "aeronet/css-selector.hpp"
 #include "aeronet/html-document.hpp"
 #include "aeronet/html-element.hpp"
 #include "aeronet/http-client-error.hpp"
@@ -49,6 +48,7 @@
 #include "html-node-access.hpp"
 #include "html-node-ops.hpp"
 #include "html-tree-walk.hpp"
+#include "js-dom-bindings.hpp"
 #include "js-dom.hpp"
 #include "js-engine.hpp"
 #include "js-module.hpp"
@@ -179,12 +179,23 @@ SteadyClock::time_point DeadlineIn(std::chrono::milliseconds timeout) noexcept {
   return DeadlineAfter(now, timeout);
 }
 
-bool SelectorWatch::changedAndMatches(const HtmlDocument& document) {
-  if (_pSelector == nullptr || _version == _checkedVersion) {
+bool SelectorWatch::matches(lxb_dom_node_t* pDocumentNode, const CheckedControls& checkedControls) const {
+  bool found = false;
+  const auto setFound = [](HtmlElement /*element*/, void* pFound) {
+    *static_cast<bool*>(pFound) = true;
+    return false;
+  };
+  [[maybe_unused]] const bool valid = VisitMatches(pDocumentNode, _selector, checkedControls, setFound, &found);
+  assert(valid);
+  return found;
+}
+
+bool SelectorWatch::changedAndMatches(lxb_dom_node_t* pDocumentNode, const CheckedControls& checkedControls) {
+  if (_selector.empty() || _version == _checkedVersion) {
     return false;
   }
   _checkedVersion = _version;
-  return document.querySelector(*_pSelector).valid();
+  return matches(pDocumentNode, checkedControls);
 }
 
 Page::Page(WebSession& session, std::string_view url, http::StatusCode status, std::string_view html,
@@ -418,7 +429,7 @@ Page::TaskEnd Page::endTask() {
   if (!_pendingNavigation.empty()) {
     return TaskEnd::Navigate;
   }
-  if (_selector.changedAndMatches(_document)) {
+  if (_selector.changedAndMatches(_pDocumentNode, _formControls.checkedControls())) {
     _stopReason = StopReason::SelectorMatched;
     return TaskEnd::Stop;
   }
@@ -512,6 +523,14 @@ bool Page::connected(const lxb_dom_node_t* pNode) const noexcept {
     pNode = pNode->parent;
   }
   return pNode == _pDocumentNode;
+}
+
+void Page::nodeCloned(const lxb_dom_node_t* pSource, lxb_dom_node_t* pCopy) {
+  _scripts.cloned(pSource, pCopy);
+  // Not the options: their copies follow their attributes.
+  if (IsHtmlTag<LXB_TAG_INPUT, LXB_TAG_TEXTAREA>(pSource)) {
+    _formControls.cloned(pSource, pCopy);
+  }
 }
 
 bool Page::startInsertedScripts(lxb_dom_node_t* pFirst, lxb_dom_node_t* pEnd) {
@@ -810,11 +829,11 @@ Page::Refresh Page::findRefresh() {
   return refresh;
 }
 
-Page::Outcome Page::run(const CssSelector* pSelector, LoadState until, SteadyClock::time_point deadline) {
+Page::Outcome Page::run(std::string_view selector, LoadState until, SteadyClock::time_point deadline) {
   _engine.enter(deadline);
-  _selector.watch(pSelector);
+  _selector.watch(selector);
   // Data served in the HTML costs no script run.
-  if (pSelector != nullptr && _document.querySelector(*pSelector)) {
+  if (!selector.empty() && _selector.matches(_pDocumentNode, _formControls.checkedControls())) {
     _stopReason = StopReason::SelectorMatched;
     return outcome(TaskEnd::Stop);
   }

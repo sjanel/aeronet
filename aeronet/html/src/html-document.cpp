@@ -18,6 +18,7 @@
 #include "assigned-json.hpp"
 #include "html-encoding.hpp"
 #include "html-node-access.hpp"
+#include "html-node-ops.hpp"
 #include "html-parse.hpp"
 #include "html-query-engine.hpp"
 #include "html-tree-walk.hpp"
@@ -92,27 +93,37 @@ HtmlDocument::~HtmlDocument() { Destroy(_pNode); }
 
 std::string_view HtmlDocument::encoding() const noexcept { return reinterpret_cast<const char*>(_pEncoding->name); }
 
+namespace internal {
+
 // The root, head and body elements are searched as the DOM defines them: the pointers that lexbor keeps in the
 // document are set by the parser only (and its body is null in a frameset document, the removed <body> when a
 // <frameset> replaced it).
-HtmlElement HtmlDocument::documentElement() const noexcept {
-  return HtmlNodeAccess::Element(FirstChildElement(_pNode, [](const lxb_dom_node_t&) { return true; }));
+lxb_dom_node_t* DocumentElementOf(lxb_dom_node_t* pDocument) noexcept {
+  return FirstChildElement(pDocument, [](const lxb_dom_node_t&) { return true; });
 }
 
 // <head> and <body> are always HTML elements: their start tags leave foreign content (SVG, MathML), in fragments too.
 // <frameset> does not.
-HtmlElement HtmlDocument::head() const noexcept {
-  return HtmlNodeAccess::Element(
-      FirstChildElement(HtmlNodeAccess::Node(documentElement()),
-                        [](const lxb_dom_node_t& child) { return child.local_name == LXB_TAG_HEAD; }));
+lxb_dom_node_t* HeadOf(lxb_dom_node_t* pDocument) noexcept {
+  return FirstChildElement(DocumentElementOf(pDocument),
+                           [](const lxb_dom_node_t& child) { return child.local_name == LXB_TAG_HEAD; });
 }
 
-HtmlElement HtmlDocument::body() const noexcept {
-  return HtmlNodeAccess::Element(
-      FirstChildElement(HtmlNodeAccess::Node(documentElement()), [](const lxb_dom_node_t& child) {
-        return (child.local_name == LXB_TAG_BODY || child.local_name == LXB_TAG_FRAMESET) && child.ns == LXB_NS_HTML;
-      }));
+lxb_dom_node_t* BodyOf(lxb_dom_node_t* pDocument) noexcept {
+  return FirstChildElement(DocumentElementOf(pDocument), [](const lxb_dom_node_t& child) {
+    return (child.local_name == LXB_TAG_BODY || child.local_name == LXB_TAG_FRAMESET) && child.ns == LXB_NS_HTML;
+  });
 }
+
+}  // namespace internal
+
+HtmlElement HtmlDocument::documentElement() const noexcept {
+  return HtmlNodeAccess::Element(internal::DocumentElementOf(_pNode));
+}
+
+HtmlElement HtmlDocument::head() const noexcept { return HtmlNodeAccess::Element(internal::HeadOf(_pNode)); }
+
+HtmlElement HtmlDocument::body() const noexcept { return HtmlNodeAccess::Element(internal::BodyOf(_pNode)); }
 
 std::string_view HtmlDocument::assignedJson(std::string_view variable) const noexcept {
   std::string_view json;

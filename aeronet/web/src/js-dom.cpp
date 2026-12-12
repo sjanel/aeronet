@@ -31,7 +31,9 @@
 #include "html-node-access.hpp"
 #include "html-node-ops.hpp"
 #include "html-tree-walk.hpp"
+#include "js-dom-bindings.hpp"
 #include "js-engine.hpp"
+#include "js-form.hpp"
 #include "js-prelude.hpp"
 #include "page.hpp"
 
@@ -183,10 +185,6 @@ constexpr HtmlInterfaceId HtmlInterfaceOfTag(uintptr_t tag) noexcept {
   }
 }
 
-bool IsHtmlElement(const lxb_dom_node_t* pNode) noexcept {
-  return pNode->type == LXB_DOM_NODE_TYPE_ELEMENT && pNode->ns == LXB_NS_HTML;
-}
-
 // The class of the wrapper of pNode, not the document node (its wrapper is created by InstallDom()).
 NodeClass NodeClassOf(const lxb_dom_node_t* pNode) noexcept {
   switch (pNode->type) {
@@ -202,8 +200,9 @@ NodeClass NodeClassOf(const lxb_dom_node_t* pNode) noexcept {
       return NodeClass::Comment;
     case LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT:
       return NodeClass::DocumentFragment;
+    case LXB_DOM_NODE_TYPE_DOCUMENT:
+      return NodeClass::Document;  // one created by a script
     default:
-      assert(pNode->type != LXB_DOM_NODE_TYPE_DOCUMENT);
       return NodeClass::Node;  // the doctype
   }
 }
@@ -214,92 +213,6 @@ std::string_view Data(const lxb_dom_node_t* pNode) noexcept {
   // The character data interfaces start with their node.
   const lexbor_str_t& data = reinterpret_cast<const lxb_dom_character_data_t*>(pNode)->data;
   return {reinterpret_cast<const char*>(data.data), data.length};
-}
-
-bool IsCharacterData(const lxb_dom_node_t* pNode) noexcept {
-  return IsTextNode(pNode) || pNode->type == LXB_DOM_NODE_TYPE_COMMENT;
-}
-
-bool IsElement(const lxb_dom_node_t* pNode) noexcept { return pNode->type == LXB_DOM_NODE_TYPE_ELEMENT; }
-
-// The interfaces whose bindings run on a node: the nodes they accept as 'this'.
-enum class On : uint8_t { Node, Element, CharacterData, ParentNode, Document };
-
-// Whether pNode, of the page of pCtx, implements the interface kOn.
-template <On kOn>
-bool Implements(JSContext* pCtx, const lxb_dom_node_t* pNode) noexcept {
-  if constexpr (kOn == On::Element) {
-    return IsElement(pNode);
-  } else if constexpr (kOn == On::CharacterData) {
-    return IsCharacterData(pNode);
-  } else if constexpr (kOn == On::ParentNode) {
-    return IsElement(pNode) || pNode->type == LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT ||
-           pNode == Page::Of(pCtx).documentNode();
-  } else if constexpr (kOn == On::Document) {
-    return pNode == Page::Of(pCtx).documentNode();
-  } else {
-    return true;
-  }
-}
-
-// The node of 'self' when it implements kOn, else null with the TypeError of an illegal invocation thrown.
-template <On kOn>
-lxb_dom_node_t* NodeOn(JSContext* pCtx, JSValueConst self) noexcept {
-  lxb_dom_node_t* pNode = NodeOf(pCtx, self);
-  if (pNode == nullptr || !Implements<kOn>(pCtx, pNode)) [[unlikely]] {
-    ThrowIllegalInvocation(pCtx);
-    return nullptr;
-  }
-  return pNode;
-}
-
-// The bindings of an interface take the node of 'this', checked by the native functions that run them.
-using NodeGetterFn = JSValue (*)(JSContext*, lxb_dom_node_t*);
-using NodeSetterFn = JSValue (*)(JSContext*, lxb_dom_node_t*, JSValueConst);
-using NodeMethodFn = JSValue (*)(JSContext*, lxb_dom_node_t*, int, JSValueConst*);
-
-template <On kOn, NodeGetterFn Fn>
-JSValue NodeGetter(JSContext* pCtx, JSValueConst self) {
-  lxb_dom_node_t* pNode = NodeOn<kOn>(pCtx, self);
-  return pNode == nullptr ? JS_EXCEPTION : Fn(pCtx, pNode);
-}
-
-template <On kOn, NodeSetterFn Fn>
-JSValue NodeSetter(JSContext* pCtx, JSValueConst self, JSValueConst value) {
-  lxb_dom_node_t* pNode = NodeOn<kOn>(pCtx, self);
-  return pNode == nullptr ? JS_EXCEPTION : Fn(pCtx, pNode, value);
-}
-
-template <On kOn, NodeMethodFn Fn>
-JSValue NodeMethod(JSContext* pCtx, JSValueConst self, int argc, JSValueConst* argv) {
-  lxb_dom_node_t* pNode = NodeOn<kOn>(pCtx, self);
-  return pNode == nullptr ? JS_EXCEPTION : Fn(pCtx, pNode, argc, argv);
-}
-
-// The entries of the function lists of the interfaces.
-template <On kOn, NodeGetterFn Get>
-consteval JSCFunctionListEntry Getter(const char* name) noexcept {
-  return JS_CGETSET_DEF(name, (&JsGetter<NodeGetter<kOn, Get>>), nullptr);
-}
-
-template <On kOn, NodeGetterFn Get, NodeSetterFn Set>
-consteval JSCFunctionListEntry Accessor(const char* name) noexcept {
-  return JS_CGETSET_DEF(name, (&JsGetter<NodeGetter<kOn, Get>>), (&JsSetter<NodeSetter<kOn, Set>>));
-}
-
-template <On kOn, NodeMethodFn Fn>
-consteval JSCFunctionListEntry Method(const char* name, uint8_t length) noexcept {
-  return JS_CFUNC_DEF(name, length, (&JsMethod<NodeMethod<kOn, Fn>>));
-}
-
-// The TypeError of a call of 'function' with fewer than 'count' arguments. Returns JS_EXCEPTION.
-JSValue ThrowMissingArguments(JSContext* pCtx, const char* function, int count) noexcept {
-  return JS_ThrowTypeError(pCtx, "%s: %d argument(s) required", function, count);
-}
-
-// argv[index], a required argument of 'function': JS_EXCEPTION, with a TypeError thrown, when it is missing.
-JSValueConst RequiredArgument(JSContext* pCtx, int argc, JSValueConst* argv, int index, const char* function) noexcept {
-  return index < argc ? argv[index] : ThrowMissingArguments(pCtx, function, index + 1);
 }
 
 // The node argument argv[index] of 'function': null, with a TypeError thrown, when it is missing or not a node.
@@ -320,19 +233,6 @@ lxb_dom_node_t* NodeArgument(JSContext* pCtx, int argc, JSValueConst* argv, int 
 bool IsNullNodeArgument(int argc, JSValueConst* argv, int index) noexcept {
   return index < argc && (JS_IsNull(argv[index]) || JS_IsUndefined(argv[index]));
 }
-
-// A DOMString argument: null converts to "null", as in the DOM. Fails with a TypeError when it is missing.
-class StringArgument : public JsString {
- public:
-  StringArgument(JSContext* pCtx, int argc, JSValueConst* argv, int index, const char* function) noexcept
-      : JsString(pCtx, RequiredArgument(pCtx, argc, argv, index, function)) {}
-};
-
-// The text of a nullable DOMString setter: null is the empty string (textContent, innerHTML...).
-class NullableString : public JsString {
- public:
-  NullableString(JSContext* pCtx, JSValueConst value) noexcept : JsString(pCtx, value, NullIsEmpty{}) {}
-};
 
 // Upper-case for the HTML elements of an HTML document.
 JSValue TagName(JSContext* pCtx, lxb_dom_node_t* pNode) { return NewString(pCtx, DomTagName(pNode)); }
@@ -400,14 +300,28 @@ JSValue GetLinkedNode(JSContext* pCtx, lxb_dom_node_t* pNode) {
   return Page::Of(pCtx).wrap(pNode->*kLink);
 }
 
-JSValue GetOwnerDocument(JSContext* pCtx, lxb_dom_node_t* pNode) {
-  Page& page = Page::Of(pCtx);
-  return pNode == page.documentNode() ? JS_NULL : page.wrap(page.documentNode());
+lxb_dom_node_t* RootOf(lxb_dom_node_t* pNode) noexcept {
+  while (pNode->parent != nullptr) {
+    pNode = pNode->parent;
+  }
+  return pNode;
 }
 
-JSValue GetIsConnected(JSContext* pCtx, lxb_dom_node_t* pNode) {
-  return JS_NewBool(pCtx, Page::Of(pCtx).connected(pNode));
+// The document whose tree has the node. That of the page for a node out of a tree, whichever document created it.
+JSValue GetOwnerDocument(JSContext* pCtx, lxb_dom_node_t* pNode) {
+  if (IsDocument(pNode)) {
+    return JS_NULL;
+  }
+  Page& page = Page::Of(pCtx);
+  if (page.hasInertDocuments()) {
+    if (lxb_dom_node_t* pRoot = RootOf(pNode); IsDocument(pRoot)) {
+      return page.wrap(pRoot);
+    }
+  }
+  return page.wrap(page.documentNode());
 }
+
+JSValue GetIsConnected(JSContext* pCtx, lxb_dom_node_t* pNode) { return JS_NewBool(pCtx, IsDocument(RootOf(pNode))); }
 
 // Replaces the data of pNode, a character data node, counting its size change in the native memory of the page: the
 // text of a script created empty, which then starts (see Page::scriptChanged()). Returns JS_UNDEFINED, or JS_EXCEPTION
@@ -430,6 +344,8 @@ JSValue SetCharacterData(JSContext* pCtx, lxb_dom_node_t* pNode, std::string_vie
   // The DOM "replace data" runs the "children changed steps" of the parent.
   return pNode->parent == nullptr || page.scriptChanged(pNode->parent) ? JS_UNDEFINED : JS_EXCEPTION;
 }
+
+}  // namespace
 
 JSValue GetTextContent(JSContext* pCtx, lxb_dom_node_t* pNode) {
   if (IsCharacterData(pNode)) {
@@ -458,6 +374,7 @@ JSValue SetTextContent(JSContext* pCtx, lxb_dom_node_t* pNode, JSValueConst valu
     if (!page.memory().canHold(memory)) {
       return JS_ThrowOutOfMemory(pCtx);
     }
+    page.removingChildren(pNode);
     Element(pNode).setTextContent(text.view());
     page.touchDom();
     page.memory().charge(memory);
@@ -467,6 +384,8 @@ JSValue SetTextContent(JSContext* pCtx, lxb_dom_node_t* pNode, JSValueConst valu
   }
   return JS_UNDEFINED;
 }
+
+namespace {
 
 JSValue GetNodeValue(JSContext* pCtx, lxb_dom_node_t* pNode) {
   return IsCharacterData(pNode) ? NewString(pCtx, Data(pNode)) : JS_NULL;
@@ -547,20 +466,20 @@ const char* DocumentChildError(const lxb_dom_node_t* pDocument, const lxb_dom_no
 // in place of pChild when 'replace', null if it can: the DOM "ensure pre-insertion validity" (and its variant of
 // "replace a child") for an HTML document, the parent of pChild being checked by the callers.
 const char* InsertionError(const lxb_dom_node_t* pParent, const lxb_dom_node_t* pNode, const lxb_dom_node_t* pChild,
-                           bool replace, const lxb_dom_node_t* pDocument) noexcept {
-  if (!IsElement(pParent) && pParent != pDocument && pParent->type != LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT) {
+                           bool replace) noexcept {
+  const bool intoDocument = IsDocument(pParent);
+  if (!IsElement(pParent) && !intoDocument && pParent->type != LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT) {
     return "This node type cannot have children";
   }
   if (IsHostIncludingInclusiveAncestor(pNode, pParent)) {
     return "The new child is an inclusive ancestor of the parent";
   }
   const bool doctype = pNode->type == LXB_DOM_NODE_TYPE_DOCUMENT_TYPE;
-  if (pNode->type == LXB_DOM_NODE_TYPE_DOCUMENT || (pParent == pDocument && IsTextNode(pNode)) ||
-      (pParent != pDocument && doctype)) {
+  if (IsDocument(pNode) || (intoDocument && IsTextNode(pNode)) || (!intoDocument && doctype)) {
     return "This node cannot be inserted here";
   }
-  if (pParent == pDocument && (doctype || IsElement(pNode) || pNode->type == LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT)) {
-    return DocumentChildError(pDocument, pNode, pChild, replace);
+  if (intoDocument && (doctype || IsElement(pNode) || pNode->type == LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT)) {
+    return DocumentChildError(pParent, pNode, pChild, replace);
   }
   return nullptr;
 }
@@ -569,7 +488,7 @@ const char* InsertionError(const lxb_dom_node_t* pParent, const lxb_dom_node_t* 
 // InsertionError()): if not, throws the HierarchyRequestError of the reason.
 bool CheckInsertion(JSContext* pCtx, const lxb_dom_node_t* pParent, const lxb_dom_node_t* pNode,
                     const lxb_dom_node_t* pChild, bool replace) noexcept {
-  const char* pError = InsertionError(pParent, pNode, pChild, replace, Page::Of(pCtx).documentNode());
+  const char* pError = InsertionError(pParent, pNode, pChild, replace);
   if (pError != nullptr) {
     JS_ThrowDOMException(pCtx, "HierarchyRequestError", "%s", pError);
   }
@@ -590,7 +509,7 @@ bool Move(Page& page, lxb_dom_node_t* pParent, lxb_dom_node_t* pNode, lxb_dom_no
   if (pNode->type == LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT) {
     pFirst = pNode->first_child;
     while (lxb_dom_node_t* pChild = pNode->first_child) {
-      RemoveNode(pChild);
+      page.removeNode(pChild);
       InsertNode(pParent, pChild, pReference);
     }
   } else {
@@ -598,7 +517,7 @@ bool Move(Page& page, lxb_dom_node_t* pParent, lxb_dom_node_t* pNode, lxb_dom_no
       pReference = pNode->next;  // inserted before itself: before its next sibling once removed
     }
     if (pNode->parent != nullptr) {
-      RemoveNode(pNode);
+      page.removeNode(pNode);
     }
     InsertNode(pParent, pNode, pReference);
   }
@@ -650,8 +569,9 @@ JSValue RemoveChild(JSContext* pCtx, lxb_dom_node_t* pParent, int argc, JSValueC
   if (pChild == nullptr) {
     return JS_EXCEPTION;
   }
-  RemoveNode(pChild);
-  Page::Of(pCtx).touchDom();
+  Page& page = Page::Of(pCtx);
+  page.removeNode(pChild);
+  page.touchDom();
   return JS_DupValue(pCtx, argv[0]);
 }
 
@@ -667,8 +587,8 @@ JSValue ReplaceChild(JSContext* pCtx, lxb_dom_node_t* pParent, int argc, JSValue
   if (pNode != pChild) {
     // Removing a child of pParent keeps the insertion valid: it is not an ancestor of pParent.
     lxb_dom_node_t* pReference = pChild->next == pNode ? pNode->next : pChild->next;
-    RemoveNode(pChild);
     Page& page = Page::Of(pCtx);
+    page.removeNode(pChild);
     page.touchDom();  // also by an empty fragment, which inserts nothing
     if (!Move(page, pParent, pNode, pReference)) {
       return JS_EXCEPTION;
@@ -709,30 +629,35 @@ std::size_t CloneMemory(lxb_dom_node_t* pNode, bool deep) noexcept {
   }
 }
 
-JSValue CloneNodeMethod(JSContext* pCtx, lxb_dom_node_t* pNode, int argc, JSValueConst* argv) {
+// The copy of pNode, with its descendants for 'deep': cloneNode() and importNode().
+JSValue Clone(JSContext* pCtx, lxb_dom_node_t* pNode, bool deep) {
   Page& page = Page::Of(pCtx);
-  if (pNode == page.documentNode()) {
-    return JS_ThrowDOMException(pCtx, "NotSupportedError", "cloneNode: the document cannot be cloned");
+  if (IsDocument(pNode)) {
+    return JS_ThrowDOMException(pCtx, "NotSupportedError", "A document cannot be cloned");
   }
-  const bool deep = argc > 0 && JS_ToBool(pCtx, argv[0]) > 0;
   const std::size_t memory = CloneMemory(pNode, deep);
   if (!page.memory().canHold(memory)) {
     return JS_ThrowOutOfMemory(pCtx);
   }
-  // The copies of the scripts created by scripts and not started are runnable too: reported only while there are some.
+  // The state of some nodes goes with their copies: reported only while there are some.
   const ClonedFn onCloned = [](const lxb_dom_node_t* pSource, lxb_dom_node_t* pCopy, void* pPage) {
     static_cast<Page*>(pPage)->nodeCloned(pSource, pCopy);
   };
-  lxb_dom_node_t* pCopy = CloneNode(pNode, deep, page.hasCreatedScripts() ? onCloned : nullptr, &page);
+  lxb_dom_node_t* pCopy = CloneNode(pNode, deep, page.copiesNodeStates() ? onCloned : nullptr, &page);
   page.memory().charge(memory);
-  return page.wrap(pCopy);
+  return page.memory().exceeded() ? JS_ThrowOutOfMemory(pCtx) : page.wrap(pCopy);
+}
+
+JSValue CloneNodeMethod(JSContext* pCtx, lxb_dom_node_t* pNode, int argc, JSValueConst* argv) {
+  return Clone(pCtx, pNode, argc > 0 && JS_ToBool(pCtx, argv[0]) > 0);
 }
 
 // remove() of Element and CharacterData (the ChildNode mixin).
 JSValue Remove(JSContext* pCtx, lxb_dom_node_t* pNode, int /*argc*/, JSValueConst* /*argv*/) {
   if (pNode->parent != nullptr) {
-    RemoveNode(pNode);
-    Page::Of(pCtx).touchDom();
+    Page& page = Page::Of(pCtx);
+    page.removeNode(pNode);
+    page.touchDom();
   }
   return JS_UNDEFINED;
 }
@@ -798,10 +723,12 @@ JSValue QuerySelector(JSContext* pCtx, lxb_dom_node_t* pRoot, int argc, JSValueC
     *static_cast<lxb_dom_node_t**>(pFirst) = HtmlNodeAccess::Node(element);
     return false;
   };
-  if (!VisitMatches(pRoot, selector.view(), storeFirst, static_cast<void*>(&pFound))) {
+  Page& page = Page::Of(pCtx);
+  if (!VisitMatches(pRoot, selector.view(), page.formControls().checkedControls(), storeFirst,
+                    static_cast<void*>(&pFound))) {
     return ThrowSelectorSyntaxError(pCtx, "querySelector", selector.view());
   }
-  return Page::Of(pCtx).wrap(pFound);
+  return page.wrap(pFound);
 }
 
 JSValue QuerySelectorAll(JSContext* pCtx, lxb_dom_node_t* pRoot, int argc, JSValueConst* argv) {
@@ -815,7 +742,7 @@ JSValue QuerySelectorAll(JSContext* pCtx, lxb_dom_node_t* pRoot, int argc, JSVal
     JsArray& array = *static_cast<JsArray*>(pElements);
     return array.push(Page::Of(array.context()).wrap(HtmlNodeAccess::Node(element)));
   };
-  if (!VisitMatches(pRoot, selector.view(), push, &elements)) {
+  if (!VisitMatches(pRoot, selector.view(), Page::Of(pCtx).formControls().checkedControls(), push, &elements)) {
     return ThrowSelectorSyntaxError(pCtx, "querySelectorAll", selector.view());
   }
   return elements.release();
@@ -897,6 +824,8 @@ constexpr std::size_t AttributeMemory(std::string_view name, std::string_view va
   return kNodeMemory + name.size() + value.size();
 }
 
+}  // namespace
+
 JSValue SetAttribute(JSContext* pCtx, lxb_dom_node_t* pElement, std::string_view name, std::string_view value) {
   if (!HtmlElement::IsValidAttributeName(name)) {
     return JS_ThrowDOMException(pCtx, "InvalidCharacterError", "Invalid attribute name '%.*s'",
@@ -919,6 +848,9 @@ JSValue SetAttribute(JSContext* pCtx, lxb_dom_node_t* pElement, std::string_view
   if (replaced && value.size() < former) {
     page.memory().release(former - value.size());
   }
+  if (!replaced && !page.formControls().attributeAdded(pElement, name)) {
+    return JS_ThrowOutOfMemory(pCtx);
+  }
   if (CaseInsensitiveEqual(name, "src")) {
     // The src of a script inserted empty: queued, it runs as a task, nothing can fail now.
     [[maybe_unused]] const bool started = page.scriptChanged(pElement);
@@ -926,6 +858,19 @@ JSValue SetAttribute(JSContext* pCtx, lxb_dom_node_t* pElement, std::string_view
   }
   return JS_UNDEFINED;
 }
+
+void RemoveAttribute(JSContext* pCtx, lxb_dom_node_t* pElement, std::string_view name) {
+  HtmlElement element = Element(pElement);
+  if (element.hasAttribute(name)) {
+    const std::size_t memory = AttributeMemory(name, element.attribute(name));
+    element.removeAttribute(name);
+    Page& page = Page::Of(pCtx);
+    page.touchDom();
+    page.memory().release(memory);  // lexbor reuses the memory of a removed attribute
+  }
+}
+
+namespace {
 
 template <const char* kName>
 JSValue SetReflectedAttribute(JSContext* pCtx, lxb_dom_node_t* pElement, JSValueConst value) {
@@ -956,19 +901,12 @@ JSValue SetAttributeMethod(JSContext* pCtx, lxb_dom_node_t* pElement, int argc, 
   return value.failed() ? JS_EXCEPTION : SetAttribute(pCtx, pElement, name.view(), value.view());
 }
 
-JSValue RemoveAttribute(JSContext* pCtx, lxb_dom_node_t* pElement, int argc, JSValueConst* argv) {
+JSValue RemoveAttributeMethod(JSContext* pCtx, lxb_dom_node_t* pElement, int argc, JSValueConst* argv) {
   const StringArgument name(pCtx, argc, argv, 0, "removeAttribute");
   if (name.failed()) {
     return JS_EXCEPTION;
   }
-  HtmlElement element = Element(pElement);
-  if (element.hasAttribute(name.view())) {
-    const std::size_t memory = AttributeMemory(name.view(), element.attribute(name.view()));
-    element.removeAttribute(name.view());
-    Page& page = Page::Of(pCtx);
-    page.touchDom();
-    page.memory().release(memory);  // lexbor reuses the memory of a removed attribute
-  }
+  RemoveAttribute(pCtx, pElement, name.view());
   return JS_UNDEFINED;
 }
 
@@ -1007,17 +945,21 @@ JSValue SetInnerHtml(JSContext* pCtx, lxb_dom_node_t* pElement, JSValueConst val
     return JS_ThrowOutOfMemory(pCtx);
   }
 
+  lxb_dom_node_t* pParent = ChildrenParent(pElement);
+  page.removingChildren(pParent);
   Element(pElement).setInnerHtml(html.view());
 
   page.touchDom();
 
   // The former children stay in the document (see HtmlElement): the new ones are new memory.
-  page.memory().charge(NodesMemory(ChildrenParent(pElement)->first_child, nullptr));
+  page.memory().charge(NodesMemory(pParent->first_child, nullptr));
   if (page.memory().exceeded()) {
     return JS_ThrowOutOfMemory(pCtx);
   }
 
-  return page.scriptChanged(pElement) ? JS_UNDEFINED : JS_EXCEPTION;  // the text of a script inserted empty
+  // The text of a script inserted empty.
+  return page.controlsInserted(pParent->first_child, nullptr) && page.scriptChanged(pElement) ? JS_UNDEFINED
+                                                                                              : JS_EXCEPTION;
 }
 
 // The position argument argv[0] of 'function', into 'position'. Returns false, with the error thrown, when it is not
@@ -1155,34 +1097,17 @@ JSValue InsertAdjacentText(JSContext* pCtx, lxb_dom_node_t* pElement, int argc, 
   return NodesInserted(page, NodeAfter(pBefore, point), point.pReference) ? JS_UNDEFINED : JS_EXCEPTION;
 }
 
-// The contents of a <template> (a document fragment), the reflected attribute of a <meta>, undefined for the other
-// elements.
+constexpr char kContent[] = "content";
+
+// The contents of a <template> (a document fragment), read-only, or the reflected attribute of a <meta>.
 JSValue GetContent(JSContext* pCtx, lxb_dom_node_t* pElement) {
-  if (pElement->ns != LXB_NS_HTML) {
-    return JS_UNDEFINED;
-  }
-  if (pElement->local_name == LXB_TAG_TEMPLATE) {
-    return Page::Of(pCtx).wrap(ChildrenParent(pElement));
-  }
-  return pElement->local_name == LXB_TAG_META ? NewString(pCtx, Element(pElement).attribute("content")) : JS_UNDEFINED;
+  return pElement->local_name == LXB_TAG_TEMPLATE ? Page::Of(pCtx).wrap(ChildrenParent(pElement))
+                                                  : GetReflectedAttribute<kContent>(pCtx, pElement);
 }
 
-JSValue SetContent(JSContext* pCtx, JSValueConst self, JSValueConst value) {
-  lxb_dom_node_t* pElement = NodeOn<On::Element>(pCtx, self);
-  if (pElement == nullptr) {
-    return JS_EXCEPTION;
-  }
-  if (pElement->ns == LXB_NS_HTML && pElement->local_name == LXB_TAG_META) {
-    const JsString converted(pCtx, value);
-    return converted.failed() ? JS_EXCEPTION : SetAttribute(pCtx, pElement, "content", converted.view());
-  }
-  if (pElement->ns == LXB_NS_HTML && pElement->local_name == LXB_TAG_TEMPLATE) {
-    // Read-only: ignored as in the non-strict code of classic scripts (a setter cannot tell the mode of its caller).
-    return JS_UNDEFINED;
-  }
-  return JS_DefinePropertyValueStr(pCtx, self, "content", JS_DupValue(pCtx, value), kOrdinaryProperty) < 0
-             ? JS_EXCEPTION
-             : JS_UNDEFINED;
+JSValue SetContent(JSContext* pCtx, lxb_dom_node_t* pElement, JSValueConst value) {
+  return pElement->local_name == LXB_TAG_TEMPLATE ? IgnoreValue(pCtx, pElement, value)
+                                                  : SetReflectedAttribute<kContent>(pCtx, pElement, value);
 }
 
 JSValue GetNamespaceUri(JSContext* pCtx, lxb_dom_node_t* pElement) {
@@ -1200,12 +1125,14 @@ JSValue MatchSelectorMethod(JSContext* pCtx, lxb_dom_node_t* pElement, int argc,
   if (selector.failed()) {
     return JS_EXCEPTION;
   }
-  const SelectorMatch match = MatchSelector(pElement, selector.view(), kAncestors);
+  Page& page = Page::Of(pCtx);
+  const SelectorMatch match =
+      MatchSelector(pElement, selector.view(), page.formControls().checkedControls(), kAncestors);
   if (!match.valid) {
     return ThrowSelectorSyntaxError(pCtx, kFunction, selector.view());
   }
   if constexpr (kAncestors) {
-    return Page::Of(pCtx).wrap(match.pElement);
+    return page.wrap(match.pElement);
   } else {
     return JS_NewBool(pCtx, match.pElement != nullptr);
   }
@@ -1224,11 +1151,61 @@ JSValue GetLength(JSContext* pCtx, lxb_dom_node_t* pNode) { return JS_NewUint32(
 
 // --- Document ---
 
-template <HtmlElement (HtmlDocument::*kElement)() const noexcept>
-JSValue GetDocumentElementOf(JSContext* pCtx, lxb_dom_node_t* /*pDocument*/) {
-  Page& page = Page::Of(pCtx);
-  return page.wrap(HtmlNodeAccess::Node((page.document().*kElement)()));
+// The documents that scripts create (DOMParser, createHTMLDocument()) are of no page: complete, without cookies, nor
+// scripts that run.
+bool IsPageDocument(JSContext* pCtx, const lxb_dom_node_t* pDocument) noexcept {
+  return pDocument == Page::Of(pCtx).documentNode();
 }
+
+template <lxb_dom_node_t* (*kFind)(lxb_dom_node_t*) noexcept>
+JSValue GetElementOf(JSContext* pCtx, lxb_dom_node_t* pDocument) {
+  return Page::Of(pCtx).wrap(kFind(pDocument));
+}
+
+// The document nodes all belong to the document of the page: a node moves between their trees as within one.
+JSValue ImportNode(JSContext* pCtx, lxb_dom_node_t* /*pDocument*/, int argc, JSValueConst* argv) {
+  lxb_dom_node_t* pNode = NodeArgument(pCtx, argc, argv, 0, "importNode");
+  return pNode == nullptr ? JS_EXCEPTION : Clone(pCtx, pNode, argc > 1 && JS_ToBool(pCtx, argv[1]) > 0);
+}
+
+JSValue AdoptNode(JSContext* pCtx, lxb_dom_node_t* /*pDocument*/, int argc, JSValueConst* argv) {
+  lxb_dom_node_t* pNode = NodeArgument(pCtx, argc, argv, 0, "adoptNode");
+  if (pNode == nullptr) {
+    return JS_EXCEPTION;
+  }
+  if (IsDocument(pNode)) {
+    return JS_ThrowDOMException(pCtx, "NotSupportedError", "adoptNode: a document cannot be adopted");
+  }
+  Remove(pCtx, pNode, 0, nullptr);
+  return JS_DupValue(pCtx, argv[0]);
+}
+
+constexpr char kAttributes[] = "attributes";
+constexpr char kGetAttributeNode[] = "getAttributeNode";
+constexpr char kRemoveAttributeNode[] = "removeAttributeNode";
+
+// The member kName of the documents part of the prelude.
+template <const char* kName>
+JSValue GetDocumentsMember(JSContext* pCtx, lxb_dom_node_t* /*pNode*/) {
+  const JSValue part = Page::Of(pCtx).lazyPart(LazyPrelude::Documents);
+  return JS_IsException(part) ? JS_EXCEPTION : JS_GetPropertyStr(pCtx, part, kName);
+}
+
+// A method of pNode that is the function kName of the documents part of the prelude.
+template <const char* kName>
+JSValue CallDocumentsMember(JSContext* pCtx, lxb_dom_node_t* pNode, int argc, JSValueConst* argv) {
+  const JsValue function(pCtx, GetDocumentsMember<kName>(pCtx, pNode));
+  const JsValue self(pCtx, Page::Of(pCtx).wrap(pNode));
+  return JS_IsException(function.get()) ? JS_EXCEPTION : JS_Call(pCtx, function.get(), self.get(), argc, argv);
+}
+
+JSValue GetAttributes(JSContext* pCtx, lxb_dom_node_t* pElement) {
+  return CallDocumentsMember<kAttributes>(pCtx, pElement, 0, nullptr);
+}
+
+constexpr char kCreateNodeIterator[] = "createNodeIterator";
+constexpr char kCreateRange[] = "createRange";
+constexpr char kImplementation[] = "implementation";
 
 JSValue GetElementById(JSContext* pCtx, lxb_dom_node_t* pDocument, int argc, JSValueConst* argv) {
   const StringArgument id(pCtx, argc, argv, 0, "getElementById");
@@ -1340,8 +1317,8 @@ JSValue CreateCharacterData(JSContext* pCtx, lxb_dom_node_t* pDocument, int argc
   return page.wrap(pNode);
 }
 
-JSValue GetReadyState(JSContext* pCtx, lxb_dom_node_t* /*pDocument*/) {
-  switch (Page::Of(pCtx).readyState()) {
+JSValue GetReadyState(JSContext* pCtx, lxb_dom_node_t* pDocument) {
+  switch (IsPageDocument(pCtx, pDocument) ? Page::Of(pCtx).readyState() : Page::ReadyState::Complete) {
     case Page::ReadyState::Loading:
       return NewString(pCtx, "loading");
     case Page::ReadyState::Interactive:
@@ -1351,15 +1328,21 @@ JSValue GetReadyState(JSContext* pCtx, lxb_dom_node_t* /*pDocument*/) {
   }
 }
 
-JSValue GetCookie(JSContext* pCtx, lxb_dom_node_t* /*pDocument*/) {
+JSValue GetCookie(JSContext* pCtx, lxb_dom_node_t* pDocument) {
+  if (!IsPageDocument(pCtx, pDocument)) {
+    return NewString(pCtx, {});
+  }
   const Page& page = Page::Of(pCtx);
   return NewString(pCtx, page.session().http.cookieJar().documentCookie(page.url()));
 }
 
-JSValue SetCookie(JSContext* pCtx, lxb_dom_node_t* /*pDocument*/, JSValueConst value) {
+JSValue SetCookie(JSContext* pCtx, lxb_dom_node_t* pDocument, JSValueConst value) {
   const JsString cookie(pCtx, value);
   if (cookie.failed()) {
     return JS_EXCEPTION;
+  }
+  if (!IsPageDocument(pCtx, pDocument)) {
+    return JS_UNDEFINED;
   }
   const Page& page = Page::Of(pCtx);
   // A refused cookie is ignored, as browsers do.
@@ -1367,18 +1350,21 @@ JSValue SetCookie(JSContext* pCtx, lxb_dom_node_t* /*pDocument*/, JSValueConst v
   return JS_UNDEFINED;
 }
 
-JSValue GetCurrentScript(JSContext* pCtx, lxb_dom_node_t* /*pDocument*/) {
+JSValue GetCurrentScript(JSContext* pCtx, lxb_dom_node_t* pDocument) {
   Page& page = Page::Of(pCtx);
-  return page.wrap(page.currentScript());
+  return page.wrap(IsPageDocument(pCtx, pDocument) ? page.currentScript() : nullptr);
 }
 
 JSValue GetCharacterSet(JSContext* pCtx, lxb_dom_node_t* /*pDocument*/) {
   return NewString(pCtx, Page::Of(pCtx).document().encoding());
 }
 
-// Ignored outside of a script of the parser (see Page::documentWrite()).
+// Ignored outside of a script of the parser (see Page::documentWrite()), and by the documents of no page.
 template <bool kNewLine>
-JSValue Write(JSContext* pCtx, lxb_dom_node_t* /*pDocument*/, int argc, JSValueConst* argv) {
+JSValue Write(JSContext* pCtx, lxb_dom_node_t* pDocument, int argc, JSValueConst* argv) {
+  if (!IsPageDocument(pCtx, pDocument)) {
+    return JS_UNDEFINED;
+  }
   Page& page = Page::Of(pCtx);
   if (argc == 1) {
     const JsString text(pCtx, argv[0]);
@@ -1407,8 +1393,6 @@ JSValue GetZero(JSContext* pCtx, lxb_dom_node_t* /*pElement*/) { return JS_NewIn
 
 JSValue GetNull(JSContext* /*pCtx*/, lxb_dom_node_t* /*pElement*/) { return JS_NULL; }
 
-JSValue IgnoreValue(JSContext* /*pCtx*/, lxb_dom_node_t* /*pElement*/, JSValueConst /*value*/) { return JS_UNDEFINED; }
-
 JSValue Noop(JSContext* /*pCtx*/, lxb_dom_node_t* /*pNode*/, int /*argc*/, JSValueConst* /*argv*/) {
   return JS_UNDEFINED;
 }
@@ -1429,13 +1413,6 @@ JSValue GetBoundingClientRect(JSContext* pCtx, lxb_dom_node_t* /*pElement*/, int
 
 // --- Positions of the nodes ---
 
-lxb_dom_node_t* RootOf(lxb_dom_node_t* pNode) noexcept {
-  while (pNode->parent != nullptr) {
-    pNode = pNode->parent;
-  }
-  return pNode;
-}
-
 JSValue GetRootNode(JSContext* pCtx, lxb_dom_node_t* pNode, int /*argc*/, JSValueConst* /*argv*/) {
   return Page::Of(pCtx).wrap(RootOf(pNode));
 }
@@ -1446,6 +1423,14 @@ JSValue IsSameNode(JSContext* pCtx, lxb_dom_node_t* pNode, int argc, JSValueCons
   }
   const lxb_dom_node_t* pOther = NodeArgument(pCtx, argc, argv, 0, "isSameNode");
   return pOther == nullptr ? JS_EXCEPTION : JS_NewBool(pCtx, pOther == pNode);
+}
+
+JSValue IsEqualNode(JSContext* pCtx, lxb_dom_node_t* pNode, int argc, JSValueConst* argv) {
+  if (IsNullNodeArgument(argc, argv, 0)) {
+    return JS_FALSE;
+  }
+  const lxb_dom_node_t* pOther = NodeArgument(pCtx, argc, argv, 0, "isEqualNode");
+  return pOther == nullptr ? JS_EXCEPTION : JS_NewBool(pCtx, NodesEqual(pNode, pOther));
 }
 
 // The bits of Node.compareDocumentPosition().
@@ -1538,6 +1523,7 @@ constexpr JSCFunctionListEntry kNodeFunctions[]{
     Method<On::Node, CloneNodeMethod>("cloneNode", 0),
     Method<On::Node, GetRootNode>("getRootNode", 0),
     Method<On::Node, IsSameNode>("isSameNode", 1),
+    Method<On::Node, IsEqualNode>("isEqualNode", 1),
     Method<On::Node, CompareDocumentPosition>("compareDocumentPosition", 1),
 };
 
@@ -1579,15 +1565,18 @@ constexpr JSCFunctionListEntry kElementFunctions[]{
     Accessor<On::Element, GetReflectedAttribute<kClass>, SetReflectedAttribute<kClass>>("className"),
     Accessor<On::Element, GetSerialization<&HtmlElement::appendInnerHtml>, SetInnerHtml>("innerHTML"),
     Getter<On::Element, GetSerialization<&HtmlElement::appendOuterHtml>>("outerHTML"),
-    JS_CGETSET_DEF("content", (&JsGetter<NodeGetter<On::Element, GetContent>>), (&JsSetter<SetContent>)),
+    TagAccessor<IsHtmlTag<LXB_TAG_META, LXB_TAG_TEMPLATE>, GetContent, SetContent, kContent>(),
     Getter<On::Node, GetLinkedElement<&lxb_dom_node_t::prev>>("previousElementSibling"),
     Getter<On::Node, GetLinkedElement<&lxb_dom_node_t::next>>("nextElementSibling"),
     Getter<On::Element, GetNamespaceUri>("namespaceURI"),
     Method<On::Element, GetAttribute>("getAttribute", 1),
     Method<On::Element, SetAttributeMethod>("setAttribute", 2),
-    Method<On::Element, RemoveAttribute>("removeAttribute", 1),
+    Method<On::Element, RemoveAttributeMethod>("removeAttribute", 1),
     Method<On::Element, HasAttribute>("hasAttribute", 1),
     Method<On::Element, GetAttributeNames>("getAttributeNames", 0),
+    Getter<On::Element, GetAttributes>(kAttributes),
+    Method<On::Element, CallDocumentsMember<kGetAttributeNode>>(kGetAttributeNode, 1),
+    Method<On::Element, CallDocumentsMember<kRemoveAttributeNode>>(kRemoveAttributeNode, 1),
     Method<On::Element, InsertAdjacentHtml>("insertAdjacentHTML", 2),
     Method<On::Element, InsertAdjacentElement>("insertAdjacentElement", 2),
     Method<On::Element, InsertAdjacentText>("insertAdjacentText", 2),
@@ -1612,35 +1601,7 @@ constexpr JSCFunctionListEntry kElementFunctions[]{
     Method<On::Element, Noop>("scrollBy", 0),
 };
 
-// The text of the scripts, links, options and titles: their text content. The other elements do not have it: what a
-// script assigns becomes a property of the element, as in browsers.
-bool HasText(const lxb_dom_node_t* pElement) noexcept {
-  switch (HtmlInterfaceOfTag(pElement->local_name)) {
-    case HtmlInterfaceId::Anchor:
-    case HtmlInterfaceId::Option:
-    case HtmlInterfaceId::Script:
-    case HtmlInterfaceId::Title:
-      return IsHtmlElement(pElement);
-    default:
-      return false;
-  }
-}
-
-JSValue GetText(JSContext* pCtx, lxb_dom_node_t* pElement) {
-  return HasText(pElement) ? GetTextContent(pCtx, pElement) : JS_UNDEFINED;
-}
-
-JSValue SetText(JSContext* pCtx, JSValueConst self, JSValueConst value) {
-  lxb_dom_node_t* pElement = NodeOn<On::Element>(pCtx, self);
-  if (pElement == nullptr) {
-    return JS_EXCEPTION;
-  }
-  if (HasText(pElement)) {
-    return SetTextContent(pCtx, pElement, value);
-  }
-  return JS_DefinePropertyValueStr(pCtx, self, "text", JS_DupValue(pCtx, value), kOrdinaryProperty) < 0 ? JS_EXCEPTION
-                                                                                                        : JS_UNDEFINED;
-}
+constexpr char kText[] = "text";
 
 constexpr JSCFunctionListEntry kHtmlElementFunctions[]{
     Getter<On::Element, GetZero>("offsetWidth"),
@@ -1648,7 +1609,8 @@ constexpr JSCFunctionListEntry kHtmlElementFunctions[]{
     Getter<On::Element, GetZero>("offsetTop"),
     Getter<On::Element, GetZero>("offsetLeft"),
     Getter<On::Element, GetNull>("offsetParent"),
-    JS_CGETSET_DEF("text", (&JsGetter<NodeGetter<On::Element, GetText>>), (&JsSetter<SetText>)),
+    TagAccessor<IsHtmlTag<LXB_TAG_A, LXB_TAG_OPTION, LXB_TAG_SCRIPT, LXB_TAG_TITLE>, GetTextContent, SetTextContent,
+                kText>(),
     Method<On::Element, Noop>("focus", 0),
     Method<On::Element, Noop>("blur", 0),
 };
@@ -1662,9 +1624,9 @@ constexpr JSCFunctionListEntry kCharacterDataFunctions[]{
 };
 
 constexpr JSCFunctionListEntry kDocumentFunctions[]{
-    Getter<On::Document, GetDocumentElementOf<&HtmlDocument::documentElement>>("documentElement"),
-    Getter<On::Document, GetDocumentElementOf<&HtmlDocument::head>>("head"),
-    Getter<On::Document, GetDocumentElementOf<&HtmlDocument::body>>("body"),
+    Getter<On::Document, GetElementOf<&DocumentElementOf>>("documentElement"),
+    Getter<On::Document, GetElementOf<&HeadOf>>("head"),
+    Getter<On::Document, GetElementOf<&BodyOf>>("body"),
     Getter<On::Document, GetReadyState>("readyState"),
     Accessor<On::Document, GetCookie, SetCookie>("cookie"),
     Getter<On::Document, GetCurrentScript>("currentScript"),
@@ -1675,6 +1637,11 @@ constexpr JSCFunctionListEntry kDocumentFunctions[]{
     Method<On::Document, CreateDocumentFragment>("createDocumentFragment", 0),
     Method<On::Document, CreateCharacterData<&NewTextNode, kCreateTextNode>>("createTextNode", 1),
     Method<On::Document, CreateCharacterData<&NewCommentNode, kCreateComment>>("createComment", 1),
+    Method<On::Document, ImportNode>("importNode", 1),
+    Method<On::Document, AdoptNode>("adoptNode", 1),
+    Getter<On::Document, GetDocumentsMember<kImplementation>>(kImplementation),
+    Method<On::Document, CallDocumentsMember<kCreateRange>>(kCreateRange, 0),
+    Method<On::Document, CallDocumentsMember<kCreateNodeIterator>>(kCreateNodeIterator, 1),
     Method<On::Document, Write<false>>("write", 1),
     Method<On::Document, Write<true>>("writeln", 1),
 };
@@ -1699,7 +1666,14 @@ consteval int ClassIndex(NodeClass nodeClass) noexcept { return static_cast<int>
 constexpr Interface kInterfaces[]{
     {"Node", -1, ClassIndex(NodeClass::Node), kNodeFunctions, {}, kNodeConstants},
     {"Element", kNodeInterface, ClassIndex(NodeClass::Element), kElementFunctions, kParentNodeFunctions, {}},
-    {"HTMLElement", kElementInterface, ClassIndex(NodeClass::HtmlElement), kHtmlElementFunctions, {}, {}},
+    {
+        "HTMLElement",
+        kElementInterface,
+        ClassIndex(NodeClass::HtmlElement),
+        kHtmlElementFunctions,
+        kFormControlFunctions,
+        {},
+    },
     {"CharacterData", kNodeInterface, -1, kCharacterDataFunctions, {}, {}},
     {"Text", kCharacterDataInterface, ClassIndex(NodeClass::Text), {}, {}, {}},
     {"Comment", kCharacterDataInterface, ClassIndex(NodeClass::Comment), {}, {}, {}},
@@ -1798,12 +1772,53 @@ JSValue ReplaceAll(JSContext* pCtx, JSValueConst /*self*/, int argc, JSValueCons
   if (pNode == nullptr || !CheckInsertion(pCtx, pParent, pNode, nullptr, false)) {
     return JS_EXCEPTION;
   }
+  Page& page = Page::Of(pCtx);
+  page.removingChildren(pParent);
   while (pParent->first_child != nullptr) {
     RemoveNode(pParent->first_child);
   }
-  Page& page = Page::Of(pCtx);
   page.touchDom();  // also when nothing is inserted
   return Move(page, pParent, pNode, nullptr) ? JS_UNDEFINED : JS_EXCEPTION;
+}
+
+JSValue ParseFragment(JSContext* pCtx, JSValueConst /*self*/, int argc, JSValueConst* argv) {
+  lxb_dom_node_t* pContext = NodeArgument(pCtx, argc, argv, 0, "parseFragment");
+  if (pContext == nullptr) {
+    return JS_EXCEPTION;
+  }
+  const JsArgument html(pCtx, argc, argv, 1);
+  if (html.failed()) {
+    return JS_EXCEPTION;
+  }
+  Page& page = Page::Of(pCtx);
+  if (!page.memory().canHold(html.view().size() * kHtmlMemoryPerByte)) {
+    return JS_ThrowOutOfMemory(pCtx);
+  }
+  lxb_dom_node_t* pFragment = NewParsedFragment(pContext, html.view());
+  page.memory().charge(kNodeMemory + NodesMemory(pFragment->first_child, nullptr));
+  // Unlike those of innerHTML, the scripts run once inserted.
+  WalkDescendants(pFragment, [&page](lxb_dom_node_t* pNode) {
+    if (IsElement(pNode)) {
+      page.elementCreated(pNode);
+    }
+    return true;
+  });
+  return page.memory().exceeded() ? JS_ThrowOutOfMemory(pCtx) : page.wrap(pFragment);
+}
+
+JSValue ParseDocument(JSContext* pCtx, JSValueConst /*self*/, int argc, JSValueConst* argv) {
+  const JsArgument html(pCtx, argc, argv, 0);
+  if (html.failed()) {
+    return JS_EXCEPTION;
+  }
+  Page& page = Page::Of(pCtx);
+  if (!page.memory().canHold(html.view().size() * kHtmlMemoryPerByte)) {
+    return JS_ThrowOutOfMemory(pCtx);
+  }
+  lxb_dom_node_t* pDocument = NewInertDocument(page.documentNode(), html.view());
+  page.setHasInertDocuments();
+  page.memory().charge(kNodeMemory + NodesMemory(pDocument->first_child, nullptr));
+  return page.memory().exceeded() ? JS_ThrowOutOfMemory(pCtx) : page.wrap(pDocument);
 }
 
 std::size_t FindHtmlInterface(std::string_view name) noexcept {

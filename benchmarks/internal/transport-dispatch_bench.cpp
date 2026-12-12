@@ -6,6 +6,8 @@
 #include <utility>
 
 #include "aeronet/compiler-config.hpp"
+#include "aeronet/native-handle.hpp"
+#include "aeronet/transport-result.hpp"
 #include "aeronet/transport.hpp"
 
 #ifdef AERONET_ENABLE_OPENSSL
@@ -53,7 +55,7 @@ class ErasedTlsWriteBackend final : public TransportBackend<ErasedTlsWriteBacken
     return {0, TransportHint::ReadReady};
   }
 
-  TransportResult write(std::string_view data) { return {data.size(), TransportHint::None}; }
+  static TransportResult write(std::string_view data) { return {data.size(), TransportHint::None}; }
 };
 #endif
 

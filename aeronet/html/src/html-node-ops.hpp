@@ -8,6 +8,7 @@
 
 #include "aeronet/html-element.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/small-vector.hpp"
 
 struct lxb_dom_node;
 
@@ -28,6 +29,27 @@ lxb_dom_node* NewCommentNode(lxb_dom_node* pNode, std::string_view text);
 // A new document fragment of the document of pNode. Throws std::bad_alloc on memory exhaustion.
 lxb_dom_node* NewDocumentFragment(lxb_dom_node* pNode);
 
+// A new document fragment, out of the tree, of the nodes parsed from 'html' (UTF-8) in the context of pContext (the
+// HTML fragment parsing algorithm): that of a <body> when it is an <html> element or not an element (a document, a
+// document fragment). Throws std::bad_alloc on memory exhaustion.
+lxb_dom_node* NewParsedFragment(lxb_dom_node* pContext, std::string_view html);
+
+// A new document of the markup 'html' (UTF-8), parsed with scripting disabled, for a page script that parses a document
+// (DOMParser): a node of type document, whose only child is its <html> element (no doctype, nor comment outside of it).
+// Its nodes belong to the lexbor document of pNode, as all those of a page: they move between its trees freely. The
+// fragments parsed in its tree follow its mode (quirks, from the doctype of 'html'), without scripting. Throws
+// std::bad_alloc on memory exhaustion.
+lxb_dom_node* NewInertDocument(lxb_dom_node* pNode, std::string_view html);
+
+// The document made by NewInertDocument() whose tree has pNode, null if none (that of the page, a detached tree).
+[[nodiscard]] lxb_dom_node* CreatedDocumentOf(lxb_dom_node* pNode) noexcept;
+
+// The root element of the document node pDocument, null without one, and its <head>, and its <body> or <frameset>
+// children (document.documentElement, head and body).
+[[nodiscard]] lxb_dom_node* DocumentElementOf(lxb_dom_node* pDocument) noexcept;
+[[nodiscard]] lxb_dom_node* HeadOf(lxb_dom_node* pDocument) noexcept;
+[[nodiscard]] lxb_dom_node* BodyOf(lxb_dom_node* pDocument) noexcept;
+
 // A new element of the document of pNode, out of the tree, of the namespace 'namespaceUri' (empty for none) and the
 // qualified name 'qualifiedName' ("svg" or "xlink:href"), whose local name and prefix are valid element names (see
 // HtmlDocument::IsValidElementName()): DOM createElementNS(). lexbor lower-cases the local name. Throws std::bad_alloc
@@ -47,6 +69,11 @@ using ClonedFn = void (*)(const lxb_dom_node* pSource, lxb_dom_node* pCopy, void
 // each copy (the cloning steps of the DOM). Iterative, as scripts can nest elements at any depth. Throws
 // std::bad_alloc on memory exhaustion: the copies made stay in the document, out of the tree.
 lxb_dom_node* CloneNode(lxb_dom_node* pNode, bool deep, ClonedFn onCloned = nullptr, void* pData = nullptr);
+
+// Whether pNode and pOther, nodes of the same document, are equal with their descendants (DOM "equals":
+// Node.isEqualNode()): the same types, names, data, and attributes in any order. The contents of the templates are not
+// compared, as in the DOM. Iterative, as scripts can nest elements at any depth.
+[[nodiscard]] bool NodesEqual(const lxb_dom_node* pNode, const lxb_dom_node* pOther) noexcept;
 
 // Replaces the data of pNode, a text or comment node (DOM CharacterData.data setter): the views on its former data are
 // invalidated. Throws std::bad_alloc on memory exhaustion, the data being unchanged.
@@ -80,13 +107,24 @@ struct InsertionPoint {
 // They throw std::invalid_argument otherwise.
 [[nodiscard]] bool CanInsertAdjacent(const InsertionPoint& point) noexcept;
 
+// Elements that :checked matches.
+using CheckedNodes = SmallVector<lxb_dom_node*, 16>;
+
+// What :checked matches in the queries of a page script: the state of its form controls, which lexbor does not know.
+struct CheckedControls {
+  // Adds the checked controls among pScope and its descendants (twice is allowed).
+  void (*add)(lxb_dom_node* pScope, const void* pData, CheckedNodes& nodes);
+  const void* pData;
+};
+
 // Calls callback(element, pCallback) for each element under pRoot (an element or document node) matching 'selector',
 // in document order, while it returns true: HtmlParentNode::forEach() of a selector given as text, whose invalid
-// selector is a status instead of an exception. Returns false, without searching, when 'selector' is not a valid
-// selector list. An exception thrown by the callback stops the search and is propagated. Throws std::bad_alloc on
-// memory exhaustion.
-[[nodiscard]] bool VisitMatches(lxb_dom_node* pRoot, std::string_view selector, HtmlElementCallback callback,
-                                void* pCallback);
+// selector is a status instead of an exception, with the :checked of a page and the :root of the document of pRoot (see
+// NewInertDocument()). Returns false, without searching, when 'selector' is not a valid selector list. The callback
+// cannot change the tree. An exception it throws stops the search and is propagated. Throws std::bad_alloc on memory
+// exhaustion.
+[[nodiscard]] bool VisitMatches(lxb_dom_node* pRoot, std::string_view selector, const CheckedControls& checkedControls,
+                                HtmlElementCallback callback, void* pCallback);
 
 // The result of MatchSelector().
 struct SelectorMatch {
@@ -95,8 +133,9 @@ struct SelectorMatch {
 };
 
 // The first element among pElement and, for 'ancestors', its ancestor elements from the nearest, that matches
-// 'selector': DOM Element.matches() and closest(). Throws std::bad_alloc on memory exhaustion.
-[[nodiscard]] SelectorMatch MatchSelector(lxb_dom_node* pElement, std::string_view selector, bool ancestors);
+// 'selector', as VisitMatches() does: DOM Element.matches() and closest(). Throws std::bad_alloc on memory exhaustion.
+[[nodiscard]] SelectorMatch MatchSelector(lxb_dom_node* pElement, std::string_view selector,
+                                          const CheckedControls& checkedControls, bool ancestors);
 
 // The tagName of the DOM of the element pElement: its qualified name, upper-cased for an HTML element, kept by lexbor
 // after the first call. Throws std::bad_alloc on memory exhaustion.

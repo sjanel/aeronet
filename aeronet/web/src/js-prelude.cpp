@@ -148,7 +148,7 @@ constexpr std::string_view kPrelude =
   // The window is the parent of the document, but for the load events (DOM "get the parent" of a Document): those of
   // the elements (scripts) never reach it.
   const parentOf = (target, event) => target instanceof Node
-    ? target.parentNode ?? (target.nodeType === 9 && event.type !== 'load' ? globalThis : null) : null;
+    ? target.parentNode ?? (target === document && event.type !== 'load' ? globalThis : null) : null;
 
   function dispatch(target, event) {
     const path = [];
@@ -274,7 +274,6 @@ constexpr std::string_view kPrelude =
     dataset: { get() { return cached(this, 'dataset', newDataset); } },
     style: { get() { return cached(this, 'style', () => new CSSStyleDeclaration()); },
       set(value) { this.setAttribute('style', String(value)); } },
-    attributes: { get() { return this.getAttributeNames().map(name => ({ name, localName: name, value: this.getAttribute(name) })); } },
   });
 
   const reflect = attribute => ({ get() { return this.getAttribute(attribute) ?? ''; },
@@ -287,9 +286,8 @@ constexpr std::string_view kPrelude =
     set(value) { if (value) this.setAttribute(attribute, ''); else this.removeAttribute(attribute); } });
   getters(HTMLElement.prototype, {
     src: reflectUrl('src'), href: reflectUrl('href'), action: reflectUrl('action'), name: reflect('name'),
-    type: reflect('type'), rel: reflect('rel'), title: reflect('title'),
-    lang: reflect('lang'), value: reflect('value'), alt: reflect('alt'), htmlFor: reflect('for'),
-    hidden: reflectBoolean('hidden'), disabled: reflectBoolean('disabled'), checked: reflectBoolean('checked'),
+    rel: reflect('rel'), title: reflect('title'), lang: reflect('lang'), alt: reflect('alt'), htmlFor: reflect('for'),
+    hidden: reflectBoolean('hidden'), disabled: reflectBoolean('disabled'),
     async: reflectBoolean('async'), defer: reflectBoolean('defer'), noModule: reflectBoolean('nomodule'),
   });
 
@@ -353,10 +351,12 @@ constexpr std::string_view kPrelude =
       const title = this.querySelector('title');
       if (title !== null) title.textContent = String(value);
     } },
-    location: { get: () => location, set(value) { location.href = value; } },
+    // A document that a script created has no window.
+    location: { get() { return this === document ? location : null; },
+      set(value) { if (this === document) location.href = value; } },
     URL: { get: () => location.href },
     documentURI: { get: () => location.href },
-    defaultView: { get: () => globalThis },
+    defaultView: { get() { return this === document ? globalThis : null; } },
     activeElement: { get() { return this.body; } },
     hidden: { get: () => false },
     visibilityState: { get: () => 'visible' },
@@ -978,7 +978,8 @@ constexpr std::string_view kNetworkPrelude =
           this.#state = 4;
           this.#send = false;
           this.#fire('readystatechange');
-          throw error;
+          // A request that cannot be made is a network error, as for an asynchronous one.
+          throw error instanceof TypeError ? new DOMException(error.message, 'NetworkError') : error;
         }
         this.#done();
         return;
@@ -2263,6 +2264,290 @@ constexpr std::string_view kIntlPrelude =
 })
 )js";
 
+// The documents part: the ranges, iterators and attribute nodes, and the documents that scripts create. About 14 KB.
+constexpr std::string_view kDocumentsPrelude =
+    R"js((function (native) {
+  'use strict';
+  const checkNode = (node, method) => {
+    if (!(node instanceof Node)) throw new TypeError(`${method}: parameter 1 is not of type 'Node'`);
+  };
+  const lengthOf = node => node instanceof CharacterData ? node.length : node.childNodes.length;
+  const indexOf = node => node.parentNode.childNodes.indexOf(node);
+
+  // The boundary points of the ranges: [node, offset].
+  const pointOf = (node, offset, method) => {
+    checkNode(node, method);
+    if (node.nodeType === 10) throw new DOMException(`${method}: a doctype has no content`, 'InvalidNodeTypeError');
+    offset >>>= 0;
+    if (offset > lengthOf(node)) throw new DOMException(`${method}: the offset is out of range`, 'IndexSizeError');
+    return [node, offset];
+  };
+  // The points before and after a node, in its parent.
+  const pointBeside = (node, after, method) => {
+    checkNode(node, method);
+    if (node.parentNode === null) throw new DOMException(`${method}: the node has no parent`, 'InvalidNodeTypeError');
+    return [node.parentNode, indexOf(node) + after];
+  };
+  // The order of two points of the same tree: negative when the first one comes before the other.
+  const compare = ([node, offset], [other, otherOffset]) => {
+    if (node === other) return offset - otherOffset;
+    const position = node.compareDocumentPosition(other);
+    if (position & Node.DOCUMENT_POSITION_CONTAINS) return -compare([other, otherOffset], [node, offset]);
+    if (position & Node.DOCUMENT_POSITION_CONTAINED_BY) {
+      let child = other;
+      while (child.parentNode !== node) child = child.parentNode;
+      return indexOf(child) < offset ? 1 : -1;
+    }
+    return position & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
+  };
+  const ordered = (start, end) => start[0].getRootNode() === end[0].getRootNode() && compare(start, end) <= 0;
+
+  // The points stay where the scripts put them: they do not follow the mutations of the tree, as in browsers.
+  class Range {
+    #start = [document, 0];
+    #end = [document, 0];
+    get startContainer() { return this.#start[0]; }
+    get startOffset() { return this.#start[1]; }
+    get endContainer() { return this.#end[0]; }
+    get endOffset() { return this.#end[1]; }
+    get collapsed() { return this.#start[0] === this.#end[0] && this.#start[1] === this.#end[1]; }
+    // The root of the start when a script moved the end out of its tree.
+    get commonAncestorContainer() {
+      let node = this.#start[0];
+      while (!node.contains(this.#end[0]) && node.parentNode !== null) node = node.parentNode;
+      return node;
+    }
+    // A point that would end the range before its start moves the other one.
+    #setStart(point) {
+      this.#start = point;
+      if (!ordered(point, this.#end)) this.#end = point;
+    }
+    #setEnd(point) {
+      this.#end = point;
+      if (!ordered(this.#start, point)) this.#start = point;
+    }
+    setStart(node, offset) { this.#setStart(pointOf(node, offset, 'setStart')); }
+    setEnd(node, offset) { this.#setEnd(pointOf(node, offset, 'setEnd')); }
+    setStartBefore(node) { this.#setStart(pointBeside(node, 0, 'setStartBefore')); }
+    setStartAfter(node) { this.#setStart(pointBeside(node, 1, 'setStartAfter')); }
+    setEndBefore(node) { this.#setEnd(pointBeside(node, 0, 'setEndBefore')); }
+    setEndAfter(node) { this.#setEnd(pointBeside(node, 1, 'setEndAfter')); }
+    collapse(toStart = false) {
+      if (toStart) this.#end = this.#start;
+      else this.#start = this.#end;
+    }
+    selectNode(node) {
+      this.#start = pointBeside(node, 0, 'selectNode');
+      this.#end = pointBeside(node, 1, 'selectNode');
+    }
+    selectNodeContents(node) {
+      this.#start = pointOf(node, 0, 'selectNodeContents');
+      this.#end = [node, lengthOf(node)];
+    }
+    cloneRange() {
+      const range = new Range();
+      range.#start = this.#start;
+      range.#end = this.#end;
+      return range;
+    }
+    detach() {}
+    createContextualFragment(html) {
+      if (arguments.length === 0) throw new TypeError('createContextualFragment: 1 argument required');
+      const node = this.#start[0];
+      // The parent element of a text, else the document: the context of a <body>.
+      return native.parseFragment(node instanceof CharacterData ? node.parentElement ?? document : node, html);
+    }
+    // No layout: an empty box, as the elements.
+    getBoundingClientRect() { return document.documentElement.getBoundingClientRect(); }
+    getClientRects() { return []; }
+  }
+  for (const [name, value] of Object.entries({ START_TO_START: 0, START_TO_END: 1, END_TO_END: 2, END_TO_START: 3 })) {
+    Object.defineProperty(Range, name, { value, enumerable: true });
+  }
+
+  const NodeFilter = Object.freeze({ FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xFFFFFFFF,
+    SHOW_ELEMENT: 0x1, SHOW_ATTRIBUTE: 0x2, SHOW_TEXT: 0x4, SHOW_CDATA_SECTION: 0x8, SHOW_ENTITY_REFERENCE: 0x10,
+    SHOW_ENTITY: 0x20, SHOW_PROCESSING_INSTRUCTION: 0x40, SHOW_COMMENT: 0x80, SHOW_DOCUMENT: 0x100,
+    SHOW_DOCUMENT_TYPE: 0x200, SHOW_DOCUMENT_FRAGMENT: 0x400, SHOW_NOTATION: 0x800 });
+
+  // The neighbors of a node in the tree order of the descendants of 'root', null out of them.
+  const followingSubtree = (node, root) => {
+    for (; node !== null && node !== root; node = node.parentNode) {
+      if (node.nextSibling !== null) return node.nextSibling;
+    }
+    return null;
+  };
+  const following = (node, root) => node.firstChild ?? followingSubtree(node, root);
+  const lastInclusiveDescendant = node => {
+    while (node.lastChild !== null) node = node.lastChild;
+    return node;
+  };
+  const preceding = (node, root) => node === root ? null
+    : node.previousSibling === null ? node.parentNode : lastInclusiveDescendant(node.previousSibling);
+
+  const kCreate = Symbol('create');
+  class NodeIterator {
+    #root; #whatToShow; #filter;
+    #position;  // native: it moves off the nodes that scripts remove
+    #filtering = false;
+    constructor(key, root, whatToShow, filter) {
+      if (key !== kCreate) throw new TypeError('Illegal constructor');
+      this.#root = root;
+      this.#whatToShow = whatToShow >>> 0;
+      this.#filter = filter;
+      this.#position = native.newIteratorPosition(root);
+    }
+    get root() { return this.#root; }
+    get whatToShow() { return this.#whatToShow; }
+    get filter() { return this.#filter; }
+    get referenceNode() { return this.#position.node; }
+    get pointerBeforeReferenceNode() { return this.#position.before; }
+    #accepts(node) {
+      if (this.#filtering) throw new DOMException('The filter of a NodeIterator cannot move it', 'InvalidStateError');
+      if ((this.#whatToShow >>> (node.nodeType - 1) & 1) === 0) return false;
+      const filter = this.#filter;
+      if (filter === null) return true;
+      this.#filtering = true;
+      try {
+        // Converted to an unsigned short: true accepts the node.
+        return ((typeof filter === 'function' ? filter(node) : filter.acceptNode(node)) & 0xFFFF) === 1;
+      } finally {
+        this.#filtering = false;
+      }
+    }
+    nextNode() {
+      const position = this.#position;
+      let node = position.before ? position.node : following(position.node, this.#root);
+      while (node !== null && !this.#accepts(node)) node = following(node, this.#root);
+      if (node !== null) position.move(node, false);
+      return node;
+    }
+    previousNode() {
+      const position = this.#position;
+      let node = position.before ? preceding(position.node, this.#root) : position.node;
+      while (node !== null && !this.#accepts(node)) node = preceding(node, this.#root);
+      if (node !== null) position.move(node, true);
+      return node;
+    }
+    detach() {}
+  }
+
+  // An attribute of an element, by its name: it keeps its last value once removed.
+  class Attr {
+    #element; #name; #value;
+    constructor(key, element, name) {
+      if (key !== kCreate) throw new TypeError('Illegal constructor');
+      this.#element = element;
+      this.#name = name;
+      this.#value = element.getAttribute(name);
+    }
+    get name() { return this.#name; }
+    get localName() { return this.#name; }
+    get nodeName() { return this.#name; }
+    get nodeType() { return 2; }
+    get namespaceURI() { return null; }
+    get prefix() { return null; }
+    get specified() { return true; }
+    get ownerElement() { return this.#element.hasAttribute(this.#name) ? this.#element : null; }
+    get value() { return this.#value = this.#element.getAttribute(this.#name) ?? this.#value; }
+    set value(value) {
+      this.#value = String(value);
+      this.ownerElement?.setAttribute(this.#name, this.#value);
+    }
+  }
+  const attributeNamed = (element, name) => {
+    const names = element.getAttributeNames();
+    if (!names.includes(name)) name = name.toLowerCase();
+    return names.includes(name) ? new Attr(kCreate, element, name) : null;
+  };
+
+  // The attributes of an element, live, by index and by name.
+  const kElement = Symbol('element');
+  class NamedNodeMap {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    get length() { return this[kElement].getAttributeNames().length; }
+    item(index) { return this[index >>> 0] ?? null; }
+    getNamedItem(name) { return attributeNamed(this[kElement], String(name)); }
+    removeNamedItem(name) {
+      const attribute = this.getNamedItem(name);
+      if (attribute === null) throw new DOMException(`removeNamedItem: no attribute '${name}'`, 'NotFoundError');
+      attribute.ownerElement.removeAttribute(attribute.name);
+      return attribute;
+    }
+  }
+  Object.defineProperty(NamedNodeMap.prototype, Symbol.iterator,
+    { value: Array.prototype.values, writable: true, configurable: true });
+  const attributeAt = (target, key) => {
+    if (typeof key !== 'string') return undefined;
+    if (/^\d+$/.test(key)) key = target[kElement].getAttributeNames()[key];
+    return key === undefined ? undefined : attributeNamed(target[kElement], key) ?? undefined;
+  };
+  const attributeTraps = {
+    get: (target, key) => key in target ? target[key] : attributeAt(target, key),
+    has: (target, key) => key in target || attributeAt(target, key) !== undefined,
+    ownKeys: target => target[kElement].getAttributeNames().map((name, index) => String(index)),
+    getOwnPropertyDescriptor: (target, key) => {
+      const value = key in target ? undefined : attributeAt(target, key);
+      return value === undefined ? undefined : { value, enumerable: true, configurable: true };
+    },
+  };
+  const attributeMaps = new WeakMap();
+
+  class DOMImplementation {
+    createHTMLDocument(title) {
+      const created = native.parseDocument('<!DOCTYPE html>');
+      if (title !== undefined) {
+        created.head.appendChild(document.createElement('title')).textContent = String(title);
+      }
+      return created;
+    }
+    hasFeature() { return true; }
+  }
+
+  const xmlTypes = ['text/xml', 'application/xml', 'application/xhtml+xml', 'image/svg+xml'];
+  class DOMParser {
+    parseFromString(text, type) {
+      if (arguments.length < 2) throw new TypeError('DOMParser.parseFromString: 2 arguments required');
+      type = String(type);
+      if (xmlTypes.includes(type)) throw new DOMException('aeronet: XML documents are not supported', 'NotSupportedError');
+      if (type !== 'text/html') throw new TypeError(`DOMParser.parseFromString: invalid type '${type}'`);
+      return native.parseDocument(text);
+    }
+  }
+
+  return { Attr, DOMImplementation, DOMParser, NamedNodeMap, NodeFilter, NodeIterator, Range,
+    implementation: new DOMImplementation(),
+    createRange() {
+      const range = new Range();
+      range.setStart(this, 0);
+      return range;
+    },
+    createNodeIterator(root, whatToShow = NodeFilter.SHOW_ALL, filter = null) {
+      checkNode(root, 'createNodeIterator');
+      return new NodeIterator(kCreate, root, whatToShow, filter);
+    },
+    attributes() {
+      let map = attributeMaps.get(this);
+      if (map === undefined) {
+        map = new Proxy(Object.create(NamedNodeMap.prototype, { [kElement]: { value: this, configurable: true } }),
+          attributeTraps);
+        attributeMaps.set(this, map);
+      }
+      return map;
+    },
+    getAttributeNode(name) { return attributeNamed(this, String(name)); },
+    removeAttributeNode(attribute) {
+      if (!(attribute instanceof Attr)) throw new TypeError("removeAttributeNode: parameter 1 is not of type 'Attr'");
+      if (attribute.ownerElement !== this) {
+        throw new DOMException('removeAttributeNode: not an attribute of the element', 'NotFoundError');
+      }
+      this.removeAttribute(attribute.name);
+      return attribute;
+    },
+  };
+})
+)js";
+
 }  // namespace
 
 std::string_view PreludeSource() noexcept { return kPrelude; }
@@ -2273,9 +2558,11 @@ std::string_view LazyPreludeSource(LazyPrelude part) noexcept {
       return kNetworkPrelude;
     case LazyPrelude::View:
       return kViewPrelude;
-    default:
-      assert(part == LazyPrelude::Intl);
+    case LazyPrelude::Intl:
       return kIntlPrelude;
+    default:
+      assert(part == LazyPrelude::Documents);
+      return kDocumentsPrelude;
   }
 }
 
@@ -2285,9 +2572,11 @@ const char* LazyPreludeName(LazyPrelude part) noexcept {
       return "aeronet:network";
     case LazyPrelude::View:
       return "aeronet:view";
-    default:
-      assert(part == LazyPrelude::Intl);
+    case LazyPrelude::Intl:
       return "aeronet:intl";
+    default:
+      assert(part == LazyPrelude::Documents);
+      return "aeronet:documents";
   }
 }
 

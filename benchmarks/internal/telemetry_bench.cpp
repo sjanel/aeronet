@@ -43,6 +43,7 @@ class DrainedSink {
       throw std::runtime_error("unable to bind the DogStatsD sink socket");
     }
     timeval recvTimeout{0, 10000};
+    // NOLINTNEXTLINE(misc-include-cleaner)
     ::setsockopt(_fd, SOL_SOCKET, SO_RCVTIMEO, &recvTimeout, sizeof(recvTimeout));
     _drainer = std::thread([this] {
       char buf[1U << 16U];

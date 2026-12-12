@@ -454,6 +454,30 @@ TEST(WebClientTest, SelectorMatchedAfterAReplacementByNothing) {
   EXPECT_EQ(test::Eval(page, "[document.getElementById('gone'), window.after]"), "[null,null]");
 }
 
+// :checked is the state of the controls, that a script changes without changing the document.
+TEST(WebClientTest, SelectorMatchedByTheStateOfAControl) {
+  WebClient client;
+  for (const std::string_view change : {
+           "document.querySelector('input').checked = true",
+           "document.querySelector('select').value = 'b'",
+           "document.querySelector('select').selectedIndex = 1",
+           "document.querySelector('[value=b]').selected = true",
+       }) {
+    WebPage page = test::Navigate(
+        client,
+        Page("<input type=checkbox><select><option>a<option value=b>b</select><script>setTimeout(() => { " +
+             std::string(change) + " }, 10); setTimeout(() => window.after = 1, 20)</script>"),
+        {.untilSelector = "input:checked, [value=b]:checked", .until = LoadState::NetworkIdle});
+    EXPECT_EQ(page.stopReason(), StopReason::SelectorMatched) << change;
+    EXPECT_EQ(test::Eval(page, "window.after"), "") << change;
+    EXPECT_FALSE(page.document().querySelector(":checked")) << change;  // that of the attributes
+  }
+  // Before any script, by the markup.
+  EXPECT_EQ(
+      test::Navigate(client, Page("<select><option>a</select>"), {.untilSelector = "option:checked"}).stopReason(),
+      StopReason::SelectorMatched);
+}
+
 TEST(WebClientTest, SelectorNeverMatched) {
   WebClient client;
   WebPage page = test::Navigate(client, Page("<p>no match</p>"), {.untilSelector = "table"});

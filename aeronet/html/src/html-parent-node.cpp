@@ -13,6 +13,7 @@
 #include "html-node-ops.hpp"
 #include "html-query-engine.hpp"
 #include "lexbor-utils.hpp"
+#include "page-selector.hpp"
 
 namespace aeronet {
 
@@ -80,33 +81,53 @@ lxb_dom_node_t* RootNode(const HtmlParentNode& node) noexcept {
   return pRoot;
 }
 
+// Calls search(), which uses pList (the parsed 'selector'), with the :checked and the :root of a page script. It tests
+// pNode or its descendants, and its ancestors too for 'ancestors'.
+template <class Search>
+void SearchInPage(std::string_view selector, lxb_css_selector_list_t* pList, lxb_dom_node_t* pNode,
+                  const internal::CheckedControls& checkedControls, bool ancestors, Search search) {
+  internal::PageSelectorUse use;
+  if (selector.contains(':')) {  // most selectors have no pseudo-class
+    use = internal::PreparePageSelector(pList);
+  }
+  if (!use.checked && !use.root) {
+    search();
+    return;
+  }
+  use.otherElements |= ancestors;
+  const internal::PageSelectorScope scope(use, pNode, checkedControls);
+  search();
+}
+
 }  // namespace
 
-bool internal::VisitMatches(lxb_dom_node_t* pRoot, std::string_view selector, HtmlElementCallback callback,
-                            void* pCallback) {
+bool internal::VisitMatches(lxb_dom_node_t* pRoot, std::string_view selector, const CheckedControls& checkedControls,
+                            HtmlElementCallback callback, void* pCallback) {
   HtmlQueryEngine::Query query = HtmlQueryEngine::StartQuery(pRoot);
-  const lxb_css_selector_list_t* pList = query.parse(selector);
+  lxb_css_selector_list_t* pList = query.parse(selector);
   if (pList == nullptr) {
     return false;
   }
-  Visit(query, pRoot, pList, callback, pCallback);
+  SearchInPage(selector, pList, pRoot, checkedControls, false,
+               [&] { Visit(query, pRoot, pList, callback, pCallback); });
   return true;
 }
 
-internal::SelectorMatch internal::MatchSelector(lxb_dom_node_t* pElement, std::string_view selector, bool ancestors) {
+internal::SelectorMatch internal::MatchSelector(lxb_dom_node_t* pElement, std::string_view selector,
+                                                const CheckedControls& checkedControls, bool ancestors) {
   HtmlQueryEngine::Query query = HtmlQueryEngine::StartQuery(pElement);
-  const lxb_css_selector_list_t* pList = query.parse(selector);
+  lxb_css_selector_list_t* pList = query.parse(selector);
   if (pList == nullptr) {
     return {nullptr, false};
   }
   lxb_dom_node_t* pMatch = nullptr;
-  for (lxb_dom_node_t* pNode = pElement; pNode != nullptr && pNode->type == LXB_DOM_NODE_TYPE_ELEMENT;
-       pNode = ancestors ? pNode->parent : nullptr) {
-    internal::CheckStatus(query.match(pNode, pList, StoreMatch, static_cast<void*>(&pMatch)));
-    if (pMatch != nullptr) {
-      break;
+  SearchInPage(selector, pList, pElement, checkedControls, ancestors, [&] {
+    for (lxb_dom_node_t* pNode = pElement;
+         pMatch == nullptr && pNode != nullptr && pNode->type == LXB_DOM_NODE_TYPE_ELEMENT;
+         pNode = ancestors ? pNode->parent : nullptr) {
+      internal::CheckStatus(query.match(pNode, pList, StoreMatch, static_cast<void*>(&pMatch)));
     }
-  }
+  });
   return {pMatch, true};
 }
 
@@ -140,9 +161,13 @@ vector<HtmlElement> HtmlParentNode::querySelectorAll(const CssSelector& selector
 
 void HtmlParentNode::forEachMatch(std::string_view selector, internal::HtmlElementCallback callback,
                                   void* pCallback) const {
-  if (!internal::VisitMatches(RootNode(*this), selector, callback, pCallback)) {
+  lxb_dom_node_t* pRoot = RootNode(*this);
+  HtmlQueryEngine::Query query = HtmlQueryEngine::StartQuery(pRoot);
+  const lxb_css_selector_list_t* pList = query.parse(selector);
+  if (pList == nullptr) {
     internal::ThrowInvalidSelector(selector);
   }
+  Visit(query, pRoot, pList, callback, pCallback);
 }
 
 void HtmlParentNode::forEachMatch(const CssSelector& selector, internal::HtmlElementCallback callback,

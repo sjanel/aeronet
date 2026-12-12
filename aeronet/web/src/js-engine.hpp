@@ -259,16 +259,17 @@ class JsArray {
   uint32_t _size{};
 };
 
-// Registers in the runtime of pCtx the class 'classId' (allocated by JS_NewClassID()) of objects named 'name', without
-// finalizer: their opaque pointers are not owned. 'pExotic' (can be null) are its exotic behaviors. Returns false, with
-// an out of memory error thrown, on memory exhaustion.
+// Registers in the runtime of pCtx the class 'classId' (allocated by JS_NewClassID()) of objects named 'name'.
+// 'pExotic' (can be null) are its exotic behaviors. 'finalizer' frees the opaque pointer of an object, not owned
+// without it. Returns false, with an out of memory error thrown, on memory exhaustion.
 [[nodiscard]] bool RegisterJsClass(JSContext* pCtx, JSClassID classId, const char* name,
-                                   const JSClassExoticMethods* pExotic = nullptr) noexcept;
+                                   const JSClassExoticMethods* pExotic = nullptr,
+                                   JSClassFinalizer* finalizer = nullptr) noexcept;
 
 // Allocates and registers a class (see RegisterJsClass()). Returns its id, 0 (JS_INVALID_CLASS_ID) with an out of
 // memory error thrown on memory exhaustion.
-[[nodiscard]] JSClassID NewClass(JSContext* pCtx, const char* name,
-                                 const JSClassExoticMethods* pExotic = nullptr) noexcept;
+[[nodiscard]] JSClassID NewClass(JSContext* pCtx, const char* name, const JSClassExoticMethods* pExotic = nullptr,
+                                 JSClassFinalizer* finalizer = nullptr) noexcept;
 
 // Defines 'functions' (getters, setters, methods) on 'object'. Returns false on memory exhaustion.
 [[nodiscard]] inline bool SetFunctions(JSContext* pCtx, JSValueConst object,

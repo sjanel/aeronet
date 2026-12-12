@@ -80,7 +80,8 @@ void BM_PageSetupWithNetworkApi(benchmark::State& state) {
 }
 BENCHMARK(BM_PageSetupWithNetworkApi);
 
-// The same with the first use of the observers and media queries (matchMedia()), then of Intl.
+// The same with the first use of the observers and media queries (matchMedia()), of the documents, ranges and attribute
+// nodes, then of Intl.
 void RunPageSetupWith(benchmark::State& state, std::string_view script) {
   internal::WebSession session{WebClientConfig{}};
   for ([[maybe_unused]] auto iter : state) {
@@ -95,6 +96,11 @@ void BM_PageSetupWithViewApi(benchmark::State& state) {
   RunPageSetupWith(state, "matchMedia('(min-width: 768px)').matches");
 }
 BENCHMARK(BM_PageSetupWithViewApi);
+
+void BM_PageSetupWithDocumentsApi(benchmark::State& state) {
+  RunPageSetupWith(state, "document.documentElement.attributes.length");
+}
+BENCHMARK(BM_PageSetupWithDocumentsApi);
 
 void BM_PageSetupWithIntl(benchmark::State& state) {
   RunPageSetupWith(state, "new Intl.NumberFormat('en-US', {style: 'currency', currency: 'USD'}).format(1234.5)");
@@ -163,6 +169,13 @@ BENCHMARK(BM_LocaleCompare);
 void BM_AppendChild(benchmark::State& state) { RunLoop(state, "body.appendChild(a)"); }
 BENCHMARK(BM_AppendChild);
 
+// The queries of the scripts, whose selector is parsed at each call.
+void BM_Matches(benchmark::State& state) { RunLoop(state, "n += body.matches('div.x, body')"); }
+BENCHMARK(BM_Matches);
+
+void BM_QuerySelector(benchmark::State& state) { RunLoop(state, "n += body.querySelector('.price') === null"); }
+BENCHMARK(BM_QuerySelector);
+
 // A move of a tree of 100 elements, then the same with a script element created and never inserted (feature
 // detection), out of the tree: the insertion checks that created script, not each node of the tree.
 constexpr std::string_view kTree =
@@ -209,7 +222,7 @@ void RunPage(benchmark::State& state, std::string_view statement) {
                            "; ++i) { " + std::string(statement) + "; }</script>";
   for ([[maybe_unused]] auto iter : state) {
     internal::Page page(session, "https://example.com/", http::StatusCodeOK, html, "text/html", AddressSpace::Public);
-    internal::Page::Outcome outcome = page.run(nullptr, LoadState::NetworkIdle, SteadyClock::time_point::max());
+    internal::Page::Outcome outcome = page.run({}, LoadState::NetworkIdle, SteadyClock::time_point::max());
     benchmark::DoNotOptimize(outcome);
   }
   state.SetItemsProcessed(state.iterations() * kPageLoopItems);
@@ -249,7 +262,7 @@ void RunLargeScript(benchmark::State& state, std::size_t maxScriptCacheBytes) {
   html.append("window.done = typeof f1999;</script>");
   for ([[maybe_unused]] auto iter : state) {
     internal::Page page(session, "https://example.com/", http::StatusCodeOK, html, "text/html", AddressSpace::Public);
-    internal::Page::Outcome outcome = page.run(nullptr, LoadState::Load, SteadyClock::time_point::max());
+    internal::Page::Outcome outcome = page.run({}, LoadState::Load, SteadyClock::time_point::max());
     benchmark::DoNotOptimize(outcome);
   }
   state.SetBytesProcessed(state.iterations() * static_cast<int64_t>(html.size()));
