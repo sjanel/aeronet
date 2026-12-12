@@ -21,7 +21,8 @@ logs_dir=$(mktemp -d)
 trap 'rm -rf "$logs_dir"' EXIT
 
 # Fuzzes the test of a '<executable><tab><Suite.Test>' line, its output in a log file. A crash, an input running for more
-# than 10 s or a process above 2 GiB fails it.
+# than 10 s or a process above 2 GiB fails it. With the default quarantine of AddressSanitizer (256 MiB of freed blocks),
+# the zlib states of the WebSocket tests alone reach this limit, and the tests run about half as fast.
 # shellcheck disable=SC2317 # called by xargs
 fuzz_one() {
   local exe test name corpus log
@@ -31,6 +32,7 @@ fuzz_one() {
   log="$logs_dir/$name.$test.log"
   mkdir -p "$corpus"
   if FUZZTEST_TESTSUITE_IN_DIR="$corpus" FUZZTEST_TESTSUITE_OUT_DIR="$corpus" FUZZTEST_REPRODUCERS_OUT_DIR="$crash_dir" \
+    ASAN_OPTIONS="quarantine_size_mb=32${ASAN_OPTIONS:+:$ASAN_OPTIONS}" \
     UBSAN_OPTIONS='halt_on_error=1 abort_on_error=1 print_stacktrace=1' \
     "$exe" --corpus_database= --fuzz="$test" --fuzz_for="$duration" --time_limit_per_input=10s --rss_limit_mb=2048 \
     >"$log" 2>&1; then
