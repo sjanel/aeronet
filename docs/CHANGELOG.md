@@ -27,6 +27,7 @@ Found by the new fuzz tests, and by a review of their fixes.
 - **HTTP client: an invalid `Content-Type` in a response is ignored** (HTTP/1.1 and HTTP/2), the body being `application/octet-stream`: `std::invalid_argument` was thrown. See [Responses](modules/http-client.md#responses).
 - **HTTP client: the same error whatever the reads**: over HTTP/1.1, a response with a bare CR beyond `maxResponseBytes`, or with a chunk-size or trailer line longer than `maxResponseBytes + 1` bytes, fails with `responseTooLarge`, as when received in several reads: received at once, it failed with `malformedResponse` or was accepted. See [Responses](modules/http-client.md#responses).
 - **HTTP client: the framing of a chunked response is bounded**: received whole, its chunk-size lines (with their extensions) and trailers may take up to `maxResponseBytes` plus 5 bytes per byte of data, as on the server, then fail with `responseTooLarge`: endless trailer lines made the client buffer them without limit. See [Responses](modules/http-client.md#responses).
+- **WebSocket: a compressed message of at most `maxMessageSize` is always accepted** (server and client): an incompressible one, larger once compressed, failed the connection with `1009`. See [Configuration](protocols/websocket.md#configuration).
 
 ### Performance
 
@@ -34,7 +35,7 @@ Found by the new fuzz tests, and by a review of their fixes.
 
 ### Others
 
-- **Fuzz tests** with [FuzzTest](https://github.com/google/fuzztest): new `AERONET_BUILD_FUZZ_TESTS` option (Clang on Linux), run briefly by CI and for longer every night: HTTP/2 frame header, HTTP/1.1 request heads, the whole HTTP/1.1 pipeline served in memory, the client response parser. See [Fuzzing](development/testing.md#fuzzing).
+- **Fuzz tests** with [FuzzTest](https://github.com/google/fuzztest): new `AERONET_BUILD_FUZZ_TESTS` option (Clang on Linux), run briefly by CI and for longer every night: HTTP/2 frame header, HTTP/1.1 request heads, the whole HTTP/1.1 pipeline served in memory, the client response parser, WebSocket frames, connections, compression and handshakes. See [Fuzzing](development/testing.md#fuzzing).
 
 ## [1.8.0] - 2026-12-04
 
