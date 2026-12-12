@@ -3744,6 +3744,70 @@ TEST_P(WebSocketIncompressibleMessageTest, PeerDecompressesTheNextMessages) {
   EXPECT_EQ(received, messages);
 }
 
+// maxMessageSize limits the decompressed message: one of exactly this size is received even if its compressed data is
+// larger, in one frame or in fragments.
+TEST_F(WebSocketHandlerTest, IncompressibleMessageOfMaxMessageSize) {
+  for (const std::size_t maxMessageSize : {std::size_t{16}, std::size_t{4097}, std::size_t{1} << 20U}) {
+    // Random bytes whose fixed Huffman codes are of 9 bits (RFC 1951 §3.2.6), the worst case of a compressor using
+    // them.
+    std::string message = RandomBytes(maxMessageSize);
+    for (char& byte : message) {
+      byte = static_cast<char>(144 + (static_cast<unsigned char>(byte) % 112));
+    }
+    for (const int8_t level : {int8_t{0}, int8_t{1}, int8_t{6}}) {
+      DeflateContext peer(kContextTakeoverParams, DeflateConfig{.compressionLevel = level}, /*isServerSide=*/true);
+      RawBytes compressed;
+      ASSERT_EQ(peer.compress(sv_bytes(message), compressed), nullptr);
+      WebSocketConfig config;
+      config.isServerSide = false;
+      config.maxMessageSize = maxMessageSize;
+      for (const std::size_t firstFragmentSize : {std::size_t{0}, compressed.size() / 2U}) {
+        handler = makeRecordingHandler(config, kContextTakeoverParams);
+        RawBytes frames;
+        const auto payload = buf_bytes(compressed);
+        if (firstFragmentSize != 0) {
+          BuildFrame(frames, Opcode::Binary, payload.first(firstFragmentSize), false, false, MaskingKey{}, true);
+        }
+        BuildFrame(frames, firstFragmentSize == 0 ? Opcode::Binary : Opcode::Continuation,
+                   payload.subspan(firstFragmentSize), true, false, MaskingKey{}, firstFragmentSize == 0);
+        messageCount = 0;
+        EXPECT_EQ(process(frames).action, ProtocolProcessResult::Action::Continue)
+            << lastErrorMessage << ", " << maxMessageSize << " bytes compressed to " << compressed.size();
+        EXPECT_EQ(messageCount, 1);
+        EXPECT_EQ(lastMessage, message);
+      }
+    }
+  }
+}
+
+// Compressed data larger than what a message of maxMessageSize bytes may give is not buffered.
+TEST_F(WebSocketHandlerTest, CompressedDataBeyondMaxMessageSizeFails) {
+  WebSocketConfig config;
+  config.isServerSide = false;
+  config.maxMessageSize = 1000;
+  handler = makeRecordingHandler(config, kContextTakeoverParams);
+  // Empty stored blocks, then the header of the one removed by the sender (RFC 7692 §7.2.1): an empty message.
+  std::string emptyBlocks;
+  while (emptyBlocks.size() < 1300U) {
+    emptyBlocks.append("\x00\x00\x00\xFF\xFF", 5);
+  }
+  emptyBlocks.push_back('\0');
+  RawBytes frame;
+  BuildFrame(frame, Opcode::Binary, sv_bytes(emptyBlocks), false, false, MaskingKey{}, true);
+  EXPECT_EQ(process(frame).action, ProtocolProcessResult::Action::Close);
+  EXPECT_EQ(lastErrorCode, CloseCode::MessageTooBig);
+  EXPECT_EQ(messageCount, 0);
+
+  // Unlimited, the bound does not overflow.
+  config.maxMessageSize = kNoLimit;
+  handler = makeRecordingHandler(config, kContextTakeoverParams);
+  frame.clear();
+  BuildFrame(frame, Opcode::Binary, sv_bytes(emptyBlocks), true, false, MaskingKey{}, true);
+  EXPECT_EQ(process(frame).action, ProtocolProcessResult::Action::Continue);
+  EXPECT_EQ(messageCount, 1);
+  EXPECT_EQ(lastMessage, "");
+}
+
 INSTANTIATE_TEST_SUITE_P(DirectionsAndTakeover, WebSocketIncompressibleMessageTest,
                          ::testing::Values(DirectionAndTakeover{true, true}, DirectionAndTakeover{false, true},
                                            DirectionAndTakeover{true, false}, DirectionAndTakeover{false, false}),

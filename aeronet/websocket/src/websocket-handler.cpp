@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string_view>
@@ -40,6 +41,13 @@ constexpr std::size_t kMinUnbufferedPayloadSize = 4096;
 // peer could leave maxMessageSize bytes allocated per connection, and with permessage-deflate from a few kilobytes of
 // compressed data (a compression bomb). Of the order of the zlib streams of a connection (32 KiB windows).
 constexpr std::size_t kMaxRetainedBufferCapacity = 64UL * 1024UL;
+
+// Largest compressed data of a message of maxMessageSize bytes: more than the message when it is incompressible, by an
+// eighth (fixed Huffman codes of 9 bits) plus the headers of the blocks at most, like deflateBound().
+constexpr std::size_t MaxCompressedSize(std::size_t maxMessageSize) noexcept {
+  const std::size_t overhead = (maxMessageSize / 8U) + (maxMessageSize / 256U) + 64U;
+  return maxMessageSize + std::min(overhead, std::numeric_limits<std::size_t>::max() - maxMessageSize);
+}
 
 // Tells whether 'part' lies within 'whole' (std::less_equal is a total order, even for unrelated pointers).
 bool IsWithin(std::span<const std::byte> part, std::span<const std::byte> whole) {
@@ -235,9 +243,10 @@ ProtocolProcessResult WebSocketHandler::handleDataFrame(const FrameHeader& heade
     _messageCompressed = header.rsv1;
   }
 
-  // Check message size limit (fragmented / compressed path)
+  // Check message size limit (fragmented / compressed path). A compressed message is checked once decompressed.
+  const std::size_t maxSize = _messageCompressed ? MaxCompressedSize(_config.maxMessageSize) : _config.maxMessageSize;
   const std::size_t newSize = _message.buffer.size() + payload.size();
-  if (newSize > _config.maxMessageSize) {
+  if (newSize > maxSize) {
     return failConnection(CloseCode::MessageTooBig, "Message too large");
   }
 
