@@ -48,3 +48,14 @@ if(AERONET_ENABLE_HTTP_CLIENT)
     target_include_directories(${_target} PRIVATE ${PROJECT_SOURCE_DIR}/aeronet/client/src)
   endforeach()
 endif()
+
+if(AERONET_ENABLE_WEBSOCKET)
+  aeronet_add_fuzz_test(websocket-frame_fuzz websocket/websocket-frame_fuzz.cpp LIBRARIES aeronet_websocket)
+  aeronet_add_fuzz_test(websocket-handler_fuzz websocket/websocket-handler_fuzz.cpp LIBRARIES aeronet_websocket
+                        aeronet_http)
+  if(AERONET_ENABLE_ZLIB)
+    aeronet_add_fuzz_test(websocket-deflate_fuzz websocket/websocket-deflate_fuzz.cpp LIBRARIES aeronet_websocket)
+    aeronet_add_fuzz_test(websocket-handshake_fuzz websocket/websocket-handshake_fuzz.cpp
+                          LIBRARIES aeronet_websocket aeronet_http aeronet_basic_test_support)
+  endif()
+endif()

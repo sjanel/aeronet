@@ -129,8 +129,8 @@ None of these gains is proven: measure before changing code.
   - **Properties** beyond crashes: same result for any split of the input into reads, round trips, bounded buffers. Each finding becomes a regression test.
   - **HTTP/1.1**: done: `initTrySetHead`, the whole `Http1Pipeline` through the in-memory `Http1ProtocolLoopback`, client `Http1ResponseParser`. 8 bugs fixed.
   - **HTTP/2**: done: frame parsers, HPACK against the RFC 7541 model of the unit tests, `Http2Connection` as server and client with structured frame sequences, the whole server through `Http2ProtocolHandler`. Next: h2c with prior knowledge, nghttp2 as a second HPACK oracle.
-  - **WebSocket**: `ParseFrame`, UTF-8 against a scalar reference, `WebSocketHandler::processInput` (fragmentation, permessage-deflate bombs), upgrade handshakes.
-  - **Later**: HTTP/1.1 vs HTTP/2 parity, multipart, Range, cookies, JWT, SIMD vs scalar kernels, OSS-Fuzz.
+  - **WebSocket**: done: frames, UTF-8, permessage-deflate, `WebSocketHandler` as server and client against a model of RFC 6455, handshakes. 1 bug fixed.
+  - **Later**: HTTP/1.1 vs HTTP/2 parity, multipart, Range, JWT, SIMD vs scalar kernels, OSS-Fuzz. On the client: cookie jar (`Set-Cookie`), URLs, proxy `CONNECT` responses.
 
 ### Medium priority
 
