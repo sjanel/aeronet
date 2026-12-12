@@ -51,7 +51,8 @@ AptGet() {
 
 # True when apt knows a package index of the Ubuntu archive (or a mirror of it).
 HasUbuntuIndex() {
-  apt-cache policy 2>/dev/null | grep -q 'o=Ubuntu'
+  # Not piped to 'grep -q': it exits at the first match, and pipefail reports the SIGPIPE of apt-cache.
+  [[ $(apt-cache policy 2>/dev/null) == *o=Ubuntu* ]]
 }
 
 # Adds the Ubuntu archive explicitly when the runner image lists none, so that a broken mirror list cannot
@@ -130,6 +131,10 @@ Acquire::Retries "3";
 Acquire::http::Timeout "30";
 Acquire::https::Timeout "30";
 EOF
+
+# Drop the Microsoft repository of the runner image: no job installs from it, and it answers 403 to some
+# runners, which fails the whole refresh.
+sudo find /etc/apt/sources.list.d -type f -exec grep -q 'packages\.microsoft\.com/ubuntu/' {} \; -print -delete
 
 if [[ -n $llvm_version ]]; then
   # Same key and repository as https://apt.llvm.org/llvm.sh, without its unbounded apt-get calls.

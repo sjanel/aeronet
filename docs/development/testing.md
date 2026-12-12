@@ -44,6 +44,10 @@ Summary of the automated test coverage; the files named are in [tests/](../../te
 | OpenTelemetry | Integration and end-to-end export | ✅ | `opentelemetry-e2e_test.cpp`, `aeronet/objects/test/opentelemetry-integration_test.cpp` |
 | Probes and statistics | Built-in probes, server statistics | ✅ | `http-server-lifecycle_test.cpp`, `http-core_test.cpp` |
 
+## Code coverage
+
+[scripts/coverage.sh](../../scripts/coverage.sh) configures the `coverage` preset of [CMakePresets.json](../../CMakePresets.json) (Clang 23 source-based coverage, set `VERSION` for another LLVM), runs `ctest` and writes an HTML report to `build-coverage/coverage-report/index.html`. On Linux the build tree lives in a private tmpfs (user namespace) with a ccache in `/dev/shm`, so nothing but the report is written to the disk; where the namespace is refused it falls back to an incremental `build-coverage/`. The CI `coverage` job uses the same flags.
+
 ## Protocol parity
 
 HTTP/1.1 and HTTP/2 share the steps of the request pipeline that follow the parsing of a request (`RequestPipeline`, in `aeronet/http-request-dispatch.hpp`): the request middleware, the CORS origin check, the handler call, the fallback responses, and the response middleware. Each protocol still drives them from its own code, around its protocol-specific parts (HTTP/1.1 `Expect`, body framing, WebSocket upgrades; HTTP/2 streams and flow control). A behavior of the pipeline is tested once for both protocols in [tests/http-protocol-parity_test.cpp](../../tests/http-protocol-parity_test.cpp), whose tests run with an `HttpClient` speaking HTTP/1.1, then cleartext HTTP/2 with prior knowledge: add the scenario there when changing the pipeline.
