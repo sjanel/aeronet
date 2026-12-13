@@ -487,6 +487,29 @@ TEST(HttpServerConfigLimits, PipelinedRequestsBufferedBehindBlockedOutputAreAllS
   EXPECT_EQ(test::RecvPipelinedResponses(cnx.fd(), kNbRequests), kNbRequests);
 }
 
+// The pipelined requests left in the input buffer by the fairness budget are served before the socket is read again:
+// the end of the input of a client half-closing its connection right after them would close it before they are. The
+// budget is reached every few responses here, over many iterations of the event loop.
+TEST(HttpServerConfigLimits, HalfCloseBehindRequestsDeferredByTheBudgetStillGetsAllTheirResponses) {
+  static constexpr int kNbRequests = 400;
+  HttpServerConfig cfg;
+  cfg.withMaxPerEventReadBytes(4UL << 10U);
+  test::TestServer localTs(std::move(cfg));
+  localTs.router().setDefault([](const HttpRequestView&) { return HttpResponse(std::string(1000, 'f')); });
+
+  test::ClientConnection cnx(localTs.port());
+  std::string requests;
+  for (int requestPos = 0; requestPos < kNbRequests; ++requestPos) {
+    requests += "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+  }
+  test::sendAll(cnx.fd(), requests);
+  ASSERT_TRUE(ShutdownWrite(cnx.fd()));
+
+  const test::ReceivedUntilEnd received = test::RecvUntilEnd(cnx.fd(), 5s);
+  EXPECT_EQ(test::countOccurrences(received.data, "HTTP/1.1 200"), kNbRequests);
+  EXPECT_EQ(received.end, test::ReceivedUntilEnd::End::Closed);
+}
+
 TEST(HttpServerConfig, TcpNoDelayEnablesSimpleGet) {
   auto scope = makeTcpNoDelayScope(TcpNoDelayMode::Enabled);
   ts.router().setDefault([](const HttpRequestView&) { return HttpResponse("tcp ok"); });

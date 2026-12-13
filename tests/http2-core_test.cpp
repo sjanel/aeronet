@@ -1125,6 +1125,117 @@ TEST(Http2Core, HalfCloseWhileTheOutputWaitsForTheSocketStillGetsTheWholeRespons
   EXPECT_TRUE(test::WaitForPeerClose(download.h2.cnx.fd(), std::chrono::milliseconds{2000}));
 }
 
+namespace {
+
+// A server whose output reaches its limit after a few responses of kSmallResponseSize bytes, on the route "/small".
+constexpr uint32_t kSmallOutputLimit = 16U << 10U;
+constexpr std::size_t kSmallResponseSize = 1000;
+
+HttpServerConfig SmallOutputServerConfig() {
+  return HttpServerConfig{}
+      .withHttp2(Http2Config{}.withEnableH2c(true).withMaxConcurrentStreams(1000))
+      .withMaxOutboundBufferBytes(kSmallOutputLimit);
+}
+
+void SetSmallResponseRoute(test::TestServer& server) {
+  server.router().setPath(http::Method::GET, "/small", [](const HttpRequestView& req) {
+    return req.makeResponse(std::string(kSmallResponseSize, 's'));
+  });
+}
+
+}  // namespace
+
+TEST(Http2Core, FramesLeftAtTheOutputLimitAreProcessedWithoutMoreInput) {
+  // The responses then the PING acknowledgements bring the output to maxOutboundBufferBytes before the frames of a
+  // single read are all processed, and the socket takes this output at once: neither a read nor a writable event
+  // reports the frames left, which waited for the client to send something else.
+  test::TestServer server(SmallOutputServerConfig());
+  SetSmallResponseRoute(server);
+
+  // Its credit covers all the responses: it sends nothing while it receives them.
+  SlowDownload client(server.port());
+  client.h2.roundTrip();
+
+  static constexpr uint32_t kNbRequests = 40;
+  static constexpr int kNbPings = 100;
+  static_assert(kNbRequests * kSmallResponseSize > 2UL * kSmallOutputLimit);
+  const int nbPingAcksBefore = client.h2.nbPingAcks;
+  for (uint32_t requestPos = 0; requestPos < kNbRequests; ++requestPos) {
+    client.h2.queueRequest(1U + (2U * requestPos), http::Method::GET, "/small", true);
+  }
+  for (int pingPos = 0; pingPos < kNbPings; ++pingPos) {
+    client.h2.client.sendPing(PingFrame{});
+  }
+  client.h2.writePending();
+
+  // The requests may be answered 503 at the output limit, but all are answered.
+  const auto nbEnded = [&client] {
+    return std::ranges::count_if(client.responses,
+                                 [](const auto& idAndResponse) { return idAndResponse.second.ended; });
+  };
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+  while ((nbEnded() < kNbRequests || client.h2.nbPingAcks < nbPingAcksBefore + kNbPings) &&
+         std::chrono::steady_clock::now() < deadline) {
+    client.h2.receive(std::chrono::milliseconds{20});
+  }
+
+  EXPECT_EQ(nbEnded(), kNbRequests);
+  EXPECT_EQ(client.h2.nbPingAcks, nbPingAcksBefore + kNbPings);
+}
+
+TEST(Http2Core, FramesLeftAtTheOutputLimitAreProcessedOnceASlowReaderReadsTheOutput) {
+  // Same with a client that does not read at first: the output at its limit fills the socket buffers, then waits for
+  // the socket. The frames left are processed as the client reads.
+  test::TestServer server(SmallOutputServerConfig().withSocketSendBufferBytes(kSmallOutputLimit));
+  SetSmallResponseRoute(server);
+
+  SlowDownload client(server.port(), 4096);
+  client.pause = std::chrono::milliseconds{0};
+  client.h2.roundTrip();
+
+  static constexpr uint32_t kNbRequests = 1000;
+  for (uint32_t requestPos = 0; requestPos < kNbRequests; ++requestPos) {
+    client.h2.queueRequest(1U + (2U * requestPos), http::Method::GET, "/small", true);
+  }
+  client.h2.writePending();
+  std::this_thread::sleep_for(std::chrono::milliseconds{100});  // the output fills the socket buffers
+
+  const auto nbEnded = [&client] {
+    return std::ranges::count_if(client.responses,
+                                 [](const auto& idAndResponse) { return idAndResponse.second.ended; });
+  };
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+  while (nbEnded() < kNbRequests && std::chrono::steady_clock::now() < deadline && client.read(1)) {
+  }
+
+  EXPECT_EQ(nbEnded(), kNbRequests);
+}
+
+TEST(Http2Core, HalfCloseBehindRequestsLeftAtTheOutputLimitStillGetsTheirResponses) {
+  // The output reaches its limit many times before the requests received are all served. The client ends its side right
+  // after them: the server reads this end, which closes the connection, only once it served them.
+  test::TestServer server(SmallOutputServerConfig());
+  SetSmallResponseRoute(server);
+
+  SlowDownload client(server.port());
+  client.pause = SlowDownload::kFastPause;
+  client.h2.roundTrip();
+
+  static constexpr uint32_t kNbRequests = 1000;
+  for (uint32_t requestPos = 0; requestPos < kNbRequests; ++requestPos) {
+    client.h2.queueRequest(1U + (2U * requestPos), http::Method::GET, "/small", true);
+  }
+  client.h2.writePending();
+  ASSERT_TRUE(ShutdownWrite(client.h2.cnx.fd()));
+  while (client.read(1)) {
+  }
+
+  EXPECT_FALSE(client.goAwayReceived) << ErrorCodeName(client.goAwayErrorCode);
+  EXPECT_EQ(
+      std::ranges::count_if(client.responses, [](const auto& idAndResponse) { return idAndResponse.second.ended; }),
+      kNbRequests);
+}
+
 TEST(Http2Core, StreamedResponseLargerThanTheOutputLimitsIsWrittenWhileItsHandlerRuns) {
   // Three times maxOutboundBufferBytes and maxStreamPendingBytes (4 MiB), to a client granting the credit of the whole
   // response and reading it as it comes: it was reset with ENHANCE_YOUR_CALM, nothing being written before the handler
