@@ -324,18 +324,15 @@ void SingleHttpServer::resumeInputAfterAsyncHandler(NativeHandle fd) {
   // Serve the requests pipelined behind the completed one: they were already read, no event will report them.
   if (!pState->inBuffer.empty()) {
     (void)processHttp1Input(cnxIt);
+    // As in completeOutOfBatchRead(): their handlers may have blocked.
+    _ctx.maintenance.restartKeepAliveIdleWindow(fd);
     cnxIt = connections.iterator(fd);
     pState = connections.pConnectionState(cnxIt);
   }
   // Then read the bytes left in the socket while reading was paused: edge-triggered polling does not report them again.
   if (pState->readPaused && !pState->isAnyCloseRequested()) {
     pState->readPaused = false;
-    if (handleReadableClient(cnxIt, false) == CloseStatus::Close) {
-      const auto finalIt = connections.iterator(fd);
-      if (IsValid(connections, finalIt)) {
-        _ctx.io.closeConnection(finalIt);
-      }
-    }
+    completeOutOfBatchRead(fd, handleReadableClient(cnxIt, false));
   } else {
     // The input buffer held the request of the handler, read into the input buffer of the event loop.
     _ctx.io.releaseServedInBuffer(*pState);
@@ -370,8 +367,8 @@ void SingleHttpServer::processAsyncCallbacks() {
           if (pH2Handler->hasPendingOutput()) {
             _ctx.io.flushOutbound(it);
           }
-          // Deferred work that outlived keepAliveTimeout leaves a stale idle deadline behind, exactly as
-          // a slow synchronous handler does (HTTP/1 goes through tryFlushPendingAsyncResponse instead).
+          // The deferred work is not idle time, like a slow synchronous handler (HTTP/1 goes through
+          // tryFlushPendingAsyncResponse instead).
           _ctx.maintenance.restartKeepAliveIdleWindow(cb.connectionFd);
         }
       } else

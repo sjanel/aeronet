@@ -30,8 +30,8 @@ class ConnectionMaintenance {
   // Registers (or unregisters) the keep-alive deadline of a connection according to its current state.
   void refreshKeepAliveDeadline(ConnectionIt cnxIt);
 
-  // Restart the keep-alive idle window from workEnd when serving the request outlived keepAliveTimeout,
-  // so a slow handler cannot get its own response swept away as if the connection had been idle.
+  // Restarts the keep-alive idle window from workEnd, once the input of the connection is served: the time spent by its
+  // handlers is not idle time.
   void restartKeepAliveIdleWindow(NativeHandle fd, std::chrono::steady_clock::time_point workEnd);
   void restartKeepAliveIdleWindow(NativeHandle fd) { restartKeepAliveIdleWindow(fd, std::chrono::steady_clock::now()); }
 

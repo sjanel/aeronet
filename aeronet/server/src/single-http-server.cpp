@@ -132,7 +132,7 @@ void SingleHttpServer::eventLoop() {
         handleConnectionEvent(event, now);
       }
     }
-    // Request handlers run from the read path and may have blocked for longer than keepAliveTimeout.
+    // Request handlers run from the read path and may have blocked.
     restartKeepAliveIdleWindows(events, now);
     _ctx.telemetry.counterAdd("aeronet.events.processed", static_cast<uint64_t>(events.size()));
   } else {
@@ -362,10 +362,12 @@ bool SingleHttpServer::isServerInternalFd(NativeHandle fd) const noexcept {
 void SingleHttpServer::restartKeepAliveIdleWindows(std::span<const EventLoop::EventFd> events,
                                                    std::chrono::steady_clock::time_point batchStart) {
   // Keep-alive enabled or not: keepAliveTimeout also bounds the time a response waits for its client without progress.
-  const HttpServerConfig& config = _ctx.config;
+  // Batches faster than this fraction of keepAliveTimeout (78 ms by default) do not update their connections a second
+  // time: their idle windows start that much early at most.
+  static constexpr int kIdleWindowPrecision = 64;
   const auto workEnd = std::chrono::steady_clock::now();
-  if (batchStart + config.keepAliveTimeout > workEnd) {
-    return;  // the whole batch was served well within the idle window: no armed deadline can be stale
+  if (workEnd - batchStart < _ctx.config.keepAliveTimeout / kIdleWindowPrecision) {
+    return;
   }
   for (const auto event : events) {
     if (!isServerInternalFd(event.fd)) {
@@ -603,7 +605,7 @@ void SingleHttpServer::completeOutOfBatchRead(NativeHandle fd, CloseStatus close
     }
   } else {
     // Not covered by restartKeepAliveIdleWindows(): the requests read here (such as the ones that a client sends with
-    // its connection setup, like an h2c client with prior knowledge) may have run handlers outliving keepAliveTimeout.
+    // its connection setup, like an h2c client with prior knowledge) may have run handlers that blocked.
     _ctx.maintenance.restartKeepAliveIdleWindow(fd);
   }
 }
