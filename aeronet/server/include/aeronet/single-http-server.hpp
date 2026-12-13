@@ -503,7 +503,7 @@ class SingleHttpServer {
   bool processConnectionInput(ConnectionIt cnxIt);
 
   // Processes the input of a connection served by a protocol handler (see processSpecialProtocolHandler()), then
-  // re-arms the deadline of a WebSocket connection. Returns true if the connection should be closed.
+  // re-arms the deadline of a WebSocket connection. Returns true if the connection should stop reading (or close).
   bool processProtocolHandlerInput(ConnectionIt cnxIt);
 
   // Serves the HTTP/1.1 requests in the input buffer of the connection (see Http1Pipeline::processRequests()), then
@@ -511,8 +511,9 @@ class SingleHttpServer {
   // Returns true if the connection should stop reading (or close).
   bool processHttp1Input(ConnectionIt cnxIt);
 
-  // Process WebSocket / HTTP/2 data through the protocol handler.
-  // Returns true if the connection should be closed.
+  // Process WebSocket / HTTP/2 data through the protocol handler. The HTTP/2 frames left at the output high-water mark
+  // are resumed by the writable event, or by deferInput() if the socket took the output at once.
+  // Returns true if the connection should stop reading (or close).
   bool processSpecialProtocolHandler(ConnectionIt cnxIt);
 
   // The protocol handler of the connection whose socket is 'fd' threw while processing its input (logged): the

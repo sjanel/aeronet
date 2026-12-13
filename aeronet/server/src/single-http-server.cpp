@@ -592,7 +592,7 @@ SingleHttpServer::CloseStatus SingleHttpServer::resumeDeferredInput(ConnectionIt
   processBufferedInput(fd);
   ConnectionState& state = _ctx.connections.connectionState(_ctx.connections.iterator(fd));
   if (state.inputDeferred || state.isAnyCloseRequested()) {
-    // Its responses used the fairness budget again, or it closes: nothing more to read now.
+    // Its responses reached the fairness budget or the output limit again, or it closes: nothing more to read now.
     return state.canCloseConnectionForDrain() ? CloseStatus::Close : CloseStatus::Keep;
   }
   return handleReadableClient(_ctx.connections.iterator(fd), false);
@@ -638,6 +638,13 @@ SingleHttpServer::CloseStatus SingleHttpServer::handleReadableClient(ConnectionI
   // A tunnel endpoint relays raw bytes to its peer.
   if (pCnx->isTunneling() || pCnx->tunnelPending) {
     return _ctx.tunnels->handleReadable(cnxIt, stopOnShortRead);
+  }
+
+  // The input is resumed at the end of this event loop iteration: the complete requests or frames left in the input
+  // buffer are served, then the socket is read (see resumeDeferredInput()). Read now, the end of the input of a client
+  // half-closing its connection would close it before they are.
+  if (pCnx->inputDeferred) {
+    return CloseStatus::Keep;
   }
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
@@ -912,10 +919,21 @@ bool SingleHttpServer::processSpecialProtocolHandler(ConnectionIt cnxIt) {
         // ResponseReady was already handled above via getPendingOutput
         // If no bytes were consumed, flush before deciding whether the socket can accept more input.
         if (result.bytesConsumed == 0) {
+          // HTTP/2 leaves the frames received above its output high-water mark (WebSocket processes all the complete
+          // ones, whatever its output).
+          const bool stoppedByOutput = handler.type() == ProtocolType::Http2 && handler.outputBlocksInput();
           if (hasAccumulatedOutput) {
             _ctx.io.flushOutbound(cnxIt);
           }
-          return pState->stopReadingIfOutputBlocked();
+          if (pState->stopReadingIfOutputBlocked()) {
+            return true;
+          }
+          if (stoppedByOutput) {
+            // The socket took the output at once: no event reports these frames. They are processed at the end of the
+            // event loop iteration, after the other ready connections, and before anything more is read.
+            _ctx.io.deferInput(clientFd, *pState);
+          }
+          return stoppedByOutput;
         }
         break;
 
