@@ -509,6 +509,18 @@ TEST(WebRuntimeTest, ReplacedDomValuesAreNotALeak) {
       R"("ok")");
 }
 
+// The src that starts an inserted script fails when the page cannot hold the copy of what the script will run.
+TEST(WebRuntimeTest, SrcOfAnInsertedScriptBeyondTheMemoryLimit) {
+  WebClient client(WebClientConfig{.maxScriptMemory = kSmallMemory});
+  WebPage page = LoadEmpty(client);
+  // The charset fits once in what is left after 'a', not twice.
+  EXPECT_TRUE(RunsOutOfMemory(page,
+                              "const big = 'x'.repeat(3 << 19); document.body.setAttribute('a', big);"
+                              "const script = document.createElement('script'); script.setAttribute('charset', big);"
+                              "document.head.append(script); script.src = 'x.js'"));
+  EXPECT_EQ(test::Eval(page, "script.getAttribute('src')"), R"("x.js")");
+}
+
 // An estimate exceeded by the nodes of very dense HTML: the change is made, then every next one fails.
 TEST(WebRuntimeTest, DenseHtmlBeyondTheEstimateFailsTheNextChanges) {
   WebClient client(WebClientConfig{.maxScriptMemory = kSmallMemory});

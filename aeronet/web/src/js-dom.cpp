@@ -868,12 +868,8 @@ JSValue SetAttribute(JSContext* pCtx, lxb_dom_node_t* pElement, std::string_view
   if (!replaced && !page.formControls().attributeAdded(pElement, name)) {
     return JS_ThrowOutOfMemory(pCtx);
   }
-  if (CaseInsensitiveEqual(name, "src")) {
-    // The src of a script inserted empty: queued, it runs as a task, nothing can fail now.
-    [[maybe_unused]] const bool started = page.scriptChanged(pElement);
-    assert(started);
-  }
-  return JS_UNDEFINED;
+  // The src of a script inserted empty: it is queued, to run as a task, if the page can hold the copy of what it runs.
+  return !CaseInsensitiveEqual(name, "src") || page.scriptChanged(pElement) ? JS_UNDEFINED : JS_EXCEPTION;
 }
 
 void RemoveAttribute(JSContext* pCtx, lxb_dom_node_t* pElement, std::string_view name) {

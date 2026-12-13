@@ -779,7 +779,7 @@ TEST(WebClientTest, StoragePropertyErrors) {
 
 // Beyond the memory limit of the page, reading, defining and listing the properties of a storage throw.
 TEST(WebClientTest, StoragePropertiesBeyondTheMemoryLimit) {
-  WebClient client(WebClientConfig{.maxScriptMemory = std::size_t{16} << 20U});
+  WebClient client(WebClientConfig{.maxScriptMemory = 16UL << 20U});
   WebPage page = test::Navigate(client, Page("<p>"));
   test::Eval(page,
              "for (let i = 0; i < 20000; ++i) localStorage['k' + i] = '';"
@@ -792,9 +792,12 @@ TEST(WebClientTest, StoragePropertiesBeyondTheMemoryLimit) {
     }
   }
   test::Eval(page, "reserve = null; 0");
-  for (const std::string_view access :
-       {"localStorage.big", "localStorage[longName]", "Object.defineProperty(localStorage, longName, { value: 'v' })",
-        "Object.keys(localStorage)"}) {
+  for (const std::string_view access : {
+           "localStorage.big",
+           "localStorage[longName]",
+           "Object.defineProperty(localStorage, longName, { value: 'v' })",
+           "Object.keys(localStorage)",
+       }) {
     EXPECT_FALSE(page.evaluate(access)) << access;
   }
   EXPECT_EQ(test::Eval(page, "hold.length = 0; localStorage.length"), "20001");

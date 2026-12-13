@@ -10,6 +10,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <limits>
 #include <string_view>
@@ -501,6 +502,27 @@ struct RedirectChain {
   bool taintedOrigin{};  // redirected from another origin to a third one: its Origin is "null"
 };
 
+// Removes from 'corsHeaders' (names separated by ',') those that a redirect removed from 'http': Authorization for
+// another origin, and Content-Type with the body.
+void RemoveDroppedCorsHeaders(const HttpRequest& http, RawChars32& corsHeaders) noexcept {
+  std::string_view names = corsHeaders;
+  char* pEnd = corsHeaders.data();
+  while (!names.empty()) {
+    const std::size_t comma = names.find(',');
+    const std::string_view name = names.substr(0, comma);
+    names.remove_prefix(comma == std::string_view::npos ? names.size() : comma + 1U);
+    if ((name == http::Authorization || name == http::ContentType) && !http.hasHeader(LowerAsciiKey(name))) {
+      continue;
+    }
+    if (pEnd != corsHeaders.data()) {
+      *pEnd++ = ',';
+    }
+    std::memmove(pEnd, name.data(), name.size());  // moved towards the front, over the removed names
+    pEnd += name.size();
+  }
+  corsHeaders.setEnd(pEnd);
+}
+
 // The rules of the Fetch Standard for a redirect of a request of a script (see PageRequestContext::RedirectHook), with
 // its RedirectChain as 'pData': the redirect response of another origin needs the consent of its server, the
 // same-origin mode fails for another origin, the Origin becomes "null" after a redirect from another origin to a third
@@ -541,6 +563,7 @@ bool OnRedirect(void* pData, HttpRequest& req, const HttpResponse& redirect, Htt
   req.headerRemoveLine("origin").headerRemoveLine("referer");
   AddOriginAndReferer(req, SendsOrigin(request.mode, request.crossOrigin, req.method()), chain.requestOrigin(),
                       ReferrerOf(page.url(), origin, url));
+  RemoveDroppedCorsHeaders(req, request.corsHeaders);
   request.preflight = NeedsPreflight(request.mode, request.crossOrigin, req.method(), request.corsHeaders);
   return !request.preflight;
 }
