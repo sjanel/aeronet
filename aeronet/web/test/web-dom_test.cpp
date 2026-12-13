@@ -566,6 +566,55 @@ TEST_F(WebDomTest, Events) {
   EXPECT_TRUE(page.uncaughtErrors()[0].starts_with("SyntaxError")) << page.uncaughtErrors()[0];
 }
 
+TEST_F(WebDomTest, EventListenerSignal) {
+  // Values other than signals are refused, also before the page uses AbortController.
+  EXPECT_EQ(errorName("window.addEventListener('x', () => {}, {signal: {}})"), R"("TypeError")");
+  eval(
+      "var log = []; var first = document.getElementById('first'); var controller = new AbortController();"
+      "var signal = controller.signal;"
+      "var send = (type, target = first) => { log = []; target.dispatchEvent(new Event(type, {bubbles: true}));"
+      "  return log; };");
+  EXPECT_EQ(errorName("first.addEventListener('x', () => {}, {signal: null})"), R"("TypeError")");
+  EXPECT_EQ(errorName("first.addEventListener('x', null, {signal: 'signal'})"), R"("TypeError")");
+  EXPECT_EQ(errorName("first.addEventListener('x', () => {}, {signal: Object.create(AbortSignal.prototype)})"),
+            R"("TypeError")");
+
+  eval(
+      "first.addEventListener('x', () => log.push('bubble'), {signal});"
+      "first.addEventListener('x', {handleEvent() { log.push('object'); }}, {signal, capture: true});"
+      "document.addEventListener('y', () => log.push('document'), {signal});"
+      "addEventListener('y', () => log.push('window'), {signal});"
+      "first.addEventListener('once', () => log.push('once'), {signal, once: true});"
+      "first.addEventListener('never', () => log.push('never'), {signal, once: true});"
+      // Removed, then added again without the signal.
+      "var readded = () => log.push('readded'); first.addEventListener('x', readded, {signal});"
+      "first.removeEventListener('x', readded); first.addEventListener('x', readded);"
+      // A second registration of the same listener is ignored, with its signal.
+      "var kept = () => log.push('kept'); first.addEventListener('x', kept);"
+      "first.addEventListener('x', kept, {signal});"
+      // Removed before the 'abort' event.
+      "signal.addEventListener('abort', () => log.push('not called'), {signal});"
+      "signal.addEventListener('abort', () => log.push('abort'));");
+  EXPECT_EQ(eval("send('x')"), R"(["bubble","object","readded","kept"])");
+  EXPECT_EQ(eval("send('y')"), R"(["document","window"])");
+  EXPECT_EQ(eval("[send('once'), send('once')].flat()"), R"(["once"])");
+  EXPECT_EQ(eval("log = []; controller.abort(); log"), R"(["abort"])");
+  EXPECT_EQ(eval("send('x')"), R"(["readded","kept"])");
+  EXPECT_EQ(eval("[send('y'), send('never')].flat()"), "[]");
+
+  // An aborted signal adds nothing.
+  EXPECT_EQ(eval("first.addEventListener('z', () => log.push('z'), {signal}); send('z')"), "[]");
+
+  // Aborted during a dispatch: the next listeners of the signal are not called.
+  eval(
+      "const during = new AbortController(); const any = AbortSignal.any([during.signal]);"
+      "first.addEventListener('d', () => { log.push('abort'); during.abort(); });"
+      "first.addEventListener('d', () => log.push('removed'), {signal: any});"
+      "first.addEventListener('d', () => log.push('last'));");
+  EXPECT_EQ(eval("send('d')"), R"(["abort","last"])");
+  EXPECT_TRUE(page.uncaughtErrors().empty());
+}
+
 TEST_F(WebDomTest, ChangesOfTheDocumentFromCppAreVisible) {
   HtmlElement body = page.document().body();
   body.setAttribute("data-from", "cpp");

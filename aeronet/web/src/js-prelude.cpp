@@ -79,13 +79,32 @@ constexpr std::string_view kPrelude =
 
   const captureOf = options => typeof options === 'boolean' ? options : !!options?.capture;
 
+  // The helpers of the lazy parts (LazyPrelude), set up by Page::lazyPart(). abortStepsOf(signal) is the set of the
+  // functions that an AbortSignal runs when it aborts, null once aborted, undefined for another value. The network part
+  // replaces it: no signal exists before.
+  const shared = { getters, abortStepsOf: () => undefined };
+
+  function removeListener(target, type, callback, capture) {
+    const list = target[kListeners]?.get(type);
+    const index = list === undefined ? -1 : list.findIndex(l => l.callback === callback && l.capture === capture);
+    if (index < 0) return;
+    const [listener] = list.splice(index, 1);
+    listener.removed = true;
+    listener.steps?.delete(listener.onAbort);
+  }
+
   // A call without receiver (addEventListener('load', f) in a script) is one of the window (WebIDL "this value").
   class EventTarget {
     addEventListener(type, callback, options) {
-      if (callback == null) return;
       const target = this ?? globalThis;
       type = String(type);
       const capture = captureOf(options);
+      const signal = options?.signal;
+      const steps = signal === undefined ? undefined : shared.abortStepsOf(signal);
+      if (signal !== undefined && steps === undefined) {
+        throw new TypeError("addEventListener: 'signal' is not an AbortSignal");
+      }
+      if (callback == null || steps === null) return;
       let listeners = target[kListeners];
       if (listeners === undefined) {
         listeners = new Map();
@@ -94,14 +113,14 @@ constexpr std::string_view kPrelude =
       let list = listeners.get(type);
       if (list === undefined) listeners.set(type, list = []);
       if (!list.some(listener => listener.callback === callback && listener.capture === capture)) {
-        list.push({ callback, capture, once: typeof options === 'object' && !!options?.once, removed: false });
+        const once = typeof options === 'object' && !!options?.once;
+        const listener = { callback, capture, once, removed: false, steps };
+        steps?.add(listener.onAbort = () => removeListener(target, type, callback, capture));
+        list.push(listener);
       }
     }
     removeEventListener(type, callback, options) {
-      const list = (this ?? globalThis)[kListeners]?.get(String(type));
-      const capture = captureOf(options);
-      const index = list === undefined ? -1 : list.findIndex(l => l.callback === callback && l.capture === capture);
-      if (index >= 0) list.splice(index, 1)[0].removed = true;
+      removeListener(this ?? globalThis, String(type), callback, captureOf(options));
     }
     dispatchEvent(event) {
       if (!(event instanceof Event)) throw new TypeError("dispatchEvent: parameter 1 is not of type 'Event'");
@@ -127,7 +146,7 @@ constexpr std::string_view kPrelude =
     const list = current[kListeners]?.get(event.type);
     for (const listener of list === undefined ? [] : list.slice()) {
       if (listener.removed || (phase === 1 && !listener.capture) || (phase === 3 && listener.capture)) continue;
-      if (listener.once) current.removeEventListener(event.type, listener.callback, listener.capture);
+      if (listener.once) removeListener(current, event.type, listener.callback, listener.capture);
       try {
         if (typeof listener.callback === 'function') listener.callback.call(current, event);
         else listener.callback.handleEvent(event);
@@ -429,14 +448,15 @@ constexpr std::string_view kPrelude =
   });
 
 
+  Object.assign(shared, { Event, EventTarget, CSSStyleDeclaration });
+
   return {
     dispatch(target, type, bubbles, cancelable) {
       const event = new Event(type, { bubbles, cancelable });
       event.isTrusted = true;
       return dispatch(target, event);
     },
-    // The helpers of the lazy parts (LazyPrelude), set up by Page::lazyPart().
-    shared: { getters, Event, EventTarget, CSSStyleDeclaration },
+    shared,
   };
 }))js";
 
@@ -765,6 +785,7 @@ constexpr std::string_view kNetworkPrelude =
   class AbortSignal extends EventTarget {
     #aborted = false;
     #reason = undefined;
+    #abortSteps;
     constructor(key) {
       super();
       if (key !== kInternal) throw new TypeError('Illegal constructor');
@@ -796,11 +817,17 @@ constexpr std::string_view kNetworkPrelude =
       return signal;
     }
     static {
+      shared.abortStepsOf = signal => {
+        if (typeof signal !== 'object' || signal === null || !(#aborted in signal)) return undefined;
+        return signal.#aborted ? null : signal.#abortSteps ??= new Set();
+      };
       abortSignal = (signal, reason) => {
         if (signal.#aborted) return;
         signal.#aborted = true;
         signal.#reason = reason === undefined ? new DOMException('signal is aborted without reason', 'AbortError')
           : reason;
+        // Before the event: the listeners registered with this signal do not get it.
+        signal.#abortSteps?.forEach(step => step());
         signal.dispatchEvent(new Event('abort'));
       };
     }
