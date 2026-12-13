@@ -534,10 +534,8 @@ void Page::nodeCloned(const lxb_dom_node_t* pSource, lxb_dom_node_t* pCopy) {
 }
 
 bool Page::startInsertedScripts(lxb_dom_node_t* pFirst, lxb_dom_node_t* pEnd) {
-  // Most insertions have none of them: checked first in the time of the depth of the created scripts, whatever the
-  // size of the inserted tree.
   lxb_dom_node_t* pParent = pFirst->parent;
-  if (!connected(pParent) || !_scripts.hasCreatedIn(pFirst, pEnd)) {
+  if (!connected(pParent)) {
     return true;
   }
   // Collected first: a script that runs can change the tree. Each one is checked again when its turn comes.
@@ -556,7 +554,9 @@ bool Page::startInsertedScripts(lxb_dom_node_t* pFirst, lxb_dom_node_t* pEnd) {
 
   visit(pParent);  // a node inserted into a script that was empty
 
-  return std::ranges::all_of(scripts, [this](lxb_dom_node_t* pScript) { return startScript(pScript); });
+  // Each startScript() takes the time of the depth of its script: stopped by the deadline.
+  return std::ranges::all_of(
+      scripts, [this](lxb_dom_node_t* pScript) { return _engine.checkDeadline() && startScript(pScript); });
 }
 
 bool Page::startScript(lxb_dom_node_t* pScript) {

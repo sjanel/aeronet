@@ -101,39 +101,16 @@ bool IsJavaScriptMimeType(std::string_view type) noexcept {
 
 void ScriptQueue::elementCreated(lxb_dom_node_t* pElement) {
   if (IsScript(pElement)) {
-    _created.push_back(pElement);
+    _created.emplace(pElement);
   }
 }
 
 bool ScriptQueue::isCreated(const lxb_dom_node_t* pNode) const noexcept {
-  return IsScript(pNode) && std::ranges::find(_created, pNode) != _created.end();
-}
-
-bool ScriptQueue::hasCreatedIn(const lxb_dom_node_t* pFirst, const lxb_dom_node_t* pEnd) const noexcept {
-  const lxb_dom_node_t* pParent = pFirst->parent;
-  return std::ranges::any_of(_created, [pFirst, pEnd, pParent](const lxb_dom_node_t* pScript) {
-    if (pScript == pParent) {
-      return true;
-    }
-    // The ancestor of pScript among the children of pParent, if any, is one of the inserted siblings.
-    const lxb_dom_node_t* pChild = pScript;
-    while (pChild->parent != pParent) {
-      if (pChild->parent == nullptr) {
-        return false;
-      }
-      pChild = pChild->parent;
-    }
-    for (const lxb_dom_node_t* pNode = pFirst; pNode != pEnd; pNode = pNode->next) {
-      if (pNode == pChild) {
-        return true;
-      }
-    }
-    return false;
-  });
+  return IsScript(pNode) && _created.contains(pNode);
 }
 
 ScriptQueue::Start ScriptQueue::start(lxb_dom_node_t* pScript, std::string_view url) {
-  const auto pos = std::ranges::find(_created, pScript);
+  const auto pos = _created.find(pScript);
   if (pos == _created.end()) {
     return Start::No;  // already started, or not created by a script
   }
