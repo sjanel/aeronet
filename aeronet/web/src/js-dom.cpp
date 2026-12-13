@@ -960,6 +960,7 @@ JSValue SetInnerHtml(JSContext* pCtx, lxb_dom_node_t* pElement, JSValueConst val
 
   lxb_dom_node_t* pParent = ChildrenParent(pElement);
   page.removingChildren(pParent);
+  page.parsingHtml(html.view());
   Element(pElement).setInnerHtml(html.view());
 
   page.touchDom();
@@ -1039,6 +1040,7 @@ JSValue InsertAdjacentHtml(JSContext* pCtx, lxb_dom_node_t* pElement, int argc, 
     return JS_ThrowOutOfMemory(pCtx);
   }
   const lxb_dom_node_t* pBefore = NodeBefore(point);
+  page.parsingHtml(html.view());
   Element(pElement).insertAdjacentHtml(position, html.view());
   lxb_dom_node_t* pFirst = NodeAfter(pBefore, point);
   page.memory().charge(NodesMemory(pFirst, point.pReference));
@@ -1828,6 +1830,7 @@ JSValue ParseDocument(JSContext* pCtx, JSValueConst /*self*/, int argc, JSValueC
   if (!page.memory().canHold(html.view().size() * kHtmlMemoryPerByte)) {
     return JS_ThrowOutOfMemory(pCtx);
   }
+  page.parsingHtml(html.view());  // its elements can be imported
   lxb_dom_node_t* pDocument = NewInertDocument(page.documentNode(), html.view());
   page.setHasInertDocuments();
   page.memory().charge(kNodeMemory + NodesMemory(pDocument->first_child, nullptr));

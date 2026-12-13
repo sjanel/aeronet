@@ -303,8 +303,16 @@ constexpr std::string_view kPrelude =
   }, set(value) { this.setAttribute(attribute, String(value)); } });
   const reflectBoolean = attribute => ({ get() { return this.hasAttribute(attribute); },
     set(value) { if (value) this.setAttribute(attribute, ''); else this.removeAttribute(attribute); } });
+  // The href of a <base> resolves against the URL of the document, not against its base URL.
+  const href = reflectUrl('href');
+  const linkHref = href.get;
+  href.get = function() {
+    if (this.localName !== 'base') return linkHref.call(this);
+    const value = this.getAttribute('href');
+    return value === null ? '' : native.parseUrl(value, location.href) || value;
+  };
   getters(HTMLElement.prototype, {
-    src: reflectUrl('src'), href: reflectUrl('href'), action: reflectUrl('action'), name: reflect('name'),
+    src: reflectUrl('src'), href, action: reflectUrl('action'), name: reflect('name'),
     rel: reflect('rel'), title: reflect('title'), lang: reflect('lang'), alt: reflect('alt'), htmlFor: reflect('for'),
     hidden: reflectBoolean('hidden'), disabled: reflectBoolean('disabled'),
     async: reflectBoolean('async'), defer: reflectBoolean('defer'), noModule: reflectBoolean('nomodule'),

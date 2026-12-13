@@ -43,17 +43,25 @@ std::string_view ResolveSpecifier(UrlResolver& resolver, std::string_view base, 
   return resolver.resolve({}, specifier);
 }
 
-// Whether the script or module named 'name' (its file name) was fetched: not an inline script of the document (named
-// after it), nor code without URL (evaluate(), Function()).
-bool IsExternal(Page& page, std::string_view name) noexcept { return name != page.url() && IsHttpUrl(name); }
+// Whether the script or module named 'name' (its file name) was fetched: not a script of the document (named after
+// it), nor code without URL (evaluate(), Function()).
+bool IsExternal(Page& page, std::string_view name) noexcept { return IsHttpUrl(name) && !page.isDocumentScript(name); }
 
 // The base URL of the imports of the script or module named 'name': the URL of the response of a redirected module,
-// 'name' for another external one, else the base URL of the document.
-std::string_view BaseUrlOf(Page& page, std::string_view name) noexcept {
+// 'name' for another external one. For a script of the document, its <base href>, else the URL it had when the script
+// was prepared, which names it. The base URL of the document for the rest.
+std::string_view BaseUrlOf(Page& page, std::string_view name) {
   if (const std::string_view url = page.modules().redirectedUrl(name); !url.empty()) {
     return url;
   }
-  return IsExternal(page, name) ? name : page.baseUrl();
+  if (!IsHttpUrl(name)) {
+    return page.baseUrl();
+  }
+  if (IsExternal(page, name)) {
+    return name;
+  }
+  const std::string_view base = page.baseElementUrl();
+  return base.empty() ? name : base;
 }
 
 // The TypeError of a module specifier that does not resolve, thrown in pCtx. Returns JS_EXCEPTION.
@@ -524,7 +532,7 @@ ModuleRun RunInlineModule(Page& page, std::string_view code, RequestCredentials 
     const ModuleMap::ScriptGraph graph(modules, credentials);
     // Named after its document: its imports resolve against the base URL of the document (see BaseUrlOf()).
     ModuleMap::Compilation compilation(modules, page.url());
-    module = CompileModule(page, page.urlCStr(), code);
+    module = CompileModule(page, page.documentScriptName(), code);
     if (!JS_IsException(module.get()) && modules.failures() == failures) {
       compilation.loaded();
     }

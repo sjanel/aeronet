@@ -13,6 +13,8 @@
 
 #include "aeronet/address-space.hpp"
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/city-hash.hpp"
+#include "aeronet/flat-hash-map.hpp"
 #include "aeronet/html-document.hpp"
 #include "aeronet/html-element.hpp"
 #include "aeronet/http-client.hpp"
@@ -79,6 +81,9 @@ class SelectorWatch {
   // A script changed the tree, an attribute or a checked control.
   void touch() noexcept { ++_version; }
 
+  // Changes with each touch().
+  [[nodiscard]] uint64_t version() const noexcept { return _version; }
+
   // Whether the selector matches an element of the document.
   [[nodiscard]] bool matches(lxb_dom_node* pDocumentNode, const CheckedControls& checkedControls) const;
 
@@ -144,8 +149,17 @@ class Page {
 
   [[nodiscard]] std::string_view url() const noexcept { return _url.view(); }
 
-  // url(), null-terminated: the file name of the inline scripts.
-  [[nodiscard]] const char* urlCStr() const noexcept { return _url.c_str(); }
+  // url(), null-terminated: the file name of the scripts of the document (inline ones, string timers), which
+  // isDocumentScript() recognizes.
+  [[nodiscard]] const char* documentScriptName() noexcept {
+    _urlNamesScripts = true;
+    return _url.c_str();
+  }
+
+  // Whether 'name' is the URL of the document, or a former one that named a script of it (see documentScriptName()).
+  [[nodiscard]] bool isDocumentScript(std::string_view name) const noexcept {
+    return name == url() || _formerScriptNames.contains(CityHash{}(name));
+  }
 
   // The origin of the URL of the page ("https://example.com:8443"), the key of its storage.
   [[nodiscard]] std::string_view origin() const noexcept { return _url.origin(); }
@@ -154,8 +168,19 @@ class Page {
   // address space or of a more public one (see PageRequestContext::addressSpace).
   [[nodiscard]] AddressSpace addressSpace() const noexcept { return _addressSpace; }
 
-  [[nodiscard]] std::string_view baseUrl() const noexcept {
-    return _baseUrl.empty() ? url() : std::string_view(_baseUrl);
+  // The URL of the <base href> of the document, empty without one. Valid until the next call after a change of the
+  // document.
+  [[nodiscard]] std::string_view baseElementUrl() {
+    if (_mayHaveBase && _baseVersion != _selector.version()) {
+      updateBaseUrl();
+    }
+    return _baseUrl;
+  }
+
+  // baseElementUrl(), url() without one.
+  [[nodiscard]] std::string_view baseUrl() {
+    const std::string_view base = baseElementUrl();
+    return base.empty() ? url() : base;
   }
 
   [[nodiscard]] http::StatusCode status() const noexcept { return _status; }
@@ -222,7 +247,10 @@ class Page {
   [[nodiscard]] bool connected(const lxb_dom_node* pNode) const noexcept;
 
   // pElement was created by a script (createElement(), createElementNS()): a script element runs once connected.
-  void elementCreated(lxb_dom_node* pElement) { _scripts.elementCreated(pElement); }
+  void elementCreated(lxb_dom_node* pElement);
+
+  // A script has 'html' parsed into elements.
+  void parsingHtml(std::string_view html) noexcept;
 
   // Whether some nodes have a state that their copies share (a script element created by a script and not started, a
   // form control changed by one): cloneNode() reports its copies to nodeCloned() only then.
@@ -358,6 +386,12 @@ class Page {
   // Installs the bindings and the prelude. Returns false, the exception pending, on memory or stack exhaustion.
   bool tryInstallBindings();
 
+  // Changes the URL of the document, without loading another one.
+  void setUrl(std::string_view url);
+
+  // Looks for the first <base href> of the document again.
+  void updateBaseUrl();
+
   // The navigation of navigateTo() to 'url', resolved from 'input' (empty when invalid).
   bool startNavigation(std::string_view url, std::string_view input);
 
@@ -451,7 +485,8 @@ class Page {
   SessionLink _session;  // first: the page is counted by its session until it is destroyed
   HtmlDocument _document;
   DocumentUrl _url;
-  RawChars32 _baseUrl;  // <base href> resolved against _url, empty without one
+  RawChars32 _baseUrl;   // _baseHref resolved against the URL of the document, empty without <base href>
+  RawChars32 _baseHref;  // the href of _pBase
   RawChars32 _pendingNavigation;
   UncaughtErrors _errors;
   ScriptQueue _scripts;
@@ -464,6 +499,9 @@ class Page {
   NodeIterators _nodeIterators;
   SelectorWatch _selector;
   lxb_dom_node* _pDocumentNode;
+  const lxb_dom_node* _pBase{};                   // the first <base href> of the document, null without one
+  uint64_t _baseVersion{};                        // of _selector, when _pBase was last looked for
+  flat_hash_set<std::size_t> _formerScriptNames;  // the hashes of the former URLs that named scripts
   JSClassID _firstNodeClass{};
   JSAtom _hasInstanceAtom{};  // see hasInstanceAtom()
   http::StatusCode _status;
@@ -471,6 +509,8 @@ class Page {
   ReadyState _readyState{ReadyState::Loading};
   AddressSpace _addressSpace;
   bool _hasInertDocuments{false};
+  bool _mayHaveBase{false};      // a <base> element was parsed or created: else none is looked for
+  bool _urlNamesScripts{false};  // a script is named after url()
 
   // Last: destroyed first, with every JavaScript value, before the document whose nodes the wrappers point to.
   JsEngine _engine;

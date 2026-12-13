@@ -627,6 +627,14 @@ TEST(WebClientTest, MetaRefresh) {
     EXPECT_EQ(page.status(), http::StatusCodeOK) << content;
     EXPECT_TRUE(page.url().starts_with(StoreUrl("/html"))) << content;
   }
+  // Without URL, the refresh is of the document itself, not of its base URL, also with a fragment.
+  for (const std::string_view html :
+       {"<base href='/missing'><meta http-equiv=refresh content='0'>", "<meta http-equiv=refresh content='0;'>"}) {
+    const std::string url = Page(html) + "#kept";
+    WebPage page = test::Navigate(client, url);
+    EXPECT_EQ(page.status(), http::StatusCodeOK) << html;
+    EXPECT_EQ(page.url(), url) << html;
+  }
 }
 
 TEST(WebClientTest, DelayedMetaRefreshAfterTheTimersDueBefore) {
@@ -920,6 +928,61 @@ TEST(WebClientTest, BaseUrl) {
   EXPECT_TRUE(page.url().starts_with(StoreUrl("/echo-cookies"))) << page.url();
   WebPage withBase = test::Navigate(client, Page("<base href='/sub/'><script src='base.js'></script>"));
   EXPECT_EQ(test::Eval(withBase, "fromBase"), "true");
+}
+
+// The path of the URL of <a href=x>, resolved against the base URL of the document.
+constexpr std::string_view kResolvedPath =
+    "(() => { const a = document.createElement('a'); a.href = 'x'; return a.href.slice(location.origin.length) })()";
+
+TEST(WebClientTest, BaseElementsInsertedByScripts) {
+  WebClient client;
+  for (const std::string_view insertion : {
+           "document.write('<BASE href=/b/>')",
+           "document.head.appendChild(document.createElement('BASE')).href = '/b/'",
+           "document.head.appendChild(document.createElementNS('http://www.w3.org/1999/xhtml', 'base')).href = '/b/'",
+           "document.head.innerHTML = '<base href=/b/>'",
+           "document.head.insertAdjacentHTML('beforeend', '<base href=/b/>')",
+           "document.head.appendChild(document.createRange().createContextualFragment('<base href=/b/>'))",
+           "document.head.appendChild(document.importNode("  // NOLINT(bugprone-suspicious-missing-comma)
+           "new DOMParser().parseFromString('<base href=/b/>', 'text/html').querySelector('base')))",
+       }) {
+    WebPage page = test::Navigate(client, Page("<script>" + std::string(insertion) + "</script>"));
+    EXPECT_EQ(test::Eval(page, kResolvedPath), R"("/b/x")") << insertion;
+    EXPECT_TRUE(page.uncaughtErrors().empty()) << insertion;
+  }
+}
+
+TEST(WebClientTest, BaseUrlFollowsTheBaseElements) {
+  WebClient client;
+  // A <base> without href, or outside the document, gives no base URL.
+  WebPage page = test::Navigate(client, Page("<base target=_blank><script>"
+                                             "document.createElement('base').href = '/detached/'</script>"));
+  EXPECT_EQ(test::Eval(page, kResolvedPath), R"("/x")");
+  EXPECT_EQ(test::Eval(page, "document.querySelector('base').href"), R"("")");
+  // Its href resolves against the URL of the document, not against itself.
+  EXPECT_EQ(test::Eval(page,
+                       "const base = document.createElement('base'); base.setAttribute('href', 'sub/');"
+                       "document.head.appendChild(base); base.href.slice(location.origin.length)"),
+            R"("/sub/")");
+  EXPECT_EQ(test::Eval(page, kResolvedPath), R"("/sub/x")");
+  // Resolved when set: a change of the URL of the document does not move it.
+  EXPECT_EQ(test::Eval(page, "history.pushState(null, '', '/pushed/page'); 0"), "0");
+  EXPECT_EQ(test::Eval(page, kResolvedPath), R"("/sub/x")");
+  EXPECT_EQ(test::Eval(page, "base.href = 'other/'; 0"), "0");
+  EXPECT_EQ(test::Eval(page, kResolvedPath), R"("/pushed/other/x")");
+  // The first one with an href in tree order.
+  EXPECT_EQ(test::Eval(page,
+                       "const first = document.createElement('base'); first.href = '/first/';"
+                       "document.head.prepend(first); 0"),
+            "0");
+  EXPECT_EQ(test::Eval(page, kResolvedPath), R"("/first/x")");
+  EXPECT_EQ(test::Eval(page, "first.removeAttribute('href'); 0"), "0");
+  EXPECT_EQ(test::Eval(page, kResolvedPath), R"("/pushed/other/x")");
+  EXPECT_EQ(test::Eval(page, "base.remove(); 0"), "0");
+  EXPECT_EQ(test::Eval(page, kResolvedPath), R"("/pushed/x")");
+  // Set, then resolved after a change of the URL: against the URL it was set at.
+  EXPECT_EQ(test::Eval(page, "first.href = 'late/'; history.pushState(null, '', '/again/page'); 0"), "0");
+  EXPECT_EQ(test::Eval(page, kResolvedPath), R"("/pushed/late/x")");
 }
 
 TEST(WebClientTest, RedirectsGiveTheFinalUrl) {

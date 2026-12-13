@@ -24,6 +24,7 @@
 #include "aeronet/address-space.hpp"
 #include "aeronet/cctype.hpp"
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/city-hash.hpp"
 #include "aeronet/client-connection.hpp"
 #include "aeronet/html-document.hpp"
 #include "aeronet/html-element.hpp"
@@ -104,6 +105,16 @@ bool ParseRefresh(std::string_view content, int64_t& seconds, std::string_view& 
   }
   url = content;
   return true;
+}
+
+// Whether parsing 'html' can create a <base> element: only its start tag does.
+bool HasBaseStartTag(std::string_view html) noexcept {
+  for (auto pos = html.find('<'); pos != std::string_view::npos; pos = html.find('<', pos + 1)) {
+    if (CaseInsensitiveEqual(html.substr(pos + 1, 4), "base")) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // Throws in pCtx the SyntaxError of 'input', a URL that cannot be parsed.
@@ -210,8 +221,9 @@ Page::Page(WebSession& session, std::string_view url, http::StatusCode status, s
       _engine(JsLimits{session.config.maxScriptMemory, session.config.maxScriptStackSize}),
       _timers(_engine.context(), _memory, session.config.maxTimerDelay.count(), session.config.maxIntervalRuns) {
   std::ranges::fill(_lazyParts, JS_UNDEFINED);
-  if (const HtmlElement base = _document.querySelector("base[href]")) {
-    _baseUrl.assign(resolveUrl(base.attribute("href")));
+  if (_document.querySelector("base")) {
+    _mayHaveBase = true;
+    updateBaseUrl();
   }
   JS_SetContextOpaque(context(), this);
   JS_SetHostPromiseRejectionTracker(_engine.runtime(), &TrackRejection, this);
@@ -222,6 +234,43 @@ Page::Page(WebSession& session, std::string_view url, http::StatusCode status, s
 }
 
 Page::~Page() = default;
+
+void Page::elementCreated(lxb_dom_node_t* pElement) {
+  _mayHaveBase = _mayHaveBase || pElement->local_name == LXB_TAG_BASE;
+  _scripts.elementCreated(pElement);
+}
+
+void Page::parsingHtml(std::string_view html) noexcept { _mayHaveBase = _mayHaveBase || HasBaseStartTag(html); }
+
+void Page::updateBaseUrl() {
+  const lxb_dom_node_t* pBase = nullptr;
+  std::string_view href;
+  WalkDescendants(_pDocumentNode, [&pBase, &href](lxb_dom_node_t* pNode) {
+    if (!IsHtmlTag<LXB_TAG_BASE>(pNode) || !HasAttributeNamed(pNode, "href")) {
+      return true;
+    }
+    pBase = pNode;
+    href = HtmlNodeAccess::Element(pNode).attribute("href");
+    return false;
+  });
+  // Resolved when the element or its href changes: a later change of the URL of the document does not move it.
+  if (pBase != _pBase || href != std::string_view(_baseHref)) {
+    _baseUrl.assign(pBase == nullptr ? std::string_view{} : _urlResolver.resolve(url(), href));
+    _baseHref.assign(href);
+    _pBase = pBase;
+  }
+  _baseVersion = _selector.version();
+}
+
+void Page::setUrl(std::string_view url) {
+  // A <base href> set before is resolved against the former URL.
+  static_cast<void>(baseElementUrl());
+  if (_urlNamesScripts) {
+    _formerScriptNames.insert(CityHash{}(this->url()));
+    _urlNamesScripts = false;
+  }
+  _url.assign(url);
+}
 
 void Page::installBindings() {
   // The setup runs the code of aeronet only: no deadline.
@@ -341,7 +390,7 @@ bool Page::startNavigation(std::string_view url, std::string_view input) {
     log::debug("[js {}] navigation to {} ignored: not an http or https URL", this->url(), url);
   } else if (url.contains('#') && WithoutFragment(url) == WithoutFragment(this->url())) {
     // A navigation to a fragment of the document only changes the URL (HTML "navigate to a fragment").
-    _url.assign(url);
+    setUrl(url);
   } else {
     _pendingNavigation.assign(url);
   }
@@ -362,7 +411,7 @@ bool Page::replaceUrl(std::string_view input) {
     return false;
   }
 
-  _url.assign(url);
+  setUrl(url);
   return true;
 }
 
@@ -377,7 +426,7 @@ bool Page::runNextTimer() {
   JsValue result;
   if (JS_IsString(task.callback)) {
     const JsString code(pCtx, task.callback);
-    result = code.failed() ? JsValue(pCtx, JS_EXCEPTION) : _engine.eval(code.view(), _url.c_str());
+    result = code.failed() ? JsValue(pCtx, JS_EXCEPTION) : _engine.eval(code.view(), documentScriptName());
   } else {
     const JsValue global(pCtx, JS_GetGlobalObject(pCtx));
     result =
@@ -570,7 +619,7 @@ bool Page::startScript(lxb_dom_node_t* pScript) {
     case ScriptQueue::Start::Inline:
       // It runs inside the native function that inserted it.
       setCode(script.textContent(_htmlBuffer));
-      return !admitCode("inline") || runCode(pScript, _url.c_str(), false, true);
+      return !admitCode("inline") || runCode(pScript, documentScriptName(), false, true);
     // What their preparation reads: a later change of their attributes or text does not change what runs.
     case ScriptQueue::Start::External:
       return queueInsertedScript({
@@ -630,7 +679,7 @@ void Page::runParserScript(const ScriptQueue::ParserScript& parserScript) {
   }
   setCode(script.textContent(_htmlBuffer));
   if (admitCode("inline")) {
-    static_cast<void>(runCode(pScript, _url.c_str(), true, false));
+    static_cast<void>(runCode(pScript, documentScriptName(), true, false));
     flushDocumentWrite(pScript);
   }
 }
@@ -790,6 +839,7 @@ void Page::flushDocumentWrite(lxb_dom_node_t* pScript) {
   }
 
   // A failed allocation ends the navigation, and the page with its output: it is only cleared on the other paths.
+  parsingHtml(written);
   HtmlNodeAccess::Element(pScript).insertAdjacentHtml(HtmlInsertPosition::AfterEnd, written);
 
   written.clear();
@@ -817,7 +867,8 @@ Page::Refresh Page::findRefresh() {
         !ParseRefresh(meta.attribute("content"), seconds, target)) {
       return true;
     }
-    refresh.url.assign(resolveUrl(target));
+    // Without URL, the document itself (HTML "shared declarative refresh steps"), not its base URL.
+    refresh.url.assign(target.empty() ? url() : resolveUrl(target));
     refresh.delay = seconds * 1000;
     return false;  // the first one only
   });
