@@ -259,11 +259,14 @@ constexpr std::string_view kPrelude =
   const toDataAttribute = key => 'data-' + String(key).replace(/[A-Z]/g, c => '-' + c.toLowerCase());
   const toDataKey = name => name.slice(5).replace(/-([a-z])/g, (match, c) => c.toUpperCase());
   const dataValue = (element, key) => typeof key === 'string' ? element.getAttribute(toDataAttribute(key)) : null;
-  const newDataset = element => new Proxy({}, {
-    get: (target, key) => dataValue(element, key) ?? undefined,
+  const datasetPrototype = Object.create(Object.prototype,
+    { [Symbol.toStringTag]: { value: 'DOMStringMap', configurable: true } });
+  // The data attributes come before the members of Object.prototype.
+  const newDataset = element => new Proxy(Object.create(datasetPrototype), {
+    get: (target, key) => dataValue(element, key) ?? target[key],
     set: (target, key, value) => { element.setAttribute(toDataAttribute(key), String(value)); return true; },
     deleteProperty: (target, key) => { element.removeAttribute(toDataAttribute(key)); return true; },
-    has: (target, key) => dataValue(element, key) !== null,
+    has: (target, key) => dataValue(element, key) !== null || key in target,
     ownKeys: () => element.getAttributeNames().filter(name => name.startsWith('data-')).map(toDataKey),
     getOwnPropertyDescriptor: (target, key) => {
       const value = dataValue(element, key);
@@ -373,13 +376,16 @@ constexpr std::string_view kPrelude =
   define(CharacterData.prototype, childNodeMethods);
 
 )js"
-    R"js(  getters(Document.prototype, {
+    R"js(  // The first HTML <title>: an inline SVG has its own.
+  const titleOf = doc => Array.prototype.find.call(doc.querySelectorAll('title'),
+    title => title.namespaceURI === 'http://www.w3.org/1999/xhtml');
+  getters(Document.prototype, {
     title: { get() {
-      const title = this.querySelector('title');
-      return title === null ? '' : title.textContent.replace(/[\t\n\f\r ]+/g, ' ').trim();
+      return titleOf(this)?.textContent.replace(/[\t\n\f\r ]+/g, ' ').trim() ?? '';
     }, set(value) {
-      const title = this.querySelector('title');
-      if (title !== null) title.textContent = String(value);
+      const text = String(value);
+      const title = titleOf(this) ?? this.head?.appendChild(this.createElement('title'));
+      if (title !== undefined) title.textContent = text;
     } },
     // A document that a script created has no window.
     location: { get() { return this === document ? location : null; },

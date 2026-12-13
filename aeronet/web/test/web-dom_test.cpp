@@ -352,7 +352,18 @@ TEST_F(WebDomTest, Document) {
             R"(["The title","complete","UTF-8",null,true,true,true,true,"CSS1Compat",false,"visible","text/html",)"
             R"("",true,true,"127.0.0.1"])");
   EXPECT_EQ(eval("document.title = 'New'; document.title"), R"("New")");
-  EXPECT_EQ(eval("document.querySelector('title').remove(); document.title = 'none'; document.title"), R"("")");
+  // A missing <title> is appended to <head>. The <title> of an SVG is not the one of the document.
+  EXPECT_EQ(eval("document.querySelector('title').remove();"
+                 "document.body.insertAdjacentHTML('afterbegin', '<svg><title>icon</title></svg>');"
+                 "const missing = document.title; document.title = 'added';"
+                 "[missing, document.title, document.head.lastChild.outerHTML, "
+                 "document.querySelector('svg title').textContent]"),
+            R"(["","added","<title>added</title>","icon"])");
+  EXPECT_EQ(eval("const other = new DOMParser().parseFromString('', 'text/html'); other.title = 'parsed';"
+                 "[other.title, other.head.innerHTML, document.title]"),
+            R"(["parsed","<title>parsed</title>","added"])");
+  // Nowhere to put it.
+  EXPECT_EQ(eval("document.head.remove(); document.title = 'none'; document.title"), R"("")");
 }
 
 TEST_F(WebDomTest, NoscriptIsText) {
@@ -451,6 +462,12 @@ TEST_F(WebDomTest, PreludeElementHelpers) {
   EXPECT_EQ(eval("JSON.stringify(Object.getOwnPropertyDescriptor(data, 'someValue')) + "
                  "Object.getOwnPropertyDescriptor(data, 'none')"),
             R"("{\"value\":\"5\",\"writable\":true,\"enumerable\":true,\"configurable\":true}undefined")");
+  EXPECT_EQ(eval("[String(data), data + '', data.hasOwnProperty('someValue'), data.hasOwnProperty('none'), "
+                 "'toString' in data]"),
+            R"(["[object DOMStringMap]","[object DOMStringMap]",true,false,true])");
+  EXPECT_EQ(eval("data.toString = 'mine'; const own = [data.toString, data.hasOwnProperty('toString')];"
+                 "delete data.toString; [...own, String(data)]"),
+            R"(["mine",true,"[object DOMStringMap]"])");
 
   EXPECT_EQ(eval("const style = document.body.style; style.display = 'none'; style.setProperty('color', 'red');"
                  "style.setProperty('empty', null); [style.display, style.getPropertyValue('color'), "
