@@ -124,6 +124,7 @@ constexpr std::string_view kPrelude =
     }
     dispatchEvent(event) {
       if (!(event instanceof Event)) throw new TypeError("dispatchEvent: parameter 1 is not of type 'Event'");
+      if (event.eventPhase !== 0) throw new DOMException('The event is already being dispatched', 'InvalidStateError');
       return dispatch(this ?? globalThis, event);
     }
   }
@@ -179,6 +180,8 @@ constexpr std::string_view kPrelude =
     for (let i = 0; event.bubbles && i < path.length && !event[kStop]; ++i) invoke(path[i], event, 3);
     event.currentTarget = null;
     event.eventPhase = 0;
+    // The stop flags hold for one dispatch: the event can be dispatched again.
+    event[kStop] = event[kStopNow] = false;
     return !event.defaultPrevented;
   }
 

@@ -543,7 +543,19 @@ TEST_F(WebDomTest, Events) {
   EXPECT_EQ(
       eval("event.cancelBubble = true; first.dispatchEvent(event); [event.cancelBubble, event.composedPath()[0] === "
            "first, event.composedPath().length, Event.AT_TARGET]"),
-      "[true,true,6,2]");
+      "[false,true,6,2]");
+  // The propagation is stopped for one dispatch only, and an event being dispatched cannot be dispatched.
+  EXPECT_EQ(eval("order = []; const again = new Event('again', {bubbles: true});"
+                 "first.addEventListener('again', e => { order.push(1); e.stopImmediatePropagation(); }, {once: true});"
+                 "first.addEventListener('again', () => order.push(2));"
+                 "root.addEventListener('again', () => order.push(3));"
+                 "first.dispatchEvent(again); first.dispatchEvent(again); order"),
+            "[1,2,3]");
+  EXPECT_EQ(eval("order = []; first.addEventListener('nested', e => { e.stopPropagation();"
+                 " try { document.dispatchEvent(e); } catch (error) { order.push(error.name); } });"
+                 "root.addEventListener('nested', () => order.push('root'));"
+                 "first.dispatchEvent(new Event('nested', {bubbles: true})); order"),
+            R"(["InvalidStateError"])");
   EXPECT_EQ(eval("first.onfalse = () => false; const falseEvent = new Event('false', {cancelable: true});"
                  "first.dispatchEvent(falseEvent); falseEvent.defaultPrevented"),
             "true");
