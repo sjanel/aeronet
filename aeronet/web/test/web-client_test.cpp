@@ -829,11 +829,15 @@ TEST(WebClientTest, StoragePropertyAllocationFailure) {
   WebClient client;
   WebPage page = test::Navigate(client, Page("<p>"));
   test::Eval(page, "localStorage.a = 'kept'; const big = 'x'.repeat(2 << 20); 0");
+  // The item grows with realloc, or into a new block of malloc (AERONET_ENABLE_ADDITIONAL_MEMORY_CHECKS).
+  test::FailMallocsOfAtLeast(1UL << 20U);
   test::FailReallocsOfAtLeast(1UL << 20U);
   const auto failed = page.evaluate("localStorage.a = big");
+  test::ResetToSysMalloc();
   test::ResetToSysRealloc();
   EXPECT_FALSE(failed);
-  EXPECT_EQ(test::Eval(page, "localStorage.a"), R"("kept")");
+  // Sliced: a failure would otherwise print the 2 MiB value on one line.
+  EXPECT_EQ(test::Eval(page, "localStorage.a.slice(0, 8)"), R"("kept")");
 }
 #endif
 
