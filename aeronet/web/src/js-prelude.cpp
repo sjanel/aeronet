@@ -15,12 +15,12 @@ namespace aeronet::internal {
 
 namespace {
 
-// The first part of the prelude: the DOM helpers, events, window, and the lazy globals of the second part. About 18
+// The first part of the prelude: the DOM helpers, events, window, and the lazy globals of the second part. About 20
 // KB, compiled once per WebClient (its bytecode is read back by the next pages): keep it small. 'native' holds
 // log(level, text), reportError(error), setUrl(url) (history, same origin only), resolveUrl(url) (against the base URL,
-// '' if invalid), replaceAll(parent, node) (ParentNode.replaceChildren()), and the network and text helpers of
-// InstallNetwork(). Adjacent literals of less than 16 KB each, the
-// limit of MSVC for a string literal (64 KB once concatenated).
+// '' if invalid), period() (see JsEngine::period()), titleOf(document), replaceAll(parent, node)
+// (ParentNode.replaceChildren()), and the network and text helpers of InstallNetwork(). Adjacent literals of less than
+// 16 KB each, the limit of MSVC for a string literal (64 KB once concatenated).
 constexpr std::string_view kPrelude =
     R"js((function (native) {
   'use strict';
@@ -40,6 +40,7 @@ constexpr std::string_view kPrelude =
   const kStop = Symbol('stop');
   const kStopNow = Symbol('stopImmediate');
   const kPath = Symbol('path');
+  const kDispatch = Symbol('dispatch');  // native.period() while dispatched, else 0
 
   class Event {
     constructor(type, init) {
@@ -57,6 +58,7 @@ constexpr std::string_view kPrelude =
       this[kStop] = false;
       this[kStopNow] = false;
       this[kPath] = [];
+      this[kDispatch] = 0;
     }
     get srcElement() { return this.target; }
     get returnValue() { return !this.defaultPrevented; }
@@ -124,7 +126,14 @@ constexpr std::string_view kPrelude =
     }
     dispatchEvent(event) {
       if (!(event instanceof Event)) throw new TypeError("dispatchEvent: parameter 1 is not of type 'Event'");
-      if (event.eventPhase !== 0) throw new DOMException('The event is already being dispatched', 'InvalidStateError');
+      if (event[kDispatch] !== 0) {
+        if (event[kDispatch] === native.period()) {
+          throw new DOMException('The event is already being dispatched', 'InvalidStateError');
+        }
+        // The timeout of a former evaluate() stopped its dispatch.
+        event[kStop] = event[kStopNow] = false;
+      }
+      event.isTrusted = false;
       return dispatch(this ?? globalThis, event);
     }
   }
@@ -175,13 +184,17 @@ constexpr std::string_view kPrelude =
     for (let node = parentOf(target, event); node !== null; node = parentOf(node, event)) path.push(node);
     event.target = target;
     event[kPath] = [target, ...path];
-    for (let i = path.length - 1; i >= 0 && !event[kStop]; --i) invoke(path[i], event, 1);
-    if (!event[kStop]) invoke(target, event, 2);
-    for (let i = 0; event.bubbles && i < path.length && !event[kStop]; ++i) invoke(path[i], event, 3);
-    event.currentTarget = null;
-    event.eventPhase = 0;
-    // The stop flags hold for one dispatch: the event can be dispatched again.
-    event[kStop] = event[kStopNow] = false;
+    event[kDispatch] = native.period();
+    try {
+      for (let i = path.length - 1; i >= 0 && !event[kStop]; --i) invoke(path[i], event, 1);
+      if (!event[kStop]) invoke(target, event, 2);
+      for (let i = 0; event.bubbles && i < path.length && !event[kStop]; ++i) invoke(path[i], event, 3);
+    } finally {
+      event.currentTarget = null;
+      event.eventPhase = event[kDispatch] = 0;
+      // The stop flags hold for one dispatch: the event can be dispatched again.
+      event[kStop] = event[kStopNow] = false;
+    }
     return !event.defaultPrevented;
   }
 
@@ -265,6 +278,12 @@ constexpr std::string_view kPrelude =
   const newDataset = element => new Proxy(Object.create(datasetPrototype), {
     get: (target, key) => dataValue(element, key) ?? target[key],
     set: (target, key, value) => { element.setAttribute(toDataAttribute(key), String(value)); return true; },
+    defineProperty: (target, key, descriptor) => {
+      if (typeof key !== 'string') return Reflect.defineProperty(target, key, descriptor);
+      if (!('value' in descriptor)) return false;
+      element.setAttribute(toDataAttribute(key), String(descriptor.value));
+      return true;
+    },
     deleteProperty: (target, key) => { element.removeAttribute(toDataAttribute(key)); return true; },
     has: (target, key) => dataValue(element, key) !== null || key in target,
     ownKeys: () => element.getAttributeNames().filter(name => name.startsWith('data-')).map(toDataKey),
@@ -324,7 +343,8 @@ constexpr std::string_view kPrelude =
     async: reflectBoolean('async'), defer: reflectBoolean('defer'), noModule: reflectBoolean('nomodule'),
   });
 
-  // DOM "convert nodes into a node": the items go in one insertion, checked before any change.
+)js"
+    R"js(  // DOM "convert nodes into a node": the items go in one insertion, checked before any change.
   const toNode = item => item instanceof Node ? item : document.createTextNode(String(item));
   const intoNode = items => {
     if (items.length === 1) return toNode(items[0]);
@@ -375,16 +395,12 @@ constexpr std::string_view kPrelude =
   define(Element.prototype, childNodeMethods);
   define(CharacterData.prototype, childNodeMethods);
 
-)js"
-    R"js(  // The first HTML <title>: an inline SVG has its own.
-  const titleOf = doc => Array.prototype.find.call(doc.querySelectorAll('title'),
-    title => title.namespaceURI === 'http://www.w3.org/1999/xhtml');
   getters(Document.prototype, {
     title: { get() {
-      return titleOf(this)?.textContent.replace(/[\t\n\f\r ]+/g, ' ').trim() ?? '';
+      return native.titleOf(this)?.textContent.replace(/[\t\n\f\r ]+/g, ' ').replace(/^ | $/g, '') ?? '';
     }, set(value) {
       const text = String(value);
-      const title = titleOf(this) ?? this.head?.appendChild(this.createElement('title'));
+      const title = native.titleOf(this) ?? this.head?.appendChild(this.createElement('title'));
       if (title !== undefined) title.textContent = text;
     } },
     // A document that a script created has no window.
@@ -803,6 +819,8 @@ constexpr std::string_view kNetworkPrelude =
     #aborted = false;
     #reason = undefined;
     #abortSteps;
+    #sources;  // those that a signal of any() follows, which are not signals of any()
+    #dependents;  // the signals of any() that follow this one
     constructor(key) {
       super();
       if (key !== kInternal) throw new TypeError('Illegal constructor');
@@ -823,14 +841,15 @@ constexpr std::string_view kNetworkPrelude =
       return signal;
     }
     static any(signals) {
+      signals = [...signals];
       const signal = newSignal();
-      for (const source of signals) {
-        if (source.aborted) {
-          abortSignal(signal, source.reason);
-          return signal;
-        }
+      const aborted = signals.filter(source => source.#aborted);
+      if (aborted.length !== 0) {
+        abortSignal(signal, aborted[0].#reason);
+        return signal;
       }
-      for (const source of signals) source.addEventListener('abort', () => abortSignal(signal, source.reason));
+      signal.#sources = [...new Set(signals.flatMap(source => source.#sources ?? source))];
+      for (const source of signal.#sources) (source.#dependents ??= []).push(signal);
       return signal;
     }
     static {
@@ -840,12 +859,18 @@ constexpr std::string_view kNetworkPrelude =
       };
       abortSignal = (signal, reason) => {
         if (signal.#aborted) return;
-        signal.#aborted = true;
-        signal.#reason = reason === undefined ? new DOMException('signal is aborted without reason', 'AbortError')
-          : reason;
-        // Before the event: the listeners registered with this signal do not get it.
-        signal.#abortSteps?.forEach(step => step());
-        signal.dispatchEvent(new Event('abort'));
+        if (reason === undefined) reason = new DOMException('signal is aborted without reason', 'AbortError');
+        // All aborted before the first event.
+        const signals = [signal, ...signal.#dependents ?? []].filter(each => !each.#aborted);
+        for (const each of signals) {
+          each.#aborted = true;
+          each.#reason = reason;
+        }
+        for (const each of signals) {
+          // Before the event: the listeners registered with this signal do not get it.
+          each.#abortSteps?.forEach(step => step());
+          each.dispatchEvent(new Event('abort'));
+        }
       };
     }
   }
@@ -860,7 +885,9 @@ constexpr std::string_view kNetworkPrelude =
   const fetch = (input, init) => new Promise((resolve, reject) => {
     const request = new Request(input, init);
     const signal = request.signal;
-    signal.throwIfAborted();
+    const steps = shared.abortStepsOf(signal);
+    if (steps === undefined) throw new TypeError("fetch: 'signal' is not an AbortSignal");
+    if (steps === null) throw signal.reason;
     // Removed before the response is given: the request is not sent yet.
     const onAbort = () => {
       native.cancelRequest(id);
@@ -869,11 +896,11 @@ constexpr std::string_view kNetworkPrelude =
     const id = native.request(request.method, request.url, headerLines(request.headers),
       requestBody(takeSource(request)), modes[request.mode], credentialModes[request.credentials],
       (response, error) => {
-        signal.removeEventListener('abort', onAbort);
+        steps.delete(onAbort);
         if (response === null) reject(new TypeError(error));
         else resolve(responseOf(response));
       });
-    signal.addEventListener('abort', onAbort);
+    steps.add(onAbort);
   });
 
   const sendBeacon = (url, data = null) => {
@@ -1249,6 +1276,7 @@ constexpr std::string_view kNetworkPrelude =
   // A serialized URL: scheme, authority (user, password, host, port), path, query, fragment.
   const urlSyntax = /^([^:]+:)(\/\/(?:([^:@/?#]*)(?::([^@/?#]*))?@)?(\[[^\]]*\]|[^:/?#]*)(?::([0-9]*))?)?([^?#]*)(\?[^#]*)?(#.*)?$/;
   const parseUrl = (url, base) => native.parseUrl(String(url), base === undefined ? null : String(base));
+  const hostSchemes = ['http:', 'https:', 'ws:', 'wss:', 'ftp:'];  // the special schemes whose URLs need a host
   // The URL parser removes every ASCII tab and newline of its input first, the input of a setter too.
   const withoutTabsAndNewlines = value => String(value).replace(/[\t\n\r]/g, '');
   class URL {
@@ -1290,7 +1318,7 @@ constexpr std::string_view kNetworkPrelude =
     }
     get origin() {
       const { protocol } = this.#parts;
-      return ['http:', 'https:', 'ws:', 'wss:', 'ftp:'].includes(protocol) ? protocol + '//' + this.host : 'null';
+      return hostSchemes.includes(protocol) ? protocol + '//' + this.host : 'null';
     }
     get protocol() { return this.#parts.protocol; }
     set protocol(value) { this.#replace({ protocol: String(value).split(':')[0] + ':' }); }
@@ -1299,13 +1327,21 @@ constexpr std::string_view kNetworkPrelude =
     get password() { return this.#parts.password; }
     set password(value) { this.#replace({ password: encodeURIComponent(String(value)) }); }
     get host() { return this.#parts.hostname + (this.#parts.port === '' ? '' : ':' + this.#parts.port); }
-    set host(value) {
-      const [, hostname, port] = /^(\[[^\]]*\]|[^:/?#]*)(?::([0-9]*))?/.exec(withoutTabsAndNewlines(value));
+    // The host and the port of the value of a setter, which ends where the path would start. Ignored, as the URL parser
+    // of the setters does: user information, an empty host where one is needed, a text after an IPv6 address.
+    #setHost(value, pattern) {
+      const { protocol, username, password, port } = this.#parts;
+      const needed = hostSchemes.includes(protocol);
+      const host = (needed || protocol === 'file:' ? /^[^/\\?#]*/ : /^[^/?#]*/).exec(withoutTabsAndNewlines(value))[0];
+      const match = pattern.exec(host);
+      if (match === null || match[1].includes('@')) return;
+      if (match[1] === '' && (host !== '' || needed || username + password + port !== '')) return;
       // A setter keeps the port when no digit follows ':' (an empty port).
-      this.#replace({ hostname, port: port || this.#parts.port });
+      this.#replace({ hostname: match[1], port: match[2] || port });
     }
+    set host(value) { this.#setHost(value, /^(\[[^\]]*\]|[^:]*)(?::([0-9]*).*)?$/s); }
     get hostname() { return this.#parts.hostname; }
-    set hostname(value) { this.#replace({ hostname: /^[^/?#]*/.exec(withoutTabsAndNewlines(value))[0] }); }
+    set hostname(value) { this.#setHost(value, /^(\[[^\]]*\]|[^:]*)$/); }
     get port() { return this.#parts.port; }
     set port(value) {
       value = withoutTabsAndNewlines(value);
@@ -1316,7 +1352,9 @@ constexpr std::string_view kNetworkPrelude =
     // A setter parses its component only: the '?' and '#' of its value that would start the next one are encoded.
     set pathname(value) {
       value = String(value).replace(/\?/g, '%3F').replace(/#/g, '%23');
-      this.#replace({ pathname: this.#parts.authority && !value.startsWith('/') ? '/' + value : value });
+      // An opaque path ("mailto:x") has no setter.
+      if (!this.#parts.authority && !this.#parts.pathname.startsWith('/')) return;
+      this.#replace({ pathname: value.startsWith('/') ? value : '/' + value });
     }
     get search() { return this.#parts.search; }
     set search(value) {

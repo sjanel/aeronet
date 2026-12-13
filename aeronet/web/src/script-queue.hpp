@@ -43,7 +43,8 @@ class ScriptQueue {
   // A script that a script inserted, to run as a task, as its preparation read it (HTML "prepare the script
   // element"): a later change of its attributes or of its text does not change what runs.
   struct InsertedScript {
-    std::string_view url;            // resolved against the base URL, empty when its src is empty or not a valid URL
+    std::string_view url;            // resolved against the base URL, empty when its src is empty or not a valid URL,
+                                     // the name of an inline module
     std::string_view text;           // the charset attribute of a classic script, the code of an inline module
     lxb_dom_node* pScript;           // null for none
     RequestCredentials credentials;  // of its crossorigin attribute

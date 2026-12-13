@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <string_view>
 
-#include "aeronet/memory-utils-sv.hpp"
 #include "web-url.hpp"
 
 namespace aeronet::internal {
@@ -16,14 +15,7 @@ void DocumentUrl::assign(std::string_view url) {
   const auto originSize = static_cast<std::size_t>(parts.host.data() + parts.host.size() - url.data());
   assert(!url.substr(0, originSize).contains('@'));
 
-  _chars.reserve(url.size() + 1U);  // the only step that can throw: the URL stays valid
-  char* pData = _chars.data();
-
-  pData = Append(url, pData);
-  *pData++ = '\0';
-
-  _chars.setEnd(pData);
-
+  _chars.assign(url);  // the only step that can throw: the URL stays valid
   _originSize = static_cast<uint32_t>(originSize);
 }
 

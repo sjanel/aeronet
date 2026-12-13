@@ -325,6 +325,32 @@ TEST_F(WebModuleTest, DynamicImportsAfterAHistoryChange) {
   EXPECT_TRUE(page.uncaughtErrors().empty());
 }
 
+// The imports of a script of the document resolve against the base URL that it had when the script was prepared,
+// whatever <base> comes later.
+TEST_F(WebModuleTest, ImportsKeepTheBaseUrlOfTheirScript) {
+  WebClient client(Config());
+  const std::string module = "./m/a.js" + Src("export default location.pathname && import.meta.url");
+  const std::string import = "import('" + module + "').then(m => log.push(new URL(m.default).pathname))";
+  const std::string helpers =
+      "log = []; setBase = href => { document.querySelector('base')?.remove(); if (href)"
+      " document.head.append(Object.assign(document.createElement('base'), { href })); };"
+      "addModule = code => document.head.append(Object.assign(document.createElement('script'),"
+      " { type: 'module', textContent: code }));";
+  WebPage page = test::Navigate(
+      client, Page("<script>" + helpers + import + "; later = () => " + import + "; setBase('/m/cdn/');</script>" +
+                   // The scripts of the same URL with another base URL.
+                   "<script>" + import + ".then(later); setBase('/m/third/');</script>" + "<script>" + import +
+                   "; addModule(`import url from '" + module +
+                   "'; log.push('module ' + new URL(url).pathname, new URL(import.meta.url).pathname);`);"
+                   "setBase('');</script>" +
+                   // Back to the base URL of the first one.
+                   "<script>" + import + "</script>"));
+  EXPECT_EQ(
+      test::Log(page),
+      R"(["/m/a.js","/m/cdn/m/a.js","/m/a.js","/m/third/m/a.js","module /m/third/m/a.js","/m/third/","/m/a.js"])");
+  EXPECT_TRUE(page.uncaughtErrors().empty());
+}
+
 TEST_F(WebModuleTest, FailedDynamicImports) {
   WebClient client(Config());
   WebPage page = test::Navigate(

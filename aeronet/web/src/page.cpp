@@ -24,7 +24,6 @@
 #include "aeronet/address-space.hpp"
 #include "aeronet/cctype.hpp"
 #include "aeronet/chrono-lite.hpp"
-#include "aeronet/city-hash.hpp"
 #include "aeronet/client-connection.hpp"
 #include "aeronet/html-document.hpp"
 #include "aeronet/html-element.hpp"
@@ -105,16 +104,6 @@ bool ParseRefresh(std::string_view content, int64_t& seconds, std::string_view& 
   }
   url = content;
   return true;
-}
-
-// Whether parsing 'html' can create a <base> element: only its start tag does.
-bool HasBaseStartTag(std::string_view html) noexcept {
-  for (auto pos = html.find('<'); pos != std::string_view::npos; pos = html.find('<', pos + 1)) {
-    if (CaseInsensitiveEqual(html.substr(pos + 1, 4), "base")) {
-      return true;
-    }
-  }
-  return false;
 }
 
 // Throws in pCtx the SyntaxError of 'input', a URL that cannot be parsed.
@@ -221,9 +210,10 @@ Page::Page(WebSession& session, std::string_view url, http::StatusCode status, s
       _engine(JsLimits{session.config.maxScriptMemory, session.config.maxScriptStackSize}),
       _timers(_engine.context(), _memory, session.config.maxTimerDelay.count(), session.config.maxIntervalRuns) {
   std::ranges::fill(_lazyParts, JS_UNDEFINED);
-  if (_document.querySelector("base")) {
-    _mayHaveBase = true;
-    updateBaseUrl();
+  if (_document.encoding().starts_with("UTF-16")) {
+    _base.documentChanged();  // its tags do not show in its bytes
+  } else {
+    _base.parsingHtml(html);
   }
   JS_SetContextOpaque(context(), this);
   JS_SetHostPromiseRejectionTracker(_engine.runtime(), &TrackRejection, this);
@@ -236,39 +226,13 @@ Page::Page(WebSession& session, std::string_view url, http::StatusCode status, s
 Page::~Page() = default;
 
 void Page::elementCreated(lxb_dom_node_t* pElement) {
-  _mayHaveBase = _mayHaveBase || pElement->local_name == LXB_TAG_BASE;
+  _base.elementCreated(pElement);
   _scripts.elementCreated(pElement);
 }
 
-void Page::parsingHtml(std::string_view html) noexcept { _mayHaveBase = _mayHaveBase || HasBaseStartTag(html); }
-
-void Page::updateBaseUrl() {
-  const lxb_dom_node_t* pBase = nullptr;
-  std::string_view href;
-  WalkDescendants(_pDocumentNode, [&pBase, &href](lxb_dom_node_t* pNode) {
-    if (!IsHtmlTag<LXB_TAG_BASE>(pNode) || !HasAttributeNamed(pNode, "href")) {
-      return true;
-    }
-    pBase = pNode;
-    href = HtmlNodeAccess::Element(pNode).attribute("href");
-    return false;
-  });
-  // Resolved when the element or its href changes: a later change of the URL of the document does not move it.
-  if (pBase != _pBase || href != std::string_view(_baseHref)) {
-    _baseUrl.assign(pBase == nullptr ? std::string_view{} : _urlResolver.resolve(url(), href));
-    _baseHref.assign(href);
-    _pBase = pBase;
-  }
-  _baseVersion = _selector.version();
-}
-
 void Page::setUrl(std::string_view url) {
-  // A <base href> set before is resolved against the former URL.
-  static_cast<void>(baseElementUrl());
-  if (_urlNamesScripts) {
-    _formerScriptNames.insert(CityHash{}(this->url()));
-    _urlNamesScripts = false;
-  }
+  // A <base href> set before is resolved against the former URL: 'url' was resolved against its URL.
+  assert(!_base.changed());
   _url.assign(url);
 }
 
@@ -426,7 +390,7 @@ bool Page::runNextTimer() {
   JsValue result;
   if (JS_IsString(task.callback)) {
     const JsString code(pCtx, task.callback);
-    result = code.failed() ? JsValue(pCtx, JS_EXCEPTION) : _engine.eval(code.view(), documentScriptName());
+    result = code.failed() ? JsValue(pCtx, JS_EXCEPTION) : _engine.eval(code.view(), newScriptName());
   } else {
     const JsValue global(pCtx, JS_GetGlobalObject(pCtx));
     result =
@@ -619,7 +583,7 @@ bool Page::startScript(lxb_dom_node_t* pScript) {
     case ScriptQueue::Start::Inline:
       // It runs inside the native function that inserted it.
       setCode(script.textContent(_htmlBuffer));
-      return !admitCode("inline") || runCode(pScript, documentScriptName(), false, true);
+      return !admitCode("inline") || runCode(pScript, newScriptName(), false, true);
     // What their preparation reads: a later change of their attributes or text does not change what runs.
     case ScriptQueue::Start::External:
       return queueInsertedScript({
@@ -631,7 +595,7 @@ bool Page::startScript(lxb_dom_node_t* pScript) {
       });
     case ScriptQueue::Start::Module:
       return queueInsertedScript({
-          .url = script.hasAttribute("src") ? scriptUrl(script) : std::string_view{},
+          .url = script.hasAttribute("src") ? scriptUrl(script) : std::string_view(newScriptName()),
           .text = script.hasAttribute("src") ? std::string_view{} : script.textContent(_htmlBuffer),
           .pScript = pScript,
           .credentials = ModuleCredentials(script),
@@ -669,7 +633,7 @@ void Page::runParserScript(const ScriptQueue::ParserScript& parserScript) {
       runExternalModule(pScript, scriptUrl(script), ModuleCredentials(script));
     } else {
       setCode(script.textContent(_htmlBuffer));
-      runInlineModule(pScript, ModuleCredentials(script));
+      runInlineModule(pScript, newScriptName(), ModuleCredentials(script));
     }
     return;
   }
@@ -679,7 +643,7 @@ void Page::runParserScript(const ScriptQueue::ParserScript& parserScript) {
   }
   setCode(script.textContent(_htmlBuffer));
   if (admitCode("inline")) {
-    static_cast<void>(runCode(pScript, documentScriptName(), true, false));
+    static_cast<void>(runCode(pScript, newScriptName(), true, false));
     flushDocumentWrite(pScript);
   }
 }
@@ -688,7 +652,8 @@ void Page::runInsertedScript(const ScriptQueue::InsertedScript& script) {
   _memory.release(script.url.size() + script.text.size());
   if (script.kind == ScriptQueue::Inserted::InlineModule) {
     setCode(script.text);
-    runInlineModule(script.pScript, script.credentials);
+    // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage)
+    runInlineModule(script.pScript, setCodeFilename(script.url).data(), script.credentials);
     return;
   }
   if (!_requests.admit(session().config.maxRequests)) {
@@ -714,12 +679,12 @@ void Page::runExternalModule(lxb_dom_node_t* pScript, std::string_view url, Requ
   dispatchEvent(pScript, run == ModuleRun::FetchFailed ? "error" : "load", false);
 }
 
-void Page::runInlineModule(lxb_dom_node_t* pScript, RequestCredentials credentials) {
+void Page::runInlineModule(lxb_dom_node_t* pScript, const char* name, RequestCredentials credentials) {
   if (!admitCode("inline module")) {
     return;
   }
   const RunningScript running(_scripts, nullptr, false);
-  if (RunInlineModule(*this, std::string_view(_code), credentials) == ModuleRun::FetchFailed) {
+  if (RunInlineModule(*this, name, std::string_view(_code), credentials) == ModuleRun::FetchFailed) {
     dispatchEvent(pScript, "error", false);
   }
 }
@@ -967,6 +932,7 @@ Page::Outcome Page::run(std::string_view selector, LoadState until, SteadyClock:
 
 std::expected<std::string, std::string> Page::evaluate(std::string_view script, std::chrono::milliseconds timeout) {
   _engine.enter(DeadlineIn(timeout));
+  _base.documentChanged();  // the C++ code had access to it since the last script
 
   JSContext* pCtx = context();
 

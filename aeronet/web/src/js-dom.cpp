@@ -860,7 +860,7 @@ JSValue SetAttribute(JSContext* pCtx, lxb_dom_node_t* pElement, std::string_view
     return JS_ThrowOutOfMemory(pCtx);
   }
   element.setAttribute(name, value);
-  page.touchDom();
+  page.attributeChanged(pElement, name);
   page.memory().charge(growth);
   if (replaced && value.size() < former) {
     page.memory().release(former - value.size());
@@ -878,7 +878,7 @@ void RemoveAttribute(JSContext* pCtx, lxb_dom_node_t* pElement, std::string_view
     const std::size_t memory = AttributeMemory(name, element.attribute(name));
     element.removeAttribute(name);
     Page& page = Page::Of(pCtx);
-    page.touchDom();
+    page.attributeChanged(pElement, name);
     page.memory().release(memory);  // lexbor reuses the memory of a removed attribute
   }
 }
@@ -1796,6 +1796,21 @@ JSValue ReplaceAll(JSContext* pCtx, JSValueConst /*self*/, int argc, JSValueCons
   return Move(page, pParent, pNode, nullptr) ? JS_UNDEFINED : JS_EXCEPTION;
 }
 
+JSValue TitleOf(JSContext* pCtx, JSValueConst /*self*/, int argc, JSValueConst* argv) {
+  lxb_dom_node_t* pDocument = NodeArgument(pCtx, argc, argv, 0, "title");
+  if (pDocument == nullptr) {
+    return JS_EXCEPTION;
+  }
+  lxb_dom_node_t* pTitle = nullptr;
+  WalkDescendants(pDocument, [&pTitle](lxb_dom_node_t* pNode) {
+    if (IsHtmlTag<LXB_TAG_TITLE>(pNode)) {
+      pTitle = pNode;
+    }
+    return pTitle == nullptr;
+  });
+  return Page::Of(pCtx).wrap(pTitle);
+}
+
 JSValue ParseFragment(JSContext* pCtx, JSValueConst /*self*/, int argc, JSValueConst* argv) {
   lxb_dom_node_t* pContext = NodeArgument(pCtx, argc, argv, 0, "parseFragment");
   if (pContext == nullptr) {
@@ -1809,6 +1824,7 @@ JSValue ParseFragment(JSContext* pCtx, JSValueConst /*self*/, int argc, JSValueC
   if (!page.memory().canHold(html.view().size() * kHtmlMemoryPerByte)) {
     return JS_ThrowOutOfMemory(pCtx);
   }
+  page.parsingHtml(html.view());
   lxb_dom_node_t* pFragment = NewParsedFragment(pContext, html.view());
   page.memory().charge(kNodeMemory + NodesMemory(pFragment->first_child, nullptr));
   // Unlike those of innerHTML, the scripts run once inserted.

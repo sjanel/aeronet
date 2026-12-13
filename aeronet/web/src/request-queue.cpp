@@ -42,8 +42,8 @@ int32_t RequestQueue::add(Request request, JSValueConst callback) {
 
 void RequestQueue::cancel(int32_t id) noexcept {
   const auto pendingIt = std::ranges::find(_pending, id, &Pending::id);
-  // Already taken: its callback did not run (memory exhaustion), or did not forget it (a script replaced the
-  // removeEventListener() of its AbortSignal).
+  // Already taken: its callback did not run (memory exhaustion), or did not forget it (a script replaced the delete()
+  // of the sets).
   if (pendingIt == _pending.end()) {
     return;
   }

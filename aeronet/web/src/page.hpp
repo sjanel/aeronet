@@ -13,8 +13,6 @@
 
 #include "aeronet/address-space.hpp"
 #include "aeronet/chrono-lite.hpp"
-#include "aeronet/city-hash.hpp"
-#include "aeronet/flat-hash-map.hpp"
 #include "aeronet/html-document.hpp"
 #include "aeronet/html-element.hpp"
 #include "aeronet/http-client.hpp"
@@ -26,6 +24,7 @@
 #include "aeronet/web-client.hpp"
 #include "aeronet/web-constants.hpp"
 #include "aeronet/web-page.hpp"
+#include "document-base.hpp"
 #include "document-url.hpp"
 #include "form-controls.hpp"
 #include "html-node-ops.hpp"
@@ -80,9 +79,6 @@ class SelectorWatch {
 
   // A script changed the tree, an attribute or a checked control.
   void touch() noexcept { ++_version; }
-
-  // Changes with each touch().
-  [[nodiscard]] uint64_t version() const noexcept { return _version; }
 
   // Whether the selector matches an element of the document.
   [[nodiscard]] bool matches(lxb_dom_node* pDocumentNode, const CheckedControls& checkedControls) const;
@@ -149,16 +145,13 @@ class Page {
 
   [[nodiscard]] std::string_view url() const noexcept { return _url.view(); }
 
-  // url(), null-terminated: the file name of the scripts of the document (inline ones, string timers), which
-  // isDocumentScript() recognizes.
-  [[nodiscard]] const char* documentScriptName() noexcept {
-    _urlNamesScripts = true;
-    return _url.c_str();
-  }
+  // The file name of a script of the document (an inline one, a string timer) prepared now, null-terminated: url() (see
+  // ScriptNames). Valid as long as the page.
+  [[nodiscard]] const char* newScriptName() { return _scriptNames.nameOf(url(), baseUrl()); }
 
-  // Whether 'name' is the URL of the document, or a former one that named a script of it (see documentScriptName()).
-  [[nodiscard]] bool isDocumentScript(std::string_view name) const noexcept {
-    return name == url() || _formerScriptNames.contains(CityHash{}(name));
+  // The base URL that the document had when its scripts named 'name' were prepared, empty when it names none.
+  [[nodiscard]] std::string_view scriptBaseUrl(std::string_view name) const noexcept {
+    return _scriptNames.baseUrl(name);
   }
 
   // The origin of the URL of the page ("https://example.com:8443"), the key of its storage.
@@ -168,18 +161,10 @@ class Page {
   // address space or of a more public one (see PageRequestContext::addressSpace).
   [[nodiscard]] AddressSpace addressSpace() const noexcept { return _addressSpace; }
 
-  // The URL of the <base href> of the document, empty without one. Valid until the next call after a change of the
-  // document.
-  [[nodiscard]] std::string_view baseElementUrl() {
-    if (_mayHaveBase && _baseVersion != _selector.version()) {
-      updateBaseUrl();
-    }
-    return _baseUrl;
-  }
-
-  // baseElementUrl(), url() without one.
+  // The base URL of the document: that of its <base href>, url() without one. Valid until the next call after a change
+  // of the document.
   [[nodiscard]] std::string_view baseUrl() {
-    const std::string_view base = baseElementUrl();
+    const std::string_view base = _base.url(_pDocumentNode, url(), _urlResolver);
     return base.empty() ? url() : base;
   }
 
@@ -226,6 +211,7 @@ class Page {
   void removeNode(lxb_dom_node* pNode) noexcept {
     _nodeIterators.removing(pNode);
     _formControls.removing(pNode);
+    _base.removing(pNode);
     RemoveNode(pNode);
   }
 
@@ -233,6 +219,7 @@ class Page {
   void removingChildren(lxb_dom_node* pParent) noexcept {
     _nodeIterators.removingChildren(pParent);
     _formControls.removingChildren(pParent);
+    _base.removingChildren(pParent);
   }
 
   // The positions of the NodeIterator objects.
@@ -250,7 +237,13 @@ class Page {
   void elementCreated(lxb_dom_node* pElement);
 
   // A script has 'html' parsed into elements.
-  void parsingHtml(std::string_view html) noexcept;
+  void parsingHtml(std::string_view html) noexcept { _base.parsingHtml(html); }
+
+  // A script set or removed the attribute 'name' of pElement.
+  void attributeChanged(const lxb_dom_node* pElement, std::string_view name) noexcept {
+    touchDom();
+    _base.attributeChanged(pElement, name);
+  }
 
   // Whether some nodes have a state that their copies share (a script element created by a script and not started, a
   // form control changed by one): cloneNode() reports its copies to nodeCloned() only then.
@@ -269,6 +262,9 @@ class Page {
   // it too.
   [[nodiscard]] bool nodesInserted(lxb_dom_node* pFirst, lxb_dom_node* pEnd) {
     touchDom();
+    if (_base.watchesInsertions() && connected(pFirst)) {
+      _base.inserted(pFirst, pEnd);
+    }
     return controlsInserted(pFirst, pEnd) && (!_scripts.hasCreated() || startInsertedScripts(pFirst, pEnd));
   }
 
@@ -290,6 +286,9 @@ class Page {
   // Whether the deadline stopped a script (see JsEngine::interrupted()): a native function that caught its error (the
   // conversion of a value) fails with ThrowInterrupted() instead, so that the scripts stop.
   [[nodiscard]] bool interrupted() const noexcept { return _engine.interrupted(); }
+
+  // See JsEngine::period().
+  [[nodiscard]] uint32_t period() const noexcept { return _engine.period(); }
 
   // Whether the deadline has passed: no request starts any more.
   [[nodiscard]] bool expired() const noexcept { return _engine.expired(); }
@@ -389,9 +388,6 @@ class Page {
   // Changes the URL of the document, without loading another one.
   void setUrl(std::string_view url);
 
-  // Looks for the first <base href> of the document again.
-  void updateBaseUrl();
-
   // The navigation of navigateTo() to 'url', resolved from 'input' (empty when invalid).
   bool startNavigation(std::string_view url, std::string_view input);
 
@@ -411,9 +407,9 @@ class Page {
   // dispatches its error event if its graph could not be fetched, else its load event.
   void runExternalModule(lxb_dom_node* pScript, std::string_view url, RequestCredentials credentials);
 
-  // Runs pScript, an inline module script whose code is in _code, its imports fetched with 'credentials': its error
-  // event if its graph could not be fetched.
-  void runInlineModule(lxb_dom_node* pScript, RequestCredentials credentials);
+  // Runs pScript, an inline module script named 'name' (see newScriptName()) whose code is in _code, its imports
+  // fetched with 'credentials': its error event if its graph could not be fetched.
+  void runInlineModule(lxb_dom_node* pScript, const char* name, RequestCredentials credentials);
 
   // Fetches pScript from 'url' (empty: an error) with its 'charset' attribute and 'credentials', and runs it: its error
   // event when it cannot be fetched, else its load event after it ran, and after the output of its document.write()
@@ -485,8 +481,7 @@ class Page {
   SessionLink _session;  // first: the page is counted by its session until it is destroyed
   HtmlDocument _document;
   DocumentUrl _url;
-  RawChars32 _baseUrl;   // _baseHref resolved against the URL of the document, empty without <base href>
-  RawChars32 _baseHref;  // the href of _pBase
+  BaseElement _base;
   RawChars32 _pendingNavigation;
   UncaughtErrors _errors;
   ScriptQueue _scripts;
@@ -496,12 +491,10 @@ class Page {
   std::string _htmlBuffer;  // the buffer type of HtmlElement
   MemoryBudget _memory;
   FormControls _formControls{_memory};
+  ScriptNames _scriptNames{_memory};
   NodeIterators _nodeIterators;
   SelectorWatch _selector;
   lxb_dom_node* _pDocumentNode;
-  const lxb_dom_node* _pBase{};                   // the first <base href> of the document, null without one
-  uint64_t _baseVersion{};                        // of _selector, when _pBase was last looked for
-  flat_hash_set<std::size_t> _formerScriptNames;  // the hashes of the former URLs that named scripts
   JSClassID _firstNodeClass{};
   JSAtom _hasInstanceAtom{};  // see hasInstanceAtom()
   http::StatusCode _status;
@@ -509,8 +502,6 @@ class Page {
   ReadyState _readyState{ReadyState::Loading};
   AddressSpace _addressSpace;
   bool _hasInertDocuments{false};
-  bool _mayHaveBase{false};      // a <base> element was parsed or created: else none is looked for
-  bool _urlNamesScripts{false};  // a script is named after url()
 
   // Last: destroyed first, with every JavaScript value, before the document whose nodes the wrappers point to.
   JsEngine _engine;

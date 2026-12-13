@@ -434,6 +434,38 @@ TEST(WebNetworkTest, AbortController) {
             R"(["AbortError","why","ok",true,1,2,"AbortError",true,"boolean","Illegal constructor","x"])");
 }
 
+// What follows a signal (the signals of AbortSignal.any(), a fetch()) does not depend on its 'abort' event, which a
+// listener can stop.
+TEST(WebNetworkTest, AbortDoesNotDependOnItsEvent) {
+  WebClient client(Config());
+  EXPECT_EQ(Out(client, R"(out = [];
+    const controller = new AbortController();
+    const source = controller.signal;
+    const other = new AbortController();
+    const any = AbortSignal.any([source, other.signal, source]);
+    const nested = AbortSignal.any([any, other.signal]);
+    // All aborted before the first event, the source first.
+    source.addEventListener('abort', e => {
+      out.push('source', any.aborted, nested.aborted);
+      e.stopImmediatePropagation();
+    });
+    any.addEventListener('abort', () => out.push('any'));
+    nested.addEventListener('abort', () => out.push('nested'));
+    document.addEventListener('y', () => out.push('not called'), { signal: any });
+    const aborted = [source, any].map(signal => fetch('/api', { signal }).catch(e => e));
+    controller.abort('why');
+    document.dispatchEvent(new Event('y'));
+    other.abort('late');
+    for (const signals of [[{}], [source, {}], [1], 1]) {
+      try { AbortSignal.any(signals); } catch (e) { out.push(e.name); }
+    }
+    out.push(AbortSignal.any([]).aborted, any.reason, nested.reason);
+    aborted.push(fetch('/api', { signal: { throwIfAborted() {} } }).catch(e => e.name));
+    Promise.all(aborted).then(reasons => out.push(...reasons)))"),
+            R"(["source",true,true,"any","nested","TypeError","TypeError","TypeError","TypeError",false,"why","why",)"
+            R"("why","why","TypeError"])");
+}
+
 TEST(WebNetworkTest, HeadersApi) {
   WebClient client(Config());
   EXPECT_EQ(Out(client, R"(const h = new Headers({ B: '2', a: '1' });
@@ -738,9 +770,6 @@ TEST(WebNetworkTest, ResponsesBeyondTheMemoryOfTheScripts) {
             R"x((WebClientConfig::maxScriptMemory)","error 4","reopened ok"])x");
 }
 
-// A request already sent is no longer cancelled, also when its callback could not forget it: its signal lost its
-// removeEventListener(), or got one that throws (an exception of the response task, its promise left pending until
-// the abort).
 // A body that the memory of the scripts cannot hold as UTF-8 fails its request, not the page.
 TEST(WebNetworkTest, BodyBeyondTheMemoryOfTheScripts) {
   WebClientConfig config = Config();
@@ -756,14 +785,17 @@ TEST(WebNetworkTest, BodyBeyondTheMemoryOfTheScripts) {
   EXPECT_EQ(gCounted.load(), counted);
 }
 
+// A request already sent is no longer cancelled, also when its callback could not forget it: a script replaced the
+// delete() of the sets by one that throws (an exception of the response task, its promise left pending until the
+// abort), then by one that does nothing.
 TEST(WebNetworkTest, AbortAfterTheResponse) {
   WebClient client(Config());
   WebPage page = RunScript(client, R"(out = [];
+    let calls = 0;
+    Set.prototype.delete = () => { if (++calls === 1) throw new Error('in delete'); };
     const throwing = new AbortController();
-    throwing.signal.removeEventListener = () => { throw new Error('in removeEventListener'); };
     fetch('/api?body=lost', { signal: throwing.signal }).then(() => out.push('resolved'), e => out.push(e.name));
     const forgotten = new AbortController();
-    forgotten.signal.removeEventListener = () => {};
     fetch('/api?body=ok', { signal: forgotten.signal }).then(r => r.text()).then(text => {
       forgotten.abort();
       throwing.abort();
@@ -771,7 +803,7 @@ TEST(WebNetworkTest, AbortAfterTheResponse) {
     });)");
   EXPECT_EQ(test::Eval(page, "out"), R"(["ok",true,true,"AbortError"])");
   ASSERT_EQ(page.uncaughtErrors().size(), 1U);
-  EXPECT_TRUE(page.uncaughtErrors()[0].contains("in removeEventListener")) << page.uncaughtErrors()[0];
+  EXPECT_TRUE(page.uncaughtErrors()[0].contains("in delete")) << page.uncaughtErrors()[0];
 }
 
 // --- XMLHttpRequest ---
@@ -1380,6 +1412,51 @@ TEST(WebNetworkTest, UrlSettersKeepDelimitersInTheirComponent) {
             R"("http://a.example/a%3Fb%23c?d=?%23e#f?g#i","http://b.example/a%3Fb%23c?d=?%23e#f?g#i",)"
             R"("http://c.example/a%3Fb%23c?d=?%23e#f?g#i","http://d.example/a%3Fb%23c?d=?%23e#f?g#i",)"
             R"("","","h","?x=@y","","","","h","","#x:z@y"])");
+}
+
+// The values that the host setters ignore: an empty host where one is needed, another component before the host, a port
+// for hostname.
+TEST(WebNetworkTest, UrlHostSetters) {
+  WebClient client(Config());
+  EXPECT_EQ(
+      Out(client, R"(out = [];
+    const check = (href, changes) => {
+      for (const [name, value] of changes) {
+        const url = new URL(href);
+        url[name] = value;
+        out.push(url.href === href ? '' : url.href);
+      }
+    };
+    const ignored = ['', '?x', '#x', '/x', '\\x', 'user@h.example', '[::1', '[::1]x', 'a b'];
+    for (const href of ['http://a.example/p/q?r#s', 'http://u:p@a.example:81/p']) {
+      check(href, ignored.flatMap(value => [['hostname', value], ['host', value]]));
+      check(href, [['hostname', 'b.example:90'], ['hostname', 'b.example:'], ['hostname', ':90'], ['host', ':90']]);
+    }
+    const changed = out.splice(0).filter(Boolean);
+    check('http://a.example/p/q', [['hostname', 'd.example\\l'], ['host', 'd.example:90\\l'], ['host', 'b.example:90'],
+      ['host', 'b.example:90@c'], ['hostname', '[::1]'], ['host', '[::1]:90']]);
+    check('foo://h/p', [['hostname', ''], ['host', ''], ['host', ':'], ['hostname', 'b\\c'], ['hostname', 'u@b']]);
+    check('foo://h:90/p', [['hostname', ''], ['host', '?x']]);
+    check('file://h/p', [['hostname', ''], ['host', 'b'], ['host', 'b:90']]);
+    out.unshift(changed))"),
+      R"([[],"http://d.example/p/q","http://d.example:90/p/q","http://b.example:90/p/q","http://b.example:90/p/q",)"
+      R"("http://[::1]/p/q","http://[::1]:90/p/q","foo:///p","foo:///p","","","","","",)"
+      R"("file:///p","file://b/p",""])");
+}
+
+// An opaque path (of a URL without authority nor '/') has no setter.
+TEST(WebNetworkTest, UrlPathnameOfAnOpaquePath) {
+  WebClient client(Config());
+  EXPECT_EQ(Out(client, R"(out = ['mailto:x', 'data:text/plain,x?q#h', 'foo:/bar', 'foo://h/bar'].map(href => {
+      const url = new URL(href);
+      url.pathname = 'a?b';
+      return url.href;
+    });
+    const mail = new URL('mailto:x');
+    mail.search = 'subject=y';
+    mail.host = 'h';
+    out.push(mail.href))"),
+            R"(["mailto:x","data:text/plain,x?q#h","foo:/a%3Fb","foo://h/a%3Fb","mailto:x?subject=y"])");
 }
 
 TEST(WebNetworkTest, UrlSearchParams) {

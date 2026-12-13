@@ -5,6 +5,7 @@
 #include <string>
 #include <string_view>
 
+#include "aeronet/chrono-lite.hpp"
 #include "aeronet/html-document.hpp"
 #include "aeronet/html-element.hpp"
 #include "aeronet/test_server_fixture.hpp"
@@ -362,6 +363,15 @@ TEST_F(WebDomTest, Document) {
   EXPECT_EQ(eval("const other = new DOMParser().parseFromString('', 'text/html'); other.title = 'parsed';"
                  "[other.title, other.head.innerHTML, document.title]"),
             R"(["parsed","<title>parsed</title>","added"])");
+  // Only the ASCII whitespace is stripped and collapsed.
+  EXPECT_EQ(eval("document.title = ' \\t\\u00a0a \\n\\u00a0 b\\u3000\\f '; document.title"),
+            "\"\u00a0a \u00a0 b\u3000\"");
+  // Nor is an HTML <title> before it in an SVG left out.
+  EXPECT_EQ(eval("document.getElementById('fo').innerHTML = '<title>html</title>';"
+                 "document.head.querySelector('title').remove(); document.title"),
+            R"("html")");
+  EXPECT_EQ(errorName("Object.create(document).title"), R"("TypeError")");
+  EXPECT_EQ(eval("document.getElementById('fo').innerHTML = ''; 0"), "0");
   // Nowhere to put it.
   EXPECT_EQ(eval("document.head.remove(); document.title = 'none'; document.title"), R"("")");
 }
@@ -468,6 +478,16 @@ TEST_F(WebDomTest, PreludeElementHelpers) {
   EXPECT_EQ(eval("data.toString = 'mine'; const own = [data.toString, data.hasOwnProperty('toString')];"
                  "delete data.toString; [...own, String(data)]"),
             R"(["mine",true,"[object DOMStringMap]"])");
+  // A property defined with a value is an attribute, a symbol is not.
+  EXPECT_EQ(eval("Object.defineProperty(data, 'definedKey', {value: 1}); const symbol = Symbol('s');"
+                 "Object.defineProperty(data, symbol, {value: 2, configurable: true});"
+                 "const defined = [data.definedKey, document.getElementById('root').getAttribute('data-defined-key'), "
+                 "data[symbol]];"
+                 "delete data.definedKey; [...defined, 'definedKey' in data]"),
+            R"(["1","1",2,false])");
+  EXPECT_EQ(errorName("Object.defineProperty(document.body.dataset, 'accessor', {get: () => 1, configurable: true})"),
+            R"("TypeError")");
+  EXPECT_EQ(eval("'accessor' in document.body.dataset"), "false");
 
   EXPECT_EQ(eval("const style = document.body.style; style.display = 'none'; style.setProperty('color', 'red');"
                  "style.setProperty('empty', null); [style.display, style.getPropertyValue('color'), "
@@ -593,6 +613,30 @@ TEST_F(WebDomTest, Events) {
   EXPECT_EQ(eval("first.addEventListener('x', null); new CustomEvent('c').detail"), "null");
   ASSERT_EQ(page.uncaughtErrors().size(), 1U);
   EXPECT_TRUE(page.uncaughtErrors()[0].starts_with("SyntaxError")) << page.uncaughtErrors()[0];
+}
+
+// An event of the page that a script dispatches again is no longer trusted.
+TEST_F(WebDomTest, DispatchedAgainEventsAreNotTrusted) {
+  WebPage other = test::Navigate(
+      client, test::PageUrl(gServer,
+                            "<script>var seen = []; addEventListener('load', e => { seen.push(e.isTrusted);"
+                            " saved = e; }, {once: true});</script>"));
+  EXPECT_EQ(test::Eval(other,
+                       "document.addEventListener('load', e => seen.push(e.isTrusted));"
+                       "document.dispatchEvent(saved); seen"),
+            "[true,false]");
+}
+
+// An event whose dispatch was stopped by a timeout can be dispatched by the next evaluate().
+TEST_F(WebDomTest, EventDispatchStoppedByATimeout) {
+  eval(
+      "var calls = 0; var stopped = new Event('stopped', {bubbles: true});"
+      "document.body.addEventListener('stopped', e => { if (++calls > 1) return; e.stopPropagation(); for (;;) {} });"
+      "document.addEventListener('stopped', () => calls += 10);");
+  EXPECT_FALSE(page.evaluate("document.body.dispatchEvent(stopped)", std::chrono::milliseconds{50}));
+  EXPECT_EQ(eval("[document.body.dispatchEvent(stopped), calls, stopped.eventPhase, stopped.currentTarget]"),
+            "[true,12,0,null]");
+  EXPECT_TRUE(page.uncaughtErrors().empty());
 }
 
 TEST_F(WebDomTest, EventListenerSignal) {

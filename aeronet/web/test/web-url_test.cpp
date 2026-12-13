@@ -11,7 +11,6 @@ TEST(WebUrlTest, DocumentUrlOrigin) {
   DocumentUrl url("https://example.com:8443/a/b?q=1#top");
   EXPECT_EQ(url.view(), "https://example.com:8443/a/b?q=1#top");
   EXPECT_EQ(url.origin(), "https://example.com:8443");
-  EXPECT_EQ(std::string_view(url.c_str()), url.view());  // null-terminated
   url.assign("https://example.com:8443/");
   EXPECT_EQ(url.view(), "https://example.com:8443/");
   EXPECT_EQ(url.origin(), "https://example.com:8443");

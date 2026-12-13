@@ -8,17 +8,15 @@
 
 namespace aeronet::internal {
 
-// The URL of a document, serialized by the URL parser and null-terminated: the file name of its inline scripts in the
-// stack traces. Its origin ("https://example.com:8443") is a prefix of it, as the URL of a page has no user
-// information (the HTTP client refuses those URLs) and only changes within its origin (fragments, history).
+// The URL of a document, serialized by the URL parser. Its origin ("https://example.com:8443") is a prefix of it, as
+// the URL of a page has no user information (the HTTP client refuses those URLs) and only changes within its origin
+// (fragments, history).
 class DocumentUrl {
  public:
   // 'url' is an http or https URL serialized by the URL parser. Throws std::bad_alloc on memory exhaustion.
   explicit DocumentUrl(std::string_view url) { assign(url); }
 
-  [[nodiscard]] std::string_view view() const noexcept { return {_chars.data(), _chars.size() - 1U}; }
-
-  [[nodiscard]] const char* c_str() const noexcept { return _chars.data(); }
+  [[nodiscard]] std::string_view view() const noexcept { return _chars; }
 
   [[nodiscard]] std::string_view origin() const noexcept { return {_chars.data(), _originSize}; }
 
@@ -30,7 +28,7 @@ class DocumentUrl {
   void assign(std::string_view url);
 
  private:
-  RawChars32 _chars;  // with the null terminator
+  RawChars32 _chars;
   uint32_t _originSize{};
 };
 

@@ -779,11 +779,17 @@ JSValue ResolveUrlNative(JSContext* pCtx, JSValueConst /*self*/, int argc, JSVal
   return url.failed() ? JS_EXCEPTION : NewString(pCtx, Page::Of(pCtx).resolveUrl(url.view()));
 }
 
+JSValue GetPeriod(JSContext* pCtx, JSValueConst /*self*/, int /*argc*/, JSValueConst* /*argv*/) noexcept {
+  return JS_NewUint32(pCtx, Page::Of(pCtx).period());
+}
+
 const JSCFunctionListEntry kPreludeNatives[]{
     JS_CFUNC_DEF("log", 2, &JsMethod<Log>),
     JS_CFUNC_DEF("reportError", 1, &JsMethod<ReportError>),
     JS_CFUNC_DEF("setUrl", 1, &JsMethod<SetUrl>),
     JS_CFUNC_DEF("resolveUrl", 1, &JsMethod<ResolveUrlNative>),
+    JS_CFUNC_DEF("period", 0, &GetPeriod),
+    JS_CFUNC_DEF("titleOf", 1, &JsMethod<TitleOf>),
     JS_CFUNC_DEF("replaceAll", 2, &JsMethod<ReplaceAll>),
     JS_CFUNC_DEF("parseFragment", 2, &JsMethod<ParseFragment>),
     JS_CFUNC_DEF("parseDocument", 1, &JsMethod<ParseDocument>),
