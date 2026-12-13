@@ -22,6 +22,7 @@ All notable changes to aeronet are documented in this file.
 
 ### Bug fixes
 
+- **Web pages: `localStorage.name = value` stores an item**, as in browsers, as do reading, deleting and listing the items as properties of `localStorage` and `sessionStorage`. See [Cookies and storage](modules/web.md#cookies-and-storage).
 - **Web pages: `getElementsByClassName()` with many names, and insertions with many `<script>` elements created by the scripts, no longer take quadratic time** past the timeout of the page. See [What the scripts can use](modules/web.md#what-the-scripts-can-use).
 - **Web pages: reusing a timer ID after wraparound no longer runs its new timer early** when the old timer was cleared. See [Timers](modules/web.md#timers).
 - **Web pages: `type` of an input or a button is its keyword**, as in browsers: `"Checkbox"` is `"checkbox"` and an unknown value is the default (`"text"`, `"submit"`). See [What the scripts can use](modules/web.md#what-the-scripts-can-use).

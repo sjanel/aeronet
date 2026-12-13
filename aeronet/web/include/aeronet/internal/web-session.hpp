@@ -37,7 +37,7 @@ class StorageAreas {
     uint32_t _keySize;
   };
 
-  // The items of an origin, in insertion order.
+  // The items of an origin, sorted by key.
   struct Area {
     using trivially_relocatable = std::bool_constant<amc::is_trivially_relocatable_v<RawChars32> &&
                                                      amc::is_trivially_relocatable_v<vector<Item>>>::type;

@@ -95,6 +95,17 @@ JSValue JsSetter(JSContext* pCtx, JSValueConst thisVal, JSValueConst value) noex
   }
 }
 
+// A hook of the exotic behaviors of a class (JSClassExoticMethods), which returns -1 on failure.
+template <auto Fn, class... Args>
+int JsExoticHook(JSContext* pCtx, Args... args) noexcept {
+  try {
+    return Fn(pCtx, args...);
+  } catch (...) {
+    JS_ThrowOutOfMemory(pCtx);
+    return -1;
+  }
+}
+
 template <JSValue (*Fn)(JSContext*, JSValueConst, int, JSValueConst*, int)>
 JSValue JsMagicMethod(JSContext* pCtx, JSValueConst thisVal, int argc, JSValueConst* argv, int magic) noexcept {
   try {

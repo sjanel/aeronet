@@ -143,8 +143,40 @@ StorageAreas::Area* StorageOf(JSContext* pCtx, JSValueConst self) {
   return &page.storage(*static_cast<StorageAreas*>(pAreas));
 }
 
-auto FindItem(StorageAreas::Area& area, std::string_view key) noexcept {
-  return std::ranges::find_if(area.items, [key](const StorageAreas::Item& item) { return item.key() == key; });
+using StorageItemIt = vector<StorageAreas::Item>::iterator;
+
+// The first item of 'area', sorted by key, whose key is not less than 'key'.
+StorageItemIt LowerBound(StorageAreas::Area& area, std::string_view key) noexcept {
+  return std::ranges::lower_bound(area.items, key, {}, &StorageAreas::Item::key);
+}
+
+StorageItemIt FindItem(StorageAreas::Area& area, std::string_view key) noexcept {
+  const StorageItemIt itemIt = LowerBound(area, key);
+  return itemIt == area.items.end() || itemIt->key() == key ? itemIt : area.items.end();
+}
+
+// Sets the item 'key' of 'area' to 'value'. Returns false, with the exception pending, beyond the quota.
+bool StoreItem(JSContext* pCtx, StorageAreas::Area& area, std::string_view key, std::string_view value) {
+  const StorageItemIt itemIt = LowerBound(area, key);
+  const bool exists = itemIt != area.items.end() && itemIt->key() == key;
+  const std::size_t oldBytes = exists ? itemIt->key().size() + itemIt->value().size() : 0;
+  const std::size_t bytes = area.bytes - oldBytes + key.size() + value.size();
+  if (bytes > StorageAreas::kMaxBytesPerOrigin) {
+    JS_ThrowDOMException(pCtx, "QuotaExceededError", "The quota of the storage of this origin is exceeded");
+    return false;
+  }
+  if (exists) {
+    itemIt->setValue(value);
+  } else {
+    area.items.emplace(itemIt, key, value);
+  }
+  area.bytes = static_cast<uint32_t>(bytes);
+  return true;
+}
+
+void EraseItem(StorageAreas::Area& area, StorageItemIt itemIt) {
+  area.bytes -= static_cast<uint32_t>(itemIt->key().size() + itemIt->value().size());
+  area.items.erase(itemIt);
 }
 
 JSValue GetItem(JSContext* pCtx, JSValueConst self, int argc, JSValueConst* argv) {
@@ -173,20 +205,7 @@ JSValue SetItem(JSContext* pCtx, JSValueConst self, int argc, JSValueConst* argv
   if (value.failed()) {
     return JS_EXCEPTION;
   }
-  StorageAreas::Area& area = *pArea;
-  const auto itemIt = FindItem(area, key.view());
-  const std::size_t oldBytes = itemIt == area.items.end() ? 0 : itemIt->key().size() + itemIt->value().size();
-  const std::size_t bytes = area.bytes - oldBytes + key.view().size() + value.view().size();
-  if (bytes > StorageAreas::kMaxBytesPerOrigin) {
-    return JS_ThrowDOMException(pCtx, "QuotaExceededError", "The quota of the storage of this origin is exceeded");
-  }
-  if (itemIt == area.items.end()) {
-    area.items.emplace_back(key.view(), value.view());
-  } else {
-    itemIt->setValue(value.view());
-  }
-  area.bytes = static_cast<uint32_t>(bytes);
-  return JS_UNDEFINED;
+  return StoreItem(pCtx, *pArea, key.view(), value.view()) ? JS_UNDEFINED : JS_EXCEPTION;
 }
 
 JSValue RemoveItem(JSContext* pCtx, JSValueConst self, int argc, JSValueConst* argv) {
@@ -200,8 +219,7 @@ JSValue RemoveItem(JSContext* pCtx, JSValueConst self, int argc, JSValueConst* a
   }
   const auto itemIt = FindItem(*pArea, key.view());
   if (itemIt != pArea->items.end()) {
-    pArea->bytes -= static_cast<uint32_t>(itemIt->key().size() + itemIt->value().size());
-    pArea->items.erase(itemIt);
+    EraseItem(*pArea, itemIt);
   }
   return JS_UNDEFINED;
 }
@@ -239,6 +257,132 @@ const JSCFunctionListEntry kStorageFunctions[]{
     JS_CFUNC_DEF("removeItem", 1, &JsMethod<RemoveItem>),
     JS_CFUNC_DEF("clear", 0, &JsMethod<Clear>),
     JS_CFUNC_DEF("key", 1, &JsMethod<Key>),
+};
+
+// The items of a Storage are also its properties (WebIDL named properties): 'storage.name' reads, assigns and deletes
+// the item 'name'. The names of its prototype chain ('getItem', 'length') hide their items. Symbols are ordinary.
+
+// Whether the prototype chain of 'self' has the property 'atom': 1, 0, -1 on failure with the exception pending.
+int HasPrototypeProperty(JSContext* pCtx, JSValueConst self, JSAtom atom) {
+  const JsValue prototype(pCtx, JS_GetPrototype(pCtx, self));
+  return JS_HasProperty(pCtx, prototype.get(), atom);
+}
+
+// Whether the property 'atom' of the storage 'self' is an item of 'area': 1 with 'itemIt' set to it, 0 when not, -1 on
+// failure with the exception pending.
+int FindNamedItem(JSContext* pCtx, JSValueConst self, JSAtom atom, StorageAreas::Area& area, StorageItemIt& itemIt) {
+  const JsValue name(pCtx, JS_AtomToValue(pCtx, atom));
+  if (!JS_IsString(name.get())) {
+    return JS_IsException(name.get()) ? -1 : 0;  // a symbol
+  }
+  const JsString key(pCtx, name.get());
+  if (key.failed()) {
+    return -1;
+  }
+  if (FindItem(area, key.view()) == area.items.end()) {
+    return 0;
+  }
+  const int hidden = HasPrototypeProperty(pCtx, self, atom);
+  if (hidden != 0) {
+    return hidden < 0 ? -1 : 0;
+  }
+  // Looked up again: a prototype which is a Proxy ran a script.
+  itemIt = FindItem(area, key.view());
+  return itemIt == area.items.end() ? 0 : 1;
+}
+
+int GetStorageProperty(JSContext* pCtx, JSPropertyDescriptor* pDesc, JSValueConst self, JSAtom atom) {
+  StorageItemIt itemIt{};
+  const int found = FindNamedItem(pCtx, self, atom, *StorageOf(pCtx, self), itemIt);
+  if (found <= 0 || pDesc == nullptr) {
+    return found;
+  }
+  const JSValue value = NewString(pCtx, itemIt->value());
+  if (JS_IsException(value)) {
+    return -1;
+  }
+  pDesc->flags = kOrdinaryProperty;
+  pDesc->value = value;
+  pDesc->getter = JS_UNDEFINED;
+  pDesc->setter = JS_UNDEFINED;
+  return 1;
+}
+
+int GetStoragePropertyNames(JSContext* pCtx, JSPropertyEnum** ppNames, uint32_t* pSize, JSValueConst self) {
+  const StorageAreas::Area& area = *StorageOf(pCtx, self);
+  const auto capacity = static_cast<uint32_t>(area.items.size());
+  auto* pNames =
+      static_cast<JSPropertyEnum*>(js_malloc(pCtx, std::max<std::size_t>(capacity, 1) * sizeof(JSPropertyEnum)));
+  if (pNames == nullptr) {
+    return -1;
+  }
+  uint32_t size = 0;
+  // The items can change: a prototype which is a Proxy runs a script for each name.
+  for (uint32_t pos = 0; pos < area.items.size() && size < capacity; ++pos) {
+    const JsValue name(pCtx, NewString(pCtx, area.items[pos].key()));
+    const JSAtom atom = JS_IsException(name.get()) ? JS_ATOM_NULL : JS_ValueToAtom(pCtx, name.get());
+    const int hidden = atom == JS_ATOM_NULL ? -1 : HasPrototypeProperty(pCtx, self, atom);
+    if (hidden == 0) {
+      pNames[size++] = JSPropertyEnum{false, atom};
+      continue;
+    }
+    JS_FreeAtom(pCtx, atom);
+    if (hidden < 0) {
+      JS_FreePropertyEnum(pCtx, pNames, size);
+      return -1;
+    }
+  }
+  *ppNames = pNames;
+  *pSize = size;
+  return 0;
+}
+
+int DeleteStorageProperty(JSContext* pCtx, JSValueConst self, JSAtom atom) {
+  StorageAreas::Area& area = *StorageOf(pCtx, self);
+  StorageItemIt itemIt{};
+  const int found = FindNamedItem(pCtx, self, atom, area, itemIt);
+  if (found > 0) {
+    EraseItem(area, itemIt);
+  }
+  return found < 0 ? -1 : 1;
+}
+
+// An assignment of a new or an existing item, and Object.defineProperty().
+int DefineStorageProperty(JSContext* pCtx, JSValueConst self, JSAtom atom, JSValueConst value, JSValueConst getter,
+                          JSValueConst setter, int flags) {
+  const JsValue name(pCtx, JS_AtomToValue(pCtx, atom));
+  if (!JS_IsString(name.get())) {
+    return JS_IsException(name.get())
+               ? -1  // else a symbol
+               : JS_DefineProperty(pCtx, self, atom, value, getter, setter, flags + JS_PROP_NO_EXOTIC);
+  }
+  // An item is a value: an accessor, or a descriptor without one, is refused.
+  if ((static_cast<uint32_t>(flags) & static_cast<uint32_t>(JS_PROP_HAS_VALUE)) == 0U) {
+    if ((static_cast<uint32_t>(flags) & static_cast<uint32_t>(JS_PROP_THROW)) == 0U) {
+      return 0;
+    }
+    JS_ThrowTypeError(pCtx, "A property of a Storage needs a value");
+    return -1;
+  }
+  const JsString key(pCtx, name.get());
+  if (key.failed()) {
+    return -1;
+  }
+  const JsString text(pCtx, value);
+  if (text.failed()) {
+    return -1;
+  }
+  return StoreItem(pCtx, *StorageOf(pCtx, self), key.view(), text.view()) ? 1 : -1;
+}
+
+const JSClassExoticMethods kStorageMethods{
+    .get_own_property = &JsExoticHook<GetStorageProperty>,
+    .get_own_property_names = &JsExoticHook<GetStoragePropertyNames>,
+    .delete_property = &JsExoticHook<DeleteStorageProperty>,
+    .define_own_property = &JsExoticHook<DefineStorageProperty>,
+    .has_property = nullptr,
+    .get_property = nullptr,
+    .set_property = nullptr,
 };
 
 // --- Timers ---
@@ -726,7 +870,7 @@ JSValue InstallWindow(Page& page) {
   }
 
   // Storage: one class, whose objects point to the StorageAreas of the session.
-  const JSClassID storageClass = NewClass(pCtx, "Storage");
+  const JSClassID storageClass = NewClass(pCtx, "Storage", &kStorageMethods);
   if (storageClass == 0) {
     return JS_EXCEPTION;
   }
