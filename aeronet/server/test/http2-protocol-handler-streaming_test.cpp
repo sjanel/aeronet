@@ -476,6 +476,46 @@ TEST(Http2ProtocolHandler, OutputWrittenFlushesRemainingPendingStreamingSends) {
   EXPECT_EQ(loop.receivedData(1).size(), 8U * 8192U);
 }
 
+// The output written while a streaming handler runs (its writes flush it) does not resume the pending sends of the
+// other streams: they would close streams, and use the credit and the output limits of the connection, under the
+// handler. They resume once it returned.
+TEST(Http2ProtocolHandler, OutputWrittenByAStreamingHandlerResumesTheOtherStreamsAfterIt) {
+  static constexpr uint32_t kMaxOutboundBufferBytes = 64U << 10U;
+  // Larger than what is read ahead of the socket (half of the limit): the end of the file waits for the output.
+  const std::string content = MakePatternedBody((kMaxOutboundBufferBytes / 2U) + 1000U);
+  const test::ScopedTempDir tmpDir;
+  const test::ScopedTempFile file(tmpDir, content);
+  Router router;
+  SetFileRoute(router, "/file", file.filePath().string());
+  Http2ProtocolLoopback* pLoop = nullptr;
+  bool handlerRan = false;
+  router.setPath(http::Method::GET, "/stream",
+                 StreamingHandler{[&](const HttpRequestView&, HttpResponseWriter& writer) {
+                   EXPECT_TRUE(writer.writeBody("first "));
+                   pLoop->writeServerOutputOnce();
+                   // The end of the file is not sent yet, although nothing else waits for the output.
+                   EXPECT_EQ(pLoop->handler.pendingOutputSize(), 0U);
+                   EXPECT_LT(pLoop->receivedData(1).size(), content.size());
+                   EXPECT_EQ(pLoop->receivedData(3), "first ");
+                   EXPECT_TRUE(writer.writeBody("last"));
+                   handlerRan = true;
+                 }});
+
+  Http2ProtocolLoopback loop(router, kMaxOutboundBufferBytes, Http2ProtocolLoopback::kDefaultBufferBytes, 1U << 20U);
+  pLoop = &loop;
+  loop.connect();
+  loop.client.sendWindowUpdate(0, 1U << 20U);
+  loop.sendHeaders(1, MakeGetHeaders("/file"));
+  loop.sendHeaders(3, MakeGetHeaders("/stream"));
+  loop.roundTrip();
+
+  EXPECT_TRUE(handlerRan);
+  EXPECT_EQ(loop.receivedData(1), content);
+  EXPECT_EQ(loop.receivedData(3), "first last");
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), 0U);
+  EXPECT_TRUE(loop.streamResets.empty());
+}
+
 TEST(Http2ProtocolHandler, StreamingHandlerWithTrailersViaWriter) {
   Router router;
   router.setPath(http::Method::GET, "/stream-trailers",

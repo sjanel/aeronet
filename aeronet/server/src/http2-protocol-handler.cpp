@@ -797,7 +797,10 @@ void Http2ProtocolHandler::onOutputWritten(std::size_t bytesWritten) {
     _lastDataWrite = _lastOutputWrite;
   }
   _connection.onOutputWritten(bytesWritten);
-  if (!_pendingSends.empty() && !_connection.hasPendingOutput()) {
+  // A streaming handler writing the output while it runs uses its own stream, the credit of the connection and the
+  // limits of its output, which the pending sends of the others would change: they resume at the end of processInput(),
+  // in which it runs.
+  if (!_pendingSends.empty() && !_connection.hasPendingOutput() && !_streamingHandlerRuns) {
     flushPendingSends();
   }
 }
@@ -948,9 +951,8 @@ void Http2ProtocolHandler::handleStreamingRequest(StreamsMap::iterator it, const
 
   // Create H2 transport and writer
   const RequestPipeline requestPipeline = _pCtx->requestPipeline();
-  Http2WriterTransport transport(_connection, streamId, requestPipeline, routingResult, _pCtx->dateHeader,
-                                 _deferredOutputBytes, _pCtx->config.maxOutboundBufferBytes,
-                                 _connection.localSettings().maxStreamPendingBytes);
+  Http2WriterTransport transport(*_pCtx, _fd, _connection, streamId, requestPipeline, routingResult,
+                                 _deferredOutputBytes);
 
   HttpMessage::Options opts;
   if (_pCtx->config.addTrailerHeader) {
@@ -969,6 +971,7 @@ void Http2ProtocolHandler::handleStreamingRequest(StreamsMap::iterator it, const
                             _pCtx->compressionState, _pCtx->config.globalHeaders.fullStringWithLastSep(), opts);
 
   bool handlerThrew = false;
+  _streamingHandlerRuns = true;
   try {
     (*routingResult.streamingHandler())(request, writer);
   } catch (const std::exception& ex) {
@@ -978,6 +981,10 @@ void Http2ProtocolHandler::handleStreamingRequest(StreamsMap::iterator it, const
     handlerThrew = true;
     log::error("HTTP/2 streaming handler unknown exception on stream {}", streamId);
   }
+  if (!handlerThrew && !writer.finished()) {
+    writer.end();
+  }
+  _streamingHandlerRuns = false;
   if (handlerThrew) {
     if (writer.headersPending()) {
       // Nothing was sent: answer like for any handler throwing.
@@ -989,9 +996,6 @@ void Http2ProtocolHandler::handleStreamingRequest(StreamsMap::iterator it, const
     // Part of the response was sent.
     resetIncompleteStreamingResponse(it, ErrorCode::InternalError);
     return;
-  }
-  if (!writer.finished()) {
-    writer.end();
   }
 
   if (transport.overflowed()) {

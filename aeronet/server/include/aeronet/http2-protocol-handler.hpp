@@ -111,7 +111,8 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
 
   /// Records the write as progress of the client: of the connection for its PING keepalive and, if the output holds
   /// DATA, of the responses waiting for the output or for their turn with the credit of the connection (see onSweep()).
-  /// Resumes the pending sends once the output is written.
+  /// Resumes the pending sends once the output is written, except while a streaming handler runs: it writes the output
+  /// of its response itself (see Http2WriterTransport), and they resume after it.
   void onOutputWritten(std::size_t bytesWritten) override;
 
   void discardPendingOutput() noexcept override { _connection.discardPendingOutput(); }
@@ -517,6 +518,9 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   std::unique_ptr<ITunnelBridge> _tunnelBridge;
 
   NativeHandle _fd;
+
+  // Whether a streaming handler runs (see onOutputWritten()).
+  bool _streamingHandlerRuns{false};
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   // Async tasks of closed streams whose deferred work is still running: destroyed when it completes.
