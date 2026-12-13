@@ -22,6 +22,7 @@ All notable changes to aeronet are documented in this file.
 
 ### Bug fixes
 
+- **Web pages: a redirected request is no longer preflighted for headers that the redirect removed** (`Authorization` to another origin, `Content-Type` of a `POST` turned into a `GET`): servers refusing that preflight failed the request. See [Requests of the scripts](modules/web.md#requests-of-the-scripts).
 - **Web pages: `localStorage.name = value` stores an item**, as in browsers, as do reading, deleting and listing the items as properties of `localStorage` and `sessionStorage`. See [Cookies and storage](modules/web.md#cookies-and-storage).
 - **Web pages: `getElementsByClassName()` with many names, and insertions with many `<script>` elements created by the scripts, no longer take quadratic time** past the timeout of the page. See [What the scripts can use](modules/web.md#what-the-scripts-can-use).
 - **Web pages: reusing a timer ID after wraparound no longer runs its new timer early** when the old timer was cleared. See [Timers](modules/web.md#timers).

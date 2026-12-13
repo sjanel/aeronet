@@ -998,6 +998,48 @@ TEST(WebNetworkTest, PreflightsOfTheRedirects) {
   EXPECT_EQ(gCounted, 0);
 }
 
+// The preflight of a redirect only names the headers still sent: not the Authorization removed for another origin, nor
+// the Content-Type removed with the body of a POST redirected to a GET.
+TEST(WebNetworkTest, PreflightsOfTheRedirectsNameTheHeadersStillSent) {
+  WebClient client(Config());
+  const std::string origins = "const other = '" + SameSiteUrl("") + "'; const third = '" + CrossSiteUrl("") +
+                              "'; const enc = encodeURIComponent;";
+
+  int before = gPreflights.load();
+  EXPECT_EQ(Out(client, origins + R"(
+    const json = { method: 'POST', body: '{}', headers: { 'content-type': 'application/json' } };
+    const auth = { headers: { authorization: 'x' } };
+    const sent = (url, init) => fetch(url, init).then(r => r.json())
+      .then(r => [r.method, r.headers['content-type'] ?? '', r.headers.authorization ?? ''], e => e.message);
+    Promise.all([
+      sent(other + '/api?acao=origin&acah=content-type&redirect=303&to=' + enc(third + '/api?acao=origin'), json),
+      sent('/redirect?to=' + enc(other + '/api?acao=*'), auth),
+      sent(other + '/api?acao=origin&acah=authorization&redirect=307&to=' + enc(third + '/api?acao=*'), auth),
+    ]).then(results => { out = results; }))"),
+            R"([["GET","",""],["GET","",""],["GET","",""]])");
+  // Only those of the first URL of the first and last requests.
+  EXPECT_EQ(gPreflights.load() - before, 2);
+
+  // The preflight of the new URL names the headers left, those before and after the removed ones too.
+  EXPECT_EQ(Out(client, origins + R"(
+    fetch('/redirect?status=307&to=' + enc(other + '/api?acao=*&acah=a-first,content-type,x-a'),
+      { method: 'POST', body: '{}', headers: { authorization: 'x', 'x-a': '1', 'content-type': 'text/x', 'a-first': '2' } })
+      .then(r => r.json()).then(r => { out = [r.headers['a-first'], r.headers['x-a'], r.headers.authorization ?? '']; }))"),
+            R"(["2","1",""])");
+  EXPECT_EQ(LastPreflightHeaders(), "a-first,content-type,x-a");
+
+  // A redirect to the same origin keeps them all.
+  before = gPreflights.load();
+  EXPECT_EQ(Out(client, origins + R"(
+    fetch(other + '/api?acao=origin&acah=authorization,content-type&redirect=307&to=' +
+        enc('/api?acao=origin&acah=authorization,content-type'),
+      { method: 'POST', body: '{}', headers: { authorization: 'x', 'content-type': 'application/json' } })
+      .then(r => r.json()).then(r => { out = [r.method, r.headers.authorization]; }))"),
+            R"(["POST","x"])");
+  EXPECT_EQ(gPreflights.load() - before, 2);
+  EXPECT_EQ(LastPreflightHeaders(), "authorization,content-type");
+}
+
 // The redirects of a request of a script are bounded by the maxRedirects of the HTTP client, also along the
 // preflights: beyond them, a network error.
 TEST(WebNetworkTest, RedirectsAreBounded) {
