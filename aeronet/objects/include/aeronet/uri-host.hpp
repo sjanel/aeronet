@@ -28,4 +28,9 @@ inline bool IsValidHostFieldValue(std::string_view value) noexcept {
   return value.empty() || IsValidHostAndPort(value);
 }
 
+/// Tell whether two valid uri-host [ ":" port ] (see IsValidHostAndPort()) name the same host and port in a URI of
+/// 'scheme': the case of the host is ignored, and an absent or empty port is the default one of http and https
+/// (RFC 3986 §6.2.2.1, §6.2.3).
+bool IsSameHostAndPort(std::string_view lhs, std::string_view rhs, std::string_view scheme) noexcept;
+
 }  // namespace aeronet::http

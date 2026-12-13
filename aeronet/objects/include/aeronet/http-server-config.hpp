@@ -221,8 +221,9 @@ struct HttpServerConfig {
   // is written whole and keeps its persistent connection. A streamed response (HttpResponseWriter) exceeding it while
   // it waits for the socket has its further writes rejected, its connection closing after flushing what is already
   // queued. HTTP/2 reads frames while its output waits for the socket, pausing while its wire-output queue is at the
-  // limit, and rejects new response work when retained output has exhausted the connection budget, and reads files
-  // ahead of the socket up to half of it. Default: 4 MiB per connection.
+  // limit, which a single response may exceed. It rejects a response larger than the limit, and new response work when
+  // the retained output has exhausted the connection budget, and reads files ahead of the socket up to half of it.
+  // Default: 4 MiB per connection.
   uint32_t maxOutboundBufferBytes{4U << 20U};  // 4 MiB
 
   // Upper bound (bytes) for the response buffers of a connection retained until the completion of their Linux

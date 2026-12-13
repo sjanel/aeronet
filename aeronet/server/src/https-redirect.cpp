@@ -102,7 +102,10 @@ bool BuildHttpsRedirectUrl(RawChars& out, const HttpRequestView& request, uint16
   if (!SetHttpsAuthority(out, hostHeader, targetPort)) {
     return false;
   }
-  AppendUrlEncodedPath(out, request.path());
+  // The targets of CONNECT (host:port) and of OPTIONS * are not paths: appended to the authority, they would change it.
+  if (request.path().starts_with('/')) {
+    AppendUrlEncodedPath(out, request.path());
+  }
   char querySep = '?';
   for (const auto& [key, value] : request.queryParamsRange()) {
     AppendUrlEncodedQueryParam(out, querySep, key, value);

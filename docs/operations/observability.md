@@ -56,7 +56,9 @@ server.setMetricsCallback([](const RequestMetrics& metrics) {
 
 `status` is the status sent, here as in the access log, the `http.request` span and the HTTP/2 stream metrics: for a streamed response, the one of its head, set by the handler or changed by the response middleware. A response cut by the time its handler returns, the client being told that it is incomplete (see [Streaming responses](../guides/streaming-responses.md#errors)), is recorded as a `500` whatever its head: a handler throwing after the head, a body not matching its declared length, a failing compression, a write error, or an HTTP/2 stream reset over the pending-output limit.
 
-A request answered by an error of the server (`400`, `408`, `413`, `417`...) is recorded too, here and in the access log, once its head is parsed. An HTTP/1.1 head that is malformed, too large or not received in time has no request to record: `setParserErrorCallback()` reports its status.
+A request answered by an error of the server (`400`, `408`, `413`, `417`...) is recorded too, here and in the access log, once its head is parsed. An HTTP/1.1 head that is malformed, too large or not received in time has no request to record: `setParserErrorCallback()` reports its status. An HTTP/2 request refused for its method (`501`), `:path`, `:authority` or `host` (`400`) is not recorded either.
+
+A CONNECT request is recorded once answered, with its target (`host:port`) as path: for an established [tunnel](../protocols/connect.md), with `200` and the time taken to connect to the target, not the duration of the tunnel.
 
 An accepted WebSocket upgrade is recorded once answered, with `101`: its duration is the one of the handshake, not of the WebSocket connection that follows (see [WebSocket](../protocols/websocket.md#upgrade-handshake)).
 

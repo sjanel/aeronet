@@ -150,7 +150,7 @@ server.setExpectationHandler([](const HttpRequestView& /*request*/, std::string_
 });
 ```
 
-The handler runs on the event-loop thread, so it must be fast. An `Interim` result with a status outside `1xx`, or `101 Switching Protocols`, after which the connection would no longer speak HTTP/1.1, is a programming error, answered `500`. `MultiHttpServer::setExpectationHandler()` installs a handler on every worker.
+The handler is only called for HTTP/1.1 requests: over HTTP/2, `100-continue` is honored (see [Expectations](../guides/requests.md#expectations)) and the other tokens are ignored, without `417`. It runs on the event-loop thread, so it must be fast. An `Interim` result with a status outside `1xx`, or `101 Switching Protocols`, after which the connection would no longer speak HTTP/1.1, is a programming error, answered `500`. `MultiHttpServer::setExpectationHandler()` installs a handler on every worker.
 
 ## Tests
 

@@ -1143,7 +1143,42 @@ void SetSmallResponseRoute(test::TestServer& server) {
   });
 }
 
+// Tells whether 'nbRequests' responses were received, each one a 200 with its whole body of 'bodySize' bytes.
+bool AllAnswered200(const SlowDownload& client, std::size_t nbRequests, std::size_t bodySize) {
+  return client.responses.size() == nbRequests &&
+         std::ranges::all_of(client.responses, [bodySize](const auto& idAndResponse) {
+           const SlowDownload::Response& response = idAndResponse.second;
+           return response.ended && response.status == "200" && response.body.size() == bodySize;
+         });
+}
+
 }  // namespace
+
+TEST(Http2Core, ResponsesExceedingTheOutputLimitTogetherAreAllSent) {
+  // With the default limits, 100 responses of 100 KB requested at once by a client reading them: only those fitting in
+  // maxOutboundBufferBytes (4 MiB) together were sent, the 59 others being answered 503.
+  static constexpr uint32_t kNbRequests = 100;
+  static constexpr std::size_t kBodySize = 100000;
+  static_assert(kNbRequests * kBodySize < SlowDownload::kWindowSize);
+  ASSERT_GT(kNbRequests * kBodySize, 2UL * HttpServerConfig{}.maxOutboundBufferBytes);
+  test::TestServer server(HttpServerConfig{}.withHttp2(Http2Config{}.withEnableH2c(true)));
+  server.router().setPath(http::Method::GET, "/body",
+                          [](const HttpRequestView& req) { return req.makeResponse(std::string(kBodySize, 'b')); });
+
+  SlowDownload client(server.port());
+  client.pause = std::chrono::milliseconds{0};
+  client.h2.roundTrip();
+  for (uint32_t requestPos = 0; requestPos < kNbRequests; ++requestPos) {
+    client.h2.queueRequest(1U + (2U * requestPos), http::Method::GET, "/body", true);
+  }
+  client.h2.writePending();
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+  while (!AllAnswered200(client, kNbRequests, kBodySize) && std::chrono::steady_clock::now() < deadline &&
+         client.read(1)) {
+  }
+  EXPECT_TRUE(AllAnswered200(client, kNbRequests, kBodySize));
+}
 
 TEST(Http2Core, FramesLeftAtTheOutputLimitAreProcessedWithoutMoreInput) {
   // The responses then the PING acknowledgements bring the output to maxOutboundBufferBytes before the frames of a
@@ -1168,7 +1203,7 @@ TEST(Http2Core, FramesLeftAtTheOutputLimitAreProcessedWithoutMoreInput) {
   }
   client.h2.writePending();
 
-  // The requests may be answered 503 at the output limit, but all are answered.
+  // All are answered, although their responses exceed the output limit together.
   const auto nbEnded = [&client] {
     return std::ranges::count_if(client.responses,
                                  [](const auto& idAndResponse) { return idAndResponse.second.ended; });
@@ -1179,7 +1214,7 @@ TEST(Http2Core, FramesLeftAtTheOutputLimitAreProcessedWithoutMoreInput) {
     client.h2.receive(std::chrono::milliseconds{20});
   }
 
-  EXPECT_EQ(nbEnded(), kNbRequests);
+  EXPECT_TRUE(AllAnswered200(client, kNbRequests, kSmallResponseSize));
   EXPECT_EQ(client.h2.nbPingAcks, nbPingAcksBefore + kNbPings);
 }
 
@@ -1208,7 +1243,7 @@ TEST(Http2Core, FramesLeftAtTheOutputLimitAreProcessedOnceASlowReaderReadsTheOut
   while (nbEnded() < kNbRequests && std::chrono::steady_clock::now() < deadline && client.read(1)) {
   }
 
-  EXPECT_EQ(nbEnded(), kNbRequests);
+  EXPECT_TRUE(AllAnswered200(client, kNbRequests, kSmallResponseSize));
 }
 
 TEST(Http2Core, HalfCloseBehindRequestsLeftAtTheOutputLimitStillGetsTheirResponses) {
@@ -1231,9 +1266,7 @@ TEST(Http2Core, HalfCloseBehindRequestsLeftAtTheOutputLimitStillGetsTheirRespons
   }
 
   EXPECT_FALSE(client.goAwayReceived) << ErrorCodeName(client.goAwayErrorCode);
-  EXPECT_EQ(
-      std::ranges::count_if(client.responses, [](const auto& idAndResponse) { return idAndResponse.second.ended; }),
-      kNbRequests);
+  EXPECT_TRUE(AllAnswered200(client, kNbRequests, kSmallResponseSize));
 }
 
 TEST(Http2Core, StreamedResponseLargerThanTheOutputLimitsIsWrittenWhileItsHandlerRuns) {

@@ -240,6 +240,8 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
     DecodedHeaders::Storage storage{DecodedHeaders::kStorageInitialCapacity};
     // Read position of the body for readBody() / hasMoreBody().
     HttpRequestView::AggregatedBodyContext bodyContext;
+    // Whether its request middleware ran before 100 Continue was sent for its body: it does not run again with it.
+    bool requestMiddlewareRan{false};
   };
 
   using StreamRequestPtr = std::unique_ptr<StreamRequest>;
@@ -365,6 +367,10 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// Forgets the pending send of a stream about to be erased, if any.
   void releasePendingSend(uint32_t streamId, const StreamState& state) noexcept;
 
+  /// Whether a response is refused (see sendResponse()) for the memory that the connection would retain: it exceeds the
+  /// limit of its stream or of the connection on its own, the output already reached the latter, or bytes waiting for
+  /// the credit of the client leave too little room. Otherwise, it may take the output over the limit of the connection
+  /// once, the input waiting meanwhile (see outputBlocksInput()).
   [[nodiscard]] bool responseExceedsPendingLimits(uint32_t streamId, const HttpResponse& response, bool isHeadMethod);
 
   /// Handle a trailing HEADERS block on an already-open request stream: request trailers (RFC 9113 §8.1).
@@ -428,6 +434,19 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// Route a completed request and answer it through the request pipeline (see RequestPipeline).
   void dispatchRequest(StreamsMap::iterator it);
 
+  /// Answer a routed request, with a body of 'bodySize' bytes (0 if not known yet), unless its handler has to: limits
+  /// of its route, OPTIONS and TRACE, request middleware (run once per request, see
+  /// StreamRequest::requestMiddlewareRan) and requests without handler. None of them reads its body: it may not be
+  /// received yet.
+  /// @return Whether the request was answered, its stream then being released.
+  [[nodiscard]] bool answerBeforeHandler(StreamsMap::iterator it, const Router::RoutingResult& routingResult,
+                                         std::size_t bodySize);
+
+  /// Run the response middleware on the response to the routed request of a stream, then finalize and send it (see
+  /// finalizeAndSendResponse()).
+  void sendPipelineResponse(StreamsMap::iterator it, const Router::RoutingResult& routingResult,
+                            HttpResponse&& response);
+
   /// Answer the request of a stream with its redirect to https (see HttpServerConfig::httpsRedirect), before its body
   /// is received: the stream is then reset (NO_ERROR) if the client did not end it.
   void answerHttpsRedirect(StreamsMap::iterator it);
@@ -445,7 +464,8 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   // Whether the client of the established tunnel of the stream ended its side (END_STREAM).
   [[nodiscard]] bool tunnelClientEnded(uint32_t streamId);
 
-  /// Emit metrics, account the request in the server statistics and end its trace span.
+  /// Emit metrics, account the request in the server statistics and end its trace span. Called once for each request
+  /// answered, except the ones refused before their head is valid (501 and 400, not recorded over HTTP/1.1 either).
   void onRequestCompleted(HttpRequestView& request, http::StatusCode status);
 
   /// What sendResponse() sent.

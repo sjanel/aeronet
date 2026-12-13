@@ -3394,6 +3394,17 @@ TEST(HttpsRedirectIntegration, RedirectsToHttps) {
       },
       {8443, http::StatusCodeMovedPermanently, "GET", "/a", "[::1]:80", "", "https://[::1]:8443/a"},
       {443, http::StatusCodeMovedPermanently, "HEAD", "/x", "example.com", "", "https://example.com/x"},
+      // Their targets are not paths: they are not appended to the host.
+      {
+          8443,
+          http::StatusCodeMovedPermanently,
+          "CONNECT",
+          "a.example:443",
+          "a.example:443",
+          "",
+          "https://a.example:8443",
+      },
+      {443, http::StatusCodeMovedPermanently, "OPTIONS", "*", "example.com", "", "https://example.com"},
   };
   for (const Case& tc : kCases) {
     SCOPED_TRACE(tc.location);

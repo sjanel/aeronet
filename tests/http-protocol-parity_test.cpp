@@ -259,6 +259,42 @@ TEST_P(ProtocolParity, ShortCircuitGoesThroughResponseMiddleware) {
   EXPECT_EQ(handlerCalls.load(), 0);
 }
 
+// A request with 'Expect: 100-continue' runs its request middleware once, before its body is sent, and its handler gets
+// the body. One answered by the middleware does not need its body.
+TEST_P(ProtocolParity, ExpectContinueRunsTheRequestMiddlewareOnceBeforeTheBody) {
+  std::atomic<int> middlewareCalls{0};
+  std::atomic<int> handlerCalls{0};
+  ts.router().addRequestMiddleware([&middlewareCalls](HttpRequestView& req) {
+    ++middlewareCalls;
+    if (req.headerValueOrEmpty(http::Authorization).empty()) {
+      return MiddlewareResult::ShortCircuit(HttpResponse(http::StatusCodeUnauthorized));
+    }
+    return MiddlewareResult::Continue();
+  });
+  ts.router().setPath(http::Method::POST, "/items/{id}", [&handlerCalls](const HttpRequestView& req) {
+    ++handlerCalls;
+    return HttpResponse(Format("{}|{}", req.pathParamValueOrEmpty("id"), req.body()));
+  });
+
+  const auto refused = send(http::Method::POST, "/items/42", [](auto& req) {
+    req.headerAddLine(http::Expect, http::h100_continue);
+    req.body("data");
+  });
+  EXPECT_EQ(refused.status(), http::StatusCodeUnauthorized);
+  EXPECT_EQ(middlewareCalls.load(), 1);
+  EXPECT_EQ(handlerCalls.load(), 0);
+
+  const auto accepted = send(http::Method::POST, "/items/42", [](auto& req) {
+    req.headerAddLine(http::Expect, http::h100_continue);
+    req.headerAddLine(http::Authorization, "Bearer token");
+    req.body("data");
+  });
+  EXPECT_EQ(accepted.status(), http::StatusCodeOK);
+  EXPECT_EQ(accepted.bodyInMemory(), "42|data");
+  EXPECT_EQ(middlewareCalls.load(), 2);
+  EXPECT_EQ(handlerCalls.load(), 1);
+}
+
 TEST_P(ProtocolParity, MiddlewareMetricsCallbackFires) {
   std::atomic<int> nbPre{0};
   std::atomic<int> nbPost{0};
