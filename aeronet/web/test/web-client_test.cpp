@@ -23,6 +23,7 @@
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-status-code.hpp"
+#include "aeronet/sys-test-support.hpp"
 #include "aeronet/test_server_fixture.hpp"
 #include "aeronet/web-client-config.hpp"
 #include "aeronet/web-page.hpp"
@@ -699,6 +700,119 @@ TEST(WebClientTest, StorageOfEachOrigin) {
   EXPECT_FALSE(second.evaluate("localStorage.key(Symbol())"));
   EXPECT_FALSE(second.evaluate("Object.getPrototypeOf(localStorage).getItem.call({}, 'k')"));
 }
+
+// The items of a storage are also its properties.
+TEST(WebClientTest, StorageItemsAreProperties) {
+  WebClient client;
+  WebPage page = test::Navigate(client, Page("<p>"));
+  EXPECT_EQ(test::Eval(page,
+                       "localStorage.theme = 'dark'; localStorage['é'] = 1; localStorage[0] = 'zero';"
+                       "[localStorage.getItem('theme'), localStorage.getItem('é'), localStorage.getItem('0'), "
+                       "localStorage.theme, localStorage.missing === undefined, localStorage.length]"),
+            R"(["dark","1","zero","dark",true,3])");
+  EXPECT_EQ(test::Eval(page,
+                       "localStorage.setItem('a', 'x'); localStorage.theme += '!';"
+                       "[localStorage.a, localStorage.theme, 'a' in localStorage, Object.hasOwn(localStorage, 'a'), "
+                       "Object.keys(localStorage), Object.entries(localStorage)[1], localStorage.key(1)]"),
+            R"(["x","dark!",true,true,["0","a","theme","é"],["a","x"],"a"])");
+  EXPECT_EQ(test::Eval(page,
+                       "delete localStorage.a; delete localStorage.missing;"
+                       "[localStorage.getItem('a'), 'a' in localStorage, localStorage.length, sessionStorage.length]"),
+            "[null,false,3,0]");
+  WebPage next = test::Navigate(client, Page("<p>next</p>"));
+  EXPECT_EQ(test::Eval(next, "localStorage.theme"), R"("dark!")");
+}
+
+// The names of the prototype chain of a storage hide its items, its symbols are ordinary properties, and only values
+// can be defined on it.
+TEST(WebClientTest, StoragePropertiesOfThePrototypeChainAndSymbols) {
+  WebClient client;
+  WebPage page = test::Navigate(client, Page("<p>"));
+  EXPECT_EQ(
+      test::Eval(page,
+                 "localStorage.getItem = 'g'; localStorage.setItem('key', 'k');"
+                 "const deleted = delete localStorage.key;"
+                 "[typeof localStorage.getItem, localStorage.getItem('getItem'), typeof localStorage.key, deleted, "
+                 "localStorage.getItem('key'), Object.keys(localStorage), localStorage.length]"),
+      R"(["function","g","function",true,"k",[],2])");
+  EXPECT_EQ(test::Eval(page,
+                       "const symbol = Symbol(); localStorage[symbol] = 1;"
+                       "const read = [localStorage[symbol], Object.getOwnPropertySymbols(localStorage).length];"
+                       "delete localStorage[symbol]; delete localStorage[Symbol()];"
+                       "const child = Object.create(localStorage); child.mine = 'm';"
+                       "[...read, localStorage[symbol] === undefined, localStorage.length, child.mine]"),
+            R"([1,1,true,2,"m"])");
+  EXPECT_EQ(test::Eval(page,
+                       "Object.defineProperty(localStorage, 'd', { value: 2 });"
+                       "const refused = [{ get: () => 1 }, { enumerable: true }].map("
+                       "  d => Reflect.defineProperty(localStorage, 'e', d));"
+                       "let error; try { Object.defineProperty(localStorage, 'e', { get: () => 1 }) } "
+                       "catch (e) { error = e.name }"
+                       "[localStorage.getItem('d'), ...refused, error, localStorage.getItem('e')]"),
+            R"(["2",false,false,"TypeError",null])");
+}
+
+// The assignments to a storage fail as setItem() does, and a prototype which is a Proxy can fail or change the items.
+TEST(WebClientTest, StoragePropertyErrors) {
+  WebClient client;
+  WebPage page = test::Navigate(client, Page("<p>"));
+  EXPECT_EQ(
+      test::Eval(page,
+                 "const errorOf = f => { try { f() } catch (e) { return e.name } return null };"
+                 "[errorOf(() => localStorage.big = 'x'.repeat(6 << 20)), "
+                 "errorOf(() => localStorage.a = { toString() { throw new RangeError() } }), localStorage.length]"),
+      R"(["QuotaExceededError","RangeError",0])");
+  EXPECT_EQ(test::Eval(page,
+                       "const prototype = Object.getPrototypeOf(localStorage);"
+                       "localStorage.a = 'x'; localStorage.b = 'y';"
+                       "Object.setPrototypeOf(localStorage, new Proxy(prototype, "
+                       "  { has() { throw new SyntaxError() } }));"
+                       "const failed = [errorOf(() => localStorage.a), errorOf(() => delete localStorage.a), "
+                       "errorOf(() => Object.keys(localStorage))];"
+                       "Object.setPrototypeOf(localStorage, new Proxy(prototype, "
+                       "  { has(target, key) { prototype.removeItem.call(localStorage, key); return false } }));"
+                       "const gone = localStorage.a === undefined;"
+                       "Object.setPrototypeOf(localStorage, prototype);"
+                       "[...failed, gone, localStorage.getItem('a'), localStorage.getItem('b')]"),
+            R"(["SyntaxError","SyntaxError","SyntaxError",true,null,"y"])");
+}
+
+// Beyond the memory limit of the page, reading, defining and listing the properties of a storage throw.
+TEST(WebClientTest, StoragePropertiesBeyondTheMemoryLimit) {
+  WebClient client(WebClientConfig{.maxScriptMemory = std::size_t{16} << 20U});
+  WebPage page = test::Navigate(client, Page("<p>"));
+  test::Eval(page,
+             "for (let i = 0; i < 20000; ++i) localStorage['k' + i] = '';"
+             "localStorage.big = 'x'.repeat(3 << 20);"
+             "const longName = 'é'.repeat(1 << 20);"
+             "const hold = []; let reserve = new ArrayBuffer(1 << 16); 0");
+  // Fills the heap but for 64 to 128 KiB, less than any of the accesses needs.
+  for (std::size_t size = std::size_t{4} << 20U; size >= (std::size_t{1} << 16U); size /= 2) {
+    while (page.evaluate("hold.push(new ArrayBuffer(" + std::to_string(size) + ")); 0")) {
+    }
+  }
+  test::Eval(page, "reserve = null; 0");
+  for (const std::string_view access :
+       {"localStorage.big", "localStorage[longName]", "Object.defineProperty(localStorage, longName, { value: 'v' })",
+        "Object.keys(localStorage)"}) {
+    EXPECT_FALSE(page.evaluate(access)) << access;
+  }
+  EXPECT_EQ(test::Eval(page, "hold.length = 0; localStorage.length"), "20001");
+}
+
+#if AERONET_WANT_MALLOC_OVERRIDES
+// The memory exhaustion of the process is an error of the script too: the item keeps its value.
+TEST(WebClientTest, StoragePropertyAllocationFailure) {
+  WebClient client;
+  WebPage page = test::Navigate(client, Page("<p>"));
+  test::Eval(page, "localStorage.a = 'kept'; const big = 'x'.repeat(2 << 20); 0");
+  test::FailReallocsOfAtLeast(1UL << 20U);
+  const auto failed = page.evaluate("localStorage.a = big");
+  test::ResetToSysRealloc();
+  EXPECT_FALSE(failed);
+  EXPECT_EQ(test::Eval(page, "localStorage.a"), R"("kept")");
+}
+#endif
 
 // The bindings of the storage need a storage object, and propagate the exceptions of their conversions.
 TEST(WebClientTest, StorageErrors) {
