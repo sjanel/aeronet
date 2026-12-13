@@ -5,6 +5,7 @@
 #include <string>
 #include <string_view>
 
+#include "aeronet/chrono-lite.hpp"
 #include "aeronet/html-document.hpp"
 #include "aeronet/html-element.hpp"
 #include "aeronet/test_server_fixture.hpp"
@@ -352,7 +353,27 @@ TEST_F(WebDomTest, Document) {
             R"(["The title","complete","UTF-8",null,true,true,true,true,"CSS1Compat",false,"visible","text/html",)"
             R"("",true,true,"127.0.0.1"])");
   EXPECT_EQ(eval("document.title = 'New'; document.title"), R"("New")");
-  EXPECT_EQ(eval("document.querySelector('title').remove(); document.title = 'none'; document.title"), R"("")");
+  // A missing <title> is appended to <head>. The <title> of an SVG is not the one of the document.
+  EXPECT_EQ(eval("document.querySelector('title').remove();"
+                 "document.body.insertAdjacentHTML('afterbegin', '<svg><title>icon</title></svg>');"
+                 "const missing = document.title; document.title = 'added';"
+                 "[missing, document.title, document.head.lastChild.outerHTML, "
+                 "document.querySelector('svg title').textContent]"),
+            R"(["","added","<title>added</title>","icon"])");
+  EXPECT_EQ(eval("const other = new DOMParser().parseFromString('', 'text/html'); other.title = 'parsed';"
+                 "[other.title, other.head.innerHTML, document.title]"),
+            R"(["parsed","<title>parsed</title>","added"])");
+  // Only the ASCII whitespace is stripped and collapsed.
+  EXPECT_EQ(eval("document.title = ' \\t\\u00a0a \\n\\u00a0 b\\u3000\\f '; document.title"),
+            "\"\u00a0a \u00a0 b\u3000\"");
+  // Nor is an HTML <title> before it in an SVG left out.
+  EXPECT_EQ(eval("document.getElementById('fo').innerHTML = '<title>html</title>';"
+                 "document.head.querySelector('title').remove(); document.title"),
+            R"("html")");
+  EXPECT_EQ(errorName("Object.create(document).title"), R"("TypeError")");
+  EXPECT_EQ(eval("document.getElementById('fo').innerHTML = ''; 0"), "0");
+  // Nowhere to put it.
+  EXPECT_EQ(eval("document.head.remove(); document.title = 'none'; document.title"), R"("")");
 }
 
 TEST_F(WebDomTest, NoscriptIsText) {
@@ -451,6 +472,22 @@ TEST_F(WebDomTest, PreludeElementHelpers) {
   EXPECT_EQ(eval("JSON.stringify(Object.getOwnPropertyDescriptor(data, 'someValue')) + "
                  "Object.getOwnPropertyDescriptor(data, 'none')"),
             R"("{\"value\":\"5\",\"writable\":true,\"enumerable\":true,\"configurable\":true}undefined")");
+  EXPECT_EQ(eval("[String(data), data + '', data.hasOwnProperty('someValue'), data.hasOwnProperty('none'), "
+                 "'toString' in data]"),
+            R"(["[object DOMStringMap]","[object DOMStringMap]",true,false,true])");
+  EXPECT_EQ(eval("data.toString = 'mine'; const own = [data.toString, data.hasOwnProperty('toString')];"
+                 "delete data.toString; [...own, String(data)]"),
+            R"(["mine",true,"[object DOMStringMap]"])");
+  // A property defined with a value is an attribute, a symbol is not.
+  EXPECT_EQ(eval("Object.defineProperty(data, 'definedKey', {value: 1}); const symbol = Symbol('s');"
+                 "Object.defineProperty(data, symbol, {value: 2, configurable: true});"
+                 "const defined = [data.definedKey, document.getElementById('root').getAttribute('data-defined-key'), "
+                 "data[symbol]];"
+                 "delete data.definedKey; [...defined, 'definedKey' in data]"),
+            R"(["1","1",2,false])");
+  EXPECT_EQ(errorName("Object.defineProperty(document.body.dataset, 'accessor', {get: () => 1, configurable: true})"),
+            R"("TypeError")");
+  EXPECT_EQ(eval("'accessor' in document.body.dataset"), "false");
 
   EXPECT_EQ(eval("const style = document.body.style; style.display = 'none'; style.setProperty('color', 'red');"
                  "style.setProperty('empty', null); [style.display, style.getPropertyValue('color'), "
@@ -543,7 +580,19 @@ TEST_F(WebDomTest, Events) {
   EXPECT_EQ(
       eval("event.cancelBubble = true; first.dispatchEvent(event); [event.cancelBubble, event.composedPath()[0] === "
            "first, event.composedPath().length, Event.AT_TARGET]"),
-      "[true,true,6,2]");
+      "[false,true,6,2]");
+  // The propagation is stopped for one dispatch only, and an event being dispatched cannot be dispatched.
+  EXPECT_EQ(eval("order = []; const again = new Event('again', {bubbles: true});"
+                 "first.addEventListener('again', e => { order.push(1); e.stopImmediatePropagation(); }, {once: true});"
+                 "first.addEventListener('again', () => order.push(2));"
+                 "root.addEventListener('again', () => order.push(3));"
+                 "first.dispatchEvent(again); first.dispatchEvent(again); order"),
+            "[1,2,3]");
+  EXPECT_EQ(eval("order = []; first.addEventListener('nested', e => { e.stopPropagation();"
+                 " try { document.dispatchEvent(e); } catch (error) { order.push(error.name); } });"
+                 "root.addEventListener('nested', () => order.push('root'));"
+                 "first.dispatchEvent(new Event('nested', {bubbles: true})); order"),
+            R"(["InvalidStateError"])");
   EXPECT_EQ(eval("first.onfalse = () => false; const falseEvent = new Event('false', {cancelable: true});"
                  "first.dispatchEvent(falseEvent); falseEvent.defaultPrevented"),
             "true");
@@ -564,6 +613,79 @@ TEST_F(WebDomTest, Events) {
   EXPECT_EQ(eval("first.addEventListener('x', null); new CustomEvent('c').detail"), "null");
   ASSERT_EQ(page.uncaughtErrors().size(), 1U);
   EXPECT_TRUE(page.uncaughtErrors()[0].starts_with("SyntaxError")) << page.uncaughtErrors()[0];
+}
+
+// An event of the page that a script dispatches again is no longer trusted.
+TEST_F(WebDomTest, DispatchedAgainEventsAreNotTrusted) {
+  WebPage other = test::Navigate(
+      client, test::PageUrl(gServer,
+                            "<script>var seen = []; addEventListener('load', e => { seen.push(e.isTrusted);"
+                            " saved = e; }, {once: true});</script>"));
+  EXPECT_EQ(test::Eval(other,
+                       "document.addEventListener('load', e => seen.push(e.isTrusted));"
+                       "document.dispatchEvent(saved); seen"),
+            "[true,false]");
+}
+
+// An event whose dispatch was stopped by a timeout can be dispatched by the next evaluate().
+TEST_F(WebDomTest, EventDispatchStoppedByATimeout) {
+  eval(
+      "var calls = 0; var stopped = new Event('stopped', {bubbles: true});"
+      "document.body.addEventListener('stopped', e => { if (++calls > 1) return; e.stopPropagation(); for (;;) {} });"
+      "document.addEventListener('stopped', () => calls += 10);");
+  EXPECT_FALSE(page.evaluate("document.body.dispatchEvent(stopped)", std::chrono::milliseconds{50}));
+  EXPECT_EQ(eval("[document.body.dispatchEvent(stopped), calls, stopped.eventPhase, stopped.currentTarget]"),
+            "[true,12,0,null]");
+  EXPECT_TRUE(page.uncaughtErrors().empty());
+}
+
+TEST_F(WebDomTest, EventListenerSignal) {
+  // Values other than signals are refused, also before the page uses AbortController.
+  EXPECT_EQ(errorName("window.addEventListener('x', () => {}, {signal: {}})"), R"("TypeError")");
+  eval(
+      "var log = []; var first = document.getElementById('first'); var controller = new AbortController();"
+      "var signal = controller.signal;"
+      "var send = (type, target = first) => { log = []; target.dispatchEvent(new Event(type, {bubbles: true}));"
+      "  return log; };");
+  EXPECT_EQ(errorName("first.addEventListener('x', () => {}, {signal: null})"), R"("TypeError")");
+  EXPECT_EQ(errorName("first.addEventListener('x', null, {signal: 'signal'})"), R"("TypeError")");
+  EXPECT_EQ(errorName("first.addEventListener('x', () => {}, {signal: Object.create(AbortSignal.prototype)})"),
+            R"("TypeError")");
+
+  eval(
+      "first.addEventListener('x', () => log.push('bubble'), {signal});"
+      "first.addEventListener('x', {handleEvent() { log.push('object'); }}, {signal, capture: true});"
+      "document.addEventListener('y', () => log.push('document'), {signal});"
+      "addEventListener('y', () => log.push('window'), {signal});"
+      "first.addEventListener('once', () => log.push('once'), {signal, once: true});"
+      "first.addEventListener('never', () => log.push('never'), {signal, once: true});"
+      // Removed, then added again without the signal.
+      "var readded = () => log.push('readded'); first.addEventListener('x', readded, {signal});"
+      "first.removeEventListener('x', readded); first.addEventListener('x', readded);"
+      // A second registration of the same listener is ignored, with its signal.
+      "var kept = () => log.push('kept'); first.addEventListener('x', kept);"
+      "first.addEventListener('x', kept, {signal});"
+      // Removed before the 'abort' event.
+      "signal.addEventListener('abort', () => log.push('not called'), {signal});"
+      "signal.addEventListener('abort', () => log.push('abort'));");
+  EXPECT_EQ(eval("send('x')"), R"(["bubble","object","readded","kept"])");
+  EXPECT_EQ(eval("send('y')"), R"(["document","window"])");
+  EXPECT_EQ(eval("[send('once'), send('once')].flat()"), R"(["once"])");
+  EXPECT_EQ(eval("log = []; controller.abort(); log"), R"(["abort"])");
+  EXPECT_EQ(eval("send('x')"), R"(["readded","kept"])");
+  EXPECT_EQ(eval("[send('y'), send('never')].flat()"), "[]");
+
+  // An aborted signal adds nothing.
+  EXPECT_EQ(eval("first.addEventListener('z', () => log.push('z'), {signal}); send('z')"), "[]");
+
+  // Aborted during a dispatch: the next listeners of the signal are not called.
+  eval(
+      "const during = new AbortController(); const any = AbortSignal.any([during.signal]);"
+      "first.addEventListener('d', () => { log.push('abort'); during.abort(); });"
+      "first.addEventListener('d', () => log.push('removed'), {signal: any});"
+      "first.addEventListener('d', () => log.push('last'));");
+  EXPECT_EQ(eval("send('d')"), R"(["abort","last"])");
+  EXPECT_TRUE(page.uncaughtErrors().empty());
 }
 
 TEST_F(WebDomTest, ChangesOfTheDocumentFromCppAreVisible) {

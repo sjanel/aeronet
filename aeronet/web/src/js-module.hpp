@@ -32,8 +32,9 @@ void InstallModuleLoader(Page& page) noexcept;
 [[nodiscard]] ModuleRun RunExternalModule(Page& page, std::string_view url, RequestCredentials credentials);
 
 // Runs the inline module script 'code' (null-terminated at its size, admitted by the caller in
-// WebClientConfig::maxScriptBytes), its imports fetched with 'credentials'. Throws std::bad_alloc on memory exhaustion
-// of the C++ code.
-[[nodiscard]] ModuleRun RunInlineModule(Page& page, std::string_view code, RequestCredentials credentials);
+// WebClientConfig::maxScriptBytes) named 'name' (see Page::newScriptName()), its imports fetched with 'credentials'.
+// Throws std::bad_alloc on memory exhaustion of the C++ code.
+[[nodiscard]] ModuleRun RunInlineModule(Page& page, const char* name, std::string_view code,
+                                        RequestCredentials credentials);
 
 }  // namespace aeronet::internal

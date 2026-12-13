@@ -210,8 +210,10 @@ Page::Page(WebSession& session, std::string_view url, http::StatusCode status, s
       _engine(JsLimits{session.config.maxScriptMemory, session.config.maxScriptStackSize}),
       _timers(_engine.context(), _memory, session.config.maxTimerDelay.count(), session.config.maxIntervalRuns) {
   std::ranges::fill(_lazyParts, JS_UNDEFINED);
-  if (const HtmlElement base = _document.querySelector("base[href]")) {
-    _baseUrl.assign(resolveUrl(base.attribute("href")));
+  if (_document.encoding().starts_with("UTF-16")) {
+    _base.documentChanged();  // its tags do not show in its bytes
+  } else {
+    _base.parsingHtml(html);
   }
   JS_SetContextOpaque(context(), this);
   JS_SetHostPromiseRejectionTracker(_engine.runtime(), &TrackRejection, this);
@@ -222,6 +224,17 @@ Page::Page(WebSession& session, std::string_view url, http::StatusCode status, s
 }
 
 Page::~Page() = default;
+
+void Page::elementCreated(lxb_dom_node_t* pElement) {
+  _base.elementCreated(pElement);
+  _scripts.elementCreated(pElement);
+}
+
+void Page::setUrl(std::string_view url) {
+  // A <base href> set before is resolved against the former URL: 'url' was resolved against its URL.
+  assert(!_base.changed());
+  _url.assign(url);
+}
 
 void Page::installBindings() {
   // The setup runs the code of aeronet only: no deadline.
@@ -341,7 +354,7 @@ bool Page::startNavigation(std::string_view url, std::string_view input) {
     log::debug("[js {}] navigation to {} ignored: not an http or https URL", this->url(), url);
   } else if (url.contains('#') && WithoutFragment(url) == WithoutFragment(this->url())) {
     // A navigation to a fragment of the document only changes the URL (HTML "navigate to a fragment").
-    _url.assign(url);
+    setUrl(url);
   } else {
     _pendingNavigation.assign(url);
   }
@@ -362,7 +375,7 @@ bool Page::replaceUrl(std::string_view input) {
     return false;
   }
 
-  _url.assign(url);
+  setUrl(url);
   return true;
 }
 
@@ -377,7 +390,7 @@ bool Page::runNextTimer() {
   JsValue result;
   if (JS_IsString(task.callback)) {
     const JsString code(pCtx, task.callback);
-    result = code.failed() ? JsValue(pCtx, JS_EXCEPTION) : _engine.eval(code.view(), _url.c_str());
+    result = code.failed() ? JsValue(pCtx, JS_EXCEPTION) : _engine.eval(code.view(), newScriptName());
   } else {
     const JsValue global(pCtx, JS_GetGlobalObject(pCtx));
     result =
@@ -570,7 +583,7 @@ bool Page::startScript(lxb_dom_node_t* pScript) {
     case ScriptQueue::Start::Inline:
       // It runs inside the native function that inserted it.
       setCode(script.textContent(_htmlBuffer));
-      return !admitCode("inline") || runCode(pScript, _url.c_str(), false, true);
+      return !admitCode("inline") || runCode(pScript, newScriptName(), false, true);
     // What their preparation reads: a later change of their attributes or text does not change what runs.
     case ScriptQueue::Start::External:
       return queueInsertedScript({
@@ -582,7 +595,7 @@ bool Page::startScript(lxb_dom_node_t* pScript) {
       });
     case ScriptQueue::Start::Module:
       return queueInsertedScript({
-          .url = script.hasAttribute("src") ? scriptUrl(script) : std::string_view{},
+          .url = script.hasAttribute("src") ? scriptUrl(script) : std::string_view(newScriptName()),
           .text = script.hasAttribute("src") ? std::string_view{} : script.textContent(_htmlBuffer),
           .pScript = pScript,
           .credentials = ModuleCredentials(script),
@@ -620,7 +633,7 @@ void Page::runParserScript(const ScriptQueue::ParserScript& parserScript) {
       runExternalModule(pScript, scriptUrl(script), ModuleCredentials(script));
     } else {
       setCode(script.textContent(_htmlBuffer));
-      runInlineModule(pScript, ModuleCredentials(script));
+      runInlineModule(pScript, newScriptName(), ModuleCredentials(script));
     }
     return;
   }
@@ -630,7 +643,7 @@ void Page::runParserScript(const ScriptQueue::ParserScript& parserScript) {
   }
   setCode(script.textContent(_htmlBuffer));
   if (admitCode("inline")) {
-    static_cast<void>(runCode(pScript, _url.c_str(), true, false));
+    static_cast<void>(runCode(pScript, newScriptName(), true, false));
     flushDocumentWrite(pScript);
   }
 }
@@ -639,7 +652,8 @@ void Page::runInsertedScript(const ScriptQueue::InsertedScript& script) {
   _memory.release(script.url.size() + script.text.size());
   if (script.kind == ScriptQueue::Inserted::InlineModule) {
     setCode(script.text);
-    runInlineModule(script.pScript, script.credentials);
+    // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage)
+    runInlineModule(script.pScript, setCodeFilename(script.url).data(), script.credentials);
     return;
   }
   if (!_requests.admit(session().config.maxRequests)) {
@@ -665,12 +679,12 @@ void Page::runExternalModule(lxb_dom_node_t* pScript, std::string_view url, Requ
   dispatchEvent(pScript, run == ModuleRun::FetchFailed ? "error" : "load", false);
 }
 
-void Page::runInlineModule(lxb_dom_node_t* pScript, RequestCredentials credentials) {
+void Page::runInlineModule(lxb_dom_node_t* pScript, const char* name, RequestCredentials credentials) {
   if (!admitCode("inline module")) {
     return;
   }
   const RunningScript running(_scripts, nullptr, false);
-  if (RunInlineModule(*this, std::string_view(_code), credentials) == ModuleRun::FetchFailed) {
+  if (RunInlineModule(*this, name, std::string_view(_code), credentials) == ModuleRun::FetchFailed) {
     dispatchEvent(pScript, "error", false);
   }
 }
@@ -790,6 +804,7 @@ void Page::flushDocumentWrite(lxb_dom_node_t* pScript) {
   }
 
   // A failed allocation ends the navigation, and the page with its output: it is only cleared on the other paths.
+  parsingHtml(written);
   HtmlNodeAccess::Element(pScript).insertAdjacentHtml(HtmlInsertPosition::AfterEnd, written);
 
   written.clear();
@@ -817,7 +832,8 @@ Page::Refresh Page::findRefresh() {
         !ParseRefresh(meta.attribute("content"), seconds, target)) {
       return true;
     }
-    refresh.url.assign(resolveUrl(target));
+    // Without URL, the document itself (HTML "shared declarative refresh steps"), not its base URL.
+    refresh.url.assign(target.empty() ? url() : resolveUrl(target));
     refresh.delay = seconds * 1000;
     return false;  // the first one only
   });
@@ -916,6 +932,7 @@ Page::Outcome Page::run(std::string_view selector, LoadState until, SteadyClock:
 
 std::expected<std::string, std::string> Page::evaluate(std::string_view script, std::chrono::milliseconds timeout) {
   _engine.enter(DeadlineIn(timeout));
+  _base.documentChanged();  // the C++ code had access to it since the last script
 
   JSContext* pCtx = context();
 

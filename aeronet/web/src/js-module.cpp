@@ -43,17 +43,23 @@ std::string_view ResolveSpecifier(UrlResolver& resolver, std::string_view base, 
   return resolver.resolve({}, specifier);
 }
 
-// Whether the script or module named 'name' (its file name) was fetched: not an inline script of the document (named
-// after it), nor code without URL (evaluate(), Function()).
-bool IsExternal(Page& page, std::string_view name) noexcept { return name != page.url() && IsHttpUrl(name); }
+// Whether the script or module named 'name' (its file name) was fetched: not a script of the document (named after
+// it), nor code without URL (evaluate(), Function()).
+bool IsExternal(const Page& page, std::string_view name) noexcept {
+  return IsHttpUrl(name) && page.scriptBaseUrl(name).empty();
+}
 
 // The base URL of the imports of the script or module named 'name': the URL of the response of a redirected module,
-// 'name' for another external one, else the base URL of the document.
-std::string_view BaseUrlOf(Page& page, std::string_view name) noexcept {
+// the base URL that the document had when a script of it was prepared, 'name' for an external one, and the base URL of
+// the document for code without URL.
+std::string_view BaseUrlOf(Page& page, std::string_view name) {
   if (const std::string_view url = page.modules().redirectedUrl(name); !url.empty()) {
     return url;
   }
-  return IsExternal(page, name) ? name : page.baseUrl();
+  if (const std::string_view url = page.scriptBaseUrl(name); !url.empty()) {
+    return url;
+  }
+  return IsHttpUrl(name) ? name : page.baseUrl();
 }
 
 // The TypeError of a module specifier that does not resolve, thrown in pCtx. Returns JS_EXCEPTION.
@@ -508,7 +514,7 @@ ModuleRun RunExternalModule(Page& page, std::string_view url, RequestCredentials
   return ModuleRun::Evaluated;
 }
 
-ModuleRun RunInlineModule(Page& page, std::string_view code, RequestCredentials credentials) {
+ModuleRun RunInlineModule(Page& page, const char* name, std::string_view code, RequestCredentials credentials) {
   JSContext* pCtx = page.context();
   ModuleMap& modules = page.modules();
   if (modules.broken()) {
@@ -522,9 +528,8 @@ ModuleRun RunInlineModule(Page& page, std::string_view code, RequestCredentials 
   JsValue module;
   {
     const ModuleMap::ScriptGraph graph(modules, credentials);
-    // Named after its document: its imports resolve against the base URL of the document (see BaseUrlOf()).
-    ModuleMap::Compilation compilation(modules, page.url());
-    module = CompileModule(page, page.urlCStr(), code);
+    ModuleMap::Compilation compilation(modules, name);
+    module = CompileModule(page, name, code);
     if (!JS_IsException(module.get()) && modules.failures() == failures) {
       compilation.loaded();
     }
@@ -544,9 +549,10 @@ ModuleRun RunInlineModule(Page& page, std::string_view code, RequestCredentials 
     modules.failPending();
   }
 
-  // Also when its graph failed: the inline modules of a document share its URL as name, and QuickJS-ng gives each of
-  // them the import.meta of the first one loaded (js_import_meta() looks the module up by name), which stays loaded.
-  if (!SetImportMeta(pCtx, static_cast<JSModuleDef*>(JS_VALUE_GET_PTR(module.get())), page.baseUrl())) {
+  // Also when its graph failed: the inline modules of a document with the same base URL share their name, and
+  // QuickJS-ng gives each of them the import.meta of the first one loaded (js_import_meta() looks the module up by
+  // name), which stays loaded.
+  if (!SetImportMeta(pCtx, static_cast<JSModuleDef*>(JS_VALUE_GET_PTR(module.get())), page.scriptBaseUrl(name))) {
     page.reportPendingException("module script");
     return ModuleRun::Failed;
   }

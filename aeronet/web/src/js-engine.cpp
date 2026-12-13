@@ -132,6 +132,7 @@ JsEngine::~JsEngine() {
 
 void JsEngine::enter(SteadyClock::time_point deadline) noexcept {
   _deadline = deadline;
+  ++_period;
   _interrupted = false;
   JS_UpdateStackTop(_pRuntime);
 }

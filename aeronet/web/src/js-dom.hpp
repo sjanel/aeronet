@@ -25,6 +25,10 @@ class Page;
 // otherwise, the HierarchyRequestError thrown). Throws a TypeError when 'parent' or 'node' is not a node.
 JSValue ReplaceAll(JSContext* pCtx, JSValueConst self, int argc, JSValueConst* argv);
 
+// titleOf(document), a native helper of the prelude for document.title: the first HTML <title> among the descendants of
+// the node 'document' (an inline SVG has its own), null if none. Throws a TypeError when 'document' is not a node.
+JSValue TitleOf(JSContext* pCtx, JSValueConst self, int argc, JSValueConst* argv);
+
 // parseFragment(context, html), a native helper of the prelude for Range.createContextualFragment(): a document
 // fragment of the nodes parsed from the string 'html' in the context of the node 'context' (see NewParsedFragment()),
 // whose scripts run once inserted.

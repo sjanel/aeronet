@@ -379,6 +379,9 @@ class JsEngine {
   // from the current stack: call it from the frame that runs the scripts, not from a native function.
   void enter(SteadyClock::time_point deadline) noexcept;
 
+  // The number of the current period, from 1: no script of a former one is still running.
+  [[nodiscard]] uint32_t period() const noexcept { return _period; }
+
   // Whether the deadline stopped a script since enter(): the scripts run after it are stopped at once.
   [[nodiscard]] bool interrupted() const noexcept { return _interrupted; }
 
@@ -419,6 +422,7 @@ class JsEngine {
   JSRuntime* _pRuntime;
   JSContext* _pContext{};
   SteadyClock::time_point _deadline{SteadyClock::time_point::max()};
+  uint32_t _period{};
   bool _interrupted{false};
 };
 

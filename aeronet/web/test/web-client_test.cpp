@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -49,6 +50,15 @@ test::TestServer MakeServer() {
   // GET /typed-js?type=<Content-Type>&src=<bytes>: a script of any encoding.
   router.setPath(http::Method::GET, "/typed-js", [](const HttpRequestView& req) {
     return req.makeResponse(req.queryParamValue("src").value_or(""), req.queryParamValue("type").value_or(""));
+  });
+  // GET /utf16?src=<ASCII markup>: the document in UTF-16, encoded here since a query value keeps its "%00" encoded.
+  router.setPath(http::Method::GET, "/utf16", [](const HttpRequestView& req) {
+    std::string utf16 = "\xFF\xFE";
+    for (const char ch : req.queryParamValue("src").value_or("")) {
+      utf16.push_back(ch);
+      utf16.push_back('\0');
+    }
+    return req.makeResponse(utf16, http::ContentTypeTextHtml);
   });
   router.setPath(http::Method::GET, "/sub/base.js", [](const HttpRequestView& req) {
     return req.makeResponse("window.fromBase = true", "text/javascript");
@@ -531,6 +541,17 @@ TEST(WebClientTest, LocationPartSetters) {
   EXPECT_EQ(noQuery.url(), StoreUrl("/html"));
 }
 
+TEST(WebClientTest, LocationSettersKeepDelimitersInTheirComponent) {
+  WebClient client;
+  WebPage pathname = test::Navigate(client, Page("<script>location.pathname = 'a?b#c'</script>"));
+  EXPECT_TRUE(pathname.url().starts_with(StoreUrl("/a%3Fb%23c?src="))) << pathname.url();
+  WebPage search = test::Navigate(client, Page("<script>if (!location.search.includes('&done=')) location.search = "
+                                               "location.search + '&done=?#x'</script>"));
+  EXPECT_TRUE(search.url().ends_with("&done=?%23x")) << search.url();
+  WebPage emptyPathname = test::Navigate(client, Page("<script>location.pathname = ''</script>"));
+  EXPECT_TRUE(emptyPathname.url().starts_with(StoreUrl("/?src="))) << emptyPathname.url();
+}
+
 TEST(WebClientTest, FragmentNavigationsOnlyChangeTheUrl) {
   WebClient client;
   WebPage page = test::Navigate(client, Page("<script>location.hash = 'top'; window.hash = location.hash;"
@@ -625,6 +646,14 @@ TEST(WebClientTest, MetaRefresh) {
                                                "'><meta http-equiv=refresh content='0; url=/missing'>"));
     EXPECT_EQ(page.status(), http::StatusCodeOK) << content;
     EXPECT_TRUE(page.url().starts_with(StoreUrl("/html"))) << content;
+  }
+  // Without URL, the refresh is of the document itself, not of its base URL, also with a fragment.
+  for (const std::string_view html :
+       {"<base href='/missing'><meta http-equiv=refresh content='0'>", "<meta http-equiv=refresh content='0;'>"}) {
+    const std::string url = Page(html) + "#kept";
+    WebPage page = test::Navigate(client, url);
+    EXPECT_EQ(page.status(), http::StatusCodeOK) << html;
+    EXPECT_EQ(page.url(), url) << html;
   }
 }
 
@@ -809,11 +838,15 @@ TEST(WebClientTest, StoragePropertyAllocationFailure) {
   WebClient client;
   WebPage page = test::Navigate(client, Page("<p>"));
   test::Eval(page, "localStorage.a = 'kept'; const big = 'x'.repeat(2 << 20); 0");
+  // The item grows with realloc, or into a new block of malloc (AERONET_ENABLE_ADDITIONAL_MEMORY_CHECKS).
+  test::FailMallocsOfAtLeast(1UL << 20U);
   test::FailReallocsOfAtLeast(1UL << 20U);
   const auto failed = page.evaluate("localStorage.a = big");
+  test::ResetToSysMalloc();
   test::ResetToSysRealloc();
   EXPECT_FALSE(failed);
-  EXPECT_EQ(test::Eval(page, "localStorage.a"), R"("kept")");
+  // Sliced: a failure would otherwise print the 2 MiB value on one line.
+  EXPECT_EQ(test::Eval(page, "localStorage.a.slice(0, 8)"), R"("kept")");
 }
 #endif
 
@@ -919,6 +952,150 @@ TEST(WebClientTest, BaseUrl) {
   EXPECT_TRUE(page.url().starts_with(StoreUrl("/echo-cookies"))) << page.url();
   WebPage withBase = test::Navigate(client, Page("<base href='/sub/'><script src='base.js'></script>"));
   EXPECT_EQ(test::Eval(withBase, "fromBase"), "true");
+}
+
+// The path of the URL of <a href=x>, resolved against the base URL of the document.
+constexpr std::string_view kResolvedPath =
+    "(() => { const a = document.createElement('a'); a.href = 'x'; return a.href.slice(location.origin.length) })()";
+
+TEST(WebClientTest, BaseElementsInsertedByScripts) {
+  WebClient client;
+  for (
+      const std::string_view insertion : {
+          "document.write('<BASE href=/b/>')",
+          "document.head.appendChild(document.createElement('BASE')).href = '/b/'",
+          "document.head.appendChild(document.createElementNS('http://www.w3.org/1999/xhtml', 'base')).href = '/b/'",
+          "document.head.innerHTML = '<base href=/b/>'",
+          "document.head.insertAdjacentHTML('beforeend', '<base href=/b/>')",
+          "document.head.appendChild(document.createRange().createContextualFragment('<base href=/b/>'))",
+          "document.head.appendChild(document.importNode("  // NOLINT(bugprone-suspicious-missing-comma)
+          "new DOMParser().parseFromString('<base href=/b/>', 'text/html').querySelector('base')))",
+          // From the contents of a template, served or parsed by the script, also inside another element.
+          "document.head.appendChild(document.querySelector('template').content.cloneNode(true))",
+          "document.body.appendChild(document.createElement('div')).appendChild("  // NOLINT(bugprone-suspicious-missing-comma)
+          "document.querySelector('template').content.firstChild.cloneNode(true))",
+          "document.head.appendChild(document.createRange().createContextualFragment("  // NOLINT(bugprone-suspicious-missing-comma)
+          "'<template><base href=/b/></template>').firstChild.content)",
+          "const div = document.createElement('div'); div.append(document.querySelector('template').content);"
+          "document.body.append(div)",
+          "document.head.innerHTML = '<base/href=/b/>'",
+      }) {
+    // Resolved by the scripts of the document: evaluate() always looks for the element again.
+    const std::string resolve = "resolved.push(" + std::string(kResolvedPath) + ");";
+    WebPage page =
+        test::Navigate(client, Page("<template><base href=/b/></template><script>const resolved = [];" + resolve +
+                                    std::string(insertion) + "</script><script>" + resolve + "</script>"));
+    EXPECT_EQ(test::Eval(page, "resolved"), R"(["/x","/b/x"])") << insertion;
+    EXPECT_TRUE(page.uncaughtErrors().empty()) << insertion;
+  }
+}
+
+// The markup of a UTF-16 document does not show its <base> in its bytes.
+TEST(WebClientTest, BaseElementOfAUtf16Document) {
+  WebClient client;
+  for (
+      const std::string_view html : {
+          "<base href=/b/><p>",
+          "<template><base href=/b/></template><script>document.head.appendChild("  // NOLINT(bugprone-suspicious-missing-comma)
+          "document.querySelector('template').content)</script>",
+      }) {
+    WebPage page = test::Navigate(client, StoreUrl("/utf16?src=" + test::PercentEncode(html)));
+    EXPECT_EQ(page.document().encoding(), "UTF-16LE");
+    EXPECT_EQ(test::Eval(page, kResolvedPath), R"("/b/x")") << html;
+  }
+}
+
+TEST(WebClientTest, BaseUrlFollowsTheBaseElements) {
+  WebClient client;
+  // A <base> without href, or outside the document, gives no base URL.
+  WebPage page = test::Navigate(client, Page("<base target=_blank><script>"
+                                             "document.createElement('base').href = '/detached/'</script>"));
+  EXPECT_EQ(test::Eval(page, kResolvedPath), R"("/x")");
+  EXPECT_EQ(test::Eval(page, "document.querySelector('base').href"), R"("")");
+  // Its href resolves against the URL of the document, not against itself.
+  EXPECT_EQ(test::Eval(page,
+                       "const base = document.createElement('base'); base.setAttribute('href', 'sub/');"
+                       "document.head.appendChild(base); base.href.slice(location.origin.length)"),
+            R"("/sub/")");
+  EXPECT_EQ(test::Eval(page, kResolvedPath), R"("/sub/x")");
+  // Resolved when set: a change of the URL of the document does not move it.
+  EXPECT_EQ(test::Eval(page, "history.pushState(null, '', '/pushed/page'); 0"), "0");
+  EXPECT_EQ(test::Eval(page, kResolvedPath), R"("/sub/x")");
+  EXPECT_EQ(test::Eval(page, "base.href = 'other/'; 0"), "0");
+  EXPECT_EQ(test::Eval(page, kResolvedPath), R"("/pushed/other/x")");
+  // The first one with an href in tree order.
+  EXPECT_EQ(test::Eval(page,
+                       "const first = document.createElement('base'); first.href = '/first/';"
+                       "document.head.prepend(first); 0"),
+            "0");
+  EXPECT_EQ(test::Eval(page, kResolvedPath), R"("/first/x")");
+  EXPECT_EQ(test::Eval(page, "first.removeAttribute('href'); 0"), "0");
+  EXPECT_EQ(test::Eval(page, kResolvedPath), R"("/pushed/other/x")");
+  EXPECT_EQ(test::Eval(page, "base.remove(); 0"), "0");
+  EXPECT_EQ(test::Eval(page, kResolvedPath), R"("/pushed/x")");
+  // Set, then resolved after a change of the URL: against the URL it was set at.
+  EXPECT_EQ(test::Eval(page, "first.href = 'late/'; history.pushState(null, '', '/again/page'); 0"), "0");
+  EXPECT_EQ(test::Eval(page, kResolvedPath), R"("/pushed/late/x")");
+  // Another attribute, or another <base> after it, does not move it.
+  EXPECT_EQ(test::Eval(page, "first.target = '_self'; first.setAttribute('target', '_blank'); 0"), "0");
+  EXPECT_EQ(test::Eval(page, "document.body.appendChild(document.createElement('base')).href = '/second/'; 0"), "0");
+  EXPECT_EQ(test::Eval(page, kResolvedPath), R"("/pushed/late/x")");
+}
+
+// A <base> set to the same href, or inserted again, is resolved again against the URL of the document.
+TEST(WebClientTest, BaseElementsResolvedAgain) {
+  WebClient client;
+  for (const std::string_view change : {
+           "base.setAttribute('href', 'sub/')",
+           "base.setAttribute('HREF', 'sub/')",
+           "base.href = 'sub/'",
+           "base.remove(); document.head.append(base)",
+           "document.head.append(base)",
+           "const { head } = document; head.remove(); document.documentElement.prepend(head)",
+           "document.head.replaceChildren(base)",
+           "document.head.textContent = ''; document.body.append(base)",
+           "document.head.innerHTML = '<base href=sub/>'",
+       }) {
+    WebPage page = test::Navigate(client, Page("<head><base href='sub/'></head><p>"));
+    // In one evaluate(), which looks for the element again when it starts.
+    EXPECT_EQ(test::Eval(page,
+                         "const base = document.querySelector('base'); history.pushState(null, '', '/pushed/p');"
+                         "const before = " +
+                             std::string(kResolvedPath) + "; " + std::string(change) + "; [before, " +
+                             std::string(kResolvedPath) + "]"),
+              R"(["/sub/x","/pushed/sub/x"])")
+        << change;
+  }
+  // An empty one too.
+  WebPage page = test::Navigate(client, Page("<head><base href=''></head><p>"));
+  EXPECT_EQ(
+      test::Eval(page, "history.pushState(null, '', '/pushed/p'); const before = " + std::string(kResolvedPath) +
+                           "; document.querySelector('base').remove(); [before, " + std::string(kResolvedPath) + "]"),
+      R"(["/x","/pushed/x"])");
+}
+
+// The next evaluate() sees the <base> elements that the C++ code changed.
+TEST(WebClientTest, BaseElementsChangedFromCpp) {
+  WebClient client;
+  WebPage page = test::Navigate(client, Page("<head><base href='a/'></head><p>"));
+  EXPECT_EQ(test::Eval(page, kResolvedPath), R"("/a/x")");
+  EXPECT_EQ(test::Eval(page, "history.pushState(null, '', '/pushed/p'); 0"), "0");
+  EXPECT_EQ(test::Eval(page, kResolvedPath), R"("/a/x")");
+  page.document().querySelector("base").setAttribute("href", "cpp/");
+  EXPECT_EQ(test::Eval(page, "history.pushState(null, '', '/other/p'); " + std::string(kResolvedPath)),
+            R"("/pushed/cpp/x")");
+  page.document().querySelector("base").remove();
+  EXPECT_EQ(test::Eval(page, kResolvedPath), R"("/other/x")");
+
+  // Inserted in a document that had none, in its tree or in a template for a script to insert it.
+  WebPage inserted = test::Navigate(client, Page("<p>"));
+  inserted.document().head().setInnerHtml("<base href='/cpp/'>");
+  EXPECT_EQ(test::Eval(inserted, kResolvedPath), R"("/cpp/x")");
+  WebPage templated = test::Navigate(client, Page("<p>"));
+  templated.document().body().setInnerHtml("<template><base href='/cpp/'></template>");
+  EXPECT_EQ(test::Eval(templated, "document.head.append(document.querySelector('template').content); " +
+                                      std::string(kResolvedPath)),
+            R"("/cpp/x")");
 }
 
 TEST(WebClientTest, RedirectsGiveTheFinalUrl) {

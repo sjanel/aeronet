@@ -17,9 +17,11 @@
 #include "aeronet/http-client-config.hpp"
 #include "aeronet/internal/web-session.hpp"
 #include "aeronet/log.hpp"
+#include "aeronet/raw-chars.hpp"
 #include "aeronet/string-equal-ignore-case.hpp"
 #include "aeronet/string-trim.hpp"
 #include "aeronet/toupperlower.hpp"
+#include "aeronet/url-encode.hpp"
 #include "aeronet/vector.hpp"
 #include "aeronet/web-client-config.hpp"
 #include "js-dom.hpp"
@@ -54,6 +56,14 @@ std::string_view WithoutPrefix(std::string_view value, char prefix) noexcept {
   return value.starts_with(prefix) ? value.substr(1) : value;
 }
 
+// 'value' with the characters that 'isKept' rejects percent-encoded: in a setter they do not start the next component.
+template <class IsKept>
+RawChars EncodeDelimiters(std::string_view value, IsKept isKept) {
+  RawChars encoded(URLEncodedSize(value, isKept));
+  encoded.setEnd(URLEncode(value, isKept, encoded.data()));
+  return encoded;
+}
+
 JSValue SetHash(JSContext* pCtx, JSValueConst /*self*/, JSValueConst value) {
   const JsString hash(pCtx, value);
   if (hash.failed()) {
@@ -70,7 +80,8 @@ JSValue SetSearch(JSContext* pCtx, JSValueConst /*self*/, JSValueConst value) {
     return JS_EXCEPTION;
   }
   Page& page = Page::Of(pCtx);
-  const std::string_view query = WithoutPrefix(search.view(), '?');
+  const RawChars encoded = EncodeDelimiters(WithoutPrefix(search.view(), '?'), [](char ch) { return ch != '#'; });
+  const std::string_view query = encoded;
   const std::string_view questionMark = query.empty() ? std::string_view{} : std::string_view("?");
   const UrlParts parts = SplitUrl(page.url());
 
@@ -85,7 +96,8 @@ JSValue SetPathname(JSContext* pCtx, JSValueConst /*self*/, JSValueConst value) 
   }
   Page& page = Page::Of(pCtx);
   const UrlParts parts = SplitUrl(page.url());
-  const std::string_view path = pathname.view();
+  const RawChars encoded = EncodeDelimiters(pathname.view(), [](char ch) { return ch != '?' && ch != '#'; });
+  const std::string_view path = encoded;
 
   return page.navigateTo({
              page.origin(),
@@ -767,11 +779,17 @@ JSValue ResolveUrlNative(JSContext* pCtx, JSValueConst /*self*/, int argc, JSVal
   return url.failed() ? JS_EXCEPTION : NewString(pCtx, Page::Of(pCtx).resolveUrl(url.view()));
 }
 
+JSValue GetPeriod(JSContext* pCtx, JSValueConst /*self*/, int /*argc*/, JSValueConst* /*argv*/) noexcept {
+  return JS_NewUint32(pCtx, Page::Of(pCtx).period());
+}
+
 const JSCFunctionListEntry kPreludeNatives[]{
     JS_CFUNC_DEF("log", 2, &JsMethod<Log>),
     JS_CFUNC_DEF("reportError", 1, &JsMethod<ReportError>),
     JS_CFUNC_DEF("setUrl", 1, &JsMethod<SetUrl>),
     JS_CFUNC_DEF("resolveUrl", 1, &JsMethod<ResolveUrlNative>),
+    JS_CFUNC_DEF("period", 0, &GetPeriod),
+    JS_CFUNC_DEF("titleOf", 1, &JsMethod<TitleOf>),
     JS_CFUNC_DEF("replaceAll", 2, &JsMethod<ReplaceAll>),
     JS_CFUNC_DEF("parseFragment", 2, &JsMethod<ParseFragment>),
     JS_CFUNC_DEF("parseDocument", 1, &JsMethod<ParseDocument>),
