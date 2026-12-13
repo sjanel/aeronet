@@ -1238,7 +1238,7 @@ constexpr std::string_view kNetworkPrelude =
   }
 
   // A serialized URL: scheme, authority (user, password, host, port), path, query, fragment.
-  const urlSyntax = /^([^:]+:)(\/\/(?:([^:@/]*)(?::([^@/]*))?@)?(\[[^\]]*\]|[^:/?#]*)(?::([0-9]*))?)?([^?#]*)(\?[^#]*)?(#.*)?$/;
+  const urlSyntax = /^([^:]+:)(\/\/(?:([^:@/?#]*)(?::([^@/?#]*))?@)?(\[[^\]]*\]|[^:/?#]*)(?::([0-9]*))?)?([^?#]*)(\?[^#]*)?(#.*)?$/;
   const parseUrl = (url, base) => native.parseUrl(String(url), base === undefined ? null : String(base));
   // The URL parser removes every ASCII tab and newline of its input first, the input of a setter too.
   const withoutTabsAndNewlines = value => String(value).replace(/[\t\n\r]/g, '');
@@ -1296,7 +1296,7 @@ constexpr std::string_view kNetworkPrelude =
       this.#replace({ hostname, port: port || this.#parts.port });
     }
     get hostname() { return this.#parts.hostname; }
-    set hostname(value) { this.#replace({ hostname: String(value) }); }
+    set hostname(value) { this.#replace({ hostname: /^[^/?#]*/.exec(withoutTabsAndNewlines(value))[0] }); }
     get port() { return this.#parts.port; }
     set port(value) {
       value = withoutTabsAndNewlines(value);
@@ -1304,14 +1304,15 @@ constexpr std::string_view kNetworkPrelude =
       if (value === '' || match !== null) this.#replace({ port: match?.[0] ?? '' });
     }
     get pathname() { return this.#parts.pathname; }
+    // A setter parses its component only: the '?' and '#' of its value that would start the next one are encoded.
     set pathname(value) {
-      value = String(value);
+      value = String(value).replace(/\?/g, '%3F').replace(/#/g, '%23');
       this.#replace({ pathname: this.#parts.authority && !value.startsWith('/') ? '/' + value : value });
     }
     get search() { return this.#parts.search; }
     set search(value) {
       value = String(value);
-      this.#replace({ search: value === '' || value === '?' ? '' : '?' + value.replace(/^\?/, '') });
+      this.#replace({ search: value === '' || value === '?' ? '' : '?' + value.replace(/^\?/, '').replace(/#/g, '%23') });
     }
     get searchParams() {
       if (this.#params === null) {

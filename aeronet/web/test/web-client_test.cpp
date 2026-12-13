@@ -532,6 +532,17 @@ TEST(WebClientTest, LocationPartSetters) {
   EXPECT_EQ(noQuery.url(), StoreUrl("/html"));
 }
 
+TEST(WebClientTest, LocationSettersKeepDelimitersInTheirComponent) {
+  WebClient client;
+  WebPage pathname = test::Navigate(client, Page("<script>location.pathname = 'a?b#c'</script>"));
+  EXPECT_TRUE(pathname.url().starts_with(StoreUrl("/a%3Fb%23c?src="))) << pathname.url();
+  WebPage search = test::Navigate(client, Page("<script>if (!location.search.includes('&done=')) location.search = "
+                                               "location.search + '&done=?#x'</script>"));
+  EXPECT_TRUE(search.url().ends_with("&done=?%23x")) << search.url();
+  WebPage emptyPathname = test::Navigate(client, Page("<script>location.pathname = ''</script>"));
+  EXPECT_TRUE(emptyPathname.url().starts_with(StoreUrl("/?src="))) << emptyPathname.url();
+}
+
 TEST(WebClientTest, FragmentNavigationsOnlyChangeTheUrl) {
   WebClient client;
   WebPage page = test::Navigate(client, Page("<script>location.hash = 'top'; window.hash = location.hash;"

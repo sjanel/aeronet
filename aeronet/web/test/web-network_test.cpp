@@ -1356,6 +1356,32 @@ TEST(WebNetworkTest, Url) {
       R"("TypeError","TypeError",false,true,null,"https://e.example/x","null","a@b.example","",true,"/",false])");
 }
 
+// A setter parses its component only: a '?' or '#' of its value does not start the next one.
+TEST(WebNetworkTest, UrlSettersKeepDelimitersInTheirComponent) {
+  WebClient client(Config());
+  EXPECT_EQ(Out(client, R"(const u = new URL('http://a.example/p?q=1#h');
+    u.pathname = 'a?b#c';
+    out = [u.href];
+    u.search = '?d=?#e';
+    out.push(u.href, u.searchParams.get('d'));
+    u.hash = '#f?g#i';
+    out.push(u.href);
+    u.hostname = 'b.example?j';
+    out.push(u.href);
+    u.hostname = 'c.example#k';
+    out.push(u.href);
+    u.hostname = 'd.example/l';
+    out.push(u.href);
+    for (const href of ['foo://h?x=@y', 'foo://h#x:z@y']) {
+      const other = new URL(href);
+      out.push(other.username, other.password, other.hostname, other.search, other.hash);
+    })"),
+            R"(["http://a.example/a%3Fb%23c?q=1#h","http://a.example/a%3Fb%23c?d=?%23e#h","?#e",)"
+            R"("http://a.example/a%3Fb%23c?d=?%23e#f?g#i","http://b.example/a%3Fb%23c?d=?%23e#f?g#i",)"
+            R"("http://c.example/a%3Fb%23c?d=?%23e#f?g#i","http://d.example/a%3Fb%23c?d=?%23e#f?g#i",)"
+            R"("","","h","?x=@y","","","","h","","#x:z@y"])");
+}
+
 TEST(WebNetworkTest, UrlSearchParams) {
   WebClient client(Config());
   EXPECT_EQ(Out(client, R"(const p = new URLSearchParams('?a=1&b=x%20y&a=2&c=%E2%82%AC&d=%ZZ&e&&f=%2');
