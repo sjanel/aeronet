@@ -60,6 +60,9 @@
 #include "aeronet/rate-limit.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/request-metrics.hpp"
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+#include "aeronet/request-task.hpp"
+#endif
 #include "aeronet/router-config.hpp"
 #include "aeronet/router.hpp"
 #include "aeronet/server-stats.hpp"
@@ -765,16 +768,18 @@ TEST(HttpKeepAlive, ActiveConnectionOutlivesSeveralKeepAliveTimeouts) {
     auto timeoutScope = makeKeepAliveTimeoutScope(keepAliveTimeout);
     ts.router().setDefault([](const HttpRequestView& req) { return HttpResponse(Format("ECHO{}", req.path())); });
 
+    const auto start = std::chrono::steady_clock::now();
     test::ClientConnection cnx(port);
     NativeHandle fd = cnx.fd();
-    const auto start = std::chrono::steady_clock::now();
-    auto lastResponseTp = start;
-    for (int requestPos = 0; lastResponseTp - start < activeDuration; ++requestPos) {
+    auto lastSendTp = start;
+    for (int requestPos = 0; lastSendTp - start < activeDuration; ++requestPos) {
+      const auto previousSendTp = std::exchange(lastSendTp, std::chrono::steady_clock::now());
       test::sendAll(fd, Format("GET /r{} HTTP/1.1\r\nhost: x\r\n\r\n", requestPos));
       const std::string resp = test::recvWithTimeout(fd, std::chrono::seconds{1});
       if (!resp.contains(Format("ECHO/r{}", requestPos))) {
-        // Measured at failure time, so it also covers a stall between two requests or inside the send.
-        const auto clientIdle = std::chrono::steady_clock::now() - lastResponseTp;
+        // Since the previous request, not since its response was read: the server was already idle if this thread was
+        // not scheduled to read it.
+        const auto clientIdle = std::chrono::steady_clock::now() - previousSendTp;
         return {
             false,
             clientIdle > stallThreshold,
@@ -783,7 +788,6 @@ TEST(HttpKeepAlive, ActiveConnectionOutlivesSeveralKeepAliveTimeouts) {
                    resp),
         };
       }
-      lastResponseTp = std::chrono::steady_clock::now();
       std::this_thread::sleep_for(pause);
     }
     // Waiting is harmless, so a long bound is enough here: no stall can explain a connection that never closes.
@@ -792,29 +796,35 @@ TEST(HttpKeepAlive, ActiveConnectionOutlivesSeveralKeepAliveTimeouts) {
   });
 }
 
-TEST(HttpKeepAlive, SlowSynchronousHandlerDoesNotExpireItsConnection) {
-  test::RunStallTolerant([](std::chrono::milliseconds keepAliveTimeout) -> test::StallOutcome {
-    const auto pause = keepAliveTimeout / 10;
-    const auto stallThreshold = keepAliveTimeout * 4 / 5;
+namespace {
 
-    auto timeoutScope = makeKeepAliveTimeoutScope(keepAliveTimeout);
-    ts.router().setDefault([keepAliveTimeout](const HttpRequestView& req) {
-      if (req.path() == "/slow") {
-        std::this_thread::sleep_for(keepAliveTimeout * 2);
-      }
-      return HttpResponse(Format("ECHO{}", req.path()));
-    });
+// Sends 'requests', the last one to /slow whose handler blocks for handlerDuration, then another request once idle for
+// half of keepAliveTimeout: the connection must still be open, as its idle window starts at the end of the handler.
+test::StallOutcome RequestAfterSlowHandler(std::string_view requests, std::chrono::milliseconds handlerDuration,
+                                           std::chrono::milliseconds keepAliveTimeout) {
+  const auto stallThreshold = keepAliveTimeout * 4 / 5;
 
-    const auto connectTp = std::chrono::steady_clock::now();
-    test::ClientConnection cnx(port);
-    NativeHandle fd = cnx.fd();
-    // Let the server accept the connection first, so that the request is served from a regular read event.
-    std::this_thread::sleep_for(pause);
-    test::sendAll(fd, "GET /slow HTTP/1.1\r\nhost: x\r\n\r\n");
-    // Measured from before the connection, so it also covers a stall inside the connect or the send.
-    const auto sendDelay = std::chrono::steady_clock::now() - connectTp;
-    const std::string slowResp = test::recvWithTimeout(fd, keepAliveTimeout * 2 + std::chrono::seconds{1});
-    if (!slowResp.contains("ECHO/slow")) {
+  auto timeoutScope = makeKeepAliveTimeoutScope(keepAliveTimeout);
+  ts.router().setDefault([handlerDuration](const HttpRequestView& req) {
+    if (req.path() == "/slow") {
+      std::this_thread::sleep_for(handlerDuration);
+    }
+    return HttpResponse(Format("ECHO{}", req.path()));
+  });
+
+  const auto connectTp = std::chrono::steady_clock::now();
+  test::ClientConnection cnx(port);
+  NativeHandle fd = cnx.fd();
+  // Let the server accept the connection first, so that the requests are served from a regular read event.
+  std::this_thread::sleep_for(keepAliveTimeout / 10);
+  const auto sendTp = std::chrono::steady_clock::now();
+  test::sendAll(fd, requests);
+  // Measured from before the connection, so it also covers a stall inside the connect or the send.
+  const auto sendDelay = std::chrono::steady_clock::now() - connectTp;
+  std::string slowResp;
+  while (!slowResp.contains("ECHO/slow")) {
+    const std::string received = test::recvWithTimeout(fd, handlerDuration + std::chrono::seconds{1});
+    if (received.empty()) {
       // A connection idle for that long before its first request might legitimately have been closed.
       return {
           false,
@@ -824,24 +834,50 @@ TEST(HttpKeepAlive, SlowSynchronousHandlerDoesNotExpireItsConnection) {
                  slowResp),
       };
     }
-    const auto slowRespTp = std::chrono::steady_clock::now();
-    // Reuse the connection after several maintenance sweeps, but well within keepAliveTimeout.
-    std::this_thread::sleep_for(pause);
-    test::sendAll(fd, "GET /after HTTP/1.1\r\nhost: x\r\n\r\n");
-    const std::string afterResp = test::recvWithTimeout(fd, std::chrono::seconds{1});
-    if (!afterResp.contains("ECHO/after")) {
-      const auto clientIdle = std::chrono::steady_clock::now() - slowRespTp;
-      return {
-          false,
-          clientIdle > stallThreshold,
-          Format("after slow handler (client idle {} ms, timeout {} ms): {}",
-                 std::chrono::duration_cast<std::chrono::milliseconds>(clientIdle).count(), keepAliveTimeout.count(),
-                 afterResp),
-      };
-    }
-    return {true, false, {}};
+    slowResp += received;
+  }
+  std::this_thread::sleep_for(keepAliveTimeout / 2);
+  test::sendAll(fd, "GET /after HTTP/1.1\r\nhost: x\r\n\r\n");
+  const std::string afterResp = test::recvWithTimeout(fd, std::chrono::seconds{1});
+  // Since the earliest end of the handler, not since its response was read: the server was already idle if this thread
+  // was not scheduled to read it.
+  const auto clientIdle = std::chrono::steady_clock::now() - (sendTp + handlerDuration);
+  return {
+      afterResp.contains("ECHO/after"),
+      clientIdle > stallThreshold,
+      Format("after a handler of {} ms (client idle {} ms, timeout {} ms): {}", handlerDuration.count(),
+             std::chrono::duration_cast<std::chrono::milliseconds>(clientIdle).count(), keepAliveTimeout.count(),
+             afterResp),
+  };
+}
+
+}  // namespace
+
+TEST(HttpKeepAlive, SlowSynchronousHandlerDoesNotExpireItsConnection) {
+  static constexpr std::string_view kRequest = "GET /slow HTTP/1.1\r\nhost: x\r\n\r\n";
+  test::RunStallTolerant([](std::chrono::milliseconds keepAliveTimeout) {
+    return RequestAfterSlowHandler(kRequest, keepAliveTimeout * 2, keepAliveTimeout);
+  });
+  // Shorter than keepAliveTimeout: its duration is not idle time either.
+  test::RunStallTolerant([](std::chrono::milliseconds keepAliveTimeout) {
+    return RequestAfterSlowHandler(kRequest, keepAliveTimeout * 9 / 10, keepAliveTimeout);
   });
 }
+
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+// The requests pipelined behind an async handler are served once it completes, out of any read event.
+TEST(HttpKeepAlive, SlowHandlerPipelinedBehindAnAsyncOneDoesNotExpireItsConnection) {
+  static constexpr std::string_view kRequests =
+      "GET /async HTTP/1.1\r\nhost: x\r\n\r\nGET /slow HTTP/1.1\r\nhost: x\r\n\r\n";
+  ts.resetRouterAndGet().setPath(http::Method::GET, "/async", [](HttpRequestView& req) -> RequestTask<HttpResponse> {
+    co_await req.deferWork([] {});
+    co_return HttpResponse("async");
+  });
+  test::RunStallTolerant([](std::chrono::milliseconds keepAliveTimeout) {
+    return RequestAfterSlowHandler(kRequests, keepAliveTimeout * 2, keepAliveTimeout);
+  });
+}
+#endif
 
 // keepAliveTimeout bounds the idleness of a connection with keep-alive disabled too, the read timeouts being disabled
 // by default: a client that does not send its request, or stalls in its head or its body, is closed, and does not hold

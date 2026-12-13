@@ -339,8 +339,8 @@ bool ConnectionIo::flushOutbound(ConnectionIt cnxIt) {
 
   // The client reads its responses: the connection is active, even if its writes are only retried by the maintenance
   // sweeps (a slow but steady reader may cause no writable event). The time of the iteration may be older than the last
-  // activity: a handler outliving keepAliveTimeout restarts its idle window from its end, before the sweep of the same
-  // iteration retries the writes.
+  // activity: the idle window restarts from the end of a slow handler, before the sweep of the same iteration retries
+  // the writes.
   if (httpOutputWritten) {
     state.lastActivity = std::max(state.lastActivity, ctx.connections.now);
   }

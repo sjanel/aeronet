@@ -527,7 +527,7 @@ class SingleHttpServer {
   CloseStatus resumeDeferredInput(ConnectionIt cnxIt);
 
   // Restarts the keep-alive idle windows of the connections of a processed batch of events, read at batchStart: a
-  // single clock read when the whole batch was served within keepAliveTimeout, the common case.
+  // single clock read when the whole batch was served in a small part of keepAliveTimeout, the common case.
   void restartKeepAliveIdleWindows(std::span<const EventLoop::EventFd> events,
                                    std::chrono::steady_clock::time_point batchStart);
 

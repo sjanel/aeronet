@@ -153,15 +153,10 @@ void ConnectionMaintenance::restartKeepAliveIdleWindow(NativeHandle fd, std::chr
     return;
   }
   ConnectionState& state = ctx.connections.connectionState(cnxIt);
-  // The deadline armed when the request was read is stale as soon as serving it took longer than
-  // keepAliveTimeout - a multi-second database query in a synchronous handler is enough. keepAliveTimeout
-  // bounds idleness *between* requests, and the time a response waits for its client without progress (see
-  // HttpServerConfig::keepAliveTimeout), so restart the idle window from the instant the work completed, keep-alive
-  // enabled or not. Without this the next maintenance sweep would close the connection right after the response was
-  // produced, before the peer had any chance to read it.
-  if (state.lastActivity + ctx.config.keepAliveTimeout > workEnd) {
-    return;  // served well within the idle window: the armed deadline is still valid
-  }
+  // keepAliveTimeout bounds idleness *between* requests, and the time a response waits for its client without progress
+  // (see HttpServerConfig::keepAliveTimeout): the time spent by a synchronous handler (a database query) is not idle
+  // time, keep-alive enabled or not. Otherwise the client would only have the rest of keepAliveTimeout to send its next
+  // request, or not even to read its response once the handler outlived it.
   state.lastActivity = workEnd;
   refreshKeepAliveDeadline(cnxIt);
 }
