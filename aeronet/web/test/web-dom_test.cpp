@@ -328,6 +328,19 @@ TEST_F(WebDomTest, Queries) {
             "[0,2,0,1,0,0,0,1]");
 }
 
+// One call is linear in its input: a product of the two token counts would run for seconds, past any deadline.
+TEST_F(WebDomTest, ManyClassNames) {
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_EQ(eval("const names = Array.from({length: 100000}, (_, i) => 'c' + i);"
+                 "document.body.className = names.join(' ');"
+                 "const wanted = names.reverse().join(' ');"
+                 "[document.getElementsByClassName(wanted).length, "
+                 "document.getElementsByClassName(wanted + ' ' + wanted).length, "
+                 "document.getElementsByClassName(wanted + ' missing').length]"),
+            "[1,1,0]");
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds{10});
+}
+
 TEST_F(WebDomTest, Document) {
   EXPECT_EQ(eval("[document.documentElement.tagName, document.head.tagName, document.body.tagName]"),
             R"(["HTML","HEAD","BODY"])");

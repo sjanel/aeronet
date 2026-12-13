@@ -172,6 +172,40 @@ TEST(WebRuntimeTest, ScriptsInsertingScriptsAreStoppedByTheTimeout) {
   }
 }
 
+// Script elements created by scripts and not started cost no more than the others to insert.
+TEST(WebRuntimeTest, ManyScriptsNotStarted) {
+  WebClient client;
+  WebPage page = Load(client, "<p></p>");
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_EQ(test::Eval(page,
+                       "const fragment = document.createDocumentFragment();"
+                       "for (let i = 0; i < 100000; ++i) fragment.appendChild(document.createElement('script'));"
+                       "document.body.appendChild(fragment);"
+                       "document.body.lastChild.textContent = 'window.ran = 1';"
+                       "window.ran"),
+            "1");
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds{10});
+}
+
+// Each script of an insertion is checked connected in the time of its depth: the deadline stops the insertion.
+TEST(WebRuntimeTest, InsertionOfScriptsIsStoppedByTheTimeout) {
+  WebClient client;
+  WebPage page = Load(client, "<p></p>");
+  const auto start = std::chrono::steady_clock::now();
+  const auto result = page.evaluate(
+      // The parser limits the depth of one fragment to 512.
+      "let deepest = document.body;"
+      "for (let i = 0; i < 100; ++i) {"
+      "  deepest.innerHTML = '<span>'.repeat(500); while (deepest.firstChild) deepest = deepest.firstChild; }"
+      "const fragment = document.createDocumentFragment();"
+      "for (let i = 0; i < 50000; ++i) fragment.appendChild(document.createElement('script')).src = 'x.js';"
+      "deepest.appendChild(fragment); 'done'",
+      std::chrono::seconds{1});
+  ASSERT_FALSE(result.has_value()) << *result;
+  EXPECT_EQ(result.error(), "The script ran longer than its timeout of 1000 ms");
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds{10});
+}
+
 TEST(WebRuntimeTest, EndlessMicrotasksAreStoppedByTheTimeout) {
   WebClient client;
   WebPage page = Load(client, "<script>(function loop() { Promise.resolve().then(loop); })()</script>",

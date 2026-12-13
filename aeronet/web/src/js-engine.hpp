@@ -374,6 +374,17 @@ class JsEngine {
   // Whether the deadline has passed.
   [[nodiscard]] bool expired() const noexcept { return _interrupted || SteadyClock::now() >= _deadline; }
 
+  // For the loop of a native function: past the deadline, false with its uncatchable error pending, interrupted() then
+  // true as when it stops a script.
+  [[nodiscard]] bool checkDeadline() noexcept {
+    if (!expired()) {
+      return true;
+    }
+    _interrupted = true;
+    static_cast<void>(ThrowInterrupted(_pContext));
+    return false;
+  }
+
   // Runs 'code' (UTF-8, null-terminated at code.size()) as a classic script named 'filename' (in the stack traces),
   // and returns its completion value, or JS_EXCEPTION with the exception pending.
   [[nodiscard]] JsValue eval(std::string_view code, const char* filename) const;

@@ -772,37 +772,54 @@ JSValue GetElementsByTagName(JSContext* pCtx, lxb_dom_node_t* pRoot, int argc, J
   });
 }
 
-// Whether the ASCII whitespace separated tokens of 'str' include 'token'.
-constexpr bool HasToken(std::string_view str, std::string_view token) noexcept {
-  for (AsciiWhitespaceTokensIterator it(str); it.hasNext();) {
-    if (it.next() == token) {
-      return true;
+// The distinct tokens of the argument of getElementsByClassName(), sorted: an element is matched in O(n log k) for
+// the n tokens of its class attribute and the k wanted ones, instead of O(n k).
+class ClassNameMatcher {
+ public:
+  explicit ClassNameMatcher(std::string_view names) {
+    for (AsciiWhitespaceTokensIterator it(names); it.hasNext();) {
+      _wanted.push_back(Wanted{it.next(), 0});
     }
+    std::ranges::sort(_wanted, {}, &Wanted::token);
+    const auto duplicates = std::ranges::unique(_wanted, {}, &Wanted::token);
+    _wanted.erase(duplicates.begin(), duplicates.end());
   }
-  return false;
-}
 
-// Whether the ASCII whitespace separated tokens of 'str' include all those of 'tokens'.
-constexpr bool HasAllTokens(std::string_view str, std::string_view tokens) noexcept {
-  for (AsciiWhitespaceTokensIterator it(tokens); it.hasNext();) {
-    if (!HasToken(str, it.next())) {
-      return false;
+  // Whether the tokens of 'classNames' include all the wanted ones, false when there is none.
+  [[nodiscard]] bool matches(std::string_view classNames) noexcept {
+    ++_element;
+    auto missing = _wanted.size();
+    for (AsciiWhitespaceTokensIterator it(classNames); it.hasNext();) {
+      const std::string_view token = it.next();
+      const auto pos = std::ranges::lower_bound(_wanted, token, {}, &Wanted::token);
+      if (pos != _wanted.end() && pos->token == token && pos->element != _element) {
+        pos->element = _element;
+        if (--missing == 0) {
+          return true;
+        }
+      }
     }
+    return false;
   }
-  return true;
-}
+
+ private:
+  struct Wanted {
+    std::string_view token;
+    uint32_t element;  // the last one that had it
+  };
+
+  SmallVector<Wanted, 4> _wanted;
+  uint32_t _element{};
+};
 
 JSValue GetElementsByClassName(JSContext* pCtx, lxb_dom_node_t* pRoot, int argc, JSValueConst* argv) {
   const StringArgument names(pCtx, argc, argv, 0, "getElementsByClassName");
   if (names.failed()) {
     return JS_EXCEPTION;
   }
-  const std::string_view wanted = names.view();
-  // No class name matches no element.
-  const bool hasNames = AsciiWhitespaceTokensIterator(wanted).hasNext();
-  return DescendantElements(pCtx, pRoot, [wanted, hasNames](lxb_dom_node_t* pNode) {
-    return hasNames && HasAllTokens(Element(pNode).attribute("class"), wanted);
-  });
+  ClassNameMatcher matcher(names.view());
+  return DescendantElements(
+      pCtx, pRoot, [&matcher](lxb_dom_node_t* pNode) { return matcher.matches(Element(pNode).attribute("class")); });
 }
 
 // --- Element ---

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <string_view>
 
+#include "aeronet/flat-hash-map.hpp"
 #include "aeronet/http-client.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/vector.hpp"
@@ -62,7 +63,7 @@ class ScriptQueue {
   // started").
   void cloned(const lxb_dom_node* pSource, lxb_dom_node* pCopy) {
     if (isCreated(pSource)) {
-      _created.push_back(pCopy);
+      _created.emplace(pCopy);
     }
   }
 
@@ -71,11 +72,6 @@ class ScriptQueue {
 
   // Whether pNode is a script element created by a script, not started yet.
   [[nodiscard]] bool isCreated(const lxb_dom_node* pNode) const noexcept;
-
-  // Whether a script element created by a script and not started yet is the parent of the siblings from pFirst to pEnd
-  // (excluded, null for after the last one), one of them or one of their descendants. In O(number of such scripts x
-  // their depth), whatever the number of inserted nodes.
-  [[nodiscard]] bool hasCreatedIn(const lxb_dom_node* pFirst, const lxb_dom_node* pEnd) const noexcept;
 
   // Starts pScript, a connected script element, if a script created it and it has not started (HTML "prepare the
   // script element" of a script that is not parser-inserted): Inline when it is a classic script with no src but some
@@ -132,7 +128,7 @@ class ScriptQueue {
   static constexpr std::size_t kNbKinds = 3;
 
   vector<ParserScript> _scripts[kNbKinds];
-  vector<lxb_dom_node*> _created;  // the script elements created by scripts, not started yet
+  flat_hash_set<const lxb_dom_node*> _created;  // the script elements created by scripts, not started yet
   vector<QueuedScript> _inserted;
   RawChars _insertedText;  // the URL and the text of each entry of _inserted, back to back
   RawChars _written;
