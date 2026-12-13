@@ -149,6 +149,31 @@ TEST(Http2ProtocolHandler, StreamingResponseStopsRetainingAtPendingLimit) {
   EXPECT_EQ(recordedStatus, http::StatusCodeInternalServerError);
 }
 
+// A write above the credit of the client sends what the credit allows at once: only the rest waits for more, and counts
+// toward maxStreamPendingBytes.
+TEST(Http2ProtocolHandler, StreamingWriteKeepsOnlyWhatExceedsTheCredit) {
+  static constexpr uint32_t kWindowSize = 4096;
+  static constexpr uint32_t kMaxStreamPendingBytes = 1024;
+  const std::string body = MakePatternedBody(kWindowSize + kMaxStreamPendingBytes);
+  Router router;
+  router.setPath(http::Method::GET, "/stream",
+                 StreamingHandler{[&body](const HttpRequestView&, HttpResponseWriter& writer) {
+                   EXPECT_TRUE(writer.writeBody(body));
+                   EXPECT_FALSE(writer.failed());
+                 }});
+
+  Http2ProtocolLoopback loop(router, 64U << 10U, kMaxStreamPendingBytes, kWindowSize);
+  loop.connect();
+  loop.request(1, MakeGetHeaders("/stream"));
+  EXPECT_EQ(loop.status(1), "200");
+  EXPECT_EQ(loop.receivedData(1), std::string_view(body).substr(0, kWindowSize));
+
+  loop.roundTrip();  // the WINDOW_UPDATE of the client, then the rest
+  EXPECT_EQ(loop.receivedData(1), body);
+  EXPECT_TRUE(loop.lastDataEndsStream());
+  EXPECT_TRUE(loop.streamResets.empty());
+}
+
 TEST(Http2ProtocolHandler, SlowReaderOutputPlateausAndLeavesInputUnconsumed) {
   Router router;
   router.setDefault(

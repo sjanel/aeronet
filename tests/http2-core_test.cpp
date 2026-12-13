@@ -1125,6 +1125,117 @@ TEST(Http2Core, HalfCloseWhileTheOutputWaitsForTheSocketStillGetsTheWholeRespons
   EXPECT_TRUE(test::WaitForPeerClose(download.h2.cnx.fd(), std::chrono::milliseconds{2000}));
 }
 
+TEST(Http2Core, StreamedResponseLargerThanTheOutputLimitsIsWrittenWhileItsHandlerRuns) {
+  // Three times maxOutboundBufferBytes and maxStreamPendingBytes (4 MiB), to a client granting the credit of the whole
+  // response and reading it as it comes: it was reset with ENHANCE_YOUR_CALM, nothing being written before the handler
+  // returned.
+  const RawChars content = MakePositionedContent(12UL << 20U);
+  for (const std::size_t writeSize : {std::size_t{1000}, std::size_t{256} << 10U}) {
+    std::atomic<std::size_t> nbReceivedBytes{0};
+    test::TestServer server(HttpServerConfig{}.withHttp2(Http2Config{}.withEnableH2c(true)));
+    server.router().setPath(http::Method::GET, "/stream",
+                            [&, writeSize](const HttpRequestView&, HttpResponseWriter& writer) {
+                              // Writes at the pace of the client, however loaded the host: at most 1 MiB ahead of it.
+                              // What it waits for may be in the output that the socket did not take, which only the
+                              // next writes write: they go on after a while.
+                              std::size_t maxUnreadBytes = 1UL << 20U;
+                              for (std::size_t pos = 0; pos < content.size(); pos += writeSize) {
+                                const auto waitEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds{50};
+                                while (pos > nbReceivedBytes.load() + maxUnreadBytes) {
+                                  if (std::chrono::steady_clock::now() >= waitEnd) {
+                                    maxUnreadBytes += 128UL << 10U;
+                                    break;
+                                  }
+                                  std::this_thread::yield();
+                                }
+                                if (!writer.writeBody(std::string_view(content).substr(pos, writeSize))) {
+                                  return;
+                                }
+                              }
+                            });
+
+    SlowDownload download(server.port());
+    download.h2.sendRequest(1, http::Method::GET, "/stream", true);
+    const SlowDownload::Response& response = download.responses[1];
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{20};
+    while (!response.ended && std::chrono::steady_clock::now() < deadline && download.h2.receiveAtMost(256UL << 10U)) {
+      nbReceivedBytes.store(response.body.size());
+    }
+
+    EXPECT_EQ(response.status, "200");
+    EXPECT_TRUE(response.ended) << "writes of " << writeSize << " bytes";
+    EXPECT_EQ(response.body.size(), content.size());
+    // Not EXPECT_EQ: a difference would print megabytes.
+    EXPECT_TRUE(response.body == std::string_view(content)) << "writes of " << writeSize << " bytes";
+  }
+}
+
+TEST(Http2Core, StreamedWriteLargerThanTheOutputLimitIsWrittenAsTheSocketTakesIt) {
+  // A single write above maxOutboundBufferBytes, by less than what the socket takes whatever the client reads.
+  static constexpr uint32_t kMaxOutboundBufferBytes = 256U << 10U;
+  const RawChars content = MakePositionedContent(kMaxOutboundBufferBytes + (32UL << 10U));
+  test::TestServer server(HttpServerConfig{}
+                              .withHttp2(Http2Config{}.withEnableH2c(true))
+                              .withMaxOutboundBufferBytes(kMaxOutboundBufferBytes));
+  std::atomic<bool> written{false};
+  server.router().setPath(http::Method::GET, "/stream",
+                          [&content, &written](const HttpRequestView&, HttpResponseWriter& writer) {
+                            written.store(writer.writeBody(std::string_view(content)));
+                          });
+
+  SlowDownload download(server.port());
+  download.pause = std::chrono::milliseconds{0};
+  download.h2.sendRequest(1, http::Method::GET, "/stream", true);
+  download.readUntilEnded({1});
+
+  EXPECT_TRUE(written.load());
+  EXPECT_TRUE(download.responses[1].ended);
+  EXPECT_TRUE(download.responses[1].body == std::string_view(content));
+}
+
+TEST(Http2Core, StreamingHandlerIsToldThatItsClientLeft) {
+  // The write of the output fails while the handler runs: writeBody() returns false long before the end of the credit
+  // of the client, the output limits being above it, and the server goes on.
+  static constexpr std::size_t kWriteSize = 64UL << 10U;
+  std::atomic<std::size_t> nbWrittenBytes{0};
+  std::atomic<bool> refused{false};
+  std::atomic<bool> returned{false};
+  test::TestServer server(HttpServerConfig{}
+                              .withHttp2(Http2Config{}.withEnableH2c(true))
+                              .withMaxOutboundBufferBytes(2U * SlowDownload::kWindowSize));
+  server.router().setPath(http::Method::GET, "/stream", [&](const HttpRequestView&, HttpResponseWriter& writer) {
+    const std::string part(kWriteSize, 's');
+    while (nbWrittenBytes.load() < SlowDownload::kWindowSize && !refused.load()) {
+      if (writer.writeBody(part)) {
+        nbWrittenBytes += kWriteSize;
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+      } else {
+        refused.store(true);
+      }
+    }
+    returned.store(true);
+  });
+  server.router().setPath(http::Method::GET, "/small",
+                          [](const HttpRequestView& req) { return req.makeResponse("small"); });
+
+  {
+    SlowDownload leaving(server.port());
+    leaving.h2.sendRequest(1, http::Method::GET, "/stream", true);
+    ASSERT_TRUE(leaving.h2.receiveAtMost(1024));
+  }
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+  while (!returned.load() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+  }
+  EXPECT_TRUE(refused.load());
+  EXPECT_LT(nbWrittenBytes.load(), SlowDownload::kWindowSize / 2U);
+
+  SlowDownload next(server.port());
+  next.h2.sendRequest(1, http::Method::GET, "/small", true);
+  next.readUntilEnded({1});
+  EXPECT_EQ(next.responses[1].body, "small");
+}
+
 TEST(Http2Core, DownloadResetWhileTheOutputWaitsForTheSocketStopsBeforeItsEnd) {
   // The client cancels the download of stream 1 while its output waits for the socket, then sends a request on stream
   // 3: the server reads both frames during the download, stops reading the file, and answers stream 3 behind the frames
@@ -4061,6 +4172,44 @@ TEST(TlsHttp2Client, BodiesEchoedWithDefaultWindowsAndWindowUpdates) {
   // along with the DATA frames of the responses.
   static constexpr std::size_t kSizes[]{65535, 40000, 16384, 16385, 9};
   ExpectBodiesEchoedOverTls(kSizes, 65535);
+}
+
+TEST(TlsHttp2Client, StreamedResponseIsWrittenWhileItsHandlerRuns) {
+  // The handler writes faster than the client decrypts: its writes retry the record that the socket did not take, with
+  // more output behind it. The output limit is above the body, which no pace of the client can then overflow.
+  static constexpr uint32_t kBodySize = 12U << 20U;
+  static constexpr std::size_t kWriteSizes[]{100UL << 10U, 10, 16384, 1025};
+  const std::string body = MakeBody(kBodySize);
+  for (const auto ktlsMode : {TLSConfig::KtlsMode::Disabled, TLSConfig::KtlsMode::Opportunistic}) {
+    test::TlsHttp2TestServer server;
+    server.server.postConfigUpdate([ktlsMode](HttpServerConfig& cfg) {
+      cfg.withTlsKtlsMode(ktlsMode);
+      cfg.withMaxOutboundBufferBytes(2U * kBodySize);
+    });
+    std::atomic<bool> written{false};
+    server.http().router().setPath(
+        http::Method::GET, "/stream", [&body, &written](const HttpRequestView&, HttpResponseWriter& writer) {
+          std::string_view rest = body;
+          for (std::size_t writePos = 0; !rest.empty(); ++writePos) {
+            const std::string_view part = rest.substr(0, kWriteSizes[writePos % std::size(kWriteSizes)]);
+            if (!writer.writeBody(part)) {
+              return;
+            }
+            rest.remove_prefix(part.size());
+          }
+          written.store(true);
+        });
+    test::TlsHttp2Client client(
+        server.port(), Http2Config{}.withInitialWindowSize(2U * kBodySize).withConnectionWindowSize(2U * kBodySize));
+    ASSERT_TRUE(client.isConnected());
+
+    const auto response = client.get("/stream");
+    EXPECT_TRUE(written.load());
+    EXPECT_EQ(response.statusCode, 200);
+    EXPECT_EQ(response.body.size(), body.size());
+    // Not EXPECT_EQ: a difference would print megabytes.
+    EXPECT_TRUE(response.body == body);
+  }
 }
 
 TEST(Http2Core, PingIsAcknowledgedAheadOfTheOutputOfAStream) {
