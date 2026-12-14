@@ -135,6 +135,7 @@ void Http2ProtocolHandler::StreamRequest::clear() noexcept {
     storage.reset();
   }
   bodyContext = {};
+  requestMiddlewareRan = false;
 }
 
 Http2ProtocolHandler::Http2ProtocolHandler(Http2ProtocolHandler&&) noexcept = default;
@@ -290,16 +291,27 @@ void Http2ProtocolHandler::onHeadersDecoded(uint32_t streamId, DecodedHeaders& d
   req._pScheme = schemeValue.data();
   req._schemeLength = SafeCast<decltype(req._schemeLength)>(schemeValue.size());
 
-  if (!isConnect) {
+  const auto answerBadRequest = [this, it, &req](std::string_view reason) {
+    sendInMemoryResponse(req, req.makeResponse(http::StatusCodeBadRequest, reason));
+    releaseStreamAfterResponse(it);
+  };
+
+  if (isConnect) {
+    // As over HTTP/1.1, the path of a CONNECT request is its target (it is recorded by the access log).
+    req._pPath = req._pAuthority;
+    req._pathLength = req._authorityLength;
+  } else {
+    // RFC 9113 §8.3.1: a :path starts with '/', except the '*' of OPTIONS. Another one is refused as over HTTP/1.1: the
+    // middleware and the handlers check paths starting with '/', which "admin" would bypass for "/admin".
+    if (pathValue.front() != '/' && (pathValue != "*" || parsedMethod != http::Method::OPTIONS)) {
+      answerBadRequest("Invalid :path header - it must start with '/'");
+      return;
+    }
     // Split :path at '?' to separate path from query string, mirroring HTTP/1.1 parsing. The decoder stores its value
     // in the storage now owned by the request (never in the static table), so in-place decoding is safe.
     char* pPath = const_cast<char*>(pathValue.data());
     if (!req.decodePath(pPath, pPath + pathValue.size())) {
-      sendInMemoryResponse(
-          req, req.makeResponse(
-                   http::StatusCodeBadRequest,
-                   "Invalid :path header - unable to decode percent-encoded characters or path is not valid UTF-8"));
-      releaseStreamAfterResponse(it);
+      answerBadRequest("Invalid :path header - unable to decode percent-encoded characters or path is not valid UTF-8");
       return;
     }
   }
@@ -307,10 +319,16 @@ void Http2ProtocolHandler::onHeadersDecoded(uint32_t streamId, DecodedHeaders& d
   // As over HTTP/1 (RFC 9112 §3.2), a request is refused when its host, from which the https redirect and the handlers
   // build URLs, is not uri-host [ ":" port ] (RFC 9110 §7.2): in its :authority (absent when empty, see above) or its
   // Host header field, which a request may send instead (RFC 9113 §8.3.1).
-  if (!http::IsValidHostFieldValue(authorityValue) ||
-      !http::IsValidHostFieldValue(req.headerValueOrEmpty(http::Host))) {
-    sendInMemoryResponse(req, req.makeResponse(http::StatusCodeBadRequest, "Invalid :authority or Host header"));
-    releaseStreamAfterResponse(it);
+  const std::string_view hostValue = req.headerValueOrEmpty(http::Host);
+  if (!http::IsValidHostFieldValue(authorityValue) || !http::IsValidHostFieldValue(hostValue)) {
+    answerBadRequest("Invalid :authority or Host header");
+    return;
+  }
+  // Both must name the same host (RFC 9113 §8.3.1): a handler checking one of them would otherwise trust the other.
+  // Only the :authority of a CONNECT is used, by the server itself.
+  if (!isConnect && !authorityValue.empty() && !hostValue.empty() &&
+      !http::IsSameHostAndPort(authorityValue, hostValue, schemeValue)) {
+    answerBadRequest("The Host header differs from :authority");
     return;
   }
 
@@ -358,8 +376,8 @@ void Http2ProtocolHandler::onHeadersDecoded(uint32_t streamId, DecodedHeaders& d
   // If the client explicitly forbids identity (identity;q=0) and we have no acceptable
   // alternative encodings to offer, emit a 406 per RFC 9110 Section 12.5.3 guidance.
   if (reject) {
-    req.end(sendInMemoryResponse(
-        req, req.makeResponse(http::StatusCodeNotAcceptable, "No acceptable content-coding available")));
+    onRequestCompleted(req, sendInMemoryResponse(req, req.makeResponse(http::StatusCodeNotAcceptable,
+                                                                       "No acceptable content-coding available")));
     releaseStreamAfterResponse(it);
     return;
   }
@@ -378,6 +396,19 @@ void Http2ProtocolHandler::onHeadersDecoded(uint32_t streamId, DecodedHeaders& d
   if (declaredBodyTooLarge) {
     rejectTooLargeBody(it);
     return;
+  }
+  // Its client may wait for 100 Continue before sending its body (RFC 9110 §10.1.1): it is sent unless the head alone
+  // tells the answer, which then spares the body, as over HTTP/1.1.
+  if (declaredBodyLength != 0 && req.hasExpectContinue()) {
+    const Router::RoutingResult routingResult = _pCtx->router.match(req.method(), req.path());
+    const std::size_t knownBodySize = declaredBodyLength == StreamRequest::kUnknownBodyLength ? 0 : declaredBodyLength;
+    if (answerBeforeHandler(it, routingResult, knownBodySize)) {
+      return;
+    }
+    streamReq.requestMiddlewareRan = true;
+    [[maybe_unused]] const ErrorCode err =
+        _connection.sendHeaders(streamId, http::StatusCodeContinue, HeadersView{}, /*endStream=*/false);
+    assert(err == ErrorCode::NoError && "sendHeaders cannot fail for a just-opened stream");
   }
   if (declaredBodyLength != StreamRequest::kUnknownBodyLength) {
     streamReq.declaredBodyLength = declaredBodyLength;
@@ -495,7 +526,7 @@ void Http2ProtocolHandler::finalizeRequestBodyAndDispatch(StreamsMap::iterator i
         // Lists the decoded codings, as the HTTP/1 error does (RFC 9110 §12.5.3).
         resp.headerAddLine(http::AcceptEncoding, internal::kSupportedAcceptEncoding);
       }
-      sendInMemoryResponse(req, std::move(resp));
+      onRequestCompleted(req, sendInMemoryResponse(req, std::move(resp)));
       releaseStreamAfterResponse(it);
       return;
     }
@@ -1071,25 +1102,7 @@ void Http2ProtocolHandler::dispatchRequest(StreamsMap::iterator it) {
   assert(!req.path().empty() && "path should have been validated in onHeadersDecoded");
 
   const Router::RoutingResult routingResult = _pCtx->router.match(req.method(), req.path());
-
-  // Check path-specific HTTP/2 config
-  if (routingResult.pathConfig().http2Enable == PathEntryConfig::Http2Enable::Disable) {
-    onRequestCompleted(req, sendInMemoryResponse(req, req.makeResponse(http::StatusCodeNotFound)));
-    releaseStreamAfterResponse(it);
-    return;
-  }
-
-  // Per-route request head size limit (already clamped against the global one, see Router::clampConfigs())
-  if (req.headSpanSize() > routingResult.pathConfig().maxHeaderBytes) {
-    onRequestCompleted(req, sendInMemoryResponse(req, req.makeResponse(http::StatusCodeRequestHeaderFieldsTooLarge)));
-    releaseStreamAfterResponse(it);
-    return;
-  }
-
-  // Per-route body size limit (already clamped against the global one, see Router::clampConfigs())
-  if (req._body.size() > routingResult.pathConfig().maxBodyBytes) {
-    onRequestCompleted(req, sendInMemoryResponse(req, req.makeResponse(http::StatusCodePayloadTooLarge)));
-    releaseStreamAfterResponse(it);
+  if (answerBeforeHandler(it, routingResult, req._body.size())) {
     return;
   }
 
@@ -1097,6 +1110,46 @@ void Http2ProtocolHandler::dispatchRequest(StreamsMap::iterator it) {
   // for: this also ends the idle time of a request body.
   const std::chrono::milliseconds requestTimeout = routingResult.pathConfig().requestTimeout;
   it->second.deadline = DeadlineAfter(req.reqStart(), requestTimeout);
+
+  if (HttpResponse response = RequestPipeline::CallRequestHandler(req, routingResult); !response.empty()) {
+    sendPipelineResponse(it, routingResult, std::move(response));
+    return;
+  }
+
+  if (routingResult.streamingHandler() != nullptr) {
+    handleStreamingRequest(it, routingResult);
+    return;
+  }
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  startAsyncHandler(it, routingResult);
+#endif
+}
+
+bool Http2ProtocolHandler::answerBeforeHandler(StreamsMap::iterator it, const Router::RoutingResult& routingResult,
+                                               std::size_t bodySize) {
+  StreamRequest& streamReq = *it->second.request;
+  HttpRequestView& req = streamReq.request;
+
+  // Check path-specific HTTP/2 config
+  if (routingResult.pathConfig().http2Enable == PathEntryConfig::Http2Enable::Disable) {
+    onRequestCompleted(req, sendInMemoryResponse(req, req.makeResponse(http::StatusCodeNotFound)));
+    releaseStreamAfterResponse(it);
+    return true;
+  }
+
+  // Per-route request head size limit (already clamped against the global one, see Router::clampConfigs())
+  if (req.headSpanSize() > routingResult.pathConfig().maxHeaderBytes) {
+    onRequestCompleted(req, sendInMemoryResponse(req, req.makeResponse(http::StatusCodeRequestHeaderFieldsTooLarge)));
+    releaseStreamAfterResponse(it);
+    return true;
+  }
+
+  // Per-route body size limit (already clamped against the global one, see Router::clampConfigs())
+  if (bodySize > routingResult.pathConfig().maxBodyBytes) {
+    onRequestCompleted(req, sendInMemoryResponse(req, req.makeResponse(http::StatusCodePayloadTooLarge)));
+    releaseStreamAfterResponse(it);
+    return true;
+  }
 
   // Handle OPTIONS and TRACE via shared protocol-agnostic code
   if (req.method() == http::Method::OPTIONS || req.method() == http::Method::TRACE) {
@@ -1106,39 +1159,34 @@ void Http2ProtocolHandler::dispatchRequest(StreamsMap::iterator it) {
     HttpResponse result = ProcessSpecialMethods(req, _pCtx->router, kConfig, routingResult.corsPolicy(), {});
     if (!result.empty()) {
       finalizeAndSendResponse(it, std::move(result), routingResult.corsPolicy());
-      return;
+      return true;
     }
     // Not handled (e.g., not a preflight), fall through to normal processing
   }
 
-  const bool streaming = routingResult.streamingHandler() != nullptr;
-  const RequestPipeline requestPipeline = _pCtx->requestPipeline();
-  const auto sendPipelineResponse = [&](HttpResponse& response) {
-    requestPipeline.applyResponseMiddleware(req, response, routingResult.postMiddlewareRange(), streaming);
-    finalizeAndSendResponse(it, std::move(response), routingResult.corsPolicy());
-  };
-  if (HttpResponse shortCircuit = requestPipeline.runRequestMiddleware(req, routingResult, streaming);
-      !shortCircuit.empty()) {
-    sendPipelineResponse(shortCircuit);
-    return;
+  if (streamReq.requestMiddlewareRan) {
+    // It ran before 100 Continue was sent. The parameters of the request point to its route, matched again since, which
+    // a router update may have changed meanwhile: it is also checked again below.
+    req.finalizeBeforeHandlerCall(routingResult.pathParams());
+  } else if (HttpResponse shortCircuit = _pCtx->requestPipeline().runRequestMiddleware(
+                 req, routingResult, routingResult.streamingHandler() != nullptr);
+             !shortCircuit.empty()) {
+    sendPipelineResponse(it, routingResult, std::move(shortCircuit));
+    return true;
   }
   if (RequestPipeline::IsAnsweredWithoutHandler(req, routingResult)) {
-    HttpResponse response = RequestPipeline::AnswerWithoutHandler(req, routingResult);
-    sendPipelineResponse(response);
-    return;
+    sendPipelineResponse(it, routingResult, RequestPipeline::AnswerWithoutHandler(req, routingResult));
+    return true;
   }
-  if (HttpResponse response = RequestPipeline::CallRequestHandler(req, routingResult); !response.empty()) {
-    sendPipelineResponse(response);
-    return;
-  }
+  return false;
+}
 
-  if (streaming) {
-    handleStreamingRequest(it, routingResult);
-    return;
-  }
-#ifdef AERONET_ENABLE_ASYNC_HANDLERS
-  startAsyncHandler(it, routingResult);
-#endif
+void Http2ProtocolHandler::sendPipelineResponse(StreamsMap::iterator it, const Router::RoutingResult& routingResult,
+                                                HttpResponse&& response) {
+  const bool streaming = routingResult.streamingHandler() != nullptr;
+  _pCtx->requestPipeline().applyResponseMiddleware(it->second.request->request, response,
+                                                   routingResult.postMiddlewareRange(), streaming);
+  finalizeAndSendResponse(it, std::move(response), routingResult.corsPolicy());
 }
 
 void Http2ProtocolHandler::finalizeAndSendResponse(StreamsMap::iterator it, HttpResponse&& response,
@@ -1185,20 +1233,23 @@ void Http2ProtocolHandler::answerHttpsRedirect(StreamsMap::iterator it) {
 // ============================
 
 void Http2ProtocolHandler::handleConnectRequest(uint32_t streamId, HttpRequestView& request) {
+  const auto refuse = [this, &request](http::StatusCode statusCode, std::string_view reason) {
+    onRequestCompleted(request, sendInMemoryResponse(request, request.makeResponse(statusCode, reason)));
+  };
   // Per RFC 7540 §8.3, CONNECT uses :authority as the target (host:port).
   // authority-form requires a numeric port (RFC 9110 §9.3.6 / RFC 3986 port = *DIGIT). Reject anything
   // else (non-numeric or > 65535) up front with 400 instead of handing it to the resolver.
   const ConnectTarget target(request.authority());
   if (target.invalid()) {
     log::warn("HTTP/2 CONNECT stream {} malformed target: {}", streamId, request.authority());
-    sendInMemoryResponse(request, request.makeResponse(http::StatusCodeBadRequest, "Malformed CONNECT target"));
+    refuse(http::StatusCodeBadRequest, "Malformed CONNECT target");
     return;
   }
 
   // CONNECT is disabled unless the target is explicitly allowlisted or unrestricted access was requested with "*".
   if (!_pCtx->config.connectTargetAllowed(target.host)) {
     log::info("HTTP/2 CONNECT stream {} target {} not in allowlist", streamId, request.authority());
-    sendInMemoryResponse(request, request.makeResponse(http::StatusCodeForbidden, "CONNECT target not allowed"));
+    refuse(http::StatusCodeForbidden, "CONNECT target not allowed");
     return;
   }
 
@@ -1221,14 +1272,12 @@ void Http2ProtocolHandler::handleConnectRequest(uint32_t streamId, HttpRequestVi
       break;
     case ITunnelBridge::TunnelSetup::Status::Overloaded:
       log::warn("HTTP/2 CONNECT stream {} refused: too many targets being resolved", streamId);
-      sendInMemoryResponse(
-          request, request.makeResponse(http::StatusCodeServiceUnavailable, "Too many CONNECT targets being resolved"));
+      refuse(http::StatusCodeServiceUnavailable, "Too many CONNECT targets being resolved");
       break;
     default:
       assert(setup.status == ITunnelBridge::TunnelSetup::Status::Failed);
       log::warn("HTTP/2 CONNECT stream {} failed to connect to {}", streamId, request.authority());
-      sendInMemoryResponse(request,
-                           request.makeResponse(http::StatusCodeBadGateway, "Unable to connect to CONNECT target"));
+      refuse(http::StatusCodeBadGateway, "Unable to connect to CONNECT target");
       break;
   }
 }
@@ -1240,8 +1289,12 @@ void Http2ProtocolHandler::establishTunnel(uint32_t streamId, NativeHandle upstr
   assert(err == ErrorCode::NoError && "sendHeaders cannot fail for a just-opened CONNECT stream");
 
   // Track the tunnel mapping in the unified stream state.
-  _streams[streamId].tunnelUpstreamFd = upstreamFd;
+  StreamState& state = _streams[streamId];
+  state.tunnelUpstreamFd = upstreamFd;
   _tunnelUpstreams[upstreamFd] = streamId;
+
+  // Recorded once answered, as over HTTP/1.1, not when its tunnel closes.
+  onRequestCompleted(state.request->request, http::StatusCodeOK);
 }
 
 bool Http2ProtocolHandler::isTunnelPending(uint32_t streamId) const noexcept {
@@ -1293,7 +1346,7 @@ void Http2ProtocolHandler::failPendingTunnel(uint32_t streamId, http::StatusCode
   assert(it != _streams.end() && it->second.tunnelPending);
   it->second.tunnelPending = false;
   HttpRequestView& req = it->second.request->request;
-  sendInMemoryResponse(req, req.makeResponse(statusCode, reason));
+  onRequestCompleted(req, sendInMemoryResponse(req, req.makeResponse(statusCode, reason)));
   releaseStreamAfterResponse(_streams.find(streamId));
 }
 
@@ -1354,12 +1407,13 @@ bool Http2ProtocolHandler::responseExceedsPendingLimits(uint32_t streamId, const
   const std::string_view body = !isHeadMethod && !hasFile ? response.bodyInMemory() : std::string_view{};
   const std::string_view trailers = !isHeadMethod ? response.trailersFlatView() : std::string_view{};
 
+  std::size_t deferredBodySize = 0;
   if (!body.empty()) {
     Http2Stream* pStream = _connection.getStream(streamId);
     assert(pStream != nullptr);
     const auto windowLimit =
         static_cast<std::size_t>(std::max(std::min(pStream->sendWindow(), _connection.connectionSendWindow()), 0));
-    const std::size_t deferredBodySize = body.size() - std::min(body.size(), windowLimit);
+    deferredBodySize = body.size() - std::min(body.size(), windowLimit);
     const std::size_t deferredTrailersSize = deferredBodySize != 0 ? trailers.size() : 0;
     const auto streamLimit = _connection.localSettings().maxStreamPendingBytes;
     if (deferredBodySize > streamLimit || deferredTrailersSize > streamLimit - deferredBodySize) {
@@ -1367,12 +1421,18 @@ bool Http2ProtocolHandler::responseExceedsPendingLimits(uint32_t streamId, const
     }
   }
 
-  const auto limit = _pCtx->config.maxOutboundBufferBytes;
+  const std::size_t limit = _pCtx->config.maxOutboundBufferBytes;
   const std::size_t retained = retainedOutboundBytes();
-  if (limit < retained) {
+  if (limit <= retained) {
     return true;
   }
-  std::size_t available = limit - retained;
+  // When nothing waits for the credit of the client, a response that fits the limit on its own may take the output over
+  // it: the input is then paused until the socket took enough of the output (see outputBlocksInput()), so that a single
+  // response does, and the output stays under twice the limit. Refused instead, the responses to requests received
+  // together would depend on how fast the previous ones are written. The bytes waiting for credit must fit in what
+  // remains: the input, which brings this credit, is not paused for them.
+  const bool waitsForCredit = deferredBodySize != 0 || _deferredOutputBytes != 0;
+  std::size_t available = waitsForCredit ? limit - retained : limit;
   const auto consumeBudget = [&available](std::size_t size) {
     if (available < size) {
       return false;

@@ -188,6 +188,10 @@ ITunnelBridge::TunnelSetup MockTunnelBridge::setupTunnel(uint32_t streamId, std:
     setup.status = TunnelSetup::Status::Pending;
     return setup;
   }
+  if (overloaded) {
+    setup.status = TunnelSetup::Status::Overloaded;
+    return setup;
+  }
   setup.upstreamFd = onSetup ? onSetup(streamId, host, port) : kInvalidHandle;
   setup.status = setup.upstreamFd != kInvalidHandle ? TunnelSetup::Status::Established : TunnelSetup::Status::Failed;
   return setup;

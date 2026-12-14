@@ -213,6 +213,40 @@ TEST(UriHost, HostFieldValue) {
   EXPECT_FALSE(IsValidHostFieldValue("evil.example/x"));
 }
 
+TEST(UriHost, SameHostAndPort) {
+  struct Case {
+    std::string_view lhs;
+    std::string_view rhs;
+    std::string_view scheme;
+    bool same;
+  };
+  for (const Case& testCase : {
+           Case{"example.com", "example.com", "https", true},
+           Case{"Example.COM", "example.com", "https", true},
+           Case{"example.com:443", "example.com", "https", true},
+           Case{"example.com:443", "example.com", "HTTPS", true},
+           Case{"example.com:80", "example.com", "http", true},
+           Case{"example.com:", "example.com", "http", true},
+           Case{"example.com:", "example.com:80", "http", true},
+           Case{"example.com:8080", "example.com:8080", "http", true},
+           Case{"[::1]:443", "[::1]", "https", true},
+           Case{"example.com:", "example.com", "coap", true},  // a scheme whose default port is not known
+           Case{"example.com:443", "example.com:443", "", true},
+           Case{"example.com", "example.org", "https", false},
+           Case{"example.com:80", "example.com", "https", false},
+           Case{"example.com:443", "example.com", "http", false},
+           Case{"example.com:443", "example.com", "", false},
+           Case{"example.com:8080", "example.com", "http", false},
+           Case{"example.com:8443", "example.com", "https", false},
+           Case{"[::1]", "[::2]", "https", false},
+       }) {
+    EXPECT_EQ(IsSameHostAndPort(testCase.lhs, testCase.rhs, testCase.scheme), testCase.same)
+        << testCase.lhs << ' ' << testCase.rhs << ' ' << testCase.scheme;
+    EXPECT_EQ(IsSameHostAndPort(testCase.rhs, testCase.lhs, testCase.scheme), testCase.same)
+        << testCase.rhs << ' ' << testCase.lhs << ' ' << testCase.scheme;
+  }
+}
+
 TEST(UriHost, LongValues) {
   std::string host(65536, 'a');
   EXPECT_TRUE(IsValidRegName(host));

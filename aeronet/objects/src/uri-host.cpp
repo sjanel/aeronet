@@ -8,6 +8,7 @@
 #include "aeronet/cctype.hpp"
 #include "aeronet/char-hexadecimal-converter.hpp"
 #include "aeronet/compiler-config.hpp"
+#include "aeronet/string-equal-ignore-case.hpp"
 #include "aeronet/url-char-class.hpp"
 
 namespace aeronet::http {
@@ -135,6 +136,24 @@ bool IsValidHostAndPort(std::string_view authority) noexcept {
   return hostEnd == authority.size() ||
          (authority[hostEnd] == ':' &&
           std::ranges::all_of(authority.substr(hostEnd + 1), [](char ch) { return isdigit(ch); }));
+}
+
+bool IsSameHostAndPort(std::string_view lhs, std::string_view rhs, std::string_view scheme) noexcept {
+  std::string_view defaultPort = ":";
+  if (CaseInsensitiveEqual(scheme, "https")) {
+    defaultPort = ":443";
+  } else if (CaseInsensitiveEqual(scheme, "http")) {
+    defaultPort = ":80";
+  }
+  const auto withoutDefaultPort = [defaultPort](std::string_view authority) {
+    if (authority.ends_with(defaultPort)) {
+      authority.remove_suffix(defaultPort.size());
+    } else if (authority.ends_with(':')) {
+      authority.remove_suffix(1);
+    }
+    return authority;
+  };
+  return CaseInsensitiveEqual(withoutDefaultPort(lhs), withoutDefaultPort(rhs));
 }
 
 }  // namespace aeronet::http

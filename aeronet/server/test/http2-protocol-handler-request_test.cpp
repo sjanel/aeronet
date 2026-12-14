@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 
+#include "aeronet/cors-policy.hpp"
 #include "aeronet/hpack.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-header-view.hpp"
@@ -18,15 +19,19 @@
 #include "aeronet/http-helpers.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request-view.hpp"
+#include "aeronet/http-response-writer.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/http2-config.hpp"
 #include "aeronet/http2-frame-types.hpp"
 #include "aeronet/http2-frame.hpp"
+#include "aeronet/middleware.hpp"
 #include "aeronet/native-handle.hpp"
+#include "aeronet/path-handler-entry.hpp"
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/request-metrics.hpp"
 #include "aeronet/router.hpp"
 #include "aeronet/unix-dogstatsd-sink.hpp"
 #include "aeronet/vector.hpp"
@@ -96,6 +101,31 @@ void SendRequestWithBody(Http2ProtocolLoopback& loop, uint32_t streamId, const R
   loop.roundTrip();
 }
 
+// The :status of the HEADERS frames received by the client on a stream, separated by spaces: the interim responses,
+// then the final one.
+[[nodiscard]] std::string StatusesOf(const Http2ProtocolLoopback& loop, uint32_t streamId) {
+  std::string statuses;
+  for (const HeaderEvent& ev : loop.clientHeaders) {
+    if (ev.streamId == streamId) {
+      if (!statuses.empty()) {
+        statuses.push_back(' ');
+      }
+      statuses.append(GetHeaderValue(ev, ":status"));
+    }
+  }
+  return statuses;
+}
+
+// Makes the server of 'loop' append "METHOD path status bytesIn" to 'recorded', for each request recorded.
+void RecordRequests(Http2ProtocolLoopback& loop, vector<std::string>& recorded) {
+  loop.ctx.callbacks.metrics = [&recorded](const RequestMetrics& metrics) {
+    std::string line(http::MethodToStr(metrics.method));
+    line.append(" ").append(metrics.path).append(" ").append(std::to_string(metrics.status));
+    line.append(" ").append(std::to_string(metrics.bytesIn));
+    recorded.push_back(std::move(line));
+  };
+}
+
 // A request that the server answers from its headers alone, before the end of its body.
 struct EarlyAnswerCase {
   std::string_view description;
@@ -110,6 +140,7 @@ struct EarlyAnswerCase {
 constexpr EarlyAnswerCase kEarlyAnswerCases[]{
     {"unknown method", "BREW", "example.com", "/upload", "", "501", false},
     {"undecodable :path", "POST", "example.com", "/up%ZZload", "", "400", false},
+    {":path without leading slash", "POST", "example.com", "upload", "", "400", false},
     {"invalid :authority", "POST", "evil.example/x", "/upload", "", "400", false},
     {
         "no acceptable content-coding",
@@ -371,8 +402,52 @@ TEST(Http2ProtocolHandler, EncodedSlashInPathReturns400) {
   }
 }
 
+// RFC 9113 §8.3.1: a :path starts with '/', except the '*' of OPTIONS. As over HTTP/1.1, any other one is answered 400
+// without reaching the middleware, whose checks of the paths it would bypass, nor the handlers.
+TEST(Http2ProtocolHandler, PathWithoutLeadingSlashReturns400) {
+  Router router;
+  vector<std::string> paths;
+  router.addRequestMiddleware([&paths](HttpRequestView& req) {
+    paths.emplace_back(req.path());
+    return req.path().starts_with("/admin") ? MiddlewareResult::ShortCircuit(HttpResponse(403))
+                                            : MiddlewareResult::Continue();
+  });
+  router.setDefault([](const HttpRequestView&) { return HttpResponse(200); });
+  router.setPath(http::Method::GET | http::Method::OPTIONS, "/*",
+                 [](const HttpRequestView&) { return HttpResponse(200); });
+
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+
+  struct Case {
+    std::string_view method;
+    std::string_view path;
+    std::string_view status;
+  };
+  uint32_t streamId = 1;
+  for (const Case& testCase : {
+           Case{"GET", "admin", "400"},
+           Case{"GET", "admin/x", "400"},
+           Case{"GET", "%2Fadmin", "400"},
+           Case{"GET", "?q=/admin", "400"},
+           Case{"GET", "http://example.com/admin", "400"},
+           Case{"GET", "*", "400"},
+           Case{"OPTIONS", "admin", "400"},
+           Case{"OPTIONS", "*/admin", "400"},
+           Case{"OPTIONS", "*", "200"},  // answered by the server itself
+           Case{"GET", "/admin/x", "403"},
+           Case{"GET", "/*", "200"},
+       }) {
+    loop.request(streamId, MakeRequestHeaders(testCase.method, testCase.path));
+    EXPECT_EQ(loop.status(streamId), testCase.status) << testCase.method << ' ' << testCase.path;
+    streamId += 2;
+  }
+  EXPECT_EQ(paths, (vector<std::string>{"/admin/x", "/*"}));
+}
+
 // As over HTTP/1 (RFC 9112 §3.2), a request whose :authority or Host header field is not uri-host [ ":" port ]
-// (RFC 9110 §7.2) is answered 400 without reaching the handler.
+// (RFC 9110 §7.2) is answered 400 without reaching the handler. So is one whose Host is not its :authority (RFC 9113
+// §8.3.1), but for the case of the host and the default port of its scheme.
 TEST(Http2ProtocolHandler, InvalidAuthorityOrHostReturns400) {
   Router router;
   int nbHandlerCalls = 0;
@@ -400,7 +475,12 @@ TEST(Http2ProtocolHandler, InvalidAuthorityOrHostReturns400) {
            Case{"", "evil.example/x", "400"},
            Case{"example.com", "a b/c@d", "400"},
            Case{"example.com:8080", "", "200"},
-           Case{"[::1]:8080", "example.com", "200"},
+           Case{"[::1]:8080", "example.com", "400"},
+           Case{"example.com", "evil.example", "400"},
+           Case{"example.com:8443", "example.com", "400"},
+           Case{"example.com", "example.com:80", "400"},  // the scheme is https
+           Case{"[::1]:8080", "[::1]:8080", "200"},
+           Case{"example.com:443", "Example.com", "200"},
            Case{"", "host.example:80", "200"},
            Case{"", "", "200"},
        }) {
@@ -408,7 +488,7 @@ TEST(Http2ProtocolHandler, InvalidAuthorityOrHostReturns400) {
     EXPECT_EQ(loop.status(streamId), testCase.status) << testCase.authority << ' ' << testCase.host;
     streamId += 2;
   }
-  EXPECT_EQ(nbHandlerCalls, 4);
+  EXPECT_EQ(nbHandlerCalls, 5);
 }
 
 // A plaintext listener redirecting to https answers every request with the redirect, as over HTTP/1.1: from the
@@ -455,6 +535,15 @@ TEST(Http2ProtocolHandler, HttpsRedirectAnswersBeforeRouting) {
     EXPECT_EQ(loop.streamResets, expectedResets);
     streamId += 2;
   }
+
+  // The targets of CONNECT and OPTIONS * are not paths: they are not appended to the authority.
+  loop.request(streamId, MakeConnectHeaders("example.com:443"));
+  EXPECT_EQ(loop.status(streamId), "308");
+  EXPECT_EQ(loop.responseField(streamId, "location"), "https://example.com:8443");
+  streamId += 2;
+  loop.request(streamId, MakeRequestHeaders("OPTIONS", "*"));
+  EXPECT_EQ(loop.status(streamId), "308");
+  EXPECT_EQ(loop.responseField(streamId, "location"), "https://example.com:8443");
   EXPECT_FALSE(handlerCalled);
 }
 
@@ -853,6 +942,216 @@ TEST(Http2ProtocolHandler, PerRouteMaxBodyBytes) {
   SendRequestWithBody(loop, 3, MakeRequestHeaders("POST", "/ok-body"), "small body");
   EXPECT_EQ(capturedBody, "small body");
   EXPECT_EQ(loop.status(3), "201");
+}
+
+// ============== Expect: 100-continue (RFC 9110 §10.1.1) ==============
+
+// A client waiting for 100 Continue gets it once the server waits for its body, then the final response once the body
+// is received, whatever the handler and with or without content-length.
+TEST(Http2ProtocolHandler, ExpectContinueIsAnsweredBeforeTheBody) {
+  Router router;
+  router.setPath(http::Method::POST, "/echo", [](const HttpRequestView& req) { return HttpResponse(req.body()); });
+  router.setPath(http::Method::POST, "/stream", [](const HttpRequestView& req, HttpResponseWriter& writer) {
+    writer.writeBody(req.body());
+    writer.end();
+  });
+
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+
+  uint32_t streamId = 1;
+  for (const std::string_view path : {"/echo", "/stream"}) {
+    for (const std::string_view expect : {"100-continue", "custom, 100-Continue"}) {
+      for (const bool declaresLength : {true, false}) {
+        SCOPED_TRACE(std::string(path) + ' ' + std::string(expect) + (declaresLength ? " with" : " without") +
+                     " content-length");
+        RawChars headers = MakeRequestHeaders("POST", path, {{"expect", expect}});
+        if (declaresLength) {
+          headers.append(MakeHttp1HeaderLine("content-length", "5"));
+        }
+        loop.request(streamId, headers, false);
+        ASSERT_EQ(StatusesOf(loop, streamId), "100");
+        EXPECT_FALSE(loop.clientHeaders.back().endStream);
+
+        loop.sendData(streamId, "hello", true);
+        loop.roundTrip();
+        EXPECT_EQ(StatusesOf(loop, streamId), "100 200");
+        EXPECT_EQ(loop.receivedData(streamId), "hello");
+        streamId += 2;
+      }
+    }
+  }
+  EXPECT_TRUE(loop.streamResets.empty());
+}
+
+// No 100 Continue for a request without content, nor for another expectation.
+TEST(Http2ProtocolHandler, No100ContinueWithoutBodyToWaitFor) {
+  Router router;
+  router.setDefault([](const HttpRequestView& req) { return HttpResponse(req.body()); });
+
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+
+  // Ended with its headers.
+  loop.request(1, MakeRequestHeaders("POST", "/", {{"expect", "100-continue"}}));
+  EXPECT_EQ(StatusesOf(loop, 1), "200");
+
+  // Declared empty: only the end of the stream is missing.
+  loop.request(3, MakeRequestHeaders("POST", "/", {{"expect", "100-continue"}, {"content-length", "0"}}), false);
+  EXPECT_EQ(StatusesOf(loop, 3), "");
+  loop.sendData(3, "", true);
+  loop.roundTrip();
+  EXPECT_EQ(StatusesOf(loop, 3), "200");
+
+  SendRequestWithBody(loop, 5, MakeRequestHeaders("POST", "/", {{"expect", "custom"}}), "hello");
+  EXPECT_EQ(StatusesOf(loop, 5), "200");
+}
+
+// A final status known from the head is sent instead of 100 Continue, so that the client does not send its body for
+// nothing: the stream is then reset without error.
+TEST(Http2ProtocolHandler, FinalStatusKnownFromHeadIsSentWithout100Continue) {
+  Router router;
+  int nbHandlerCalls = 0;
+  const auto handler = [&nbHandlerCalls](const HttpRequestView&) {
+    ++nbHandlerCalls;
+    return HttpResponse(200);
+  };
+  router.setPath(http::Method::GET, "/get-only", handler);
+  router.setPath(http::Method::POST, "/http1-only", handler).http2Enable(PathEntryConfig::Http2Enable::Disable);
+  router.setPath(http::Method::POST, "/small-header", handler).maxHeaderBytes(10);
+  router.setPath(http::Method::POST, "/small-body", handler).maxBodyBytes(4);
+  router.setPath(http::Method::POST, "/cors", handler)
+      .cors(CorsPolicy(CorsPolicy::Active::On).allowOrigin("https://app.example"));
+  router.setPath(http::Method::POST, "/private", handler).before([](HttpRequestView&) {
+    return MiddlewareResult::ShortCircuit(HttpResponse(401));
+  });
+
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+  vector<std::string> recorded;
+  RecordRequests(loop, recorded);
+
+  struct Case {
+    std::string_view method;
+    std::string_view path;
+    std::string_view status;
+  };
+  uint32_t streamId = 1;
+  for (const Case& testCase : {
+           Case{"POST", "/missing", "404"},
+           Case{"POST", "/get-only", "405"},
+           Case{"TRACE", "/get-only", "405"},
+           Case{"OPTIONS", "*", "200"},
+           Case{"POST", "/http1-only", "404"},
+           Case{"POST", "/small-header", "431"},
+           Case{"POST", "/small-body", "413"},
+           Case{"POST", "/cors", "403"},
+           Case{"POST", "/private", "401"},
+       }) {
+    SCOPED_TRACE(testCase.path);
+    recorded.clear();
+    loop.request(
+        streamId,
+        MakeRequestHeaders(testCase.method, testCase.path,
+                           {{"expect", "100-continue"}, {"content-length", "5"}, {"origin", "https://evil.example"}}),
+        false);
+    EXPECT_EQ(StatusesOf(loop, streamId), testCase.status);
+    EXPECT_EQ(loop.lastStreamReset(), StreamReset(streamId, ErrorCode::NoError));
+    // Recorded once, without body: none of it was received.
+    const std::string expected =
+        std::string(testCase.method) + ' ' + std::string(testCase.path) + ' ' + std::string(testCase.status) + " 0";
+    EXPECT_EQ(recorded, vector<std::string>{expected});
+    streamId += 2;
+  }
+  EXPECT_EQ(nbHandlerCalls, 0);
+}
+
+// The request middleware of a request getting 100 Continue runs before it, without the body, and not again once the
+// body is received: its parameters are then installed again for the handler.
+TEST(Http2ProtocolHandler, RequestMiddlewareRunsOnceBefore100Continue) {
+  Router router;
+  vector<std::string> middlewareCalls;
+  router.addRequestMiddleware([&middlewareCalls](HttpRequestView& req) {
+    middlewareCalls.push_back(std::string(req.pathParamValueOrEmpty("id")) + '|' +
+                              std::string(req.queryParamValueOrEmpty("q")) + '|' + std::string(req.body()));
+    return MiddlewareResult::Continue();
+  });
+  router.setPath(http::Method::POST, "/items/{id}", [](const HttpRequestView& req) {
+    return HttpResponse(std::string(req.pathParamValueOrEmpty("id")) + '|' +
+                        std::string(req.queryParamValueOrEmpty("q")) + '|' + std::string(req.body()));
+  });
+
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+
+  loop.request(1, MakeRequestHeaders("POST", "/items/42?q=abc", {{"expect", "100-continue"}}), false);
+  EXPECT_EQ(StatusesOf(loop, 1), "100");
+  EXPECT_EQ(middlewareCalls, vector<std::string>{"42|abc|"});
+
+  // Another request is routed before the body.
+  loop.request(3, MakeRequestHeaders("POST", "/items/7?q=d"));
+  EXPECT_EQ(loop.receivedData(3), "7|d|");
+  EXPECT_EQ(middlewareCalls, (vector<std::string>{"42|abc|", "7|d|"}));
+
+  loop.sendData(1, "hello", true);
+  loop.roundTrip();
+  EXPECT_EQ(StatusesOf(loop, 1), "100 200");
+  EXPECT_EQ(loop.receivedData(1), "42|abc|hello");
+  ASSERT_EQ(middlewareCalls.size(), 2U);
+
+  // The next request, which recycles the request of the previous one, runs it again.
+  SendRequestWithBody(loop, 5, MakeRequestHeaders("POST", "/items/5"), "world");
+  EXPECT_EQ(loop.receivedData(5), "5||world");
+  EXPECT_EQ(middlewareCalls.back(), "5||world");
+}
+
+// The route of a request is matched again once its body is received: a router update may have removed it since
+// 100 Continue was sent.
+TEST(Http2ProtocolHandler, RouteRemovedAfter100ContinueIsAnswered404) {
+  Router router;
+  bool handlerCalled = false;
+  router.setPath(http::Method::POST, "/items/{id}", [&handlerCalled](const HttpRequestView&) {
+    handlerCalled = true;
+    return HttpResponse(200);
+  });
+
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+
+  loop.request(1, MakeRequestHeaders("POST", "/items/42", {{"expect", "100-continue"}}), false);
+  EXPECT_EQ(StatusesOf(loop, 1), "100");
+
+  loop.ctx.router = Router{};
+  loop.sendData(1, "hello", true);
+  loop.roundTrip();
+  EXPECT_EQ(StatusesOf(loop, 1), "100 404");
+  EXPECT_FALSE(handlerCalled);
+}
+
+// ============== Recorded requests ==============
+
+// The requests that the server answers itself, before their routing, are recorded by the metrics callback and the
+// access log, and counted, as over HTTP/1.1.
+TEST(Http2ProtocolHandler, RequestsAnsweredBeforeTheirRoutingAreRecorded) {
+  Router router;
+  router.setDefault([](const HttpRequestView&) { return HttpResponse(200); });
+
+  Http2ProtocolLoopback loop(router);
+  loop.serverConfig.decompression.enable = true;
+  loop.connect();
+  vector<std::string> recorded;
+  RecordRequests(loop, recorded);
+
+  loop.request(1, MakeGetHeaders("/not-acceptable", {{"accept-encoding", "identity;q=0"}}));
+  EXPECT_EQ(loop.status(1), "406");
+  EXPECT_EQ(recorded, vector<std::string>{"GET /not-acceptable 406 0"});
+
+  SendRequestWithBody(loop, 3, MakeRequestHeaders("POST", "/unknown-coding", {{"content-encoding", "snappy"}}), "abc");
+  EXPECT_EQ(loop.status(3), "415");
+  ASSERT_EQ(recorded.size(), 2U);
+  EXPECT_EQ(recorded.back(), "POST /unknown-coding 415 3");
+
+  EXPECT_EQ(loop.ctx.stats.totalRequestsServed.load(), 2U);
 }
 
 // ============== Request trailers (RFC 9113 §8.1) ==============

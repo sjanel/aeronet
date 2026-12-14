@@ -2242,6 +2242,16 @@ TEST_F(HttpRequestViewTest, ConnectionCloseAndHasExpectContinue) {
     EXPECT_TRUE(callClientKeepsAliveForHttp1());
     EXPECT_TRUE(req.hasExpectContinue());
   }
+  {  // In a list, with empty elements
+    auto st = reqSet(BuildRaw("GET", "/p", "HTTP/1.1", MakeHttp1HeaderLine(http::Expect, ",custom, 100-Continue,")));
+    ASSERT_EQ(st, http::StatusCodeOK);
+    EXPECT_TRUE(req.hasExpectContinue());
+  }
+  {  // Another expectation
+    auto st = reqSet(BuildRaw("GET", "/p", "HTTP/1.1", MakeHttp1HeaderLine(http::Expect, "100-continue-custom")));
+    ASSERT_EQ(st, http::StatusCodeOK);
+    EXPECT_FALSE(req.hasExpectContinue());
+  }
   {  // Expect header on HTTP/1.0 should be ignored
     auto st = reqSet(BuildRaw("GET", "/p", "HTTP/1.0", MakeHttp1HeaderLine(http::Expect, "100-continue")));
     ASSERT_EQ(st, http::StatusCodeOK);

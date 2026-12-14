@@ -554,7 +554,8 @@ class HttpRequestView {
   // Empty otherwise, use headerValueOrEmpty("host") instead.
   [[nodiscard]] std::string_view authority() const noexcept { return {_pAuthority, _authorityLength}; }
 
-  // Tells whether this request has a 'Expect: 100-continue' header.
+  // Tells whether this request has the 100-continue expectation in its Expect header, alone or in a list. An HTTP/1.0
+  // request never has it: it is ignored there (RFC 9110 §10.1.1).
   [[nodiscard]] bool hasExpectContinue() const noexcept;
 
   // Timestamp when request parsing began.

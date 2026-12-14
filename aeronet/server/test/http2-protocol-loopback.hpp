@@ -133,6 +133,8 @@ class MockTunnelBridge final : public ITunnelBridge {
   vector<uint32_t> abandonedStreams;
   // Answer Pending, as the server does for a host name resolved in the background.
   bool resolveInBackground{false};
+  // Answer Overloaded, as the server does when too many host names are being resolved.
+  bool overloaded{false};
   // Returned by writeTunnel(): false when the upstream does not keep up.
   bool upstreamWritable{true};
   // Returned by closeTunnel(): false when the upstream of a tunnel ended on both sides still writes the last bytes of

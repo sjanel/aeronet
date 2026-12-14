@@ -103,6 +103,83 @@ TEST(Http2ProtocolHandler, ServiceUnavailableAtPendingLimitIsRecordedWithItsCors
   EXPECT_EQ(recordedStatus, http::StatusCodeServiceUnavailable);
 }
 
+// Responses to requests received together, which exceed the output limit of the connection only once added up, are all
+// sent: each time the output reaches the limit, the requests behind wait until it is written. The one that did not fit
+// in what the previous ones left was answered 503, however fast the client reads.
+TEST(Http2ProtocolHandler, ResponsesExceedingTheConnectionLimitTogetherAreAllSent) {
+  static constexpr uint32_t kConnectionLimit = 4096;
+  // Two responses per write of the output: the second one does not fit in what the first one leaves.
+  static constexpr std::size_t kBodySize = 3000;
+  static constexpr int kNbRequests = 5;
+  const std::string body = MakePatternedBody(kBodySize);
+  int nbHandlerCalls = 0;
+  Router router;
+  router.setDefault([&](const HttpRequestView& req) {
+    ++nbHandlerCalls;
+    return req.makeResponse(body);
+  });
+
+  Http2ProtocolLoopback loop(router, kConnectionLimit);
+  loop.connect();
+  for (int requestPos = 0; requestPos < kNbRequests; ++requestPos) {
+    loop.sendHeaders(1U + (2U * static_cast<uint32_t>(requestPos)), MakeGetHeaders("/body"));
+  }
+  const auto requests = DrainPendingOutput(loop.client);
+
+  std::span<const std::byte> input(requests);
+  for (const int nbExpectedCalls : {2, 4, kNbRequests}) {
+    std::size_t nbConsumed = 0;
+    do {
+      nbConsumed = loop.handler.processInput(input).bytesConsumed;
+      input = input.subspan(nbConsumed);
+    } while (nbConsumed != 0);
+    EXPECT_EQ(nbHandlerCalls, nbExpectedCalls);
+    EXPECT_LT(loop.handler.pendingOutputSize(), 2U * kConnectionLimit);
+    loop.pumpServerToClient();
+  }
+
+  EXPECT_TRUE(input.empty());
+  EXPECT_TRUE(loop.streamResets.empty());
+  for (int requestPos = 0; requestPos < kNbRequests; ++requestPos) {
+    const uint32_t streamId = 1U + (2U * static_cast<uint32_t>(requestPos));
+    EXPECT_EQ(loop.status(streamId), "200") << streamId;
+    EXPECT_EQ(loop.receivedData(streamId), body) << streamId;
+  }
+}
+
+// The bytes waiting for the credit of the client are not written as it reads, and the input, which brings this credit,
+// goes on: a response must fit in what they leave of the output limit.
+TEST(Http2ProtocolHandler, ResponseMustFitTheConnectionLimitWhileAnotherOneWaitsForCredit) {
+  static constexpr uint32_t kConnectionLimit = 8192;
+  static constexpr uint32_t kWindowSize = 1000;
+  const std::string body = MakePatternedBody(6000);
+  Router router;
+  router.setPath(http::Method::GET, "/body", [&](const HttpRequestView& req) { return req.makeResponse(body); });
+  router.setPath(http::Method::GET, "/headers", [](const HttpRequestView& req) {
+    HttpResponse response = req.makeResponse(http::StatusCodeOK);
+    response.headerAddLine("x-large", std::string(4000, 'h'));
+    return response;
+  });
+
+  Http2ProtocolLoopback loop(router, kConnectionLimit, Http2ProtocolLoopback::kDefaultBufferBytes, kWindowSize);
+  loop.connect();
+  loop.request(1, MakeGetHeaders("/body"));
+  ASSERT_EQ(loop.receivedData(1).size(), kWindowSize);
+  ASSERT_FALSE(loop.handler.hasPendingOutput());
+
+  loop.request(3, MakeGetHeaders("/headers"));
+  EXPECT_EQ(loop.status(3), "503");
+
+  // Each round trip brings the credit of the bytes received.
+  for (int round = 0; round < 64 && loop.receivedData(1).size() < body.size(); ++round) {
+    loop.roundTrip();
+  }
+  EXPECT_EQ(loop.receivedData(1), body);
+
+  loop.request(5, MakeGetHeaders("/headers"));
+  EXPECT_EQ(loop.status(5), "200");
+}
+
 TEST(Http2ProtocolHandler, StreamingHeadersOverConnectionLimitResetStream) {
   Router router;
   router.setPath(http::Method::GET, "/stream-header-limit",

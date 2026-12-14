@@ -184,7 +184,8 @@ HttpResponse HttpRequestView::makeCapturedResponse(http::StatusCode statusCode, 
 }
 
 bool HttpRequestView::hasExpectContinue() const noexcept {
-  return version() == http::HTTP_1_1 && CaseInsensitiveEqual(headerValueOrEmpty(http::Expect), http::h100_continue);
+  return version() != http::HTTP_1_0 &&
+         http::HeaderValueListContainsCI(headerValueOrEmpty(http::Expect), http::h100_continue);
 }
 
 bool HttpRequestView::clientKeepsAliveForHttp1() const {

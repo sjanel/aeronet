@@ -18,6 +18,7 @@
 #include "aeronet/http2-stream.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/protocol-handler.hpp"
+#include "aeronet/request-metrics.hpp"
 #include "aeronet/router.hpp"
 #include "aeronet/vector.hpp"
 #include "http2-protocol-loopback.hpp"
@@ -182,6 +183,64 @@ TEST(Http2ProtocolHandler, ConnectSetupFailureReturns502) {
   loop.request(1, MakeConnectHeaders());
 
   EXPECT_EQ(loop.status(1), "502");
+}
+
+// Each CONNECT is recorded once by the metrics callback and the access log, when it is answered, with its target as
+// path, as over HTTP/1.1.
+TEST(Http2ProtocolHandler, ConnectIsRecordedOnceAnswered) {
+  struct Case {
+    std::string_view authority;
+    NativeHandle upstreamFd;  // what the setup of the tunnel, or the resolution of its target, gives
+    bool resolveInBackground;
+    std::string_view expected;
+    bool overloaded{false};
+  };
+  for (const Case& testCase : {
+           Case{"example.com", kInvalidHandle, false, "example.com 400"},
+           Case{"blocked.example.com:443", kInvalidHandle, false, "blocked.example.com:443 403"},
+           Case{"example.com:443", kInvalidHandle, false, "example.com:443 502"},
+           Case{"example.com:443", kInvalidHandle, true, "example.com:443 502"},
+           Case{"example.com:443", kInvalidHandle, false, "example.com:443 503", true},
+           Case{"example.com:443", kFakeUpstreamFd, false, "example.com:443 200"},
+           Case{"example.com:443", kFakeUpstreamFd, true, "example.com:443 200"},
+       }) {
+    SCOPED_TRACE(std::string(testCase.expected) + (testCase.resolveInBackground ? " resolved in the background" : ""));
+    Router router;
+    Http2ProtocolLoopback loop(router, WithTunnelBridge{});
+    loop.connect();
+    vector<std::string> recorded;
+    loop.ctx.callbacks.metrics = [&recorded](const RequestMetrics& metrics) {
+      EXPECT_EQ(metrics.method, http::Method::CONNECT);
+      recorded.push_back(std::string(metrics.path) + ' ' + std::to_string(metrics.status));
+    };
+    loop.tunnelBridge->resolveInBackground = testCase.resolveInBackground;
+    loop.tunnelBridge->overloaded = testCase.overloaded;
+    loop.tunnelBridge->onSetup = [&testCase](uint32_t, std::string_view, uint16_t) { return testCase.upstreamFd; };
+
+    loop.request(1, MakeConnectHeaders(testCase.authority), false);
+    if (testCase.resolveInBackground) {
+      EXPECT_TRUE(recorded.empty());
+      loop.handler.onTunnelResolved(1, testCase.upstreamFd);
+    }
+    EXPECT_EQ(recorded, vector<std::string>{std::string(testCase.expected)});
+
+    // Not recorded again when its stream ends.
+    loop.client.sendRstStream(1, ErrorCode::Cancel);
+    loop.roundTrip();
+    EXPECT_EQ(recorded.size(), 1U);
+    EXPECT_EQ(loop.ctx.stats.totalRequestsServed.load(), 1U);
+  }
+}
+
+// Only the :authority of a CONNECT is used: a Host header without its port does not make it refused.
+TEST(Http2ProtocolHandler, ConnectHostMayDifferFromItsAuthority) {
+  Router router;
+  Http2ProtocolLoopback loop(router, WithTunnelBridge{});
+  loop.connect();
+  loop.tunnelBridge->onSetup = [](uint32_t, std::string_view, uint16_t) -> NativeHandle { return kFakeUpstreamFd; };
+  loop.request(1, MakeHeaders({{":method", "CONNECT"}, {":authority", "example.com:443"}, {"host", "example.com"}}),
+               false);
+  EXPECT_EQ(loop.status(1), "200");
 }
 
 // ============== Tunnels ==============
