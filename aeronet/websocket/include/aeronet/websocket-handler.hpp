@@ -278,8 +278,9 @@ class WebSocketHandler final : public IProtocolHandler {
   /// Send a data message with optional compression.
   bool sendData(Opcode opcode, std::span<const std::byte> payload);
 
-  /// Copy _unbufferedPayload at the end of the output buffer, before appending anything else to it.
-  void appendUnbufferedPayload();
+  /// Before appending anything else to the output buffer: erase its written bytes if they are many, then copy
+  /// _unbufferedPayload at its end.
+  void prepareOutputAppend();
 
   /// Tells whether _unbufferedPayload is a part of the processed input (not of _compressBuffer).
   [[nodiscard]] bool unbufferedPayloadInInput() const noexcept;
@@ -292,7 +293,7 @@ class WebSocketHandler final : public IProtocolHandler {
   std::chrono::steady_clock::time_point _closeInitiatedAt;  // Time when close was initiated
   std::chrono::steady_clock::time_point _idlePingSentAt;    // Time of the last Ping sent by checkTimeouts()
   RawBytes _outputBuffer;                                   // Pending output data
-  std::size_t _outputOffset{0};                             // Bytes already retrieved via getPendingOutput
+  std::size_t _outputOffset{0};                             // Bytes of _outputBuffer already written
   // Input being processed by processInput() (empty outside of it).
   std::span<const std::byte> _input;
   // Payload of the last queued frame, sent from where it is, after _outputBuffer, which holds its header: in the

@@ -3367,6 +3367,7 @@ struct WebSocketHandlerTestAccess {
   static std::size_t MessageBufferCapacity(const WebSocketHandler& handler) {
     return handler._message.buffer.capacity();
   }
+  static std::size_t OutputBufferCapacity(const WebSocketHandler& handler) { return handler._outputBuffer.capacity(); }
 #ifdef AERONET_ENABLE_ZLIB
   static std::size_t CompressBufferCapacity(const WebSocketHandler& handler) {
     return handler._compressBuffer.capacity();
@@ -3601,6 +3602,56 @@ TEST_F(WebSocketHandlerTest, OversizedMessageBufferIsReleasedWhenTheConnectionFa
             ProtocolProcessResult::Action::Close);
   EXPECT_EQ(lastErrorCode, CloseCode::MessageTooBig);
   EXPECT_EQ(WebSocketHandlerTestAccess::MessageBufferCapacity(*handler), 0U);
+}
+
+// A peer reading a bit slower than the frames are queued (a client pacing its sends on bufferedAmount()) leaves some
+// output pending at all times: the output buffer drops its written bytes instead of holding everything sent.
+TEST(WebSocketOutputBufferTest, WrittenBytesAreErasedWhileOutputStaysPending) {
+  WebSocketConfig config;
+  config.isServerSide = true;
+  WebSocketHandler handler(config);
+  const std::string payload = MakeEchoPayload(1000);
+  const std::string frame = ServerFrameBytes(Opcode::Binary, payload);
+  constexpr std::size_t kNbMessages = 2000;
+  constexpr std::size_t kPendingBytes = 100;
+  std::string written;
+  StringViewBuffer fragments;
+  for (std::size_t msgPos = 0; msgPos < kNbMessages; ++msgPos) {
+    ASSERT_TRUE(handler.sendBinary(sv_bytes(payload)));
+    handler.getPendingOutputFragments(fragments);
+    ASSERT_EQ(fragments.size(), 1U);
+    const std::string_view pending = fragments.data()[0];
+    written.append(pending.substr(0, pending.size() - kPendingBytes));
+    handler.onOutputWritten(pending.size() - kPendingBytes);
+    ASSERT_EQ(handler.pendingOutputSize(), kPendingBytes);
+  }
+  EXPECT_LE(WebSocketHandlerTestAccess::OutputBufferCapacity(handler), kMaxRetainedBufferCapacity);
+
+  written += WriteAllOutput(handler);
+  std::string expected;
+  for (std::size_t msgPos = 0; msgPos < kNbMessages; ++msgPos) {
+    expected += frame;
+  }
+  ASSERT_EQ(written.size(), expected.size());
+  EXPECT_TRUE(written == expected);
+}
+
+// The written bytes are erased before the unsent part of an echo is copied from the input: the output keeps its order.
+TEST(WebSocketOutputBufferTest, WrittenBytesAreErasedBeforeTheInputPayloadIsCopied) {
+  EchoServer server;
+  const std::string first = MakeEchoPayload(20000, 1);
+  const std::string second = MakeEchoPayload(64UL * 1024UL, 2);
+  ASSERT_TRUE(server.handler->sendBinary(sv_bytes(first)));
+  const RawBytes input = ClientFrame(Opcode::Binary, second);
+  ASSERT_TRUE(server.handler->processInput(buf_bytes(input)).outputRefersToInput);
+
+  // Most of the first frame is written, then the echo is copied from the input, which may then be reused.
+  constexpr std::size_t kWrittenBytes = 18000;
+  server.handler->onOutputWritten(kWrittenBytes);
+  server.handler->releaseInput();
+
+  EXPECT_EQ(WriteAllOutput(*server.handler),
+            ServerFrameBytes(Opcode::Binary, first).substr(kWrittenBytes) + ServerFrameBytes(Opcode::Binary, second));
 }
 
 #ifdef AERONET_ENABLE_ZLIB

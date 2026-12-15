@@ -42,6 +42,9 @@ constexpr std::size_t kMinUnbufferedPayloadSize = 4096;
 // compressed data (a compression bomb). Of the order of the zlib streams of a connection (32 KiB windows).
 constexpr std::size_t kMaxRetainedBufferCapacity = 64UL * 1024UL;
 
+// Fewest written bytes erased from the front of the output buffer while some of its output is still pending.
+constexpr std::size_t kMinWrittenOutputBytesToErase = 16UL * 1024UL;
+
 // Largest compressed data of a message of maxMessageSize bytes: more than the message when it is incompressible, by an
 // eighth (fixed Huffman codes of 9 bits) plus the headers of the blocks at most, like deflateBound().
 constexpr std::size_t MaxCompressedSize(std::size_t maxMessageSize) noexcept {
@@ -355,7 +358,7 @@ ProtocolProcessResult WebSocketHandler::completeMessage() {
   if (_messageCompressed && _deflateContext) {
     // The compressed payload of a message sent earlier may still wait in the compression buffer, written to below.
     if (!unbufferedPayloadInInput()) {
-      appendUnbufferedPayload();
+      prepareOutputAppend();
     }
     _compressBuffer.clear();
     const char* errMsg = _deflateContext->decompress(_message.buffer, _compressBuffer, _config.maxMessageSize);
@@ -425,7 +428,13 @@ void WebSocketHandler::getPendingOutputFragments(StringViewBuffer& fragments) co
   }
 }
 
-void WebSocketHandler::appendUnbufferedPayload() {
+void WebSocketHandler::prepareOutputAppend() {
+  // Output that never drains completely (a client sending faster than the socket takes) would keep everything sent:
+  // the written bytes are erased once at least half of the buffer, moving at most as many bytes as written.
+  if (_outputOffset >= kMinWrittenOutputBytesToErase && 2U * _outputOffset >= _outputBuffer.size()) {
+    _outputBuffer.erase_front(_outputOffset);
+    _outputOffset = 0;
+  }
   if (!_unbufferedPayload.empty()) {
     _outputBuffer.append(_unbufferedPayload);
     _unbufferedPayload = {};
@@ -444,7 +453,7 @@ bool WebSocketHandler::unbufferedPayloadInInput() const noexcept {
 void WebSocketHandler::releaseInput() {
   // A payload in the compression buffer stays there: only the next write to this buffer needs to copy it.
   if (unbufferedPayloadInInput()) {
-    appendUnbufferedPayload();
+    prepareOutputAppend();
   }
 }
 
@@ -473,7 +482,7 @@ void WebSocketHandler::onInputProcessingException() {
 }
 
 bool WebSocketHandler::drainOutputBuffer(HttpMessageData& dest) {
-  appendUnbufferedPayload();
+  prepareOutputAppend();
   if (_outputOffset >= _outputBuffer.size()) {
     return false;
   }
@@ -504,7 +513,7 @@ MaskingKey WebSocketHandler::nextMaskingKey() {
 }
 
 void WebSocketHandler::queueFrame(Opcode opcode, std::span<const std::byte> payload, bool fin) {
-  appendUnbufferedPayload();
+  prepareOutputAppend();
   const bool shouldMask = !_config.isServerSide;
   const MaskingKey mask = shouldMask ? nextMaskingKey() : MaskingKey{};
   BuildFrame(_outputBuffer, opcode, payload, fin, shouldMask, mask, false);
@@ -525,7 +534,7 @@ bool WebSocketHandler::sendData(Opcode opcode, std::span<const std::byte> payloa
   // Try to compress if compression is enabled and payload is large enough
   if (_deflateContext && !_deflateContext->shouldSkipCompression(payload.size())) {
     // The previous payload sent from where it is may be in the compression buffer (and is queued first anyway).
-    appendUnbufferedPayload();
+    prepareOutputAppend();
     _compressBuffer.clear();
     const char* errMsg = _deflateContext->compress(payload, _compressBuffer);
     // A message that does not shrink is sent uncompressed, unless the compression keeps its context: the window of the
@@ -552,7 +561,7 @@ bool WebSocketHandler::sendData(Opcode opcode, std::span<const std::byte> payloa
   // A large payload received in the processed input (an echo) is sent from there, without copying it: only its frame
   // header is buffered. Masked frames (client side) need their own copy of the payload.
   if (_config.isServerSide && payload.size() >= kMinUnbufferedPayloadSize && IsWithin(payload, _input)) {
-    appendUnbufferedPayload();
+    prepareOutputAppend();
     BuildFrameHeader(_outputBuffer, opcode, payload.size());
     _unbufferedPayload = payload;
     return true;
@@ -609,7 +618,7 @@ bool WebSocketHandler::sendClose(CloseCode code, std::string_view reason) {
     return false;
   }
 
-  appendUnbufferedPayload();
+  prepareOutputAppend();
   const bool shouldMask = !_config.isServerSide;
   const MaskingKey mask = shouldMask ? nextMaskingKey() : MaskingKey{};
   BuildCloseFrame(_outputBuffer, code, reason, shouldMask, mask);
