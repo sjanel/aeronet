@@ -50,6 +50,13 @@ std::span<const std::byte> container_bytes(const Container& cont) noexcept {
   return std::as_bytes(std::span(cont));
 }
 
+// The header of a final frame of 'payloadSize' bytes, without its payload. Masked as a client sends it if 'masked'.
+RawBytes HeaderOfFrame(Opcode opcode, std::size_t payloadSize, bool masked = false, bool rsv1 = false) {
+  RawBytes header;
+  BuildFrameHeader(header, opcode, payloadSize, masked, MaskingKey{0x12345678U}, rsv1);
+  return header;
+}
+
 class WebSocketHandlerTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -131,6 +138,23 @@ class WebSocketHandlerTest : public ::testing::Test {
     const auto result = handler->processInput(buf_bytes(pendingInput));
     pendingInput.erase_front(result.bytesConsumed);
     return result;
+  }
+
+  // Expects the processing of 'input' to have failed the connection with 'code' and 'message', the whole input dropped.
+  void expectFailure(const ProtocolProcessResult& result, const RawBytes& input, CloseCode code,
+                     std::string_view message) const {
+    EXPECT_EQ(result.action, ProtocolProcessResult::Action::Close);
+    EXPECT_EQ(result.bytesConsumed, input.size());
+    EXPECT_EQ(errorCount, 1);
+    EXPECT_EQ(lastErrorCode, code);
+    EXPECT_EQ(lastErrorMessage, message);
+    EXPECT_TRUE(handler->hasPendingOutput());  // the Close frame
+  }
+
+  // Expects the processing of the start of a frame to wait for the rest of it.
+  static void expectIncompleteFrame(const ProtocolProcessResult& result) {
+    EXPECT_EQ(result.action, ProtocolProcessResult::Action::Continue);
+    EXPECT_EQ(result.bytesConsumed, 0U);
   }
 
   std::unique_ptr<WebSocketHandler> handler;
@@ -751,6 +775,122 @@ TEST_F(WebSocketHandlerTest, MessageTooLargeTriggersOnError) {
   EXPECT_EQ(errorCount, 1);
   EXPECT_EQ(lastErrorCode, CloseCode::MessageTooBig);
   EXPECT_EQ(lastErrorMessage, "Message too large");
+}
+
+// A frame larger than maxMessageSize fails as soon as its length is read, before its payload (below maxFrameSize) is
+// received: a peer cannot make the receiver buffer more than a message.
+TEST_F(WebSocketHandlerTest, MessageTooLargeFailsAtTheFrameHeader) {
+  for (const bool isServerSide : {false, true}) {
+    for (const Opcode opcode : {Opcode::Text, Opcode::Binary}) {
+      for (const std::size_t payloadSize : {std::size_t{1001}, std::size_t{10} << 20U}) {
+        SCOPED_TRACE(::testing::Message() << isServerSide << ' ' << static_cast<int>(opcode) << ' ' << payloadSize);
+        WebSocketConfig config;
+        config.isServerSide = isServerSide;
+        config.maxMessageSize = 1000;
+        handler = makeRecordingHandler(config);
+        pendingInput.clear();
+        errorCount = 0;
+        RawBytes header = HeaderOfFrame(opcode, payloadSize, isServerSide);
+        if (isServerSide) {
+          header.setSize(header.size() - kMaskingKeySize);  // the length is known before the masking key
+        }
+        expectFailure(process(header), header, CloseCode::MessageTooBig, "Message too large");
+      }
+    }
+  }
+}
+
+TEST_F(WebSocketHandlerTest, FrameOfMaxMessageSizeIsWaitedFor) {
+  WebSocketConfig config;
+  config.isServerSide = false;
+  config.maxMessageSize = 1000;
+  handler = makeRecordingHandler(config);
+  expectIncompleteFrame(process(HeaderOfFrame(Opcode::Binary, 1000)));
+  RawBytes payload;
+  payload.append(sv_bytes(std::string(1000, 'p')));
+  EXPECT_EQ(process(payload).action, ProtocolProcessResult::Action::Continue);
+  EXPECT_EQ(messageCount, 1);
+  EXPECT_EQ(lastMessage, std::string(1000, 'p'));
+}
+
+// A continuation frame may fill its message up to maxMessageSize: one announcing more fails at its header.
+TEST_F(WebSocketHandlerTest, ContinuationBeyondTheRestOfItsMessageFailsAtItsHeader) {
+  WebSocketConfig config;
+  config.isServerSide = false;
+  config.maxMessageSize = 1000;
+  const std::string first(600, 'a');
+  const std::string rest(400, 'b');
+
+  handler = makeRecordingHandler(config);
+  (void)process(BuildUnmaskedFrame(Opcode::Binary, first, false));
+  const RawBytes header = HeaderOfFrame(Opcode::Continuation, rest.size() + 1U);
+  expectFailure(process(header), header, CloseCode::MessageTooBig, "Message too large");
+
+  handler = makeRecordingHandler(config);
+  pendingInput.clear();
+  (void)process(BuildUnmaskedFrame(Opcode::Binary, first, false));
+  expectIncompleteFrame(process(HeaderOfFrame(Opcode::Continuation, rest.size())));
+  RawBytes payload;
+  payload.append(sv_bytes(rest));
+  EXPECT_EQ(process(payload).action, ProtocolProcessResult::Action::Continue);
+  EXPECT_EQ(messageCount, 1);
+  EXPECT_EQ(lastMessage, first + rest);
+}
+
+// Control frames are not part of the message they interleave with: a Ping of 125 bytes is answered even when the
+// message in progress leaves no room.
+TEST_F(WebSocketHandlerTest, ControlFramesAreNotLimitedByTheMessageInProgress) {
+  WebSocketConfig config;
+  config.isServerSide = false;
+  config.maxMessageSize = 1;
+  handler = makeRecordingHandler(config);
+  const std::string pingPayload(kMaxControlFramePayload, 'p');
+  EXPECT_EQ(process(BuildUnmaskedFrame(Opcode::Ping, pingPayload)).action,
+            ProtocolProcessResult::Action::ResponseReady);
+  (void)process(BuildUnmaskedFrame(Opcode::Binary, "x", false));
+  EXPECT_EQ(process(BuildUnmaskedFrame(Opcode::Ping, pingPayload)).action,
+            ProtocolProcessResult::Action::ResponseReady);
+  EXPECT_EQ(pingCount, 2);
+  EXPECT_EQ(lastPingPayload, pingPayload);
+  EXPECT_EQ(process(BuildUnmaskedFrame(Opcode::Continuation, "", true)).action,
+            ProtocolProcessResult::Action::Continue);
+  EXPECT_EQ(messageCount, 1);
+  EXPECT_EQ(lastMessage, "x");
+  EXPECT_EQ(errorCount, 0);
+}
+
+// A frame out of the sequence of the fragments of a message, also too large for a message, is a protocol error, as
+// once received.
+TEST_F(WebSocketHandlerTest, OutOfSequenceFrameTooLargeForItsMessageIsAProtocolError) {
+  WebSocketConfig config;
+  config.isServerSide = false;
+  config.maxMessageSize = 10;
+
+  handler = makeRecordingHandler(config);
+  RawBytes header = HeaderOfFrame(Opcode::Continuation, 100);
+  expectFailure(process(header), header, CloseCode::ProtocolError, "Unexpected continuation frame");
+
+  handler = makeRecordingHandler(config);
+  errorCount = 0;
+  (void)process(BuildUnmaskedFrame(Opcode::Text, "abc", false));
+  header = HeaderOfFrame(Opcode::Binary, 100);
+  expectFailure(process(header), header, CloseCode::ProtocolError, "Expected continuation frame");
+}
+
+// Beyond maxFrameSize, a frame is too large whatever its message.
+TEST_F(WebSocketHandlerTest, FrameBeyondMaxFrameSizeIsTooLargeWhateverItsMessage) {
+  WebSocketConfig config;
+  config.isServerSide = false;
+  config.maxMessageSize = 1000;
+  config.maxFrameSize = 100;
+  for (const Opcode opcode : {Opcode::Binary, Opcode::Continuation, Opcode::Ping}) {
+    SCOPED_TRACE(static_cast<int>(opcode));
+    handler = makeRecordingHandler(config);
+    pendingInput.clear();
+    errorCount = 0;
+    const RawBytes header = HeaderOfFrame(opcode, 101);
+    expectFailure(process(header), header, CloseCode::MessageTooBig, "Frame payload too large");
+  }
 }
 
 // ============================================================================
@@ -3857,6 +3997,52 @@ TEST_F(WebSocketHandlerTest, CompressedDataBeyondMaxMessageSizeFails) {
   EXPECT_EQ(process(frame).action, ProtocolProcessResult::Action::Continue);
   EXPECT_EQ(messageCount, 1);
   EXPECT_EQ(lastMessage, "");
+}
+
+// The compressed data of a message may exceed maxMessageSize by what deflate adds to incompressible data: a frame
+// announcing more fails at its header, an uncompressed frame announcing more than maxMessageSize too.
+TEST_F(WebSocketHandlerTest, CompressedFrameBeyondItsMessageFailsAtItsHeader) {
+  WebSocketConfig config;
+  config.isServerSide = false;
+  config.maxMessageSize = 1000;
+  // 1000 + 1000 / 8 + 1000 / 256 + 64 (see IncompressibleMessageOfMaxMessageSize)
+  constexpr std::size_t kMaxCompressedSize = 1192;
+  struct Case {
+    bool rsv1;
+    std::size_t payloadSize;
+    bool fails;
+  };
+  for (const Case testCase : {Case{true, kMaxCompressedSize, false}, Case{true, kMaxCompressedSize + 1U, true},
+                              Case{false, 1001, true}}) {
+    SCOPED_TRACE(::testing::Message() << testCase.rsv1 << ' ' << testCase.payloadSize);
+    handler = makeRecordingHandler(config, kContextTakeoverParams);
+    pendingInput.clear();
+    errorCount = 0;
+    const RawBytes header = HeaderOfFrame(Opcode::Binary, testCase.payloadSize, false, testCase.rsv1);
+    if (testCase.fails) {
+      expectFailure(process(header), header, CloseCode::MessageTooBig, "Message too large");
+    } else {
+      expectIncompleteFrame(process(header));
+    }
+  }
+
+  // A continuation frame of a compressed message: the rest of the bound of the compressed data.
+  const std::string first(1000, 'c');  // not decompressed before the last fragment
+  for (const std::size_t continuationSize : {kMaxCompressedSize - first.size(), kMaxCompressedSize - first.size() + 1U}) {
+    SCOPED_TRACE(continuationSize);
+    handler = makeRecordingHandler(config, kContextTakeoverParams);
+    pendingInput.clear();
+    errorCount = 0;
+    RawBytes frame;
+    BuildFrame(frame, Opcode::Binary, sv_bytes(first), false, false, MaskingKey{}, true);
+    EXPECT_EQ(process(frame).action, ProtocolProcessResult::Action::Continue);
+    const RawBytes header = HeaderOfFrame(Opcode::Continuation, continuationSize);
+    if (continuationSize > kMaxCompressedSize - first.size()) {
+      expectFailure(process(header), header, CloseCode::MessageTooBig, "Message too large");
+    } else {
+      expectIncompleteFrame(process(header));
+    }
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(DirectionsAndTakeover, WebSocketIncompressibleMessageTest,

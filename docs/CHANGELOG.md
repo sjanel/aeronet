@@ -47,6 +47,7 @@ All notable changes to aeronet are documented in this file.
 - **`headerReadTimeout` and `bodyReadTimeout` no longer count the handler of the previous pipelined request**: a request received in part behind a slow one was answered `408` at once. See [Limits and timeouts](guides/requests.md#limits-and-timeouts).
 - **HTTP/1.1 errors answered by the server are in the access log and the metrics callback** once the request head is parsed (`400`, `408`, `413`, `417`, `501`...), as over HTTP/2. See [Request metrics callback](operations/observability.md#request-metrics-callback).
 - **WebSocket client: the frames sent no longer stay in memory while some output waits**: their written bytes were only freed once the output was empty, so a client pacing its sends on `bufferedAmount()` kept everything it sent. See [Sending messages](protocols/websocket-client.md#sending-messages).
+- **WebSocket: a frame larger than what its message may hold fails at its header**: `maxMessageSize` was only checked once the frame was received, so a peer could make a server or a client buffer up to `maxFrameSize` (16 MiB by default) per connection. See [Configuration](protocols/websocket.md#configuration).
 
 Found by the new fuzz tests, and by a review of their fixes.
 

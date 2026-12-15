@@ -249,6 +249,13 @@ class WebSocketHandler final : public IProtocolHandler {
     uint8_t utf8TailSize{0};
   };
 
+  /// Largest payload of the frame starting with 'firstByte': maxFrameSize, and for a data frame what its message may
+  /// still hold, so that a too large message fails at the header of its frame, before its payload is buffered.
+  [[nodiscard]] std::size_t maxFramePayloadSize(std::byte firstByte) const noexcept;
+
+  /// Fail the connection on a frame whose payload exceeds maxFramePayloadSize().
+  ProtocolProcessResult failOversizedFrame(const FrameHeader& header);
+
   /// Process a single complete frame.
   /// @return Processing result
   ProtocolProcessResult processFrame(const FrameParseResult& frame);

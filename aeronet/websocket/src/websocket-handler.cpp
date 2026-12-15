@@ -1,6 +1,7 @@
 #include "aeronet/websocket-handler.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -50,6 +51,14 @@ constexpr std::size_t kMinWrittenOutputBytesToErase = 16UL * 1024UL;
 constexpr std::size_t MaxCompressedSize(std::size_t maxMessageSize) noexcept {
   const std::size_t overhead = (maxMessageSize / 8U) + (maxMessageSize / 256U) + 64U;
   return maxMessageSize + std::min(overhead, std::numeric_limits<std::size_t>::max() - maxMessageSize);
+}
+
+// Error of a data frame with 'opcode' that comes out of the sequence of the fragments of a message, or nullptr.
+const char* DataFrameSequenceError(Opcode opcode, bool messageInProgress) noexcept {
+  if (opcode == Opcode::Continuation) {
+    return messageInProgress ? nullptr : "Unexpected continuation frame";
+  }
+  return messageInProgress ? "Expected continuation frame" : nullptr;
 }
 
 // Tells whether 'part' lies within 'whole' (std::less_equal is a total order, even for unrelated pointers).
@@ -135,7 +144,7 @@ ProtocolProcessResult WebSocketHandler::processInput(std::span<const std::byte> 
   const std::size_t inputSize = data.size();
   // Once the connection ended (onClose or onError called), the loop stops.
   while (_end == End::None && !data.empty()) {
-    const auto frameResult = ParseFrame(data, _config.maxFrameSize, _config.isServerSide, allowRsv1);
+    const auto frameResult = ParseFrame(data, maxFramePayloadSize(data.front()), _config.isServerSide, allowRsv1);
 
     if (frameResult.status == FrameParseResult::Status::Incomplete) {
       break;
@@ -147,7 +156,7 @@ ProtocolProcessResult WebSocketHandler::processInput(std::span<const std::byte> 
     }
 
     if (frameResult.status == FrameParseResult::Status::PayloadTooLarge) {
-      result.action = failConnection(CloseCode::MessageTooBig, "Frame payload too large").action;
+      result.action = failOversizedFrame(frameResult.header).action;
       break;
     }
 
@@ -174,6 +183,31 @@ ProtocolProcessResult WebSocketHandler::processInput(std::span<const std::byte> 
   return result;
 }
 
+std::size_t WebSocketHandler::maxFramePayloadSize(std::byte firstByte) const noexcept {
+  const auto opcode = std::bit_cast<Opcode>(firstByte & kOpcodeMask);
+  if (IsControlFrame(opcode)) {
+    return _config.maxFrameSize;
+  }
+  // A continuation frame adds to the message in progress, any other data frame starts a message (compressed if RSV1 is
+  // set). A frame out of sequence fails anyway.
+  const bool continuesMessage = opcode == Opcode::Continuation && _message.inProgress;
+  const bool compressed = continuesMessage ? _messageCompressed : (firstByte & kRsv1Bit) != std::byte{};
+  const std::size_t maxMessageBytes = compressed ? MaxCompressedSize(_config.maxMessageSize) : _config.maxMessageSize;
+  return std::min(_config.maxFrameSize,
+                  maxMessageBytes - static_cast<std::size_t>(continuesMessage ? _message.buffer.size() : 0));
+}
+
+ProtocolProcessResult WebSocketHandler::failOversizedFrame(const FrameHeader& header) {
+  if (header.payloadLength > _config.maxFrameSize) {
+    return failConnection(CloseCode::MessageTooBig, "Frame payload too large");
+  }
+  // A data frame that its message cannot hold: the error that handleDataFrame() would give once it is received.
+  if (const char* pErrorMessage = DataFrameSequenceError(header.opcode, _message.inProgress)) {
+    return failConnection(CloseCode::ProtocolError, pErrorMessage);
+  }
+  return failConnection(CloseCode::MessageTooBig, "Message too large");
+}
+
 ProtocolProcessResult WebSocketHandler::processFrame(const FrameParseResult& frame) {
   if (IsControlFrame(frame.header.opcode)) {
     // Control frames max 125 bytes - unmasked in the same pass as copied on the stack
@@ -192,17 +226,12 @@ ProtocolProcessResult WebSocketHandler::processFrame(const FrameParseResult& fra
 ProtocolProcessResult WebSocketHandler::handleDataFrame(const FrameHeader& header, std::span<const std::byte> payload) {
   ProtocolProcessResult result;
 
-  if (header.opcode == Opcode::Continuation) {
-    // Continuation frame - must be in a fragmented message
-    if (!_message.inProgress) {
-      return failConnection(CloseCode::ProtocolError, "Unexpected continuation frame");
-    }
-  } else {
-    // Text or Binary - must NOT be in a fragmented message
-    if (_message.inProgress) {
-      return failConnection(CloseCode::ProtocolError, "Expected continuation frame");
-    }
+  // A continuation frame must be in a fragmented message, a Text or Binary frame must not.
+  if (const char* pErrorMessage = DataFrameSequenceError(header.opcode, _message.inProgress)) {
+    return failConnection(CloseCode::ProtocolError, pErrorMessage);
+  }
 
+  if (header.opcode != Opcode::Continuation) {
     // Fast path: single complete non-fragmented non-compressed frame.
     // Bypass the message reassembly buffer entirely — unmask the payload in-place
     // and deliver directly to the callback without any extra allocation or copy.
@@ -211,9 +240,7 @@ ProtocolProcessResult WebSocketHandler::handleDataFrame(const FrameHeader& heade
     // because the buffer will be consumed (erased) immediately after processInput returns.
     // With permessage-deflate, RSV1 tells whether the message is compressed (only allowed when negotiated).
     if (header.fin && !header.rsv1) {
-      if (payload.size() > _config.maxMessageSize) {
-        return failConnection(CloseCode::MessageTooBig, "Message too large");
-      }
+      assert(payload.size() <= _config.maxMessageSize);  // checked at the header (maxFramePayloadSize())
       // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
       const std::span<std::byte> mutablePayload(const_cast<std::byte*>(payload.data()), payload.size());
       if (header.opcode == Opcode::Text) {
@@ -246,12 +273,9 @@ ProtocolProcessResult WebSocketHandler::handleDataFrame(const FrameHeader& heade
     _messageCompressed = header.rsv1;
   }
 
-  // Check message size limit (fragmented / compressed path). A compressed message is checked once decompressed.
-  const std::size_t maxSize = _messageCompressed ? MaxCompressedSize(_config.maxMessageSize) : _config.maxMessageSize;
-  const std::size_t newSize = _message.buffer.size() + payload.size();
-  if (newSize > maxSize) {
-    return failConnection(CloseCode::MessageTooBig, "Message too large");
-  }
+  // The frame fits in its message (maxFramePayloadSize()). A compressed message is checked again once decompressed.
+  assert(_message.buffer.size() + payload.size() <=
+         (_messageCompressed ? MaxCompressedSize(_config.maxMessageSize) : _config.maxMessageSize));
 
   // Append payload to message buffer, unmasked in the same pass as copied
   if (header.masked) {

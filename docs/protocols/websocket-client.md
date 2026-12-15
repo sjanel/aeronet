@@ -337,7 +337,7 @@ When zlib is enabled, the client offers `permessage-deflate` unless `WebSocketCo
 
 | `WebSocketConfig` field | Default | Effect |
 | --- | --- | --- |
-| `maxMessageSize` | 64 MiB | Largest message, after reassembly and decompression: a larger one fails the connection with `MessageTooBig`. |
+| `maxMessageSize` | 64 MiB | Largest message, after reassembly and decompression: a larger one fails the connection with `MessageTooBig`, at the header of the frame that announces more than the message may hold, without buffering its payload. |
 | `maxFrameSize` | 16 MiB | Largest frame payload. |
 | `closeTimeout` | 5 s | Wait for the Close frame of the server after ours, and for the closing of the TCP connection after the handshake. Not negative, `std::chrono::milliseconds::max()` waits for the server forever (`DrainingWithoutCloseTimeoutWaitsForTheServer`). |
 | `idleTimeout` | 60 s | See [Idle connections](#idle-connections). Positive, `std::chrono::milliseconds::max()` disables it. |

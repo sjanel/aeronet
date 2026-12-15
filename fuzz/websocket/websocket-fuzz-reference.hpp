@@ -67,8 +67,10 @@ struct ReferenceFrame {
   uint8_t opcode{};
   bool fin{};
   bool rsv1{};
-  std::size_t size{};   // of the whole frame, once Complete
-  std::string payload;  // unmasked, once Complete
+  bool lengthRead{};         // payloadLength is set, even if the masking key or the payload are not received yet
+  uint64_t payloadLength{};  // once lengthRead
+  std::size_t size{};        // of the whole frame, once Complete
+  std::string payload;       // unmasked, once Complete
 };
 
 // Reads the frame at the start of 'bytes' (RFC 6455 §5.2, §5.5, RFC 7692 §6).
@@ -112,6 +114,8 @@ inline ReferenceFrame ReferenceParseFrame(std::string_view bytes, uint64_t maxPa
     frame.status = Status::ProtocolError;
     return frame;
   }
+  frame.lengthRead = true;
+  frame.payloadLength = payloadSize;
   if (payloadSize > maxPayloadSize) {
     frame.status = Status::PayloadTooLarge;
     return frame;
