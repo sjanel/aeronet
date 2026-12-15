@@ -17,12 +17,14 @@ namespace aeronet {
 class HttpRequestView;
 
 /// Factory function that creates a WebSocketHandler for a new connection.
-/// Receives the upgrade request (path parameters included) to allow per-connection customization.
+/// Receives the upgrade request (path parameters included) to allow per-connection customization, and the negotiated
+/// subprotocol as written in WebSocketEndpoint::supportedProtocols (empty if none), valid during the call only.
 /// The factory should configure callbacks before returning the handler. Returning nullptr refuses the upgrade, which
 /// is answered with 403 Forbidden.
 /// The factory is called for a valid upgrade request only. The configuration of its handler decides of the
 /// permessage-deflate compression: negotiated if the handler enables it, within its limits.
-using WebSocketHandlerFactory = std::function<std::unique_ptr<websocket::WebSocketHandler>(const HttpRequestView&)>;
+using WebSocketHandlerFactory =
+    std::function<std::unique_ptr<websocket::WebSocketHandler>(const HttpRequestView&, std::string_view subprotocol)>;
 
 /// Simplified WebSocket endpoint that uses default configuration.
 /// Receives callbacks that will be invoked for all connections on this endpoint.
@@ -37,7 +39,7 @@ struct WebSocketEndpoint {
   WebSocketHandlerFactory factory;
 
   /// Subprotocols supported by this endpoint, in order of preference.
-  /// If the client offers one of these, the first matching one is selected.
+  /// If the client offers one of these, the first matching one is selected and given to the factory.
   /// Common examples: "graphql-ws", "graphql-transport-ws", "chat", "v1.json"
   ConcatenatedStrings supportedProtocols;
 
@@ -52,7 +54,7 @@ struct WebSocketEndpoint {
   /// This is the simplest way to create a WebSocket endpoint.
   static WebSocketEndpoint WithCallbacks(websocket::WebSocketCallbacks callbacks) {
     WebSocketEndpoint ep;
-    ep.factory = [cb = std::move(callbacks)]([[maybe_unused]] const HttpRequestView& request) {
+    ep.factory = [cb = std::move(callbacks)](const HttpRequestView& /*request*/, std::string_view /*subprotocol*/) {
       return std::make_unique<websocket::WebSocketHandler>(websocket::WebSocketConfig(), cb);
     };
     return ep;
@@ -63,7 +65,8 @@ struct WebSocketEndpoint {
                                                   websocket::WebSocketCallbacks callbacks) {
     WebSocketEndpoint ep;
     ep.config = config;
-    ep.factory = [cfg = config, cb = std::move(callbacks)](const HttpRequestView& /*request*/) {
+    ep.factory = [cfg = config, cb = std::move(callbacks)](const HttpRequestView& /*request*/,
+                                                           std::string_view /*subprotocol*/) {
       return std::make_unique<websocket::WebSocketHandler>(cfg, cb);
     };
     return ep;
@@ -79,7 +82,7 @@ struct WebSocketEndpoint {
     for (auto&& proto : protocols) {
       ep.supportedProtocols.append(std::string_view(proto));
     }
-    ep.factory = [cb = std::move(callbacks)]([[maybe_unused]] const HttpRequestView& req) {
+    ep.factory = [cb = std::move(callbacks)](const HttpRequestView& /*request*/, std::string_view /*subprotocol*/) {
       return std::make_unique<websocket::WebSocketHandler>(websocket::WebSocketConfig(), cb);
     };
     return ep;
@@ -98,7 +101,8 @@ struct WebSocketEndpoint {
     for (auto&& proto : protocols) {
       ep.supportedProtocols.append(std::string_view(proto));
     }
-    ep.factory = [cfg = config, cb = std::move(callbacks)]([[maybe_unused]] const HttpRequestView& req) {
+    ep.factory = [cfg = config, cb = std::move(callbacks)](const HttpRequestView& /*request*/,
+                                                           std::string_view /*subprotocol*/) {
       return std::make_unique<websocket::WebSocketHandler>(cfg, cb);
     };
     return ep;

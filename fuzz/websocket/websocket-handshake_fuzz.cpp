@@ -309,9 +309,12 @@ void ServerFollowsTheRfc(UpgradeRequest request, const DeflateSetup& deflateSetu
     endpoint.supportedProtocols.append(protocol);
   }
   bool factoryCalled = false;
+  std::string factorySubprotocol;
   if (withFactory) {
-    endpoint.factory = [&endpoint, &factoryCalled](const HttpRequestView&) {
+    endpoint.factory = [&endpoint, &factoryCalled, &factorySubprotocol](const HttpRequestView&,
+                                                                        std::string_view subprotocol) {
       factoryCalled = true;
+      factorySubprotocol = subprotocol;
       return std::make_unique<WebSocketHandler>(endpoint.config);
     };
   }
@@ -359,6 +362,9 @@ void ServerFollowsTheRfc(UpgradeRequest request, const DeflateSetup& deflateSetu
     const auto it = std::ranges::find_if(supportedProtocols, isOffered);
     EXPECT_EQ(ToLower(selectedProtocol), it == supportedProtocols.end() ? "" : ToLower(*it));
     EXPECT_TRUE(selectedProtocol.empty() || std::ranges::contains(offered, selectedProtocol));
+    if (withFactory) {  // the factory gets it as the endpoint spells it
+      EXPECT_EQ(factorySubprotocol, it == supportedProtocols.end() ? "" : *it);
+    }
   }
 
   const std::string extensionsValue = request.extensions.value_or("");
@@ -688,7 +694,7 @@ void EndpointsAgree(const std::vector<ExchangeStep>& steps, const ExchangeSetup&
   serverEndpoint.config.maxMessageSize = setup.maxMessageSize;
   serverEndpoint.config.deflateConfig = MakeDeflateConfig(setup.server);
   if (setup.withFactory) {
-    serverEndpoint.factory = [&serverEndpoint](const HttpRequestView&) {
+    serverEndpoint.factory = [&serverEndpoint](const HttpRequestView&, std::string_view) {
       return std::make_unique<WebSocketHandler>(serverEndpoint.config);
     };
   }

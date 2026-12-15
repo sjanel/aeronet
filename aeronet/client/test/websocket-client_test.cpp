@@ -176,15 +176,18 @@ bool PollUntil(WebSocketClient& client, const std::function<bool()>& done, std::
 }
 
 // Server handler of the /echo endpoint: echoes the messages, except the commands of the text ones.
-std::unique_ptr<websocket::WebSocketHandler> MakeEchoHandler(const HttpRequestView& /*request*/) {
+std::unique_ptr<websocket::WebSocketHandler> MakeEchoHandler(const HttpRequestView& /*request*/,
+                                                             std::string_view subprotocol) {
   auto handler = std::make_unique<websocket::WebSocketHandler>();
   websocket::WebSocketHandler* pHandler = handler.get();  // valid as long as the connection lives
   handler->setCallbacks({
       .onMessage =
-          [pHandler](std::span<const std::byte> payload, bool isBinary) {
+          [pHandler, protocol = std::string(subprotocol)](std::span<const std::byte> payload, bool isBinary) {
             const std::string_view text = AsText(payload);
             if (isBinary) {
               pHandler->sendBinary(payload);
+            } else if (text == "subprotocol") {
+              pHandler->sendText(protocol);
             } else if (text.starts_with("close:")) {
               pHandler->sendClose(static_cast<CloseCode>(std::stoi(std::string(text.substr(6)))), "server bye");
             } else if (text == "ping") {
@@ -212,8 +215,9 @@ void SetEchoRoutes(Router& router) {
   WebSocketEndpoint echo = WebSocketEndpoint::WithFactory(MakeEchoHandler);
   echo.supportedProtocols.append("v2");
   router.setWebSocket("/echo", std::move(echo));
-  router.setWebSocket("/forbidden",
-                      WebSocketEndpoint::WithFactory([](const HttpRequestView& /*request*/) { return nullptr; }));
+  router.setWebSocket(
+      "/forbidden", WebSocketEndpoint::WithFactory(
+                        [](const HttpRequestView& /*request*/, std::string_view /*subprotocol*/) { return nullptr; }));
   router.setPath(http::Method::GET, "/plain", [](const HttpRequestView& /*request*/) {
     return HttpResponse(http::StatusCodeOK, "not a websocket", "text/plain");
   });
@@ -401,11 +405,15 @@ TEST_F(WebSocketClientTest, ServerStartsTheClosingHandshake) {
 TEST_F(WebSocketClientTest, NegotiatesAnOfferedSubprotocol) {
   WebSocketClient client(PlainConfig());
   HttpRequest req = client.makeUpgradeRequest(url("/echo"));
-  req.headerAddLine(websocket::SecWebSocketProtocol, "chat, v2");
+  req.headerAddLine(websocket::SecWebSocketProtocol, "chat, V2");
   Events events;
   WebSocketConnectResult result = client.connect(std::move(req), kRecording, &events);
   ASSERT_TRUE(result) << result.pErrorMessage;
-  EXPECT_EQ(result.response.headerValueOrEmpty(websocket::SecWebSocketProtocol), "v2");
+  EXPECT_EQ(result.response.headerValueOrEmpty(websocket::SecWebSocketProtocol), "V2");
+  // The factory of the server got the subprotocol as its endpoint spells it.
+  EXPECT_TRUE(result.pConnection->sendText("subprotocol"));
+  ASSERT_TRUE(PollUntil(client, [&events] { return events.messages.size() == 1; }));
+  EXPECT_EQ(events.messages[0], "v2");
 }
 
 TEST_F(WebSocketClientTest, PingIsAnsweredByAPong) {

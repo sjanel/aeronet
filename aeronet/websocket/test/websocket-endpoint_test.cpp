@@ -34,7 +34,8 @@ TEST(WebSocketEndpointTest, DefaultConstruction) {
 // ============================================================================
 
 TEST(WebSocketEndpointTest, WithFactory_CreatesEndpointWithFactory) {
-  WebSocketEndpoint endpoint = WebSocketEndpoint::WithFactory([](const HttpRequestView& /*request*/) {
+  WebSocketEndpoint endpoint = WebSocketEndpoint::WithFactory([](const HttpRequestView& /*request*/,
+                                                                 std::string_view /*subprotocol*/) {
     return std::make_unique<websocket::WebSocketHandler>(websocket::WebSocketConfig(), websocket::WebSocketCallbacks());
   });
 
@@ -60,7 +61,7 @@ TEST(WebSocketEndpointTest, WithCallbacks_FactoryCreatesHandler) {
 
   WebSocketEndpoint endpoint = WebSocketEndpoint::WithCallbacks(std::move(callbacks));
   const HttpRequestView request = test::HttpRequestViewTestAccess::Make();
-  auto handler = endpoint.factory(request);
+  auto handler = endpoint.factory(request, {});
   ASSERT_NE(handler, nullptr);
   EXPECT_TRUE(handler->config().isServerSide);
 }
@@ -106,7 +107,7 @@ TEST(WebSocketEndpointTest, WithProtocolsAndCallbacks_FactoryCreatesHandler) {
   WebSocketEndpoint endpoint =
       WebSocketEndpoint::WithProtocolsAndCallbacks({"graphql-ws", "chat"}, std::move(callbacks));
   const HttpRequestView request = test::HttpRequestViewTestAccess::Make();
-  auto handler = endpoint.factory(request);
+  auto handler = endpoint.factory(request, {});
   ASSERT_NE(handler, nullptr);
   EXPECT_TRUE(handler->config().isServerSide);
 }
@@ -160,7 +161,7 @@ TEST(WebSocketEndpointTest, WithFullConfig_FactoryCreatesHandler) {
 
   WebSocketEndpoint endpoint = WebSocketEndpoint::WithFullConfig(config, {"protoA", "protoB"}, std::move(callbacks));
   const HttpRequestView request = test::HttpRequestViewTestAccess::Make();
-  auto handler = endpoint.factory(request);
+  auto handler = endpoint.factory(request, {});
   ASSERT_NE(handler, nullptr);
   EXPECT_FALSE(handler->config().isServerSide);
   EXPECT_EQ(handler->config().maxMessageSize, 7777);
@@ -187,7 +188,7 @@ void ReceiveOneMessagePerConnection(const WebSocketEndpoint& endpoint) {
   const HttpRequestView request = test::HttpRequestViewTestAccess::Make();
   static constexpr std::string_view kMessage = "message";
   for (int connection = 0; connection < 3; ++connection) {
-    auto handler = endpoint.factory(request);
+    auto handler = endpoint.factory(request, {});
     ASSERT_NE(handler, nullptr);
     RawBytes frame;
     websocket::BuildFrame(frame, websocket::Opcode::Binary, std::as_bytes(std::span(kMessage)), true, true,

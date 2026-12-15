@@ -325,6 +325,7 @@ TEST_F(UpgradeHandlerHarness, ValidateWebSocketUpgrade_SubprotocolNoMatch) {
   const auto result = upgrade::ValidateWebSocketUpgrade(request.headers(), config);
   EXPECT_TRUE(result.valid());  // Still valid, just no protocol selected
   EXPECT_TRUE(result.selectedProtocol.empty());
+  EXPECT_TRUE(result.supportedProtocol.empty());
 }
 
 TEST_F(UpgradeHandlerHarness, ValidateWebSocketUpgrade_SubprotocolCaseInsensitive) {
@@ -344,6 +345,7 @@ TEST_F(UpgradeHandlerHarness, ValidateWebSocketUpgrade_SubprotocolCaseInsensitiv
   EXPECT_TRUE(result.valid());
   // The client's spelling: browsers compare the response with their offer byte for byte (RFC 6455 §4.1).
   EXPECT_EQ(result.selectedProtocol, "GraphQL-WS");
+  EXPECT_EQ(result.supportedProtocol, "graphql-ws");
 }
 
 TEST_F(UpgradeHandlerHarness, ValidateWebSocketUpgrade_WithExtensions) {
@@ -947,7 +949,7 @@ TEST_F(UpgradeHandlerHarness, AcceptWebSocketUpgrade_InvalidRequest) {
             http::StatusCodeOK);
   // The factory is not called for an invalid request: nothing would report the end of the handler it created.
   bool factoryCalled = false;
-  const auto endpoint = WebSocketEndpoint::WithFactory([&factoryCalled](const HttpRequestView&) {
+  const auto endpoint = WebSocketEndpoint::WithFactory([&factoryCalled](const HttpRequestView&, std::string_view) {
     factoryCalled = true;
     return std::make_unique<websocket::WebSocketHandler>();
   });
@@ -1044,21 +1046,22 @@ TEST_F(UpgradeHandlerHarness, AcceptWebSocketUpgrade_FactoryGetsRequestAndNegoti
     for (const bool paramsGivenByFactory : {false, true}) {
 #endif
       std::string_view seenPath;
-      WebSocketEndpoint endpoint = WebSocketEndpoint::WithFactory([=, &seenPath](const HttpRequestView& req) {
-        seenPath = req.path();
-        websocket::WebSocketConfig websocketConfig;
+      WebSocketEndpoint endpoint =
+          WebSocketEndpoint::WithFactory([=, &seenPath](const HttpRequestView& req, std::string_view) {
+            seenPath = req.path();
+            websocket::WebSocketConfig websocketConfig;
 #ifdef AERONET_ENABLE_ZLIB
-        websocketConfig.deflateConfig.enabled = deflateEnabled;
-        websocket::DeflateNegotiatedParams deflateParams;
-        if (paramsGivenByFactory) {
-          deflateParams.serverMaxWindowBits = 15;
-        }
-        return std::make_unique<websocket::WebSocketHandler>(websocketConfig, websocket::WebSocketCallbacks(),
-                                                             deflateParams);
+            websocketConfig.deflateConfig.enabled = deflateEnabled;
+            websocket::DeflateNegotiatedParams deflateParams;
+            if (paramsGivenByFactory) {
+              deflateParams.serverMaxWindowBits = 15;
+            }
+            return std::make_unique<websocket::WebSocketHandler>(websocketConfig, websocket::WebSocketCallbacks(),
+                                                                 deflateParams);
 #else
-    return std::make_unique<websocket::WebSocketHandler>(websocketConfig);
+        return std::make_unique<websocket::WebSocketHandler>(websocketConfig);
 #endif
-      });
+          });
 #ifdef AERONET_ENABLE_ZLIB
       endpoint.config.deflateConfig.enabled = !deflateEnabled;
 #endif
@@ -1078,10 +1081,37 @@ TEST_F(UpgradeHandlerHarness, AcceptWebSocketUpgrade_FactoryGetsRequestAndNegoti
 #endif
 }
 
+// The factory gets the selected subprotocol as the endpoint spells it, the response the client's spelling.
+TEST_F(UpgradeHandlerHarness, AcceptWebSocketUpgrade_FactoryGetsTheSelectedSubprotocol) {
+  struct Case {
+    std::string_view protocolHeader;
+    std::string_view expectedSubprotocol;
+  };
+  for (const auto& [protocolHeader, expectedSubprotocol] :
+       {Case{"Sec-WebSocket-Protocol: xml, GraphQL-WS, chat\r\n", "graphql-ws"},
+        Case{"Sec-WebSocket-Protocol: xml\r\n", ""}, Case{"", ""}}) {
+    ASSERT_EQ(parse(BuildRawHttp11("GET", "/ws", std::string(kUpgradeHeaders) + std::string(protocolHeader))),
+              http::StatusCodeOK);
+    std::string seenSubprotocol = "not called";
+    WebSocketEndpoint endpoint =
+        WebSocketEndpoint::WithFactory([&seenSubprotocol](const HttpRequestView&, std::string_view subprotocol) {
+          seenSubprotocol = subprotocol;
+          return std::make_unique<websocket::WebSocketHandler>();
+        });
+    endpoint.supportedProtocols.append("graphql-ws");
+    endpoint.supportedProtocols.append("chat");
+
+    const auto result = acceptWebSocketUpgrade(endpoint);
+    ASSERT_EQ(result.status, upgrade::WebSocketAcceptResult::Status::Accepted) << protocolHeader;
+    EXPECT_EQ(seenSubprotocol, expectedSubprotocol) << protocolHeader;
+    EXPECT_EQ(std::string_view(result.response).contains("GraphQL-WS"), !expectedSubprotocol.empty()) << protocolHeader;
+  }
+}
+
 TEST_F(UpgradeHandlerHarness, AcceptWebSocketUpgrade_FactoryRefuses) {
   ASSERT_EQ(parse(BuildRawHttp11("GET", "/ws", kUpgradeHeaders)), http::StatusCodeOK);
   const auto endpoint = WebSocketEndpoint::WithFactory(
-      [](const HttpRequestView&) -> std::unique_ptr<websocket::WebSocketHandler> { return nullptr; });
+      [](const HttpRequestView&, std::string_view) -> std::unique_ptr<websocket::WebSocketHandler> { return nullptr; });
 
   const auto result = acceptWebSocketUpgrade(endpoint);
   EXPECT_EQ(result.status, upgrade::WebSocketAcceptResult::Status::Refused);
@@ -1092,8 +1122,8 @@ TEST_F(UpgradeHandlerHarness, AcceptWebSocketUpgrade_FactoryRefuses) {
 TEST_F(UpgradeHandlerHarness, AcceptWebSocketUpgrade_FactoryThrows) {
   ASSERT_EQ(parse(BuildRawHttp11("GET", "/ws", kUpgradeHeaders)), http::StatusCodeOK);
 
-  const auto stdException =
-      WebSocketEndpoint::WithFactory([](const HttpRequestView&) -> std::unique_ptr<websocket::WebSocketHandler> {
+  const auto stdException = WebSocketEndpoint::WithFactory(
+      [](const HttpRequestView&, std::string_view) -> std::unique_ptr<websocket::WebSocketHandler> {
         throw std::runtime_error("factory failure");
       });
   auto result = acceptWebSocketUpgrade(stdException);
@@ -1103,7 +1133,7 @@ TEST_F(UpgradeHandlerHarness, AcceptWebSocketUpgrade_FactoryThrows) {
 
   const WebSocketEndpoint otherException = WebSocketEndpoint::WithFactory(
       // NOLINTNEXTLINE(bugprone-std-exception-baseclass)
-      [](const HttpRequestView&) -> std::unique_ptr<websocket::WebSocketHandler> { throw 42; });
+      [](const HttpRequestView&, std::string_view) -> std::unique_ptr<websocket::WebSocketHandler> { throw 42; });
   result = acceptWebSocketUpgrade(otherException);
   EXPECT_EQ(result.status, upgrade::WebSocketAcceptResult::Status::Failed);
   EXPECT_EQ(result.handler, nullptr);

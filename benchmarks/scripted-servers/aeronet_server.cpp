@@ -380,7 +380,7 @@ Router CreateRouter(const bench::BenchConfig& benchCfg) {
   // ============================================================
 #ifdef AERONET_ENABLE_WEBSOCKET
   auto makeEchoFactory = [](websocket::WebSocketConfig cfg) -> WebSocketHandlerFactory {
-    return [cfg = std::move(cfg)](const HttpRequestView& /*req*/) {
+    return [cfg = std::move(cfg)](const HttpRequestView& /*req*/, std::string_view /*subprotocol*/) {
       auto handler = std::make_unique<websocket::WebSocketHandler>(cfg);
       websocket::WebSocketHandler* hp = handler.get();
       handler->setCallbacks(websocket::WebSocketCallbacks{
