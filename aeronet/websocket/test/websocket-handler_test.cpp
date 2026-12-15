@@ -3794,6 +3794,66 @@ TEST(WebSocketOutputBufferTest, WrittenBytesAreErasedBeforeTheInputPayloadIsCopi
             ServerFrameBytes(Opcode::Binary, first).substr(kWrittenBytes) + ServerFrameBytes(Opcode::Binary, second));
 }
 
+// The output buffer keeps the capacity of a series of large messages, and the smaller outputs after them give it back.
+TEST(WebSocketOutputBufferTest, LargeMessageCapacityIsHalvedByTheSmallerOutputsAfterIt) {
+  WebSocketConfig config;
+  config.isServerSide = true;
+  WebSocketHandler handler(config);
+  const std::string large = MakeEchoPayload(1UL << 20U);
+  ASSERT_TRUE(handler.sendBinary(sv_bytes(large)));
+  EXPECT_EQ(WriteAllOutput(handler), ServerFrameBytes(Opcode::Binary, large));
+  const std::size_t largeCapacity = WebSocketHandlerTestAccess::OutputBufferCapacity(handler);
+  ASSERT_GT(largeCapacity, 8 * kMaxRetainedBufferCapacity);
+
+  ASSERT_TRUE(handler.sendBinary(sv_bytes(large)));
+  EXPECT_EQ(WriteAllOutput(handler), ServerFrameBytes(Opcode::Binary, large));
+  EXPECT_EQ(WebSocketHandlerTestAccess::OutputBufferCapacity(handler), largeCapacity);
+
+  ASSERT_TRUE(handler.sendPing());
+  EXPECT_EQ(WriteAllOutput(handler), ServerFrameBytes(Opcode::Ping, ""));
+  EXPECT_EQ(WebSocketHandlerTestAccess::OutputBufferCapacity(handler), largeCapacity / 2);
+
+  for (int pingPos = 0; pingPos < 8; ++pingPos) {
+    ASSERT_TRUE(handler.sendPing());
+    EXPECT_EQ(WriteAllOutput(handler), ServerFrameBytes(Opcode::Ping, ""));
+  }
+  EXPECT_GT(WebSocketHandlerTestAccess::OutputBufferCapacity(handler), kMaxRetainedBufferCapacity / 2);
+  EXPECT_LE(WebSocketHandlerTestAccess::OutputBufferCapacity(handler), kMaxRetainedBufferCapacity);
+}
+
+#ifdef AERONET_ENABLE_ZLIB
+
+// So does the compression buffer, once the compressed message sent from it is entirely written.
+TEST(WebSocketOutputBufferTest, CompressedMessageCapacityIsHalvedByTheSmallerOutputsAfterIt) {
+  WebSocketConfig config;
+  config.isServerSide = true;
+  WebSocketHandler handler(config, WebSocketCallbacks(), NoContextTakeoverParams());
+  DeflateContext client(NoContextTakeoverParams(), DeflateConfig(), /*isServerSide=*/false);
+  const std::string text = MakeMixedText(1UL << 20U);
+  for (int msgPos = 0; msgPos < 2; ++msgPos) {
+    ASSERT_TRUE(handler.sendText(text));
+    // The socket takes the frame header and a part of the payload first.
+    StringViewBuffer fragments;
+    handler.getPendingOutputFragments(fragments);
+    ASSERT_EQ(fragments.size(), 2U);
+    std::string written(fragments.data()[0]);
+    written.append(fragments.data()[1].substr(0, 1000));
+    handler.onOutputWritten(written.size());
+    EXPECT_GT(WebSocketHandlerTestAccess::CompressBufferCapacity(handler), 4 * kMaxRetainedBufferCapacity);
+
+    written += WriteAllOutput(handler);
+    EXPECT_EQ(ParseServerFrames(client, written), (vector<ServerMessage>{{Opcode::Text, text}}));
+
+    for (int pingPos = 0; pingPos < 8; ++pingPos) {
+      ASSERT_TRUE(handler.sendPing());
+      EXPECT_EQ(WriteAllOutput(handler), ServerFrameBytes(Opcode::Ping, ""));
+    }
+    EXPECT_LE(WebSocketHandlerTestAccess::CompressBufferCapacity(handler), kMaxRetainedBufferCapacity);
+  }
+}
+
+#endif
+
 #ifdef AERONET_ENABLE_ZLIB
 
 namespace {
@@ -4012,8 +4072,8 @@ TEST_F(WebSocketHandlerTest, CompressedFrameBeyondItsMessageFailsAtItsHeader) {
     std::size_t payloadSize;
     bool fails;
   };
-  for (const Case testCase : {Case{true, kMaxCompressedSize, false}, Case{true, kMaxCompressedSize + 1U, true},
-                              Case{false, 1001, true}}) {
+  for (const Case testCase :
+       {Case{true, kMaxCompressedSize, false}, Case{true, kMaxCompressedSize + 1U, true}, Case{false, 1001, true}}) {
     SCOPED_TRACE(::testing::Message() << testCase.rsv1 << ' ' << testCase.payloadSize);
     handler = makeRecordingHandler(config, kContextTakeoverParams);
     pendingInput.clear();
@@ -4028,7 +4088,8 @@ TEST_F(WebSocketHandlerTest, CompressedFrameBeyondItsMessageFailsAtItsHeader) {
 
   // A continuation frame of a compressed message: the rest of the bound of the compressed data.
   const std::string first(1000, 'c');  // not decompressed before the last fragment
-  for (const std::size_t continuationSize : {kMaxCompressedSize - first.size(), kMaxCompressedSize - first.size() + 1U}) {
+  for (const std::size_t continuationSize :
+       {kMaxCompressedSize - first.size(), kMaxCompressedSize - first.size() + 1U}) {
     SCOPED_TRACE(continuationSize);
     handler = makeRecordingHandler(config, kContextTakeoverParams);
     pendingInput.clear();

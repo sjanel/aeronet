@@ -74,6 +74,15 @@ void ReleaseIfOversized(RawBytes& buffer) noexcept {
   }
 }
 
+// Clears 'buffer', whose output was written, halving its capacity above kMaxRetainedBufferCapacity if this output used
+// less than a quarter of it: a series of large messages keeps it, the smaller outputs after a large one give it back.
+void ClearWrittenOutput(RawBytes& buffer) noexcept {
+  if (buffer.capacity() > kMaxRetainedBufferCapacity) {
+    buffer.shrink_to_fit();
+  }
+  buffer.clear();
+}
+
 }  // namespace
 
 // The masking keys must be unpredictable: a key guessed from the previous ones lets a script choose the bytes that an
@@ -436,9 +445,15 @@ void WebSocketHandler::onOutputWritten(std::size_t bytesWritten) {
   }
   // All the buffered output has been written, then the start of the payload sent from where it is.
   assert(bytesWritten - bufferedSize <= _unbufferedPayload.size());
-  _outputBuffer.clear();
+  ClearWrittenOutput(_outputBuffer);
   _outputOffset = 0;
   _unbufferedPayload = _unbufferedPayload.subspan(bytesWritten - bufferedSize);
+#ifdef AERONET_ENABLE_ZLIB
+  // A compressed message sent from the compression buffer was written too.
+  if (_unbufferedPayload.empty()) {
+    ClearWrittenOutput(_compressBuffer);
+  }
+#endif
 }
 
 void WebSocketHandler::getPendingOutputFragments(StringViewBuffer& fragments) const {
