@@ -25,8 +25,8 @@ struct WebSocketConfig {
   /// Must be greater than 0. To approximate no limit, set std::numeric_limits<std::size_t>::max() (use with caution).
   std::size_t maxFrameSize{kDefaultMaxFrameSize};
 
-  /// Time to wait for the peer's Close frame after sending one. The connection is then closed. Must not be negative,
-  /// std::chrono::milliseconds::max() waits forever.
+  /// Time to wait for the peer's Close frame after sending one, or for ours, answering the peer's, to be written. The
+  /// connection is then closed. Must not be negative, std::chrono::milliseconds::max() waits forever.
   std::chrono::milliseconds closeTimeout{std::chrono::milliseconds{5000}};
 
   /// A connection on which nothing was received for this long is closed. Must be positive,

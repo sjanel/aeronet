@@ -44,6 +44,10 @@
 #include "aeronet/websocket-upgrade.hpp"
 #include "raw-test-server.hpp"
 
+#ifdef AERONET_ENABLE_ZLIB
+#include "aeronet/websocket-deflate.hpp"
+#endif
+
 #ifdef AERONET_ENABLE_OPENSSL
 #include "aeronet/single-http-server.hpp"
 #include "aeronet/test-tls-helper.hpp"
@@ -51,6 +55,8 @@
 #endif
 
 #ifdef AERONET_LINUX
+#include "aeronet/socket-ops.hpp"
+
 // The epoll_ctl override (the socket calls pass through).
 #define AERONET_WANT_SOCKET_OVERRIDES
 #include "aeronet/sys-test-support.hpp"
@@ -72,6 +78,12 @@ class WebSocketConnectionTest {
   // Number of messages kept for receive(), returned or not.
   [[nodiscard]] static std::size_t NbKept(const WebSocketConnection& cnx) {
     return cnx._pReceiveQueue == nullptr ? 0 : cnx._pReceiveQueue->entries.size();
+  }
+
+  // Capacities of the receive buffer of 'cnx' and of the buffer of its kept messages.
+  [[nodiscard]] static std::size_t InCapacity(const WebSocketConnection& cnx) { return cnx._in.capacity(); }
+  [[nodiscard]] static std::size_t KeptCapacity(const WebSocketConnection& cnx) {
+    return cnx._pReceiveQueue->bytes.capacity();
   }
 
   // Number of connections of 'client', ended ones not destroyed yet included.
@@ -1228,6 +1240,28 @@ TEST(WebSocketClientScripted, EventLoopFailureWhenReceiveResumesTheReads) {
   EXPECT_EQ(received.status, WebSocketReceiveResult::Status::Closed);
   EXPECT_EQ(received.closeReason, "connection error");
 }
+
+TEST(WebSocketClientScripted, EventLoopFailureWhenTheRestOfTheReceivedBytesIsProcessed) {
+  // With the 101 response: a message, then the start of a frame, left in the receive buffer while the message waits.
+  auto hold = std::make_shared<Hold>();
+  test::RawServer server([hold](NativeHandle fd, int /*connIndex*/) {
+    AnswerUpgrade(
+        fd, {}, ServerFrame(websocket::Opcode::Text, "kept") + ServerFrame(websocket::Opcode::Text, "b").substr(0, 1));
+    hold->wait();
+  });
+  const ReleaseAtExit releaseAtExit(hold);
+  WebSocketClient client(PlainConfig());
+  WebSocketConnectResult result = client.connect(RawUrl(server), WebSocketClientCallbacks{});
+  ASSERT_TRUE(result);
+  WebSocketConnection& cnx = *result.pConnection;
+  EXPECT_EQ(cnx.receive(0ms).text(), "kept");
+  // The rest is processed first, then its socket is watched again: the registration fails.
+  test::PushEpollCtlAddAction({-1, ENOMEM});
+  const WebSocketReceiveResult received = cnx.receive(10s);
+  test::ResetEpollHooks();
+  EXPECT_EQ(received.status, WebSocketReceiveResult::Status::Closed);
+  EXPECT_EQ(received.closeReason, "connection error");
+}
 #endif
 
 // The events watched for a connection, and with the writability of its socket.
@@ -1419,6 +1453,54 @@ TEST(WebSocketClientScripted, TlsWriteWaitingForReadabilityWhileTheReadsArePause
   EXPECT_EQ(cnx.receive(10s).text(), "first");
   EXPECT_EQ(cnx.receive(10s).text(), "second");
 }
+
+#ifdef AERONET_LINUX
+// A transport whose writes wait for a TLS record that never comes, without reading the socket.
+class WriteWaitingForARecordTransport final : public TransportBackend<WriteWaitingForARecordTransport> {
+ public:
+  explicit WriteWaitingForARecordTransport(NativeHandle fd) : _plain(fd) {}
+
+  TransportResult read(char* buf, std::size_t len) { return _plain.read(buf, len); }
+
+  static TransportResult write(std::string_view /*data*/) { return {0, TransportHint::ReadReady}; }
+
+ private:
+  PlainTransport _plain;
+};
+
+TEST(WebSocketClientScripted, FramesBeforeTheResetOfAPausedConnectionFollowTheKeptMessages) {
+  // A message waits for receive() while a TLS write waits for the readability: the reset is not read meanwhile, the
+  // connection is no longer watched (watched again by each retry of this write, which ignores the reset). Linux keeps
+  // the bytes received before a reset readable.
+  auto sendRest = std::make_shared<Hold>();
+  test::RawServer server([sendRest](NativeHandle fd, int /*connIndex*/) {
+    AnswerUpgrade(fd, {}, ServerFrame(websocket::Opcode::Text, "kept"));
+    sendRest->wait();
+    test::sendAll(fd, ServerFrame(websocket::Opcode::Text, "next"));
+    EXPECT_TRUE(SetAbortiveClose(fd));
+  });
+  const ReleaseAtExit releaseRest(sendRest);
+  WebSocketClient client(PlainConfig());
+  WebSocketConnectResult result = client.connect(RawUrl(server), WebSocketClientCallbacks{});
+  ASSERT_TRUE(result);
+  WebSocketConnection& cnx = *result.pConnection;
+  WebSocketConnectionTest::SetTransport(
+      cnx, Transport(std::make_unique<WriteWaitingForARecordTransport>(WebSocketConnectionTest::Fd(cnx))));
+  ASSERT_TRUE(PollUntil(client, [&cnx] { return WebSocketConnectionTest::NbKept(cnx) == 1; }));
+  EXPECT_TRUE(cnx.sendText("hello"));
+  EXPECT_EQ(WebSocketConnectionTest::Interest(cnx), EventIn);
+  sendRest->release();
+  // The reset comes meanwhile: the same messages and end follow otherwise, read once the kept message was received.
+  EXPECT_FALSE(PollUntil(client, [] { return false; }, 200ms));
+  EXPECT_EQ(client.nbConnections(), 1U);
+  EXPECT_EQ(cnx.receive(10s).text(), "kept");
+  EXPECT_EQ(cnx.receive(10s).text(), "next");
+  const WebSocketReceiveResult received = cnx.receive(10s);
+  EXPECT_EQ(received.status, WebSocketReceiveResult::Status::Closed);
+  EXPECT_EQ(received.closeCode, CloseCode::AbnormalClosure);
+  EXPECT_EQ(received.closeReason, "connection error");
+}
+#endif
 
 // A plain transport whose writes fail, like on a connection reset by the server.
 class FailingWritesTransport final : public TransportBackend<FailingWritesTransport> {
@@ -1866,6 +1948,31 @@ TEST_F(WebSocketClientTest, ReceiveStopsReadingWhileMessagesWait) {
   }
 }
 
+TEST_F(WebSocketClientTest, ReceiveBuffersShrinkAfterALargeMessage) {
+  WebSocketClient client(PlainConfig());
+  WebSocketConnectResult result = client.connect(url("/echo"), WebSocketClientCallbacks{});
+  ASSERT_TRUE(result);
+  WebSocketConnection& cnx = *result.pConnection;
+  static constexpr std::size_t kLargeSize = 1UL << 20U;
+  EXPECT_TRUE(cnx.sendBinary(AsBytes(std::string(kLargeSize, 'l'))));
+  WebSocketReceiveResult received = cnx.receive(10s);
+  ASSERT_TRUE(received);
+  EXPECT_EQ(received.payload.size(), kLargeSize);
+  const std::size_t maxRetained = 4UL * HttpClientConfig{}.minReadChunkBytes;
+  EXPECT_GT(WebSocketConnectionTest::InCapacity(cnx), maxRetained);
+  EXPECT_GT(WebSocketConnectionTest::KeptCapacity(cnx), maxRetained);
+
+  // Each small message halves them, down to four reads.
+  for (int idx = 0; idx < 10; ++idx) {
+    EXPECT_TRUE(cnx.sendText("small"));
+    received = cnx.receive(10s);
+    ASSERT_TRUE(received) << idx;
+    EXPECT_EQ(received.text(), "small");
+  }
+  EXPECT_LE(WebSocketConnectionTest::InCapacity(cnx), maxRetained);
+  EXPECT_LE(WebSocketConnectionTest::KeptCapacity(cnx), maxRetained);
+}
+
 TEST_F(WebSocketClientTest, ReceiveMisuseThrows) {
   WebSocketClient client(PlainConfig());
   Events events;
@@ -2204,6 +2311,56 @@ TEST(WebSocketClientScripted, ReceiveWithoutTimeoutReadsTheSocket) {
   ASSERT_TRUE(received);
   EXPECT_EQ(received.text(), "later");
 }
+
+#ifdef AERONET_ENABLE_ZLIB
+// 'nbMessages' binary messages of 'size' zero bytes, compressed by a server handler (permessage-deflate without
+// parameters): a few bytes each.
+std::string CompressedServerFrames(int nbMessages, std::size_t size) {
+  websocket::DeflateNegotiatedParams params;
+  params.serverMaxWindowBits = 15;
+  websocket::WebSocketHandler handler(websocket::WebSocketConfig{}, {}, params);
+  const std::string payload(size, '\0');
+  for (int idx = 0; idx < nbMessages; ++idx) {
+    EXPECT_TRUE(handler.sendBinary(AsBytes(payload)));
+  }
+  std::string frames;
+  for (auto pending = handler.getPendingOutput(); !pending.empty(); pending = handler.getPendingOutput()) {
+    frames.append(AsText(pending));
+    handler.onOutputWritten(pending.size());
+  }
+  return frames;
+}
+
+TEST(WebSocketClientScripted, ReceiveDecompressesAReadWorthOfMessagesAtATime) {
+  // Received with the 101 response, about a hundred bytes each: a single message is larger than a read.
+  static constexpr int kNbMessages = 20;
+  static constexpr std::size_t kMessageSize = 64UL * 1024UL;
+  const std::string frames = CompressedServerFrames(kNbMessages, kMessageSize);
+  ASSERT_LT(frames.size(), 4096U);
+  auto hold = std::make_shared<Hold>();
+  test::RawServer server([hold, frames](NativeHandle fd, int /*connIndex*/) {
+    AnswerUpgrade(fd, "Sec-WebSocket-Extensions: permessage-deflate\r\n", frames);
+    hold->wait();
+  });
+  const ReleaseAtExit releaseAtExit(hold);
+  WebSocketClient client;  // offers permessage-deflate
+  WebSocketConnectResult result = client.connect(RawUrl(server), WebSocketClientCallbacks{});
+  ASSERT_TRUE(result) << result.pErrorMessage;
+  WebSocketConnection& cnx = *result.pConnection;
+  ASSERT_TRUE(PollUntil(client, [&cnx] { return WebSocketConnectionTest::NbKept(cnx) != 0; }));
+  for (int idx = 0; idx < 10; ++idx) {
+    client.poll(5ms);
+  }
+  EXPECT_EQ(WebSocketConnectionTest::NbKept(cnx), 1U);  // the next frames wait, compressed
+  for (int idx = 0; idx < kNbMessages; ++idx) {
+    const WebSocketReceiveResult received = cnx.receive(10s);
+    ASSERT_TRUE(received) << idx;
+    EXPECT_TRUE(received.isBinary);
+    EXPECT_EQ(received.payload.size(), kMessageSize);
+    EXPECT_EQ(WebSocketConnectionTest::NbKept(cnx), 1U);
+  }
+}
+#endif
 
 TEST(WebSocketClientScripted, ReceiveAfterTheConnectionEndedWhilePaused) {
   auto hold = std::make_shared<Hold>();

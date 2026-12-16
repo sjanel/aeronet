@@ -180,9 +180,11 @@ class WebSocketConnection {
   // Wait for the next message, for 'timeout' at most, serving all the connections of the client meanwhile (see
   // WebSocketClient::poll()), for a connection without onMessage callback, which keeps its messages for this call. It
   // polls once at least: a zero timeout reads what the socket already holds. The message stays valid until the next
-  // call. It reads its socket only once all its messages were received, so that a
-  // server cannot make it buffer more than a read. Once the connection ended (without reconnection), returns Closed
-  // after the last message: the connection is then destroyed by the next call of poll() or receive() of the client.
+  // call. The received bytes are processed until the kept messages take twice the receive buffer (what a read brings at
+  // most), the rest once they were received, then the socket: a server cannot make it buffer more than that and a
+  // message, compressed messages included. Once the connection ended (without
+  // reconnection), returns Closed after the last message: the connection is then destroyed by the next call of poll()
+  // or receive() of the client.
   // Throws std::logic_error for a connection with an onMessage callback, or if called from a callback run by poll().
   WebSocketReceiveResult receive(std::chrono::milliseconds timeout);
 
@@ -277,17 +279,15 @@ class WebSocketConnection {
   // Read what the server sent and process it, at most a few reads, so that the other connections are served too.
   void read(SteadyClock::time_point now);
 
-  // Process the received bytes: callbacks, answers (Pong, Close) queued.
+  // Process the received bytes: callbacks, answers (Pong, Close) queued. Kept messages reaching their budget (see
+  // receive()) stop it: the next bytes stay in _in until they were received.
   void processInput();
-
-  // Keep a message for receive(), and stop reading the socket until it is received.
-  void keep(std::span<const std::byte> payload, bool isBinary);
 
   // Messages wait for receive(): stop watching the readability of the socket, whose next bytes stay in it (or in TLS)
   // until they are received. The connection is lost if the event loop fails.
   void pauseReads();
 
-  // receive() took all the kept messages: read the socket again.
+  // receive() took all the kept messages: process the rest of the received bytes, then read the socket again.
   void resume(SteadyClock::time_point now);
 
   // Call onClose once per session, with what ended it, which then drains (after a Close frame) or ends. Decides
@@ -310,7 +310,7 @@ class WebSocketConnection {
 
   websocket::WebSocketHandler _handler;
   Transport _transport;
-  RawChars _in;  // received bytes not processed yet (an incomplete frame)
+  RawChars _in;  // received bytes not processed yet (an incomplete frame, the frames after the kept messages)
   WebSocketClientCallbacks _callbacks;
   // The opening handshake: during one, and for the whole life of a connection that may reconnect (its request).
   std::unique_ptr<internal::UpgradeHandshake> _handshake;
@@ -329,7 +329,7 @@ class WebSocketConnection {
   websocket::WebSocketKey _key;  // of the handshake in progress
   State _state{State::Waiting};
   bool _pendingInput{false};      // received bytes to process without waiting for the socket (TLS, read budget)
-  bool _unprocessedInput{false};  // _in holds bytes received with the 101 response, not processed yet
+  bool _unprocessedInput{false};  // _in holds bytes not processed yet: received with the 101, or after kept messages
   bool _writeFailed{false};       // a send out of poll() failed: the next poll() ends the connection
   bool _writeBlocked{false};      // the socket took no more bytes: the pending output waits for its writability
   bool _writeWantsRead{false};    // TLS has to read before it writes again: the readability is watched, even paused

@@ -132,10 +132,16 @@ class WebSocketHandler final : public IProtocolHandler {
   /// closeTimeout at most. Returns false once it elapsed.
   [[nodiscard]] bool onSweep(std::chrono::steady_clock::time_point now, bool draining) override;
 
+  /// The closing handshake is complete: the peer sent its Close frame.
+  [[nodiscard]] bool inputEnded() const noexcept override { return isCloseComplete(); }
+
   // WebSocket-specific API
 
   /// Set or update callbacks.
   void setCallbacks(WebSocketCallbacks callbacks);
+
+  /// From onMessage: processInput() returns once this message is delivered, without consuming the next frames.
+  void pauseInput() noexcept { _inputPaused = true; }
 
   /// Send a text message.
   /// @param text UTF-8 encoded text message. The peer fails the connection on invalid UTF-8 (RFC 6455 §8.1): it is a
@@ -184,15 +190,16 @@ class WebSocketHandler final : public IProtocolHandler {
   void enableCompression(DeflateNegotiatedParams deflateParams, SharedDeflateStreams* sharedStreams = nullptr);
 #endif
 
-  /// Get the time when close was initiated (for timeout tracking).
+  /// Get the time when our Close frame was queued (for timeout tracking).
   /// Returns a zero duration if not in closing state.
   [[nodiscard]] std::chrono::steady_clock::time_point closeInitiatedAt() const noexcept { return _closeInitiatedAt; }
 
   /// Check if the close handshake has timed out.
-  /// Returns true if we've been waiting for a close response for closeTimeout at 'now'.
+  /// Returns true once closeTimeout elapsed at 'now' since our Close frame was queued: the peer did not answer it, or
+  /// did not read it (the answer to its own Close frame).
   [[nodiscard]] bool hasCloseTimedOut(
       std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const noexcept {
-    return _closeState == CloseState::CloseSent && now >= DeadlineAfter(_closeInitiatedAt, _config.closeTimeout);
+    return isClosing() && now >= DeadlineAfter(_closeInitiatedAt, _config.closeTimeout);
   }
 
   /// Force close the connection after timeout (call after hasCloseTimedOut() returns true).
@@ -207,7 +214,7 @@ class WebSocketHandler final : public IProtocolHandler {
   enum class Timeout : uint8_t {
     None,   // no timeout elapsed
     Idle,   // nothing was received for idleTimeout
-    Close,  // the peer did not answer our Close frame within closeTimeout
+    Close,  // our Close frame was not answered, or not written, within closeTimeout (see hasCloseTimedOut())
   };
 
   /// Earliest time at which checkTimeouts() must run, given the time of the last activity of the connection.
@@ -297,7 +304,7 @@ class WebSocketHandler final : public IProtocolHandler {
 #ifdef AERONET_ENABLE_ZLIB
   std::unique_ptr<DeflateContext> _deflateContext;  // Compression context (null if not negotiated)
 #endif
-  std::chrono::steady_clock::time_point _closeInitiatedAt;  // Time when close was initiated
+  std::chrono::steady_clock::time_point _closeInitiatedAt;  // Time when our Close frame was queued
   std::chrono::steady_clock::time_point _idlePingSentAt;    // Time of the last Ping sent by checkTimeouts()
   RawBytes _outputBuffer;                                   // Pending output data
   std::size_t _outputOffset{0};                             // Bytes of _outputBuffer already written
@@ -317,6 +324,7 @@ class WebSocketHandler final : public IProtocolHandler {
   CloseCode _closeCode{CloseCode::Normal};
   CloseState _closeState{CloseState::Open};
   bool _messageCompressed{false};  // True if current message was received with RSV1 set
+  bool _inputPaused{false};        // processInput() stops after the current frame (pauseInput())
   End _end{End::None};
 };
 
