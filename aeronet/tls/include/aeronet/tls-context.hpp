@@ -81,6 +81,7 @@ class TlsContext {
   };
   using CtxPtr = std::unique_ptr<ssl_ctx_st, CtxDel>;
 
+  // An SNI route, or in strict mode a DNS name of the default certificate (never its subject CN), without context.
   struct SniRoute {
     std::string_view pattern;
     bool wildcard{false};

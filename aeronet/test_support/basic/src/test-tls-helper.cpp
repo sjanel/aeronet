@@ -190,7 +190,8 @@ std::string EncryptPrivateKeyPem(const std::string& keyPem, const char* pPassphr
   return BioContent(out.get());
 }
 
-std::pair<std::string, std::string> MakeEphemeralCertKey(const char* pCommonName, int validSeconds, KeyAlgorithm alg) {
+std::pair<std::string, std::string> MakeEphemeralCertKey(const char* pCommonName, int validSeconds, KeyAlgorithm alg,
+                                                         const char* pSubjectAltNames) {
   auto pkey = GenerateKey(alg);
   if (!pkey) {
     return {"", ""};
@@ -209,8 +210,10 @@ std::pair<std::string, std::string> MakeEphemeralCertKey(const char* pCommonName
   X509_set_pubkey(pX509, pkey.get());
   SetNames(pX509, {{"C", "XX"}, {"O", "AeronetTest"}, {"CN", pCommonName}}, nullptr);
   // Since OpenSSL 4.1, host name verification ignores the subject CN: the name must be a subject alternative name.
-  const std::string san = std::string("DNS:") + pCommonName;
-  AddExtension(pX509, pX509, NID_subject_alt_name, san.c_str());
+  const std::string san = pSubjectAltNames == nullptr ? std::string("DNS:") + pCommonName : pSubjectAltNames;
+  if (!san.empty()) {
+    AddExtension(pX509, pX509, NID_subject_alt_name, san.c_str());
+  }
   if (X509_sign(pX509, pkey.get(), EVP_sha256()) <= 0) {
     return {"", ""};
   }

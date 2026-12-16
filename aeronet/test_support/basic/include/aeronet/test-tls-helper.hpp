@@ -12,11 +12,13 @@ namespace aeronet::test {
 
 // Shared test utility for generating ephemeral self-signed certificates entirely in memory.
 // Returns {certPem, keyPem}. Intended ONLY for tests – no persistence.
-// Default is RSA 2048-bit, 1h validity. The certificate carries a "DNS:<commonName>" subject alternative name.
+// Default is RSA 2048-bit, 1h validity. The certificate carries the `pSubjectAltNames` subject alternative names
+// (OpenSSL syntax, such as "DNS:example.com,IP:127.0.0.1"): "DNS:<commonName>" when null, none when empty.
 enum class KeyAlgorithm : uint8_t { Rsa2048, EcdsaP256 };
 
 std::pair<std::string, std::string> MakeEphemeralCertKey(const char* commonName = "localhost", int validSeconds = 3600,
-                                                         KeyAlgorithm alg = KeyAlgorithm::Rsa2048);
+                                                         KeyAlgorithm alg = KeyAlgorithm::Rsa2048,
+                                                         const char* pSubjectAltNames = nullptr);
 
 // A three-level PKI (ECDSA P-256, 1h validity): a self-signed root CA, an intermediate CA signed by the root, and a
 // leaf certificate signed by the intermediate one (with a "DNS:<leafCommonName>" subject alternative name).
