@@ -2273,8 +2273,57 @@ TEST_F(WebSocketHandlerTest, CloseTimeout_NotTimedOutAfterCloseComplete) {
   EXPECT_EQ(result.action, ProtocolProcessResult::Action::Close);
   EXPECT_TRUE(handler->isCloseComplete());
 
-  // Should not be timed out since handshake completed
+  // The connection closes now: closeTimeout only bounds its output still waiting for the peer.
   EXPECT_FALSE(handler->hasCloseTimedOut());
+  EXPECT_TRUE(handler->hasCloseTimedOut(handler->closeInitiatedAt() + handler->config().closeTimeout));
+}
+
+TEST_F(WebSocketHandlerTest, InputEndsWithTheCloseFrameOfThePeer) {
+  EXPECT_FALSE(handler->inputEnded());
+  ASSERT_TRUE(handler->sendClose());
+  EXPECT_FALSE(handler->inputEnded());  // the peer may send until its Close frame
+  RawBytes closeFrame;
+  BuildCloseFrame(closeFrame);
+  EXPECT_EQ(process(closeFrame).action, ProtocolProcessResult::Action::Close);
+  EXPECT_TRUE(handler->inputEnded());
+
+  // A failure sends a Close frame without waiting for the one of the peer.
+  handler = makeRecordingHandler(WebSocketConfig{});
+  EXPECT_EQ(process(BuildUnmaskedFrame(Opcode::Text, "unmasked")).action, ProtocolProcessResult::Action::Close);
+  EXPECT_EQ(errorCount, 1);
+  EXPECT_FALSE(handler->inputEnded());
+}
+
+TEST_F(WebSocketHandlerTest, PausedInputStopsAfterTheMessage) {
+  WebSocketCallbacks callbacks = recordingCallbacks();
+  callbacks.onMessage = [this](std::span<const std::byte> payload, bool /*isBinary*/) {
+    lastMessage = std::string(reinterpret_cast<const char*>(payload.data()), payload.size());
+    ++messageCount;
+    handler->pauseInput();
+  };
+  handler->setCallbacks(std::move(callbacks));
+  // A message, a fragmented one, then a Ping: each call returns after the next message.
+  const RawBytes first = BuildUnmaskedFrame(Opcode::Text, "first");
+  RawBytes second = BuildUnmaskedFrame(Opcode::Text, "sec", false);
+  second.append(BuildUnmaskedFrame(Opcode::Continuation, "ond"));
+  RawBytes input = first;
+  input.append(second);
+  input.append(BuildUnmaskedFrame(Opcode::Ping, "p"));
+
+  std::span<const std::byte> rest = buf_bytes(input);
+  auto result = handler->processInput(rest);
+  EXPECT_EQ(result.bytesConsumed, first.size());
+  EXPECT_EQ(lastMessage, "first");
+  rest = rest.subspan(result.bytesConsumed);
+  result = handler->processInput(rest);
+  EXPECT_EQ(result.bytesConsumed, second.size());
+  EXPECT_EQ(lastMessage, "second");
+  EXPECT_EQ(pingCount, 0);
+  rest = rest.subspan(result.bytesConsumed);
+  result = handler->processInput(rest);
+  EXPECT_EQ(result.bytesConsumed, rest.size());
+  EXPECT_EQ(pingCount, 1);
+  EXPECT_EQ(messageCount, 2);
 }
 
 // ============================================================================
@@ -2848,6 +2897,27 @@ TEST(WebSocketHandlerTimeoutTest, CloseTimeoutAppliesWithoutIdleTimeout) {
   const auto closeSent = handler.closeInitiatedAt();
   EXPECT_EQ(handler.nextTimeoutCheck(lastActivity), closeSent + std::chrono::milliseconds{200});
   EXPECT_EQ(handler.checkTimeouts(closeSent + std::chrono::milliseconds{200}, lastActivity), Timeout::Close);
+}
+
+TEST(WebSocketHandlerTimeoutTest, CloseTimeoutBoundsTheAnswerToTheCloseFrameOfThePeer) {
+  WebSocketConfig config;
+  config.idleTimeout = std::chrono::milliseconds::max();
+  config.closeTimeout = std::chrono::milliseconds{200};
+  WebSocketHandler handler(config);
+  const auto lastActivity = Clock::now();
+
+  // Answered, the Close frame of the peer ends the handshake: the answer waits for a peer that stopped reading.
+  RawBytes closeFrame;
+  BuildCloseFrame(closeFrame, CloseCode::Normal, "bye", true, MaskingKey{0x12345678U});
+  EXPECT_EQ(handler.processInput(buf_bytes(closeFrame)).action, ProtocolProcessResult::Action::Close);
+  ASSERT_TRUE(handler.isCloseComplete());
+  ASSERT_TRUE(handler.hasPendingOutput());
+  const auto answeredAt = handler.closeInitiatedAt();
+  EXPECT_GE(answeredAt, lastActivity);
+  EXPECT_EQ(handler.nextTimeoutCheck(lastActivity), answeredAt + std::chrono::milliseconds{200});
+  EXPECT_EQ(handler.checkTimeouts(answeredAt + std::chrono::milliseconds{199}, lastActivity), Timeout::None);
+  EXPECT_EQ(handler.checkTimeouts(answeredAt + std::chrono::milliseconds{200}, lastActivity), Timeout::Close);
+  EXPECT_FALSE(handler.onSweep(answeredAt + std::chrono::milliseconds{200}, false));
 }
 
 // ============================================================================

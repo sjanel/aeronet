@@ -608,11 +608,11 @@ bool ConnectionIo::startLingeringClose(ConnectionIt cnxIt) {
   }
   const NativeHandle fd = cnxIt->fd();
   if (state.protocolHandler != nullptr) {
-    // An HTTP/2 client sends frames while it reads (WINDOW_UPDATE, PING and SETTINGS acknowledgements): any of them
-    // arriving after the close would reset the connection, the kernel dropping the end of the output it did not send
-    // yet. Its connection always lingers, unless the deferred work of its streams still uses its handler (kept until it
-    // completes). Not a WebSocket one, its closing handshake telling when the input ends.
-    if (state.protocol != ProtocolType::Http2) {
+    // An HTTP/2 client sends frames while it reads (WINDOW_UPDATE, PING and SETTINGS acknowledgements), a WebSocket one
+    // until its Close frame (not after a failure nor a closeTimeout): any of them arriving after the close would reset
+    // the connection, the kernel dropping the end of the output it did not send yet. Its connection lingers, unless its
+    // input ended or the deferred work of its streams still uses its handler (kept until it completes).
+    if (state.protocolHandler->inputEnded()) {
       return false;
     }
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
@@ -649,8 +649,14 @@ bool ConnectionIo::startLingeringClose(ConnectionIt cnxIt) {
   log::debug("fd # {} lingers before its close", fd);
   ctx.maintenance.forgetConnectionMaintenance(state);
   if (state.protocolHandler != nullptr) {
-    // Its HTTP/2 protocol ends here: the tunnels of its streams close, and its handler, which reads no frame and writes
-    // none anymore, is released (its timers and its connection count with it, see forgetConnectionMaintenance()).
+    // Its protocol ends here: the tunnels of its HTTP/2 streams close, a WebSocket application gets its end, and its
+    // handler, which reads no frame and writes none anymore, is released (its timers and its connection count with it,
+    // see forgetConnectionMaintenance()).
+#ifdef AERONET_ENABLE_WEBSOCKET
+    if (state.protocol == ProtocolType::WebSocket) {
+      NotifyWebSocketTransportClosing(*state.protocolHandler, fd);
+    }
+#endif
     if (ctx.tunnels != nullptr) {
       ctx.tunnels->closeTunnelsOf(cnxIt);
     }

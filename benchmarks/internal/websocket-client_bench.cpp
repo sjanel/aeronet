@@ -5,6 +5,7 @@
 //    frame parsing, UTF-8 validation, callback).
 //  - BM_ReceiveWithReceive: one WebSocketConnection::receive() per iteration, for a connection without onMessage
 //    callback (the messages are copied into its receive queue, the reads pause while they wait).
+//  The 1 MiB messages, one frame each, keep the receive buffers at their size.
 //  - BM_SendTextMessages: one sendText() out of the callbacks per iteration (frame building, masking, write).
 //  - BM_PostTextMessages: batches of postText() (the path of the other threads: copy under a mutex, wakeup), each
 //    batch sent by one poll(). The items are the messages.
@@ -176,7 +177,7 @@ void BM_ReceiveTextMessages(benchmark::State& state) {
   state.SetBytesProcessed(nbMessages * static_cast<int64_t>(payloadSize));
 }
 
-BENCHMARK(BM_ReceiveTextMessages)->Arg(16)->Arg(128)->Arg(1024);
+BENCHMARK(BM_ReceiveTextMessages)->Arg(16)->Arg(128)->Arg(1024)->Arg(1 << 20);
 
 void BM_ReceiveWithReceive(benchmark::State& state) {
   const auto payloadSize = static_cast<std::size_t>(state.range(0));
@@ -201,7 +202,7 @@ void BM_ReceiveWithReceive(benchmark::State& state) {
   state.SetBytesProcessed(state.iterations() * static_cast<int64_t>(payloadSize));
 }
 
-BENCHMARK(BM_ReceiveWithReceive)->Arg(16)->Arg(128)->Arg(1024);
+BENCHMARK(BM_ReceiveWithReceive)->Arg(16)->Arg(128)->Arg(1024)->Arg(1 << 20);
 
 void BM_SendTextMessages(benchmark::State& state) {
   const FrameServer server({});

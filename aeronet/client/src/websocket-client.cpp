@@ -165,6 +165,15 @@ WebSocketReconnectConfig ValidatedReconnectConfig(WebSocketReconnectConfig confi
   return config;
 }
 
+// Halves 'buffer', grown by a large frame or message, while its contents fill less than an eighth of it: still four
+// times larger than them, it does not grow back for contents of varying sizes.
+template <class Buffer>
+void ShrinkIfOversized(Buffer& buffer, std::size_t readChunkBytes) noexcept {
+  if (buffer.capacity() > 4U * readChunkBytes && buffer.size() < buffer.capacity() / 8U) {
+    buffer.shrink_to_fit();
+  }
+}
+
 // Thrown by connect(), poll() and receive() called from a callback run by poll().
 [[noreturn]] void ThrowCalledFromCallback() {
   throw std::logic_error(
@@ -278,7 +287,19 @@ void WebSocketConnection::setHandlerCallbacks() {
       _callbacks.onMessage(*this, payload, isBinary);
     };
   } else {
-    handlerCallbacks.onMessage = [this](std::span<const std::byte> payload, bool isBinary) { keep(payload, isBinary); };
+    // Keep the message for receive(), and stop reading the socket until it is received.
+    handlerCallbacks.onMessage = [this](std::span<const std::byte> payload, bool isBinary) {
+      ReceiveQueue& queue = *_pReceiveQueue;
+      queue.bytes.append(payload);
+      queue.entries.emplace_back(payload.size(), isBinary);
+      _paused = true;
+      // Decompressed messages can be ~1000 times their frames: the next ones wait once those kept take twice what a
+      // read brings at most (the receive buffer), which uncompressed messages of at least 12 bytes never reach.
+      if (queue.bytes.size() + (queue.entries.size() * sizeof(ReceiveQueue::Entry)) >= 2U * _in.capacity())
+          [[unlikely]] {
+        _handler.pauseInput();
+      }
+    };
   }
   if (_callbacks.onPong != nullptr) {
     handlerCallbacks.onPong = [this](std::span<const std::byte> payload) { _callbacks.onPong(*this, payload); };
@@ -396,15 +417,19 @@ void WebSocketConnection::read(SteadyClock::time_point now) {
     lose("connection error");
     return;
   }
+  assert(!_paused);
   if (_unprocessedInput) {
-    // The bytes received with the 101 response, before any read.
-    _unprocessedInput = false;
+    // The bytes received with the 101 response, before any read, or after the messages that receive() took.
     processInput();
     if (_state == State::Ended) {
       return;
     }
     if (_paused) {
       pauseReads();
+      return;
+    }
+    if (!updateInterest()) {  // the socket is watched again (see resume())
+      lose("connection error");
       return;
     }
   }
@@ -462,7 +487,12 @@ void WebSocketConnection::processInput() {
   // Only complete frames are consumed: an incomplete one stays at the start of the buffer, completed by the next reads.
   // Should a callback throw, the bytes already processed are unknown: poll() then ends the connection.
   const ProtocolProcessResult res = _handler.processInput(std::as_bytes(std::span<const char>(_in.data(), _in.size())));
+  if (res.bytesConsumed != 0) {
+    // Not while a large frame is received: the frames processed count, a series of large ones keeps the buffer.
+    ShrinkIfOversized(_in, _pClient->_readChunkBytes);
+  }
   _in.erase_front(res.bytesConsumed);
+  _unprocessedInput = _paused && !_in.empty();
   if (res.action == ProtocolProcessResult::Action::Close && !_handler.isCloseComplete()) {
     // The client failed the connection (onClose was called with the code of its Close frame): the TCP connection is
     // closed once that frame is written, without waiting for the answer of the server (RFC 6455 §7.1.7).
@@ -471,13 +501,6 @@ void WebSocketConnection::processInput() {
     }
     _state = State::Ended;
   }
-}
-
-void WebSocketConnection::keep(std::span<const std::byte> payload, bool isBinary) {
-  ReceiveQueue& queue = *_pReceiveQueue;
-  queue.bytes.append(payload);
-  queue.entries.emplace_back(payload.size(), isBinary);
-  _paused = true;
 }
 
 void WebSocketConnection::pauseReads() {
@@ -493,8 +516,9 @@ void WebSocketConnection::resume(SteadyClock::time_point now) {
     return;  // the next session watches its socket
   }
   _lastActivity = now;   // the time paused is not idle time
-  _pendingInput = true;  // TLS may hold bytes that the socket does not signal
-  if (!updateInterest()) {
+  _pendingInput = true;  // _in or TLS may hold bytes that the socket does not signal
+  // With bytes left in _in, read() watches the socket once they are processed.
+  if (!_unprocessedInput && !updateInterest()) {
     _writeFailed = true;  // the next poll() ends the connection
   }
 }
@@ -511,6 +535,7 @@ WebSocketReceiveResult WebSocketConnection::receive(std::chrono::milliseconds ti
   auto now = SteadyClock::now();
   if (queue.empty() && !queue.entries.empty()) {
     // All the kept messages were returned (the last one, by the previous call, is now dropped): read again.
+    ShrinkIfOversized(queue.bytes, _pClient->_readChunkBytes);
     queue.bytes.clear();
     queue.entries.clear();
     queue.offset = 0;
@@ -1094,11 +1119,18 @@ std::size_t WebSocketClient::poll(std::chrono::milliseconds timeout) {
         cnx.writePending(true);
       }
       // Readable, closed or failed: the read tells, as it does once writable for a TLS read that had to write first. A
-      // paused connection is only read once closed or failed: its readability is watched for a TLS write, written
-      // below. kqueue (macOS) reports the readability and the writability of a socket as two events: an ended
-      // connection is not read anymore.
-      const EventBmp readEvents = event.eventBmp & (cnx._paused ? (EventErr | EventHup) : ~EventOut);
-      if ((readEvents != 0 || cnx._readWantsWrite) && cnx.inSession()) {
+      // paused connection is not read (its readability is watched for a TLS write, written below): closed or failed,
+      // it is no longer watched, and reads the bytes before its end once the kept messages were received. kqueue
+      // (macOS) reports the readability and the writability of a socket as two events: an ended connection is not read
+      // anymore.
+      if (!cnx.inSession()) {
+        continue;
+      }
+      if (cnx._paused) {
+        if ((event.eventBmp & (EventErr | EventHup)) != 0) {
+          unwatch(cnx);
+        }
+      } else if ((event.eventBmp & ~EventOut) != 0 || cnx._readWantsWrite) {
         cnx.read(now);
       }
     }

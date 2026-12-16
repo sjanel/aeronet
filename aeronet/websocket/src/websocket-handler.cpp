@@ -151,8 +151,9 @@ ProtocolProcessResult WebSocketHandler::processInput(std::span<const std::byte> 
   } inputScope(*this, data);
 
   const std::size_t inputSize = data.size();
-  // Once the connection ended (onClose or onError called), the loop stops.
-  while (_end == End::None && !data.empty()) {
+  // Once the connection ended (onClose or onError called), or onMessage paused the input, the loop stops.
+  _inputPaused = false;
+  while (_end == End::None && !_inputPaused && !data.empty()) {
     const auto frameResult = ParseFrame(data, maxFramePayloadSize(data.front()), _config.isServerSide, allowRsv1);
 
     if (frameResult.status == FrameParseResult::Status::Incomplete) {
@@ -664,8 +665,9 @@ bool WebSocketHandler::sendClose(CloseCode code, std::string_view reason) {
 
   if (_closeState == CloseState::Open) {
     _closeState = CloseState::CloseSent;
-    _closeInitiatedAt = std::chrono::steady_clock::now();
   }
+  // Also when it answers the Close frame of the peer: closeTimeout bounds its write too.
+  _closeInitiatedAt = std::chrono::steady_clock::now();
   _closeCode = code;
 
   return true;
@@ -674,7 +676,7 @@ bool WebSocketHandler::sendClose(CloseCode code, std::string_view reason) {
 std::chrono::steady_clock::time_point WebSocketHandler::nextTimeoutCheck(
     std::chrono::steady_clock::time_point lastActivity) const noexcept {
   auto next = std::chrono::steady_clock::time_point::max();
-  if (_closeState == CloseState::CloseSent) {
+  if (isClosing()) {
     next = DeadlineAfter(_closeInitiatedAt, _config.closeTimeout);
   }
   // Until a Ping is sent for the current idle period, the next check is the one that sends it.

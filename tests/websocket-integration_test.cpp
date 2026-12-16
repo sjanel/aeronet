@@ -42,6 +42,7 @@
 #include "aeronet/websocket-endpoint.hpp"
 #include "aeronet/websocket-frame.hpp"
 #include "aeronet/websocket-handler.hpp"
+#include "aeronet/zerocopy-mode.hpp"
 #ifdef AERONET_ENABLE_ZLIB
 #include "aeronet/websocket-deflate-context.hpp"
 #include "aeronet/websocket-deflate.hpp"
@@ -730,7 +731,7 @@ HttpServerConfig TimeoutServerConfig(std::chrono::milliseconds keepAliveTimeout)
   return cfg;
 }
 
-// Endpoint echoing text messages, closing the connection when it receives "close".
+// Endpoint echoing text messages, closing the connection when it receives "close", answering "large" with 256 KiB.
 WebSocketEndpoint EchoEndpoint(WebSocketConfig config) {
   return WebSocketEndpoint::WithFactory([config](const HttpRequestView& /*req*/, std::string_view /*subprotocol*/) {
     auto handler = std::make_unique<WebSocketHandler>(config);
@@ -740,6 +741,8 @@ WebSocketEndpoint EchoEndpoint(WebSocketConfig config) {
               const std::string text = PayloadToString(payload);
               if (text == "close") {
                 handler->sendClose(CloseCode::Normal, "bye");
+              } else if (text == "large") {
+                handler->sendText(std::string(256UL << 10U, 'e'));
               } else {
                 handler->sendText(text);
               }
@@ -853,6 +856,49 @@ TEST(WebSocketTimeouts, CloseTimeoutClosesConnectionWithoutPeerClose) {
   EXPECT_EQ(val.opcode, Opcode::Close);
   // The client never answers the Close frame: the server gives up after closeTimeout.
   EXPECT_TRUE(test::WaitForPeerClose(conn.fd(), 2000ms));
+}
+
+#ifdef AERONET_LINUX
+// The Close frame answering the peer's waits behind output that the peer does not read: closeTimeout bounds this wait,
+// even without idleTimeout. Linux only: the minimal receive buffer of the client keeps the output waiting there.
+TEST(WebSocketTimeouts, CloseTimeoutBoundsTheAnswerToAPeerNotReadingIt) {
+  HttpServerConfig cfg = TimeoutServerConfig(10s);
+  cfg.withZerocopyMode(ZerocopyMode::Disabled).withSocketSendBufferBytes(4096);
+  test::TestServer server(std::move(cfg));
+  WebSocketConfig config;
+  config.idleTimeout = std::chrono::milliseconds::max();
+  config.closeTimeout = 200ms;
+  server.postRouterUpdate([config](Router& router) { router.setWebSocket("/echo", EchoEndpoint(config)); });
+
+  test::ClientConnection conn(server.port(), 500ms, 1);
+  Upgrade(conn.fd(), "/echo");
+  // A reply larger than the socket buffers, then the Close frame of the client, which reads nothing more. Sent in one
+  // write: the server reads no more once its output is blocked.
+  vector<std::byte> frames = BuildClientTextFrame("large");
+  const vector<std::byte> close = BuildClientCloseFrame();
+  frames.insert(frames.end(), close.begin(), close.end());
+  SendFrame(conn.fd(), frames);
+  EXPECT_TRUE(test::WaitForPeerToLeaveEstablished(conn.fd(), 10 * config.closeTimeout));
+}
+#endif
+
+// The Close frame of a failure reaches a client still sending: the connection lingers instead of resetting it.
+TEST(WebSocketFailure, CloseFrameReachesAClientStillSending) {
+  test::TestServer server(TimeoutServerConfig(10s));
+  server.postRouterUpdate([](Router& router) { router.setWebSocket("/echo", EchoEndpoint(WebSocketConfig{})); });
+
+  test::ClientConnection conn(server.port());
+  Upgrade(conn.fd(), "/echo");
+  // An unmasked frame fails the connection with Protocol Error, the bytes after it are sent all the same.
+  test::sendAll(conn.fd(), std::string("\x81\x02hi", 4) + std::string(1UL << 20U, 'x'), 10s);
+  const test::ReceivedUntilEnd received = test::RecvUntilEnd(conn.fd(), 10s);
+  EXPECT_EQ(received.end, test::ReceivedUntilEnd::End::Closed);
+  const auto close = ParseServerFrame(
+      std::span<const std::byte>(reinterpret_cast<const std::byte*>(received.data.data()), received.data.size()));
+  ASSERT_TRUE(close.has_value());
+  const auto val = close.value_or(ServerFrame{});
+  EXPECT_EQ(val.opcode, Opcode::Close);
+  EXPECT_EQ(ParseClosePayload(val.payload).code, CloseCode::ProtocolError);
 }
 
 // A drain closes the WebSocket connections with Going Away, instead of their abnormal closure at its deadline, and ends

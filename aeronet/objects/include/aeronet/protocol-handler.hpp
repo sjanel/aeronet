@@ -131,6 +131,10 @@ class IProtocolHandler {
     return true;
   }
 
+  /// Tells whether the peer sends nothing more (a WebSocket peer after its Close frame): its connection then closes
+  /// without lingering. By default it may still send.
+  [[nodiscard]] virtual bool inputEnded() const noexcept { return false; }
+
   /// Tells whether requests are in progress on the connection: the keep-alive idle timeout, which applies between
   /// requests, does not close it meanwhile (a response waiting for flow-control credit produces no socket event).
   [[nodiscard]] virtual bool hasRequestsInProgress() const noexcept { return false; }

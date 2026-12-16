@@ -699,12 +699,12 @@ class HandlerRun {
           _pingedActivity = pingDue ? _lastActivity : _pingedActivity;
         }
         EXPECT_EQ(checkDue, pingDue || idleTime >= kIdleTimeout);
-        // The peer has closeTimeout to answer a Close frame.
+        // The peer has closeTimeout to answer our Close frame, or to read ours answering its own.
         const auto deadline = _handler.closeInitiatedAt() + kCloseTimeout;
-        const bool waitsForClose = _handler.isClosing() && !_handler.isCloseComplete();
+        const bool closing = _handler.isClosing();
         EXPECT_FALSE(_handler.hasCloseTimedOut(deadline - std::chrono::milliseconds(1)));
-        EXPECT_EQ(_handler.onSweep(deadline, false), !waitsForClose);
-        if (waitsForClose) {
+        EXPECT_EQ(_handler.onSweep(deadline, false), !closing);
+        if (closing) {
           EXPECT_EQ(_handler.nextTimeoutCheck(deadline), deadline);
           EXPECT_EQ(_handler.checkTimeouts(deadline, deadline), WebSocketHandler::Timeout::Close);
         }
