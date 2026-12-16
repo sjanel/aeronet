@@ -41,8 +41,9 @@ struct UpgradeValidationResult {
 
   const char* pErrorMessage = nullptr;  // Populated if !valid
 
-  // WebSocket-specific fields (populated when targetProtocol == WebSocket)
-  std::string_view selectedProtocol;  // Selected subprotocol (if any)
+  // Selected subprotocol (if any), populated when targetProtocol == WebSocket
+  std::string_view selectedProtocol;   // as the client offered it, the spelling of the response
+  std::string_view supportedProtocol;  // as written in WebSocketUpgradeConfig::supportedProtocols
 };
 
 /// Utility functions for protocol upgrade handling.

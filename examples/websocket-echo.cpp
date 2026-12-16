@@ -93,7 +93,7 @@ function log(s) { document.getElementById('log').textContent += s + '\n'; }
   // Register WebSocket endpoint with factory for echo functionality
   // Using factory pattern allows access to the handler for sending responses
   router.setWebSocket(
-      "/ws", WebSocketEndpoint::WithFactory([](const HttpRequestView& req) {
+      "/ws", WebSocketEndpoint::WithFactory([](const HttpRequestView& req, std::string_view) {
         std::cout << "[WS] New connection from path: " << req.path() << "\n";
 
         auto handler = std::make_unique<websocket::WebSocketHandler>();

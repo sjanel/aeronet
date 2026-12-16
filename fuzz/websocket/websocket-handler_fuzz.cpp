@@ -195,6 +195,12 @@ class ReferenceEndpoint {
     while (!_ended) {
       const ReferenceFrame frame = ReferenceParseFrame(_input, _setup.maxFrameSize, _setup.isServerSide, _allowRsv1);
       if (frame.status == FrameParseResult::Status::Incomplete) {
+        // A data frame that its message cannot hold fails as soon as its length is read, with the error it would get
+        // once received.
+        if (frame.lengthRead && frame.opcode < 8U && frame.payloadLength > messageRoom(frame)) {
+          fail(isOutOfSequence(frame) ? 1002 : 1009);
+          break;
+        }
         return;
       }
       if (frame.status != FrameParseResult::Status::Complete) {
@@ -286,23 +292,38 @@ class ReferenceEndpoint {
     transcript.events.push_back(CloseEntry("close", close.code, close.reason));
   }
 
+  // A continuation frame outside of a fragmented message, or another data frame inside one.
+  [[nodiscard]] bool isOutOfSequence(const ReferenceFrame& frame) const {
+    return (static_cast<Opcode>(frame.opcode) == Opcode::Continuation) != _inMessage;
+  }
+
+  // The largest data of a message. The limit is for the decompressed message: its compressed data may be a little
+  // larger.
+  [[nodiscard]] uint64_t maxMessageData(bool compressed) const {
+    const uint64_t maxSize = _setup.maxMessageSize;
+    return compressed ? maxSize + (maxSize / 8U) + (maxSize / 256U) + 64U : maxSize;
+  }
+
+  // What a data frame may add to its message: the rest of the message in progress for a continuation, a whole message
+  // otherwise.
+  [[nodiscard]] uint64_t messageRoom(const ReferenceFrame& frame) const {
+    const bool continues = static_cast<Opcode>(frame.opcode) == Opcode::Continuation && _inMessage;
+    return maxMessageData(continues ? _isCompressed : frame.rsv1) - (continues ? _message.size() : 0U);
+  }
+
   void onDataFrame(const ReferenceFrame& frame) {
-    const bool isContinuation = static_cast<Opcode>(frame.opcode) == Opcode::Continuation;
-    if (isContinuation != _inMessage) {
+    if (isOutOfSequence(frame)) {
       fail(1002);
       return;
     }
-    if (!isContinuation) {
+    if (static_cast<Opcode>(frame.opcode) != Opcode::Continuation) {
       _isText = static_cast<Opcode>(frame.opcode) == Opcode::Text;
       _isCompressed = frame.rsv1;
       _message.clear();
     }
     _inMessage = !frame.fin;
     _message.append(frame.payload);
-    // The limit is for the decompressed message: its compressed data may be a little larger.
-    const std::size_t compressionMargin =
-        _isCompressed ? (_setup.maxMessageSize / 8U) + (_setup.maxMessageSize / 256U) + 64U : 0U;
-    if (_message.size() > _setup.maxMessageSize + compressionMargin) {
+    if (_message.size() > maxMessageData(_isCompressed)) {
       fail(1009);
       return;
     }
@@ -798,6 +819,10 @@ std::vector<std::tuple<std::vector<Step>, HandlerSetup, std::vector<uint16_t>>> 
        Local(LocalAction::CheckTimeouts, 100), FrameStep{10, true, false, ""}, Local(LocalAction::CheckTimeouts, 30000),
        Local(LocalAction::CheckTimeouts, 30000), Local(LocalAction::SweepDraining), RawStep{"\x81"}},
       {RawStep{std::string("\x82\xFF\x00\x00\x00\x01\x00\x00\x00\x00", 10)}},
+      // Headers of frames of 6000 bytes: more than a message of 5003 bytes may hold, failed without their payload.
+      {FrameStep{2, false, false, "a"}, RawStep{"\x80\xFE\x17\x70"}},
+      {FrameStep{2, false, false, "a"}, RawStep{"\x80\x7E\x17\x70"}},
+      {RawStep{"\x80\xFE\x17\x70"}},
   };
   std::vector<std::tuple<std::vector<Step>, HandlerSetup, std::vector<uint16_t>>> seeds;
   for (const std::vector<Step>& scenario : scenarios) {

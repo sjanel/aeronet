@@ -48,15 +48,17 @@ namespace {
 }
 
 // Select the first subprotocol of the server (in its preference order) that the client offers, compared
-// case-insensitively. Returns the client's spelling, a view of 'offered': the client compares the response with its
-// offer byte for byte (RFC 6455 §4.1).
-[[nodiscard]] std::string_view NegotiateSubprotocol(std::string_view offered, const ConcatenatedStrings& supported) {
+// case-insensitively, in both spellings: the client's one, a view of 'offered', is the one of the response, which the
+// client compares with its offer byte for byte (RFC 6455 §4.1).
+void NegotiateSubprotocol(std::string_view offered, const ConcatenatedStrings& supported,
+                          UpgradeValidationResult& result) {
   for (const std::string_view serverProto : supported) {
     if (const std::string_view clientProto = FindListElement(offered, serverProto); !clientProto.empty()) {
-      return clientProto;
+      result.selectedProtocol = clientProto;
+      result.supportedProtocol = serverProto;
+      return;
     }
   }
-  return {};
 }
 
 #ifdef AERONET_ENABLE_ZLIB
@@ -143,7 +145,7 @@ UpgradeValidationResult ValidateWebSocketUpgrade(const SvToSvMap& headers, const
   it = headers.find(websocket::SecWebSocketProtocol);
   if (it != headers.end() && !it->second.empty()) {
     // Negotiate subprotocol if server supports any
-    result.selectedProtocol = NegotiateSubprotocol(it->second, config.supportedProtocols);
+    NegotiateSubprotocol(it->second, config.supportedProtocols, result);
   }
 
 #ifdef AERONET_ENABLE_ZLIB
@@ -282,7 +284,7 @@ WebSocketAcceptResult AcceptWebSocketUpgrade(const HttpRequestView& request, con
 
   if (endpoint.factory) {
     try {
-      result.handler = endpoint.factory(request);
+      result.handler = endpoint.factory(request, validation.supportedProtocol);
     } catch (const std::exception& ex) {
       log::error("Exception in WebSocket handler factory: {}", ex.what());
       result.status = WebSocketAcceptResult::Status::Failed;

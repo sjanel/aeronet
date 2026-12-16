@@ -385,7 +385,8 @@ TEST_F(WebSocketTest, UpgradeWaitingFor100ContinueIsUpgradedAfterTheBody) {
 
 TEST_F(WebSocketTest, SendAndReceiveTextMessage) {
   ts.postRouterUpdate([this](Router& router) {
-    router.setWebSocket("/echo", WebSocketEndpoint::WithFactory([this](const HttpRequestView& /*req*/) {
+    router.setWebSocket("/echo", WebSocketEndpoint::WithFactory([this](const HttpRequestView& /*req*/,
+                                                                       std::string_view /*subprotocol*/) {
                           auto handler = std::make_unique<WebSocketHandler>();
                           handler->setCallbacks(WebSocketCallbacks{
                               .onMessage =
@@ -479,7 +480,8 @@ TEST_F(WebSocketTest, PipelinedUpgradeWithCoalescedFrame) {
 // intact, and the connection must stay usable (the bytes of an incomplete frame used to be processed twice).
 TEST_F(WebSocketTest, LargeFrameSplitAcrossReadsIsEchoedIntact) {
   ts.postRouterUpdate([](Router& router) {
-    router.setWebSocket("/echo-large", WebSocketEndpoint::WithFactory([](const HttpRequestView& /*req*/) {
+    router.setWebSocket("/echo-large", WebSocketEndpoint::WithFactory([](const HttpRequestView& /*req*/,
+                                                                         std::string_view /*subprotocol*/) {
                           auto handler = std::make_unique<WebSocketHandler>();
                           handler->setCallbacks(WebSocketCallbacks{
                               .onMessage = [handler = handler.get()](
@@ -567,7 +569,8 @@ TEST_F(WebSocketTest, CompressedMessageFromStandardClientIsEchoedCompressed) {
     WebSocketConfig config;
     config.deflateConfig.enabled = true;
     config.deflateConfig.minCompressSize = 16;
-    auto endpoint = WebSocketEndpoint::WithFactory([config](const HttpRequestView& /*req*/) {
+    auto endpoint = WebSocketEndpoint::WithFactory([config](const HttpRequestView& /*req*/,
+                                                            std::string_view /*subprotocol*/) {
       auto handler = std::make_unique<WebSocketHandler>(config);
       handler->setCallbacks(WebSocketCallbacks{
           .onMessage = [handler = handler.get()](std::span<const std::byte> payload,
@@ -729,7 +732,7 @@ HttpServerConfig TimeoutServerConfig(std::chrono::milliseconds keepAliveTimeout)
 
 // Endpoint echoing text messages, closing the connection when it receives "close".
 WebSocketEndpoint EchoEndpoint(WebSocketConfig config) {
-  return WebSocketEndpoint::WithFactory([config](const HttpRequestView& /*req*/) {
+  return WebSocketEndpoint::WithFactory([config](const HttpRequestView& /*req*/, std::string_view /*subprotocol*/) {
     auto handler = std::make_unique<WebSocketHandler>(config);
     handler->setCallbacks(WebSocketCallbacks{
         .onMessage =
@@ -1168,7 +1171,8 @@ TEST_F(WebSocketTest, UpgradeAppliesCorsPolicyToOrigin) {
 
 TEST_F(WebSocketTest, FactoryCanRefuseUpgrade) {
   ts.postRouterUpdate([](Router& router) {
-    router.setWebSocket("/rooms/{room}", WebSocketEndpoint::WithFactory([](const HttpRequestView& req) {
+    router.setWebSocket("/rooms/{room}",
+                        WebSocketEndpoint::WithFactory([](const HttpRequestView& req, std::string_view) {
                           // Path parameters are available to the factory.
                           if (req.pathParamValueOrEmpty("room") != "lobby") {
                             return std::unique_ptr<WebSocketHandler>();
@@ -1214,14 +1218,15 @@ TEST_F(WebSocketTest, EndpointWithoutFactoryUsesADefaultHandler) {
 
 TEST_F(WebSocketTest, ThrowingFactoryAnswers500) {
   ts.postRouterUpdate([](Router& router) {
-    router.setWebSocket("/std",
-                        WebSocketEndpoint::WithFactory([](const HttpRequestView&) -> std::unique_ptr<WebSocketHandler> {
-                          throw std::runtime_error("factory failure");
-                        }));
+    router.setWebSocket("/std", WebSocketEndpoint::WithFactory(
+                                    [](const HttpRequestView&, std::string_view) -> std::unique_ptr<WebSocketHandler> {
+                                      throw std::runtime_error("factory failure");
+                                    }));
     router.setWebSocket("/other",
-                        WebSocketEndpoint::WithFactory([](const HttpRequestView&) -> std::unique_ptr<WebSocketHandler> {
-                          throw 42;  // NOLINT(bugprone-std-exception-baseclass)
-                        }));
+                        WebSocketEndpoint::WithFactory(
+                            [](const HttpRequestView&, std::string_view) -> std::unique_ptr<WebSocketHandler> {
+                              throw 42;  // NOLINT(bugprone-std-exception-baseclass)
+                            }));
   });
 
   const std::string stdResponse = UpgradeResponse("/std", "");
@@ -1281,7 +1286,7 @@ TEST_F(WebSocketTest, AcceptedUpgradeIsRecordedInTheRequestMetrics) {
 
 // Endpoint echoing each message with the payload given to onMessage: the large ones are sent from the input buffer.
 WebSocketEndpoint EchoFromInputEndpoint(WebSocketConfig config = {}) {
-  return WebSocketEndpoint::WithFactory([config](const HttpRequestView& /*req*/) {
+  return WebSocketEndpoint::WithFactory([config](const HttpRequestView& /*req*/, std::string_view /*subprotocol*/) {
     auto handler = std::make_unique<WebSocketHandler>(config);
     handler->setCallbacks(WebSocketCallbacks{
         .onMessage =
