@@ -6,6 +6,7 @@
 #include <memory>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <variant>
 
 #include "aeronet/amc-type-traits.hpp"
@@ -13,7 +14,7 @@
 #include "aeronet/cors-policy.hpp"
 #include "aeronet/file-payload.hpp"
 #include "aeronet/file.hpp"
-#include "aeronet/flat-hash-map.hpp"
+#include "aeronet/hash-map.hpp"
 #include "aeronet/hpack.hpp"
 #include "aeronet/http-message-data.hpp"
 #include "aeronet/http-request-view.hpp"
@@ -186,7 +187,7 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// Check if a given stream is a CONNECT tunnel.
   [[nodiscard]] bool isTunnelStream(uint32_t streamId) const noexcept;
 
-  using TunnelUpstreamsMap = flat_hash_map<NativeHandle, uint32_t>;
+  using TunnelUpstreamsMap = FlatHashMap<NativeHandle, uint32_t>;
 
   /// The upstream fds of the tunnels of this connection, with their stream.
   [[nodiscard]] const TunnelUpstreamsMap& tunnelUpstreams() const noexcept { return _tunnelUpstreams; }
@@ -301,6 +302,9 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
     }
 #endif
 
+    using trivially_relocatable = std::bool_constant<amc::is_trivially_relocatable_v<StreamRequestPtr> &&
+                                                     amc::is_trivially_relocatable_v<PoolPtr<PendingWork>>>;
+
     StreamRequestPtr request;
     PoolPtr<PendingWork> pending;
     NativeHandle tunnelUpstreamFd{kInvalidHandle};  ///< Valid if this is a CONNECT tunnel stream
@@ -318,7 +322,7 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
     std::chrono::steady_clock::time_point deadline;
   };
 
-  using StreamsMap = flat_hash_map<uint32_t, StreamState>;
+  using StreamsMap = FlatHashMap<uint32_t, StreamState>;
 
   void setupCallbacks() { _connection.setEventSink(this); }
 

@@ -146,7 +146,7 @@ class HttpRequestViewTest : public ::testing::Test {
     }
   }
 
-  void rehash(std::size_t capacity) { req._headers.rehash(capacity); }
+  void rehash(uint32_t capacity) { req._headers.rehash(capacity); }
 
   void shrinkAndMaybeClear() { req.shrinkAndMaybeClear(); }
 

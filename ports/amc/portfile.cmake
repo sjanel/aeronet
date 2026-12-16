@@ -1,8 +1,8 @@
 vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH
     REPO AmadeusITGroup/amc
-    REF v2.8.1
-    SHA512 ef3673005219cb489c6fbad6b04280e100356486a41606d138abf998b7497d3231e83762f2d0c30b4034d174bb6fdad10f8dee5b7952adafbe45890def2bdb6f
+    REF v2.9.0
+    SHA512 1da2335c73d01fad5b05d8924c74aab4a808bb727ef3fb8b2694c9dfde3afbcff8be2ebf6be4dfc19c2ac7cc902e1be648d5a61d0dde54a652fc0430bf883b45
 )
 
 # Install headers (best effort)

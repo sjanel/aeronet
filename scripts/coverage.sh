@@ -134,7 +134,7 @@ for lib in "${COVERAGE_LIBRARIES[@]}"; do
 done
 
 # Ignore patterns: test files, test_support, CompilerId, _deps, and generated protobuf
-IGNORE='(tests/|/test/|_test\.cpp$|test_support|CompilerId|_deps|generated/|static-string-view-helpers.hpp|internal/city_impl.hpp|internal/flat_hash_map.hpp|internal/bytell_hash_map.hpp|internal/city.hpp)'
+IGNORE='(tests/|/test/|_test\.cpp$|test_support|CompilerId|_deps|generated/|static-string-view-helpers.hpp|internal/city_impl.hpp|internal/city.hpp)'
 
 # Generate lcov report for Codecov
 # llvm-cov-"$VERSION" export --format=lcov \

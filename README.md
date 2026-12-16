@@ -157,7 +157,6 @@ Compression libraries (zlib, zlib-ng, zstd, brotli), OpenSSL, Opentelemetry, spd
 This project also includes code from the following open source projects:
 
 - [amc](https://github.com/amadeusitgroup/amc), licensed under the MIT License.
-- [flat_hash_map](https://github.com/skarupke/flat_hash_map), no license.
 - [CityHash](https://github.com/google/cityhash), licensed under the MIT License.
 
 ## License

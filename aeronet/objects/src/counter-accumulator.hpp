@@ -7,7 +7,7 @@
 #include <utility>
 
 #include "aeronet/city-hash.hpp"
-#include "aeronet/flat-hash-map.hpp"
+#include "aeronet/hash-map.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/metric-label.hpp"
 #include "aeronet/raw-chars.hpp"
@@ -26,7 +26,7 @@ class CounterAccumulator {
     try {
       // Room for the labels of any counter, so that flush() decodes them without allocating.
       _labels.reserve(static_cast<decltype(_labels)::size_type>(labels.size()));
-      _counters.emplace(BuildMetricKey(name, labels, _keyScratch), uint64_t{0}).first->second += delta;
+      _counters.try_emplace(BuildMetricKey(name, labels, _keyScratch), uint64_t{0}).first->second += delta;
     } catch (const std::exception& ex) {
       log::error("Unable to record counter '{}': {}", name, ex.what());
     }
@@ -66,7 +66,7 @@ class CounterAccumulator {
     return piece;
   }
 
-  flat_hash_map<RawChars32, uint64_t, CityHash, std::equal_to<>> _counters;
+  HashMap<RawChars32, uint64_t, CityHash, std::equal_to<>> _counters;
   RawChars32 _keyScratch;
   vector<MetricLabel> _labels;
 };

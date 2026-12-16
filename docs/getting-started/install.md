@@ -33,7 +33,7 @@ aeronet does not support 32-bit targets (i386, armv7, 32-bit MIPS or RISC-V, was
 - `aeronet/compiler-config.hpp`, included by the main public headers, has a `static_assert` on `sizeof(void*)` and `sizeof(std::size_t)`, for code that includes the headers without going through the aeronet CMake targets.
 - The vcpkg port is only supported on `x64` and `arm64`, and the Conan recipe rejects the 32-bit `arch` settings.
 
-Sizes, offsets and lengths of bodies, files and WebSocket frames are 64-bit values on the wire and on disk (`Content-Length`, WebSocket 64-bit payload length, files larger than 4 GiB), kept in `std::size_t` internally: a 32-bit `std::size_t` would truncate them. The vendored hash maps and several vectorized routines also assume a 64-bit `std::size_t`. 32-bit targets are not part of the CI, and issues that only affect them are out of scope.
+Sizes, offsets and lengths of bodies, files and WebSocket frames are 64-bit values on the wire and on disk (`Content-Length`, WebSocket 64-bit payload length, files larger than 4 GiB), kept in `std::size_t` internally: a 32-bit `std::size_t` would truncate them. Several vectorized routines also assume a 64-bit `std::size_t`. 32-bit targets are not part of the CI, and issues that only affect them are out of scope.
 
 ### Glaze with CMake older than 3.31
 

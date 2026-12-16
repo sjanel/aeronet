@@ -121,7 +121,7 @@ void TimerQueue::clear(int32_t id) noexcept {
   erase(timerIt);
 
   // An id at or beyond the next one can be reused before the next wrap. Its slot must not survive that reuse.
-  if (id >= _nextId || _queue.size() > (2 * _timers.size()) + kMaxStaleSlots) {
+  if (id >= _nextId || _queue.size() > (std::size_t{2} * _timers.size()) + kMaxStaleSlots) {
     removeStaleSlots();
   }
 }

@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <string_view>
 
-#include "aeronet/flat-hash-map.hpp"
+#include "aeronet/hash-map.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "html-node-ops.hpp"
 #include "js-dom-bindings.hpp"
@@ -172,7 +172,7 @@ class FormControls {
 
   [[nodiscard]] bool optionsInserted(lxb_dom_node_t* pSelect, lxb_dom_node_t* pFirst, const lxb_dom_node_t* pEnd);
 
-  flat_hash_map<const lxb_dom_node_t*, State> _states;
+  HashMap<const lxb_dom_node_t*, State> _states;
   MemoryBudget* _pMemory;
 };
 

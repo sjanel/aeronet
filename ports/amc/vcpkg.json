@@ -1,6 +1,6 @@
 {
   "name": "amc",
-  "version-string": "2.8.1",
+  "version-string": "2.9.0",
   "description": "Minimal overlay for Amadeus AMC dependency (headers + interface target)",
   "homepage": "https://github.com/AmadeusITGroup/amc",
   "license": "MIT",

@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <span>
 
-#include "aeronet/flat-hash-map.hpp"
+#include "aeronet/hash-map.hpp"
 #include "aeronet/vector.hpp"
 #include "js-engine.hpp"
 #include "memory-budget.hpp"
@@ -93,7 +93,7 @@ class TimerQueue {
     int32_t id;
   };
 
-  using Timers = flat_hash_map<int32_t, Timer>;
+  using Timers = HashMap<int32_t, Timer>;
 
   // The native memory of a pending timer of 'argCount' arguments: its entry in _timers, and its slots in _queue (with
   // those of the cleared timers, which outnumber the pending ones by at most a few, see clear()).

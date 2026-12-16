@@ -16,7 +16,7 @@
 #include <string_view>
 #include <utility>
 
-#include "aeronet/flat-hash-map.hpp"
+#include "aeronet/hash-map.hpp"
 #include "aeronet/hpack.hpp"
 #include "aeronet/http-headers-view.hpp"
 #include "aeronet/http-message-data.hpp"
@@ -92,13 +92,13 @@ void BM_StreamStateTransitions(benchmark::State& state) {
 BENCHMARK(BM_StreamStateTransitions);
 
 // ---------------------------------------------------------------------------
-// Stream map insert/erase (flat_hash_map throughput)
+// Stream map insert/erase (FlatHashMap throughput)
 // ---------------------------------------------------------------------------
 
 void BM_StreamMapInsertErase(benchmark::State& state) {
   const auto count = static_cast<uint32_t>(state.range(0));
   for ([[maybe_unused]] auto iter : state) {
-    flat_hash_map<uint32_t, Http2Stream> streams;
+    FlatHashMap<uint32_t, Http2Stream> streams;
     // Insert count streams (odd IDs = client-initiated)
     for (uint32_t ii = 1; ii <= count * 2; ii += 2) {
       streams.emplace(ii, Http2Stream(ii, kDefaultInitialWindowSize));
@@ -913,7 +913,7 @@ class FlatMapStreamTable {
   void erase(uint32_t streamId) { _streams.erase(streamId); }
 
  private:
-  flat_hash_map<uint32_t, Http2Stream> _streams;
+  FlatHashMap<uint32_t, Http2Stream> _streams;
 };
 
 // The same, remembering the last stream found or opened: the entries move when another one is inserted or erased,
@@ -945,7 +945,7 @@ class CachedFlatMapStreamTable {
   }
 
  private:
-  flat_hash_map<uint32_t, Http2Stream> _streams;
+  FlatHashMap<uint32_t, Http2Stream> _streams;
   Http2Stream* _pLastStream{nullptr};
   uint32_t _lastStreamId{0};  // 0 is not the id of a stream
 };

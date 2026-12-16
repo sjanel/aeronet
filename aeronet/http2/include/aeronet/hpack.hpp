@@ -9,7 +9,7 @@
 #include <utility>
 
 #include "aeronet/compiler-config.hpp"
-#include "aeronet/flat-hash-map.hpp"
+#include "aeronet/hash-map.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-header-view.hpp"
 #include "aeronet/http-header.hpp"
@@ -438,7 +438,7 @@ class HpackEncoder {
                                                                 HpackLookupResult result);
 
   HpackDynamicTable _dynamicTable;
-  flat_hash_map<std::size_t, uint64_t> _dynamicIndex;
+  FlatHashMap<std::size_t, uint64_t> _dynamicIndex;
   // The table sizes set since the previous header block. Any size being possible, none is pending while the smallest
   // one is above the last one: encode() resets both, to kNoPendingTableSize and 0, once they are signaled.
   uint32_t _smallestPendingTableSize{kNoPendingTableSize};

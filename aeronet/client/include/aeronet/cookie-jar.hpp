@@ -8,7 +8,7 @@
 
 #include "aeronet/amc-type-traits.hpp"
 #include "aeronet/city-hash.hpp"
-#include "aeronet/flat-hash-map.hpp"
+#include "aeronet/hash-map.hpp"
 #include "aeronet/http-client-config.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/timedef.hpp"
@@ -225,7 +225,7 @@ class CookieJar {
   void evict(Cookies* pCookies, std::size_t maxCount, SysTimePoint now);
 
   // Cookies by registrable domain (or host, for an IP address or a public suffix such as localhost), lower-case.
-  flat_hash_map<RawChars32, Cookies, CityHash, std::equal_to<>> _cookiesByDomain;
+  HashMap<RawChars32, Cookies, CityHash, std::equal_to<>> _cookiesByDomain;
   // A std::string rather than RawChars: the public cookieHeader() and documentCookie() return one, built by the same
   // AppendCookies() without a copy.
   std::string _requestCookies;

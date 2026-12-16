@@ -21,7 +21,7 @@ AeronetAddProjectLibrary(aeronet_client
 )
 
 # Reuse existing aeronet bricks: http (HttpResponse container, http types), sys (event loop,
-# transports, TCP connector, socket ops), objects (http version, flat_hash_map).
+# transports, TCP connector, socket ops), objects (http version, HashMap).
 target_link_libraries(aeronet_client
     PUBLIC aeronet_http aeronet_sys aeronet_objects aeronet_version
 )

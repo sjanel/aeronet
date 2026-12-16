@@ -15,7 +15,7 @@
 #ifdef AERONET_WINDOWS
 #include <functional>
 
-#include "aeronet/flat-hash-map.hpp"
+#include "aeronet/hash-map.hpp"
 #endif
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
@@ -35,20 +35,27 @@ class ConnectionStorage {
   // ObjectPool provides non-relocating block storage; retaining its resolved pointer here also avoids an indexed block
   // lookup on every hot-path state access.
 #ifdef AERONET_WINDOWS
-  using ConnectionMap = flat_hash_map<Connection, ConnectionState*, std::hash<NativeHandle>, std::equal_to<>>;
+  struct NativeHandleHash {
+    using is_transparent = void;
+
+    std::size_t operator()(NativeHandle fd) const noexcept { return std::hash<NativeHandle>{}(fd); }
+  };
+
+  using ConnectionMap = HashMap<Connection, ConnectionState*, NativeHandleHash, std::equal_to<>>;
 #else
   using ConnectionVector = vector<Connection>;
   using ConnectionIdx = ConnectionVector::size_type;
 #endif
 
 #ifdef AERONET_WINDOWS
-  // Thin wrapper giving flat_hash_map::iterator the same dereference semantics as vector<Connection>::iterator.
+  // Thin wrapper giving HashMap::iterator the same dereference semantics as vector<Connection>::iterator.
   class ConnectionIt {
    public:
     ConnectionIt() = default;
 
-    Connection& operator*() const { return _it->first; }
-    Connection* operator->() const { return &_it->first; }
+    // The map only gives const keys. A connection is modified without changing its handle, hence its hash.
+    Connection& operator*() const { return const_cast<Connection&>(_it->first); }
+    Connection* operator->() const { return &**this; }
     ConnectionIt& operator++() {
       ++_it;
       return *this;
@@ -274,7 +281,7 @@ class ConnectionStorage {
 };
 
 // Check whether an iterator references a live connection. Hides the platform-specific
-// validity test (flat_hash_map end-check on Windows, implicit bool on POSIX).
+// validity test (HashMap end-check on Windows, implicit bool on POSIX).
 [[nodiscard]] inline bool IsValid([[maybe_unused]] ConnectionStorage& storage, ConnectionStorage::ConnectionIt cnxIt) {
 #ifdef AERONET_WINDOWS
   return cnxIt != storage.end();

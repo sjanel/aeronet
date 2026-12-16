@@ -9,6 +9,7 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 #include "aeronet/compiler-config.hpp"
@@ -230,7 +231,7 @@ class HeadViewsRemapper {
 
   void operator()(SvToSvMap& map) const noexcept {
     for (auto& [key, val] : map) {
-      key = {(*this)(key.data()), key.size()};
+      const_cast<std::string_view&>(key) = {(*this)(key.data()), key.size()};
       val = {(*this)(val.data()), val.size()};
     }
   }
@@ -806,7 +807,7 @@ void UncheckedPinPathParamKeys(SvToSvMap& pathParams, RawChars& storage) {
   for (auto& [key, value] : pathParams) {
     const char* keyBeg = insertPtr;
     insertPtr = Append(key, insertPtr);
-    key = {keyBeg, key.size()};
+    const_cast<std::string_view&>(key) = {keyBeg, key.size()};
   }
   storage.setEnd(insertPtr);
 }
@@ -881,7 +882,8 @@ void HttpRequestView::shrinkAndMaybeClear() {
   auto shrinkMap = [](auto& map) {
     if (!map.empty()) {
       if (map.load_factor() < 0.25F) {
-        map = {};  // clear and free memory
+        // Not '= {}', which would assign an empty initializer list and keep the memory.
+        map = std::remove_reference_t<decltype(map)>{};
       }
     }
   };
