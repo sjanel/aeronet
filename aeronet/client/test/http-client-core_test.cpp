@@ -1574,6 +1574,9 @@ TEST_F(HttpClientE2ETest, HeadConvenienceVerb) {
   auto resp = client.head(Url("/hello")).value();
   EXPECT_EQ(resp.status(), 200);
   EXPECT_TRUE(resp.bodyInMemory().empty());
+  // They describe the body of a GET (RFC 9110 §9.3.2).
+  EXPECT_EQ(resp.headerValueOrEmpty(http::ContentType), "text/plain");
+  EXPECT_EQ(resp.headerValueOrEmpty(http::ContentLength), "5");
 }
 
 TEST_F(HttpClientE2ETest, ZeroIdlePoolDropsConnection) {

@@ -8,6 +8,7 @@
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/html-document.hpp"
 #include "aeronet/html-element.hpp"
+#include "aeronet/sanitizer-test-support.hpp"
 #include "aeronet/test_server_fixture.hpp"
 #include "aeronet/web-page.hpp"
 #include "web-test-util.hpp"
@@ -331,6 +332,9 @@ TEST_F(WebDomTest, Queries) {
 
 // One call is linear in its input: a product of the two token counts would run for seconds, past any deadline.
 TEST_F(WebDomTest, ManyClassNames) {
+  if constexpr (test::kThreadSanitizer) {
+    GTEST_SKIP() << test::kSkippedUnderThreadSanitizer;
+  }
   const auto start = std::chrono::steady_clock::now();
   EXPECT_EQ(eval("const names = Array.from({length: 100000}, (_, i) => 'c' + i);"
                  "document.body.className = names.join(' ');"

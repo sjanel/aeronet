@@ -56,6 +56,7 @@ All notable changes to aeronet are documented in this file.
 - **HTTP client: a body delimited by the close of the connection fails with `connectionClosed` when a reset ends it, or over TLS a close without `close_notify`** (RFC 9112 §8, §9.8): this possibly cut body was returned as complete, also by `upgrade()` for the body of a refusal. See [Connections](modules/http-client.md#connections).
 - **HTTP client: a relative redirect `Location` holding `://` is followed** (`/login?next=https://...`): it failed with `invalidUrl`. A `Location` of another scheme (`mailto:`) fails with `invalidUrl` instead of being followed as a relative path. See [Redirects](modules/http-client.md#redirects).
 - **HTTP client: a redirect turning a request with trailers into a `GET` drops them with its body** (`303`, or `301` / `302` of a `POST`): `request()` threw `std::logic_error`. See [Redirects](modules/http-client.md#redirects).
+- **HTTP client: a response to `HEAD`, a `204` or a `304` keeps its `Content-Type` and `Content-Length`** (HTTP/1.1 and HTTP/2), which describe the content that a `GET` would receive: they were dropped. See [Responses](modules/http-client.md#responses).
 
 Found by the new fuzz tests, and by a review of their fixes.
 

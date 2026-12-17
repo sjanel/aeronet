@@ -183,6 +183,13 @@ class Http1ResponseParser {
   // Whether the head being parsed is an interim (1xx) response, discarded: its headers are not the final response's.
   [[nodiscard]] bool isInterim() const noexcept { return _statusCode < 200 && !isSwitchingProtocols(); }
 
+  // Whether the head being parsed is the one of a final response without content (RFC 9112 §6.3): the response to a
+  // HEAD request, a 204, a 304, or the 101 ending an upgrade request.
+  [[nodiscard]] bool isBodyless() const noexcept {
+    return !isInterim() && (_headRequest || _statusCode == http::StatusCodeNoContent ||
+                            _statusCode == http::StatusCodeNotModified || isSwitchingProtocols());
+  }
+
   Status parseResponse(std::span<char> buffer, bool eof, HttpResponse& resp, std::size_t maxResponseBytes);
   Status decideFraming();
   Status parseBody(std::string_view buffer, bool eof, std::size_t maxResponseBytes);

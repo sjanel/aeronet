@@ -387,26 +387,37 @@ class Http2ClientEngine : private EventSink {
     _receivedBytes += decodedHeaders.namesAndValuesSize;
 
     // Regular header and trailer values are preserved, except Content-Type and Content-Length which HttpResponse
-    // reconstructs via body(), mirroring the HTTP/1.1 response parser. Names are normalized to lower-case. The
-    // decoded views only live for this callback, so values are copied.
+    // reconstructs via body(), mirroring the HTTP/1.1 response parser: those of a response without content describe the
+    // content of another response (RFC 9110 §8.6, §9.3.2), and are kept as received. Names are normalized to
+    // lower-case. The decoded views only live for this callback, so values are copied.
+    const bool keepBodyHeaders = finalHead && _bodyless;
     for (const auto& [name, value] : decodedHeaders.headers) {
       assert(!name.empty());
 
       if (name == http::ContentType) {
         // An invalid value is ignored, as by the HTTP/1.1 response parser: HttpResponse cannot hold it.
-        if (IsValidContentType(value)) {
+        if (!IsValidContentType(value)) {
+          continue;
+        }
+        if (!keepBodyHeaders) {
           _contentType.assign(value);
+          continue;
         }
-        continue;
-      }
-      if (name == http::ContentLength) {
-        if (finalHead && !_bodyless && !parseContentLength(streamId, value)) {
-          return;
+      } else if (name == http::ContentLength) {
+        if (!keepBodyHeaders) {
+          if (finalHead && !parseContentLength(streamId, value)) {
+            return;
+          }
+          continue;
         }
-        continue;
-      }
-
-      if (name == http::SetCookie) {
+        // Not checked against the received DATA (RFC 9113 §8.1.1), but an invalid one is ignored, like a Content-Type.
+        const char* const pBeg = value.data();
+        const char* const pEnd = pBeg + value.size();
+        std::size_t length = 0;
+        if (const auto [ptr, err] = std::from_chars(pBeg, pEnd, length); err != std::errc{} || ptr != pEnd) {
+          continue;
+        }
+      } else if (name == http::SetCookie) {
         // Each Set-Cookie field stays a line of its own (see DecodedHeaders::kSetCookieSeparator).
         for (std::string_view cookies = value;;) {
           const std::size_t separatorPos = cookies.find(DecodedHeaders::kSetCookieSeparator);

@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <initializer_list>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -221,6 +222,36 @@ TEST(ResponseParserTest, HeadRequestHasNoBodyDespiteContentLength) {
   auto st = parseAll("HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n", resp, /*head=*/true);
   EXPECT_EQ(st, Http1ResponseParser::Status::Complete);
   EXPECT_TRUE(resp.bodyInMemory().empty());
+  EXPECT_FALSE(resp.hasBody());
+}
+
+// The Content-Type and Content-Length of a response without content describe the content of another response (RFC 9110
+// §8.6, §9.3.2): they are kept as received. Not those of a discarded interim response, nor an invalid Content-Type.
+TEST(ResponseParserTest, BodylessResponseKeepsItsContentTypeAndLength) {
+  struct Case {
+    std::string_view raw;
+    bool head;
+    std::string_view contentType;  // "-" when absent
+    std::string_view contentLength;
+  };
+  static constexpr Case kCases[]{
+      {"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 0100\r\n\r\n", true, "text/html", "0100"},
+      {"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", true, "-", "0"},
+      {"HTTP/1.1 304 Not Modified\r\ncontent-length: 7\r\ncontent-type: application/json\r\n\r\n", false,
+       "application/json", "7"},
+      {"HTTP/1.1 204 No Content\r\ncontent-type: text/plain\r\ncontent-length: 0\r\n\r\n", false, "text/plain", "0"},
+      {"HTTP/1.1 103 Early Hints\r\ncontent-type: text/x\r\ncontent-length: 1\r\n\r\n"
+       "HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n",
+       true, "-", "3"},
+      {"HTTP/1.1 200 OK\r\ncontent-type: a\r\ncontent-length: 3\r\n\r\n", true, "-", "3"},
+  };
+  for (const Case& testCase : kCases) {
+    HttpResponse resp;
+    EXPECT_EQ(parseAll(testCase.raw, resp, testCase.head), Http1ResponseParser::Status::Complete) << testCase.raw;
+    EXPECT_FALSE(resp.hasBody()) << testCase.raw;
+    EXPECT_EQ(resp.headerValue(http::ContentType).value_or("-"), testCase.contentType) << testCase.raw;
+    EXPECT_EQ(resp.headerValue(http::ContentLength).value_or("-"), testCase.contentLength) << testCase.raw;
+  }
 }
 
 TEST(ResponseParserTest, RepeatedContentLengthHeader) {
@@ -1781,6 +1812,27 @@ TEST(ResponseParserStreamingTest, EndlessChunkMetadataIsTooLarge) {
   const std::string endlessTrailer =
       "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n0\r\nx-t: " + std::string(2000, 't');
   EXPECT_EQ(StreamParse(endlessTrailer, 100, /*maxBytes=*/512).status, Http1ResponseParser::Status::TooLarge);
+}
+
+// A response to HEAD has no body to decode: its Content-Encoding stays, with the Content-Length of the coded content.
+TEST(ResponseParserDecompress, HeadResponseKeepsItsCodingAndLength) {
+  RawChars bodyBuf;
+  RawChars out;
+  RawChars tmp;
+  DecompressionState state;
+  const DecompressionConfig config;
+  Http1ResponseParser parser(bodyBuf);
+  parser.reset(/*headRequest=*/true);
+  parser.setDecodeContext({.pState = &state, .pConfig = &config, .pOut = &out, .pTmp = &tmp});
+  HttpResponse resp;
+  EXPECT_EQ(
+      ParseCopy(parser,
+                "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: 20\r\ncontent-type: text/plain\r\n\r\n",
+                false, resp, kMax),
+      Http1ResponseParser::Status::Complete);
+  EXPECT_EQ(resp.headerValueOrEmpty(http::ContentEncoding), "gzip");
+  EXPECT_EQ(resp.headerValueOrEmpty(http::ContentLength), "20");
+  EXPECT_EQ(resp.headerValueOrEmpty(http::ContentType), "text/plain");
 }
 
 // A Content-Encoding'd empty body is installed empty (nothing to decode).

@@ -282,10 +282,12 @@ void StreamedBodyIsTheBufferedBody(const std::string& input, const std::vector<u
       {.headRequest = headRequest, .upgradeRequest = upgradeRequest, .streamHead = true, .stream = true}, kNoLimit);
   ASSERT_EQ(streamed.status, buffered.status);
   // The response gets the Content-Type and Content-Length of its body when it is installed (see HttpResponse::body()),
-  // not when it is streamed.
-  std::erase_if(buffered.headers, [](const HeaderField& header) {
-    return header.name == std::string_view(http::ContentType) || header.name == std::string_view(http::ContentLength);
-  });
+  // not when it is streamed. A response without content keeps its own in both cases.
+  if (!buffered.body.empty()) {
+    std::erase_if(buffered.headers, [](const HeaderField& header) {
+      return header.name == std::string_view(http::ContentType) || header.name == std::string_view(http::ContentLength);
+    });
+  }
   ExpectSameOutcome(streamed, buffered, input.size());
 }
 
