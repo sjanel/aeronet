@@ -3169,6 +3169,33 @@ TEST(HttpClientErrorE2ETest, ClosedBeforeCompleteResponseReturnsError) {
   EXPECT_EQ(result.error(), HttpClientErrc::connectionClosed);
 }
 
+// RFC 9112 §8: a body delimited by the close of the connection is complete after an orderly close only. A reset may
+// have cut it: the request fails, buffered or streamed to a sink.
+TEST(HttpClientErrorE2ETest, ResetEndsNoBodyDelimitedByTheClose) {
+  static constexpr std::string_view kBody = "body delimited by the close";
+  for (const bool reset : {false, true}) {
+    RawServer server([reset](NativeHandle fd, int) {
+      test::RecvHead(fd);
+      SendAll(fd, "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n" + std::string(kBody));
+      if (reset) {
+        EXPECT_TRUE(SetAbortiveClose(fd));
+      }
+    });
+    HttpClient client;
+    for (const bool streamed : {false, true}) {
+      test::CollectingBodySink sink;
+      const auto result = streamed ? client.get(MakeUrl(server.port()), sink) : client.get(MakeUrl(server.port()));
+      if (reset) {
+        ASSERT_FALSE(result) << streamed;
+        EXPECT_EQ(result.error(), HttpClientErrc::connectionClosed) << streamed;
+      } else {
+        ASSERT_TRUE(result) << streamed << ' ' << ErrcToStr(result.error());
+        EXPECT_EQ(streamed ? std::string_view(sink.body) : result->bodyInMemory(), kBody) << streamed;
+      }
+    }
+  }
+}
+
 // RFC 9110 media types can be very short: any non-empty Content-Type sent by a server is kept. A value shorter than 7
 // characters used to make the request throw std::invalid_argument.
 #ifdef AERONET_LINUX

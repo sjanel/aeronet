@@ -154,8 +154,8 @@ class ClientConnection::Http11RequestWriter {
   // failed write.
   [[nodiscard]] bool interrupted() const noexcept { return _interrupted; }
 
-  // Whether the connection was closed (or failed) on the server side while the request was written.
-  [[nodiscard]] bool eof() const noexcept { return _eof; }
+  // How the connection ended on the server side while the request was written, if it did.
+  [[nodiscard]] InputEnd inputEnd() const noexcept { return _inputEnd; }
 
   // Whether a write failed after part of the request was written: only a response already received can be read.
   [[nodiscard]] bool writeFailed() const noexcept { return _writeFailed; }
@@ -329,7 +329,7 @@ class ClientConnection::Http11RequestWriter {
       if (transportRes.bytesProcessed == 0) {
         if (transportRes.want == TransportHint::None || transportRes.want == TransportHint::Error) {
           // Closed (or failed) on the server side: what it answered, if anything, is all there is.
-          _eof = true;
+          _inputEnd = InputEndOf(transportRes.want);
           return Step::Stop;
         }
         break;
@@ -356,9 +356,9 @@ class ClientConnection::Http11RequestWriter {
   bool& _requestSent;
   NativeHandle _fd;
   Http1ResponseParser::EarlyResponse _early{Http1ResponseParser::EarlyResponse::None};
+  InputEnd _inputEnd{InputEnd::None};
   bool _watchResponse{true};
   bool _interrupted{false};
-  bool _eof{false};
   bool _writeFailed{false};
 };
 
@@ -391,7 +391,7 @@ HttpClientResult ClientConnection::exchangeForHttp11(HttpClient& client, Transpo
         .pTmp = &client._codec.decompressTmp,
     });
   }
-  bool eof = writer.eof();
+  InputEnd inputEnd = writer.inputEnd();
   const auto minReadChunkBytes = config.minReadChunkBytes;
   // Fails the exchange with `errc` (writeError or connectionClosed), the server having closed or reset the connection:
   // records whether it sent no byte of the response (see closedUnanswered()), only streamed body bytes being discarded
@@ -420,8 +420,9 @@ HttpClientResult ClientConnection::exchangeForHttp11(HttpClient& client, Transpo
   }
 
   HttpResponse resp;
-  // The response bytes received while the request was written are parsed before any read.
-  for (bool read = responseBuffer.empty();; read = true) {
+  // The response bytes received while the request was written are parsed before any read. Nothing is read after the end
+  // of the input: a plain socket reports a reset once, then 0 bytes as after a FIN.
+  for (bool read = responseBuffer.empty() && inputEnd == InputEnd::None;; read = true) {
     if (read) {
       GrowReceiveBuffer(responseBuffer, minReadChunkBytes, parser.bufferedBodyRemaining());
       const TransportResult transportRes = ReadAppend(transport, responseBuffer, minReadChunkBytes);
@@ -436,11 +437,12 @@ HttpClientResult ClientConnection::exchangeForHttp11(HttpClient& client, Transpo
           }
           continue;
         }
-        // 0 bytes, no want => orderly close.
-        eof = true;
+        inputEnd = InputEndOf(transportRes.want);
       }
     }
 
+    // A failed connection ends no body: the response is complete without the end of the input, or cut.
+    const bool eof = inputEnd == InputEnd::Closed;
     Http1ResponseParser::Status st = parser.parse(responseBuffer, eof, resp, config.maxResponseBytes);
     if (st == Http1ResponseParser::Status::HeadComplete) {
       // Final response head of a sink request: deliver its body as it arrives, unless it is buffered (a redirect to
@@ -468,13 +470,16 @@ HttpClientResult ClientConnection::exchangeForHttp11(HttpClient& client, Transpo
     }
     switch (st) {
       case Http1ResponseParser::Status::NeedMore:
+        if (inputEnd == InputEnd::None) {
+          continue;
+        }
         // Guaranteed by the parser: once eof is set, it always resolves to a final status.
-        assert(!eof);
-        continue;
-      case Http1ResponseParser::Status::Complete:
-        break;
+        assert(inputEnd == InputEnd::Failed);
+        [[fallthrough]];
       case Http1ResponseParser::Status::Truncated:
         return closedFailure(writer.writeFailed() ? HttpClientErrc::writeError : HttpClientErrc::connectionClosed);
+      case Http1ResponseParser::Status::Complete:
+        break;
       case Http1ResponseParser::Status::TooLarge:
         log::error("HTTP/1.1 client: response of {} exceeds maxResponseBytes ({}) or the decompression limits",
                    req.originKey(), config.maxResponseBytes);

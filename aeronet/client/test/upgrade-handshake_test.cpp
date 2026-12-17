@@ -33,6 +33,7 @@
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/native-handle.hpp"
+#include "aeronet/socket-ops.hpp"
 #include "aeronet/tcp-connector.hpp"
 #include "aeronet/temp-file.hpp"
 #include "aeronet/test_util.hpp"
@@ -368,6 +369,32 @@ TEST(UpgradeHandshake, MalformedAndTooLargeResponses) {
     HttpUpgradeResult result = client.upgrade(client.makeUpgradeRequest(Url(server.port()), "tcp"));
     ASSERT_FALSE(result) << testCase.response;
     EXPECT_EQ(result.error(), testCase.error) << testCase.response;
+  }
+}
+
+// RFC 9112 §8: the body of a refusal delimited by the close of the connection is complete after an orderly close only.
+// A reset may have cut it: the upgrade fails.
+TEST(UpgradeHandshake, ResetEndsNoBodyDelimitedByTheClose) {
+  static constexpr std::string_view kBody = "body delimited by the close";
+  for (const bool reset : {false, true}) {
+    test::RawServer server([reset](NativeHandle fd, int /*connIndex*/) {
+      test::RecvHead(fd);
+      test::sendAll(fd, "HTTP/1.1 401 Unauthorized\r\n\r\n" + std::string(kBody));
+      if (reset) {
+        EXPECT_TRUE(SetAbortiveClose(fd));
+      }
+    });
+    HttpClient client;
+    HttpUpgradeResult result = client.upgrade(client.makeUpgradeRequest(Url(server.port()), "tcp"));
+    if (reset) {
+      ASSERT_FALSE(result);
+      EXPECT_EQ(result.error(), HttpClientErrc::connectionClosed);
+    } else {
+      ASSERT_TRUE(result) << ErrcToStr(result.error());
+      EXPECT_EQ(result->response.status(), http::StatusCodeUnauthorized);
+      EXPECT_EQ(result->response.bodyInMemory(), kBody);
+      EXPECT_FALSE(result->connection.valid());
+    }
   }
 }
 
