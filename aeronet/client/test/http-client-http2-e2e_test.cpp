@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -372,6 +373,9 @@ class LoopbackHttp2Transport final : public TransportBackend<LoopbackHttp2Transp
     EmptyData,
     NoContentType,
     InvalidContentType,
+    NotModifiedWithBodyHeaders,
+    NotModifiedWithInvalidBodyHeaders,
+    NotModifiedWithNegativeLength,
     EarlyResponse,
     EarlyResponseThenNoErrorReset,
     ResetNoErrorBeforeResponseEnd,
@@ -499,6 +503,21 @@ class LoopbackHttp2Transport final : public TransportBackend<LoopbackHttp2Transp
         EXPECT_EQ(_server.sendHeaders(streamId, http::StatusCodeOK, HeadersView(headers), false),
                   http2::ErrorCode::NoError);
         EXPECT_EQ(_server.sendData(streamId, kBody, true), http2::ErrorCode::NoError);
+        break;
+      }
+      case ResponseMode::NotModifiedWithBodyHeaders:
+      case ResponseMode::NotModifiedWithInvalidBodyHeaders:
+      case ResponseMode::NotModifiedWithNegativeLength: {
+        RawChars headers;
+        if (_responseMode == ResponseMode::NotModifiedWithBodyHeaders) {
+          headers.append("content-type: text/html\r\ncontent-length: 42\r\n");
+        } else if (_responseMode == ResponseMode::NotModifiedWithInvalidBodyHeaders) {
+          headers.append("content-type: a\r\ncontent-length: 4x2\r\n");
+        } else {
+          headers.append("content-length: -1\r\n");
+        }
+        EXPECT_EQ(_server.sendHeaders(streamId, http::StatusCodeNotModified, HeadersView(headers), true),
+                  http2::ErrorCode::NoError);
         break;
       }
       case ResponseMode::EarlyResponse:
@@ -947,6 +966,33 @@ TEST(HttpClientHttp2TransportTest, MissingOrInvalidContentTypeDefaultsToOctetStr
     EXPECT_EQ(result->bodyInMemory(), "raw");
     EXPECT_TRUE(result->hasBodyCaptured());
     EXPECT_EQ(result->headerValueOrEmpty(http::ContentType), http::ContentTypeApplicationOctetStream);
+  }
+}
+
+// The content-type and content-length of a response without content describe the content of another response (RFC
+// 9110 §8.6): they are kept as received, unless invalid.
+TEST(HttpClientHttp2TransportTest, BodylessResponseKeepsItsContentTypeAndLength) {
+  using ResponseMode = LoopbackHttp2Transport::ResponseMode;
+  for (const ResponseMode responseMode :
+       {ResponseMode::NotModifiedWithBodyHeaders, ResponseMode::NotModifiedWithInvalidBodyHeaders,
+        ResponseMode::NotModifiedWithNegativeLength}) {
+    const bool valid = responseMode == ResponseMode::NotModifiedWithBodyHeaders;
+    HttpClientConfig config;
+    config.withHttpVersion(HttpVersionMode::Http2);
+    HttpClient client(config);
+    HttpRequest req = MakeFinalizedHttp2Request(client);
+    LoopbackHttp2Transport transport(config.http2, responseMode);
+    internal::ClientConnection connection(config);
+    bool requestSent = false;
+
+    auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+
+    ASSERT_TRUE(result) << static_cast<int>(responseMode);
+    EXPECT_EQ(result->status(), http::StatusCodeNotModified);
+    EXPECT_FALSE(result->hasBody());
+    EXPECT_EQ(result->headerValue(http::ContentType),
+              valid ? std::optional<std::string_view>("text/html") : std::nullopt);
+    EXPECT_EQ(result->headerValue(http::ContentLength), valid ? std::optional<std::string_view>("42") : std::nullopt);
   }
 }
 
@@ -1563,6 +1609,9 @@ TEST(HttpClientHttp2E2ETest, HeadHasNoBody) {
   auto resp = client.head(Url("/hello")).value();
   EXPECT_EQ(resp.status(), 200);
   EXPECT_TRUE(resp.bodyInMemory().empty());
+  // They describe the body of a GET (RFC 9110 §9.3.2).
+  EXPECT_EQ(resp.headerValueOrEmpty(http::ContentType), "text/plain");
+  EXPECT_EQ(resp.headerValueOrEmpty(http::ContentLength), "5");
 }
 
 // --- Response body sinks (HTTP/2) ---

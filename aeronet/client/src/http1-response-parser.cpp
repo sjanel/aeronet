@@ -206,11 +206,7 @@ Http1ResponseParser::Status Http1ResponseParser::decideFraming() {
   // so the status is always a final one (>= 200) here, or the 101 ending an upgrade request: only 204/304 (and a HEAD
   // request) are bodyless, and the 101, after which the connection speaks another protocol.
   assert(_statusCode >= 200 || isSwitchingProtocols());
-  const http::StatusCode code = _statusCode;
-  const bool bodyless = _headRequest || code == http::StatusCodeNoContent || code == http::StatusCodeNotModified ||
-                        code == http::StatusCodeSwitchingProtocols;
-
-  if (bodyless) {
+  if (isBodyless()) {
     _framing = Framing::None;
     _keepAlive = keepAlive;
     _state = State::Done;
@@ -537,8 +533,10 @@ Http1ResponseParser::Status Http1ResponseParser::parseResponse(std::span<char> b
 
     // Content-Type / Content-Length / Transfer-Encoding are normalized by HttpResponse::body()
     // (Content-Type + decoded Content-Length) and by de-framing (chunked), so they are consumed
-    // locally rather than stored. Every other header, including otherwise-reserved ones such as Connection, Date,
-    // Trailer and Upgrade, keeps its value. Names have already been normalized to lower-case above.
+    // locally rather than stored, except the Content-Type and Content-Length of a response without content, which
+    // describe the content of another response (RFC 9110 §8.6, §9.3.2) and are kept as received. Every other header,
+    // including otherwise-reserved ones such as Connection, Date, Trailer and Upgrade, keeps its value. Names have
+    // already been normalized to lower-case above.
     if (name == http::ContentType) {
       // Remember where the value sits in the buffer instead of copying it; it is resolved at install time. HttpResponse
       // only holds the values aeronet could send: an invalid one (obs-text, shorter than a media type) is ignored, the
@@ -546,6 +544,9 @@ Http1ResponseParser::Status Http1ResponseParser::parseResponse(std::span<char> b
       if (IsValidContentType(value)) {
         _contentTypeOff = static_cast<std::size_t>(value.data() - buffer.data());
         _contentTypeLen = value.size();
+        if (isBodyless()) {
+          internal::HttpResponseAccess::HeaderAddLineUnchecked(resp, name, value);
+        }
       }
     } else if (name == http::ContentLength) {
       if (_headerFlags.hasContentLength) {
@@ -560,6 +561,9 @@ Http1ResponseParser::Status Http1ResponseParser::parseResponse(std::span<char> b
         return Status::Error;
       }
       _headerFlags.hasContentLength = true;
+      if (isBodyless()) {
+        internal::HttpResponseAccess::HeaderAddLineUnchecked(resp, name, value);
+      }
     } else if (name == http::TransferEncoding) {
       // A repeated field continues the list of codings (RFC 9110 §5.3): the last one decides the framing.
       _headerFlags.hasTransferEncoding = true;

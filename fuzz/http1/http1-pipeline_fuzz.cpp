@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <ostream>
 #include <span>
@@ -218,14 +219,27 @@ bool HasLongEmptyLineRun(std::string_view input, uint32_t maxHeaderBytes) {
 // server.
 void SplitReadsServeLikeOneRead(const std::string& input, const std::vector<uint16_t>& readSizes,
                                 const ServerSetup& setup) {
-  const ServedConnection whole = Serve(input, {}, setup);
-  const ServedConnection split = Serve(input, readSizes, setup);
+  ServedConnection whole = Serve(input, {}, setup);
+  ServedConnection split = Serve(input, readSizes, setup);
   if (!MayExpectContinue(input) && !HasLongEmptyLineRun(input, setup.maxHeaderBytes)) {
     // Not whether the request answered by an error is a HEAD one: its request line may be parsed with the whole input
-    // only, its simple error response having no content anyway.
+    // only, its simple error response having no content anyway. Parsed as the response to a HEAD request, it keeps
+    // its Content-Type and Content-Length, which are then not compared.
     const auto statusOf = [](const ServerEvent& event) { return event.status; };
     EXPECT_TRUE(std::ranges::equal(split.events, whole.events, {}, statusOf, statusOf))
         << ::testing::PrintToString(split.events) << " vs " << ::testing::PrintToString(whole.events);
+    const std::size_t nbResponses =
+        std::min({split.events.size(), whole.events.size(), split.responses.size(), whole.responses.size()});
+    for (std::size_t idx = 0; idx < nbResponses; ++idx) {
+      if (split.events[idx].headRequest != whole.events[idx].headRequest) {
+        for (ParsedResponse* pResponse : {&split.responses[idx], &whole.responses[idx]}) {
+          std::erase_if(pResponse->headers, [](const HeaderField& header) {
+            return header.name == std::string_view(http::ContentType) ||
+                   header.name == std::string_view(http::ContentLength);
+          });
+        }
+      }
+    }
     EXPECT_EQ(split.responses, whole.responses);
   }
 }
