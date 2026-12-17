@@ -240,6 +240,21 @@ test::TestServer CreateTestServer() {
     resp.location("/hello");
     return resp;
   });
+  // A redirect of every method to /method-echo, with the status of the 'status' query parameter.
+  static constexpr http::MethodBmp kRedirectedMethods = http::Method::GET | http::Method::HEAD | http::Method::POST |
+                                                        http::Method::PUT | http::Method::PATCH | http::Method::DELETE;
+  routerProxy.setPath(kRedirectedMethods, "/method-redirect", [](const HttpRequestView& req) {
+    auto resp =
+        req.makeResponse(static_cast<http::StatusCode>(std::stoi(std::string(req.queryParamValueOrEmpty("status")))));
+    resp.location("/method-echo");
+    return resp;
+  });
+  // The method of the request in x-method, its body as the body.
+  routerProxy.setPath(kRedirectedMethods, "/method-echo", [](const HttpRequestView& req) {
+    auto resp = req.makeResponse(http::StatusCodeOK, req.body(), "text/plain");
+    resp.headerAddLine("x-method", http::MethodToStr(req.method()));
+    return resp;
+  });
   // A 3xx with no Location header: the client gives up redirecting and returns the 3xx as-is.
   routerProxy.setPath(http::Method::GET, "/redirect-no-location",
                       [](const HttpRequestView& req) { return req.makeResponse(http::StatusCodeFound); });
@@ -280,7 +295,7 @@ test::TestServer CreateTestServer() {
     return req.makeResponse(http::StatusCodeOK, "deleted", "text/plain");
   });
   // The remaining redirect status codes a GET follows to /hello. 301 keeps the method (the method
-  // rewrite only fires for non-GET/HEAD); 307/308 always preserve the method + body.
+  // rewrite only fires for a POST); 307/308 always preserve the method + body.
   routerProxy.setPath(http::Method::GET, "/moved-permanently", [](const HttpRequestView& req) {
     auto resp = req.makeResponse(http::StatusCodeMovedPermanently);
     resp.location("/hello");
@@ -1037,6 +1052,46 @@ TEST_F(HttpClientE2ETest, FoundFromPostRewritesToGet) {
   auto resp = client.post(Url("/found"), "body", "text/plain").value();
   EXPECT_EQ(resp.status(), 200);  // 302 -> GET /hello
   EXPECT_EQ(resp.bodyInMemory(), "world");
+}
+
+// A 303 turns every method but HEAD into a GET, a 301 or 302 only a POST (RFC 9110 §15.4, Fetch Standard): the other
+// methods are redirected with their body.
+TEST_F(HttpClientE2ETest, RedirectRewritesTheMethodAsTheFetchStandard) {
+  struct Redirect {
+    http::Method method;
+    http::StatusCode status;
+    http::Method sentMethod;
+    std::string_view sentBody;
+  };
+  static constexpr std::string_view kBody = "payload";
+  static constexpr Redirect kRedirects[] = {
+      {http::Method::HEAD, http::StatusCodeSeeOther, http::Method::HEAD, ""},
+      {http::Method::GET, http::StatusCodeSeeOther, http::Method::GET, ""},
+      {http::Method::PUT, http::StatusCodeSeeOther, http::Method::GET, ""},
+      {http::Method::DELETE, http::StatusCodeSeeOther, http::Method::GET, ""},
+      {http::Method::POST, http::StatusCodeMovedPermanently, http::Method::GET, ""},
+      {http::Method::POST, http::StatusCodeFound, http::Method::GET, ""},
+      {http::Method::HEAD, http::StatusCodeFound, http::Method::HEAD, ""},
+      {http::Method::GET, http::StatusCodeFound, http::Method::GET, kBody},
+      {http::Method::PUT, http::StatusCodeMovedPermanently, http::Method::PUT, kBody},
+      {http::Method::PUT, http::StatusCodeFound, http::Method::PUT, kBody},
+      {http::Method::PATCH, http::StatusCodeFound, http::Method::PATCH, kBody},
+      {http::Method::DELETE, http::StatusCodeMovedPermanently, http::Method::DELETE, kBody},
+  };
+  HttpClient client;
+  for (const Redirect& redirect : kRedirects) {
+    SCOPED_TRACE(std::string(http::MethodToStr(redirect.method)) + ' ' + std::to_string(redirect.status));
+    auto req = client.makeRequest(redirect.method, Url("/method-redirect?status=" + std::to_string(redirect.status)));
+    if (redirect.method != http::Method::HEAD) {
+      req.body(kBody, "text/plain");
+    }
+    auto resp = client.requestUpdating(req).value();
+    EXPECT_EQ(resp.status(), http::StatusCodeOK);
+    EXPECT_EQ(resp.headerValueOrEmpty("x-method"), http::MethodToStr(redirect.sentMethod));
+    EXPECT_EQ(resp.bodyInMemory(), redirect.sentBody);
+    EXPECT_EQ(req.method(), redirect.sentMethod);
+    EXPECT_EQ(req.bodyInMemory(), redirect.sentBody);
+  }
 }
 
 TEST_F(HttpClientE2ETest, RedirectWithoutLocationReturnsAsIs) {
