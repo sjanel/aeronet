@@ -254,6 +254,11 @@ test::TestServer CreateTestServer() {
     resp.location("/hello?next=https://other.example.com/y");
     return resp;
   });
+  routerProxy.setPath(http::Method::GET, "/dir/sub/redirect-dot-segments", [](const HttpRequestView& req) {
+    auto resp = req.makeResponse(http::StatusCodeFound);
+    resp.location("../.././hello");
+    return resp;
+  });
   routerProxy.setPath(http::Method::GET, "/redirect-invalid-path", [](const HttpRequestView& req) {
     auto resp = req.makeResponse(http::StatusCodeFound);
     resp.location("/bad%zz-escape");
@@ -1052,6 +1057,13 @@ TEST_F(HttpClientE2ETest, RedirectWithUnresolvableLocationReturnsError) {
 TEST_F(HttpClientE2ETest, RedirectToRelativeLocationHoldingAUrlInItsQuery) {
   HttpClient client;
   auto resp = client.get(Url("/redirect-url-in-query")).value();
+  EXPECT_EQ(resp.status(), 200);
+  EXPECT_EQ(resp.bodyInMemory(), "world");
+}
+
+TEST_F(HttpClientE2ETest, RedirectToRelativeLocationWithDotSegments) {
+  HttpClient client;
+  auto resp = client.get(Url("/dir/sub/redirect-dot-segments")).value();
   EXPECT_EQ(resp.status(), 200);
   EXPECT_EQ(resp.bodyInMemory(), "world");
 }

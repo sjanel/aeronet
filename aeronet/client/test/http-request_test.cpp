@@ -1625,6 +1625,106 @@ TEST_F(HttpRequestTest, ResolveRedirectRelativeThroughAProxy) {
   EXPECT_EQ(tunneled.target(), "/y");
 }
 
+// The examples of RFC 3986 §5.4 for an http base: the new path has no dot segments (§5.2.4), whatever the reference.
+TEST_F(HttpRequestTest, ResolveRedirectRemovesDotSegments) {
+  struct Redirect {
+    std::string_view location;
+    std::string_view target;
+  };
+  static constexpr Redirect kRedirects[]{
+      {"g", "/b/c/g"},
+      {"./g", "/b/c/g"},
+      {"g/", "/b/c/g/"},
+      {"/g", "/g"},
+      {"?y", "/b/c/d;p?y"},
+      {"g?y", "/b/c/g?y"},
+      {"#s", "/b/c/d;p?q"},
+      {"g#s", "/b/c/g"},
+      {"g?y#s", "/b/c/g?y"},
+      {";x", "/b/c/;x"},
+      {"g;x", "/b/c/g;x"},
+      {"g;x?y#s", "/b/c/g;x?y"},
+      {"", "/b/c/d;p?q"},
+      {".", "/b/c/"},
+      {"./", "/b/c/"},
+      {"..", "/b/"},
+      {"../", "/b/"},
+      {"../g", "/b/g"},
+      {"../..", "/"},
+      {"../../", "/"},
+      {"../../g", "/g"},
+      {"../../../g", "/g"},
+      {"../../../../g", "/g"},
+      {"/./g", "/g"},
+      {"/../g", "/g"},
+      {"g.", "/b/c/g."},
+      {".g", "/b/c/.g"},
+      {"g..", "/b/c/g.."},
+      {"..g", "/b/c/..g"},
+      {"./../g", "/b/g"},
+      {"./g/.", "/b/c/g/"},
+      {"g/./h", "/b/c/g/h"},
+      {"g/../h", "/b/c/h"},
+      {"g;x=1/./y", "/b/c/g;x=1/y"},
+      {"g;x=1/../y", "/b/c/y"},
+      {"g?y/./x", "/b/c/g?y/./x"},
+      {"g?y/../x", "/b/c/g?y/../x"},
+      {"g#s/./x", "/b/c/g"},
+      {"g#s/../x", "/b/c/g"},
+      // Empty segments, absolute URLs and network-path references.
+      {"g//../h", "/b/c/g/h"},
+      {"/.//x", "//x"},
+      {"http://a/b/c/./../../g", "/g"},
+      {"//a/x/../y?z/../w", "/y?z/../w"},
+      {"http://a/..", "/"},
+  };
+  for (bool withProxy : {false, true}) {
+    if (withProxy) {
+      config.withProxy("http://proxy.example.com:8080");
+    }
+    for (const Redirect& redirect : kRedirects) {
+      SCOPED_TRACE(redirect.location);
+      auto req = makeRequest(http::Method::GET, "http://a/b/c/d;p?q");
+      EXPECT_EQ(ResolveRedirectOutcome(req, redirect.location), RedirectOutcome::SameOrigin);
+      EXPECT_EQ(req.target(), (withProxy ? "http://a:80" : "") + std::string(redirect.target));
+    }
+  }
+}
+
+// The removal of dot segments leaves the head of a request built for the new URL, its body inline or captured.
+TEST_F(HttpRequestTest, ResolveRedirectRemovingDotSegmentsRewritesTheWholeHead) {
+  struct Redirect {
+    std::string_view location;
+    std::string_view url;
+  };
+  static constexpr Redirect kRedirects[]{
+      {"../../x/./y/..", "http://example.com/x/"},
+      {"http://other.com/a/../b?c", "http://other.com/b?c"},
+  };
+  for (bool withProxy : {false, true}) {
+    if (withProxy) {
+      config.withProxy("http://proxy.example.com:8080");
+    }
+    for (const Redirect& redirect : kRedirects) {
+      SCOPED_TRACE(redirect.location);
+      auto inlined = makeRequest(http::Method::POST, "http://example.com/a/b/c?q",
+                                 globalHeaders.fullStringWithLastSep(), "payload", "text/plain");
+      auto captured = makeCapturedRequest(0, http::Method::POST, "http://example.com/a/b/c?q",
+                                          HttpPayload(std::string("payload")), "text/plain");
+      const auto expected =
+          makeRequest(http::Method::POST, redirect.url, globalHeaders.fullStringWithLastSep(), "payload", "text/plain");
+      ASSERT_TRUE(ResolveRedirect(inlined, redirect.location));
+      ExpectSameRequest(inlined, expected);
+      ASSERT_TRUE(ResolveRedirect(captured, redirect.location));
+      EXPECT_TRUE(captured.hasBodyCaptured());
+      EXPECT_EQ(CompleteRequestForHttp11(captured),
+                CompleteRequestForHttp11(makeCapturedRequest(0, http::Method::POST, redirect.url,
+                                                             HttpPayload(std::string("payload")), "text/plain")));
+      EXPECT_EQ(captured.bodyInMemory(), "payload");
+    }
+  }
+}
+
 // The path of a URL without one is "/" (RFC 9112 §3.2.1): "http://h?q" is requested as "/?q".
 TEST_F(HttpRequestTest, UrlWithoutPathHasTheRootPath) {
   for (bool withProxy : {false, true}) {
