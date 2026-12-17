@@ -249,6 +249,11 @@ test::TestServer CreateTestServer() {
     resp.location("ftp://unsupported/x");
     return resp;
   });
+  routerProxy.setPath(http::Method::GET, "/redirect-url-in-query", [](const HttpRequestView& req) {
+    auto resp = req.makeResponse(http::StatusCodeFound);
+    resp.location("/hello?next=https://other.example.com/y");
+    return resp;
+  });
   routerProxy.setPath(http::Method::GET, "/redirect-invalid-path", [](const HttpRequestView& req) {
     auto resp = req.makeResponse(http::StatusCodeFound);
     resp.location("/bad%zz-escape");
@@ -1035,6 +1040,13 @@ TEST_F(HttpClientE2ETest, RedirectWithUnresolvableLocationReturnsError) {
   auto result = client.get(Url("/redirect-bad-location"));
   ASSERT_FALSE(result);
   EXPECT_EQ(result.error(), HttpClientErrc::invalidUrl);
+}
+
+TEST_F(HttpClientE2ETest, RedirectToRelativeLocationHoldingAUrlInItsQuery) {
+  HttpClient client;
+  auto resp = client.get(Url("/redirect-url-in-query")).value();
+  EXPECT_EQ(resp.status(), 200);
+  EXPECT_EQ(resp.bodyInMemory(), "world");
 }
 
 TEST_F(HttpClientE2ETest, RedirectWithInvalidAbsolutePathReturnsError) {

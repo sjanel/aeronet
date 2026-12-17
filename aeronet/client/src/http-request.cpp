@@ -426,7 +426,9 @@ const char* HttpRequest::setNewUrl(const internal::UrlParseResult& res) {
 HttpRequest::RedirectOutcome HttpRequest::resolveRedirect(std::string_view location) {
   // Absolute URL, or network-path reference '//host[:port][/path]' that inherits the scheme. The latter's authority is
   // parsed directly to build the canonical buffer once, instead of synthesizing a "scheme://..." string to re-parse.
-  const bool isAbsoluteUrl = location.contains("://");
+  // A ':' before the first '/', '?' or '#' ends a scheme: a relative reference cannot hold one there (RFC 3986 §4.2).
+  const std::size_t firstDelimPos = location.find_first_of(":/?#");
+  const bool isAbsoluteUrl = firstDelimPos != std::string_view::npos && location[firstDelimPos] == ':';
   if (isAbsoluteUrl || location.starts_with("//")) {
     internal::UrlParseResult res;
     if (isAbsoluteUrl) {
