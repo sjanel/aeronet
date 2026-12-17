@@ -4231,7 +4231,7 @@ TEST(HttpClientErrorE2ETest, StatusNotInRetrySetIsNotRetried) {
 }
 
 // A delta-seconds Retry-After is honored (and capped at maxDelay): with maxDelay = 10ms a "retry-after: 5"
-// is clamped to (effectively) no wait, so the retry still happens promptly and recovers on the same conn.
+// is clamped to 10 ms, so the retry still happens promptly and recovers on the same conn.
 TEST(HttpClientErrorE2ETest, StatusRetryHonorsRetryAfter) {
   for (std::string_view retryAfterValue : {"5", "5invalid"}) {
     RawServer server([retryAfterValue](NativeHandle fd, int) {
