@@ -1011,6 +1011,13 @@ TEST_F(HttpClientE2ETest, SeeOtherRewritesPostToGetAndDropsBody) {
   EXPECT_EQ(resp.bodyInMemory(), "world");
 }
 
+TEST_F(HttpClientE2ETest, SeeOtherRewritesBodylessPostToGet) {
+  HttpClient client;
+  auto resp = client.request(client.makeRequest(http::Method::POST, Url("/see-other"))).value();
+  EXPECT_EQ(resp.status(), 200);
+  EXPECT_EQ(resp.bodyInMemory(), "world");
+}
+
 TEST_F(HttpClientE2ETest, BodylessPostSendsContentLengthZero) {
   HttpClient client;
   // A POST without any body still frames correctly: the builder injects "content-length: 0".
@@ -3844,6 +3851,36 @@ TEST(HttpClientRawServerTest, RedirectToGetDropsTheExpectation) {
   EXPECT_TRUE(entries[0].ends_with(http::DoubleCRLF)) << entries[0];  // the head only
   EXPECT_TRUE(entries[1].starts_with("GET /next HTTP/1.1\r\n")) << entries[1];
   EXPECT_FALSE(entries[1].contains("expect:")) << entries[1];
+}
+
+// A redirect turning the request into a body-less GET drops its trailers with the body.
+TEST(HttpClientRawServerTest, RedirectToGetDropsTheTrailers) {
+  ReceivedLog received;
+  {
+    RawServer server([&received](NativeHandle fd, int idx) {
+      std::string request = test::RecvHead(fd);
+      SendAll(fd, idx == 0
+                      ? "HTTP/1.1 303 See Other\r\nlocation: /next\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
+                      : kOkResponse);
+      request += test::RecvUntilEnd(fd).data;
+      received.add(std::move(request));
+    });
+    HttpClient client;
+    auto req = client.makeRequest(http::Method::POST, MakeUrl(server.port(), "/form"));
+    req.body("field=value", "application/x-www-form-urlencoded").trailerAddLine("x-checksum", "abc");
+    const auto result = client.request(std::move(req));
+    ASSERT_TRUE(result) << ErrcToStr(result.error());
+    EXPECT_EQ(result->bodyInMemory(), "ok");
+  }
+  const auto entries = received.entries();
+  ASSERT_EQ(entries.size(), 2U);
+  EXPECT_TRUE(entries[0].contains("\r\ntrailer: x-checksum\r\n")) << entries[0];
+  EXPECT_TRUE(entries[0].ends_with("\r\n0\r\nx-checksum: abc\r\n\r\n")) << entries[0];
+  EXPECT_TRUE(entries[1].starts_with("GET /next HTTP/1.1\r\n")) << entries[1];
+  EXPECT_TRUE(entries[1].ends_with(http::DoubleCRLF)) << entries[1];  // the head only
+  for (std::string_view field : {"trailer:", "transfer-encoding:", "content-length:", "content-type:", "x-checksum"}) {
+    EXPECT_FALSE(entries[1].contains(field)) << field << '\n' << entries[1];
+  }
 }
 
 // The server reads the request but never answers, then closes after the deadline. The deadline must win even

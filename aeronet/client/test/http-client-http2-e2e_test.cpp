@@ -208,13 +208,18 @@ test::TestServer CreateTestServer() {
   });
   // Reflect the received request trailers (RFC 9113 §8.1): the response body echoes the decoded request
   // body, and the observed trailer values + count are surfaced as response headers.
-  routerProxy.setPath(http::Method::POST | http::Method::PUT, "/trailer-echo", [](const HttpRequestView& req) {
+  routerProxy.setPath(http::Method::GET | http::Method::POST | http::Method::PUT, "/trailer-echo",
+                      [](const HttpRequestView& req) {
+                        Observe(req);
+                        auto resp = req.makeResponse(http::StatusCodeOK, req.body(), "text/plain");
+                        resp.header("echo-checksum", req.trailerValueOrEmpty("x-checksum"));
+                        resp.header("echo-signature", req.trailerValueOrEmpty("x-signature"));
+                        resp.header("echo-trailer-count", req.trailers().size());
+                        return resp;
+                      });
+  routerProxy.setPath(http::Method::POST, "/see-other-trailer-echo", [](const HttpRequestView& req) {
     Observe(req);
-    auto resp = req.makeResponse(http::StatusCodeOK, req.body(), "text/plain");
-    resp.header("echo-checksum", req.trailerValueOrEmpty("x-checksum"));
-    resp.header("echo-signature", req.trailerValueOrEmpty("x-signature"));
-    resp.header("echo-trailer-count", req.trailers().size());
-    return resp;
+    return req.makeResponse(http::StatusCodeSeeOther, "", "text/plain").location("/trailer-echo");
   });
 
   return testServer;
@@ -1882,6 +1887,17 @@ TEST(HttpClientHttp2E2ETest, ReusableAfterTraileredRequest) {
   EXPECT_EQ(r2.status(), 200);
   EXPECT_EQ(r2.bodyInMemory(), "no-trailer");
   EXPECT_EQ(r2.headerValueOrEmpty("echo-trailer-count"), "0");
+}
+
+// A 303 turns the request into a GET without its body and its trailers.
+TEST(HttpClientHttp2E2ETest, SeeOtherDropsTheTrailers) {
+  HttpClient client = MakeHttp2Client();
+  auto req = client.makeRequest(http::Method::POST, Url("/see-other-trailer-echo"));
+  req.body("discard-me", "text/plain").trailerAddLine("x-checksum", "abc123");
+  auto resp = client.request(req).value();
+  EXPECT_EQ(resp.status(), 200);
+  EXPECT_TRUE(resp.bodyInMemory().empty());
+  EXPECT_EQ(resp.headerValueOrEmpty("echo-trailer-count"), "0");
 }
 
 TEST(HttpClientHttp2E2ETest, ServerGoAwayAfterStreamBudgetReconnects) {

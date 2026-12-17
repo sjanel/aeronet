@@ -55,6 +55,7 @@ All notable changes to aeronet are documented in this file.
 - **WebSocket: a connection closed after a failure or a `closeTimeout` lingers**, so that a peer still sending does not reset it before reading the Close frame, and `closeTimeout` also bounds the write of the Close frame answering the peer's: a peer that stopped reading kept its connection open forever without `idleTimeout`. See [Closing connections](protocols/websocket.md#closing-connections).
 - **HTTP client: a body delimited by the close of the connection fails with `connectionClosed` when a reset ends it, or over TLS a close without `close_notify`** (RFC 9112 §8, §9.8): this possibly cut body was returned as complete, also by `upgrade()` for the body of a refusal. See [Connections](modules/http-client.md#connections).
 - **HTTP client: a relative redirect `Location` holding `://` is followed** (`/login?next=https://...`): it failed with `invalidUrl`. A `Location` of another scheme (`mailto:`) fails with `invalidUrl` instead of being followed as a relative path. See [Redirects](modules/http-client.md#redirects).
+- **HTTP client: a redirect turning a request with trailers into a `GET` drops them with its body** (`303`, or `301` / `302` of a `POST`): `request()` threw `std::logic_error`. See [Redirects](modules/http-client.md#redirects).
 
 Found by the new fuzz tests, and by a review of their fixes.
 
