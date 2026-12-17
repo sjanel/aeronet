@@ -3528,6 +3528,32 @@ void WaitFor(const std::atomic<bool>& flag) {
   }
 }
 
+#ifndef AERONET_WINDOWS
+// Server answering 200 from the head, then sending back each piece of the request body of `bodySize` bytes as a chunk
+// before reading the next one: it reads the request only while the client reads the response.
+void ChunkedEcho(NativeHandle fd, std::size_t bodySize) {
+  test::SetReceiveBufferSize(fd, kSmallReceiveBuffer);
+  const int sendBufferSize = kSmallReceiveBuffer;
+  ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sendBufferSize, sizeof(sendBufferSize));
+  std::string piece = test::RecvHead(fd);
+  piece.erase(0, piece.find(http::DoubleCRLF) + http::DoubleCRLF.size());
+  SendAll(fd, "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n");
+  for (std::size_t received = piece.size();; received += piece.size()) {
+    if (!piece.empty()) {
+      char chunkSize[2 * sizeof(std::size_t)];
+      std::string chunk(chunkSize, ToLowerHex(piece.size(), chunkSize));
+      SendAll(fd, chunk.append(http::CRLF).append(piece).append(http::CRLF));
+    }
+    piece.clear();
+    if (received >= bodySize || test::RecvAppend(fd, piece, 64UL * 1024) <= 0) {
+      break;
+    }
+  }
+  SendAll(fd, "0\r\n\r\n");
+  test::RecvUntilEnd(fd);  // until the client closes the connection
+}
+#endif
+
 }  // namespace
 
 #ifndef AERONET_WINDOWS
@@ -3650,6 +3676,82 @@ TEST(HttpClientRawServerTest, EarlySuccessDoesNotStopTheUpload) {
   ASSERT_EQ(entries.size(), 1U);
   EXPECT_TRUE(entries[0].ends_with(body));
 }
+
+#ifndef AERONET_WINDOWS
+// A 2xx response sent while the server reads the request (full duplex), here an echo of its body, is read during the
+// upload, buffered or streamed to a sink. An inline body with the close option is written from the scratch buffer that
+// the response parser then takes. Not on Windows, where TransmitFile sends a whole file before the response is read.
+TEST(HttpClientRawServerTest, SuccessSentDuringTheUploadIsReadAsItArrives) {
+  const std::string body = MakeFilePayload(kLargeUploadSize);
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, body);
+  enum class BodyKind : uint8_t { Captured, File, InlineWithClose };
+  for (const BodyKind bodyKind : {BodyKind::Captured, BodyKind::File, BodyKind::InlineWithClose}) {
+    for (const bool toSink : {false, true}) {
+      RawServer server([bodySize = body.size()](NativeHandle fd, int) { ChunkedEcho(fd, bodySize); });
+      HttpClientConfig cfg;
+      cfg.requestTimeout = std::chrono::seconds{10};
+      cfg.keepAlive = bodyKind != BodyKind::InlineWithClose;
+      HttpClient client(cfg);
+      auto req = client.makeRequest(http::Method::POST, MakeUrl(server.port(), "/echo"));
+      if (bodyKind == BodyKind::File) {
+        req.file(File(tmp.filePath().string()), "application/octet-stream");
+      } else if (bodyKind == BodyKind::Captured) {
+        req.bodyStatic(body, "application/octet-stream");
+      } else {
+        req.body(std::string_view(body), "application/octet-stream");
+      }
+      test::CollectingBodySink sink;
+      const auto result = toSink ? client.request(std::move(req), sink) : client.request(std::move(req));
+      ASSERT_TRUE(result) << static_cast<int>(bodyKind) << ' ' << toSink << ' ' << ErrcToStr(result.error());
+      EXPECT_EQ(result->status(), http::StatusCodeOK);
+      if (toSink) {
+        EXPECT_EQ(sink.body, body) << static_cast<int>(bodyKind);
+        EXPECT_LT(HttpClientTest::ScratchCapacity(client), kLargeUploadSize / 8);  // never buffered whole
+      } else {
+        EXPECT_EQ(result->bodyInMemory(), body) << static_cast<int>(bodyKind);
+      }
+    }
+  }
+}
+
+// A 2xx response failing during the upload stops it at once, with the error of the response: here a malformed chunk,
+// or a sink stopping the transfer at its head or at its body. The server reads nothing meanwhile.
+TEST(HttpClientRawServerTest, SuccessFailingDuringTheUploadStopsIt) {
+  const std::string body = MakeFilePayload(kLargeUploadSize);
+  struct Case {
+    std::string_view response;
+    bool acceptHead;
+    HttpClientErrc expected;
+  };
+  static constexpr std::string_view kChunked = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
+  const std::string malformed = std::string(kChunked) + "zz\r\n";
+  const std::string oneChunk = std::string(kChunked) + "5\r\nhello\r\n";
+  for (const Case& testCase :
+       {Case{malformed, true, HttpClientErrc::malformedResponse}, Case{oneChunk, false, HttpClientErrc::aborted},
+        Case{oneChunk, true, HttpClientErrc::aborted}}) {
+    std::atomic<bool> clientDone{false};
+    RawServer server([&clientDone, &testCase](NativeHandle fd, int) {
+      test::SetReceiveBufferSize(fd, kSmallReceiveBuffer);
+      test::RecvHead(fd);
+      SendAll(fd, testCase.response);
+      WaitFor(clientDone);
+    });
+    HttpClientConfig cfg;
+    cfg.requestTimeout = std::chrono::seconds{10};
+    HttpClient client(cfg);
+    test::CollectingBodySink sink;
+    sink.acceptHead = testCase.acceptHead;
+    sink.stopAfterBytes = 1;
+    const auto result = client.request(
+        client.makeRequest(http::Method::POST, MakeUrl(server.port(), "/upload")).bodyStatic(body), sink);
+    clientDone = true;
+    ASSERT_FALSE(result) << testCase.response;
+    EXPECT_EQ(result.error(), testCase.expected) << testCase.response;
+    EXPECT_EQ(HttpClientTest::IdleConnections(client), 0U);
+  }
+}
+#endif
 
 #ifdef AERONET_LINUX
 // A server rejecting a request may also close the connection at once, without reading the rest of it, which resets

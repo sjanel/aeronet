@@ -62,6 +62,7 @@ All notable changes to aeronet are documented in this file.
 - **HTTP client: a `301` or `302` turns only a `POST` into a `GET`, and a `303` keeps a `HEAD`** (RFC 9110 §15.4, Fetch Standard): a `PUT`, `PATCH` or `DELETE` was sent to the new URL as a `GET` without its body, and a `HEAD` as a `GET`. See [Redirects](modules/http-client.md#redirects).
 - **HTTP client: the dot segments of a redirect `Location` are removed** (RFC 3986 §5.2.4): `../b/./c` from `/a/x/y` requested `/a/x/../b/./c` instead of `/a/b/c`. See [Redirects](modules/http-client.md#redirects).
 - **HTTP client: a `Retry-After` longer than `maxDelay` waits `maxDelay`** (also for the WebSocket client): the cap was rounded down to whole seconds, so a `maxDelay` below one second retried at once. A value beyond 64 bits waits `maxDelay` too, instead of the computed backoff. See [Retries](modules/http-client.md#retries).
+- **HTTP client: a `2xx` response sent during the upload of the request body is read as it arrives** (HTTP/1.1): a server sending it while reading the body, such as an echo, waited for the client to read it, and the request failed with `timeout`. A sink receives its body during the upload. See [Early responses](modules/http-client.md#early-responses-and-expect-100-continue).
 
 Found by the new fuzz tests, and by a review of their fixes.
 

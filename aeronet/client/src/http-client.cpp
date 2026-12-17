@@ -1208,14 +1208,14 @@ HttpClientResult HttpClient::requestUncached(HttpRequest&& req, std::string_view
       return result;  // 3xx without a Location: hand the response back rather than following.
     }
 
-    // Method/body rewriting per RFC 9110 §15.4 and the Fetch Standard, applied once the redirect is accepted: a rejected
-    // one leaves the request unchanged. A 303 asks for a retrieval (GET, or HEAD for a HEAD), a 301 or 302 turns only
-    // a POST into a GET: the other methods are redirected with their content.
+    // Method/body rewriting per RFC 9110 §15.4 and the Fetch Standard, applied once the redirect is accepted: a
+    // rejected one leaves the request unchanged. A 303 asks for a retrieval (GET, or HEAD for a HEAD), a 301 or 302
+    // turns only a POST into a GET: the other methods are redirected with their content.
     const http::StatusCode code = resp.status();
     const http::Method method = req.method();
-    const bool dropContent = code == http::StatusCodeSeeOther ||
-                             ((code == http::StatusCodeMovedPermanently || code == http::StatusCodeFound) &&
-                              method == http::Method::POST);
+    const bool dropContent =
+        code == http::StatusCodeSeeOther ||
+        ((code == http::StatusCodeMovedPermanently || code == http::StatusCodeFound) && method == http::Method::POST);
 
     if (pCacheKey != nullptr && pCacheKey->data() == req._data.data()) {
       // The cache key is the request itself (see buildCacheKey()), which the redirect rewrites in place: the response
