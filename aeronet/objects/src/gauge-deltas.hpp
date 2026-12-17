@@ -6,7 +6,7 @@
 #include <utility>
 
 #include "aeronet/city-hash.hpp"
-#include "aeronet/flat-hash-map.hpp"
+#include "aeronet/hash-map.hpp"
 #include "aeronet/metric-label.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "metric-key.hpp"
@@ -21,12 +21,12 @@ class GaugeDeltas {
   // Returns the difference between value and the previous value of the gauge of this name and labels (value itself for
   // its first value), and remembers value as its last one.
   int64_t update(std::string_view name, MetricLabels labels, int64_t value) {
-    int64_t& lastValue = _lastValues.emplace(BuildMetricKey(name, labels, _keyScratch), int64_t{0}).first->second;
+    int64_t& lastValue = _lastValues.try_emplace(BuildMetricKey(name, labels, _keyScratch), int64_t{0}).first->second;
     return value - std::exchange(lastValue, value);
   }
 
  private:
-  flat_hash_map<RawChars32, int64_t, CityHash, std::equal_to<>> _lastValues;
+  HashMap<RawChars32, int64_t, CityHash, std::equal_to<>> _lastValues;
   RawChars32 _keyScratch;
 };
 

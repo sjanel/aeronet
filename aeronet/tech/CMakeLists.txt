@@ -94,17 +94,17 @@ AeronetAddUnitTest(
 )
 
 AeronetAddUnitTest(
-    flat-hash-map_test
-    test/flat-hash-map_test.cpp
-    LIBRARIES
-    aeronet_basic_test_support
-)
-
-AeronetAddUnitTest(
     format-lite_test
     test/format-lite_test.cpp
     LIBRARIES
     aeronet_tech
+)
+
+AeronetAddUnitTest(
+    hash-map_test
+    test/hash-map_test.cpp
+    LIBRARIES
+    aeronet_basic_test_support
 )
 
 if(AERONET_ENABLE_GLAZE)

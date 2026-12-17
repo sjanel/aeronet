@@ -5,10 +5,10 @@
 #include <type_traits>
 
 // Relocation traits of standard types that amc does not declare. Included by all the amc container headers of aeronet
-// (vector.hpp, small-vector.hpp, fixedcapacityvector.hpp, flat-set.hpp), so that every container of these types is
-// built with the same trait. Include it instead of <amc/type_traits.hpp>: a use of amc::is_trivially_relocatable on one
-// of these types before the specializations below instantiates the primary template (an error with GCC, a silent ODR
-// violation with Clang).
+// (vector.hpp, small-vector.hpp, fixedcapacityvector.hpp, flat-set.hpp, hash-map.hpp, hash-set.hpp), so that every
+// container of these types is built with the same trait. Include it instead of <amc/type_traits.hpp>: a use of
+// amc::is_trivially_relocatable on one of these types before the specializations below instantiates the primary
+// template (an error with GCC, a silent ODR violation with Clang).
 // Each holds pointers that never point into the object itself: copying its bytes to new storage and forgetting the old
 // ones is a valid move (libstdc++, libc++ and the MSVC STL).
 namespace amc {

@@ -13,7 +13,7 @@
 #include <utility>
 
 #include "aeronet/city-hash.hpp"
-#include "aeronet/flat-hash-map.hpp"
+#include "aeronet/hash-map.hpp"
 #include "aeronet/hpack.hpp"
 #include "aeronet/http-header-view.hpp"
 #include "aeronet/http-header.hpp"
@@ -343,7 +343,7 @@ class IndexedDynamicTable {
 
   void rebuild() {
     _index.clear();
-    _index.reserve(_table.entryCount() * 2U);
+    _index.reserve(static_cast<uint32_t>(_table.entryCount() * 2U));
     for (std::size_t idx = _table.entryCount(); idx != 0U; --idx) {
       const auto tableIdx = idx - 1U;
       const auto& entry = _table[static_cast<uint32_t>(tableIdx)];
@@ -352,7 +352,7 @@ class IndexedDynamicTable {
   }
 
   HpackDynamicTable _table;
-  flat_hash_map<std::size_t, uint64_t> _index;
+  FlatHashMap<std::size_t, uint64_t> _index;
   uint64_t _newestSerial{0U};
 };
 

@@ -128,7 +128,7 @@ using aeronet::ConcatenatedStrings;
 using aeronet::ConcatenatedStrings32;
 using aeronet::DynamicConcatenatedStrings;
 using aeronet::File;
-using aeronet::flat_hash_map;
+using aeronet::HashMap;
 using aeronet::ObjectArrayPool;
 using aeronet::ObjectPool;
 using aeronet::RawBytes;

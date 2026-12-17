@@ -11,7 +11,7 @@
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/city-hash.hpp"
-#include "aeronet/flat-hash-map.hpp"
+#include "aeronet/hash-map.hpp"
 #include "aeronet/object-array-pool.hpp"
 #include "aeronet/raw-chars.hpp"
 
@@ -79,7 +79,7 @@ class InMemoryTokenBucketRateLimitStore final : public IRateLimitStore {
     std::chrono::steady_clock::time_point lastSeen;
   };
 
-  using BucketMap = flat_hash_map<RawChars32, Bucket, CityHash, std::equal_to<>>;
+  using BucketMap = HashMap<RawChars32, Bucket, CityHash, std::equal_to<>>;
 
   struct Shard {
     BucketMap buckets;

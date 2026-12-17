@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <string_view>
 
-#include "aeronet/flat-hash-map.hpp"
+#include "aeronet/hash-set.hpp"
 #include "aeronet/http-client.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/vector.hpp"
@@ -129,7 +129,7 @@ class ScriptQueue {
   static constexpr std::size_t kNbKinds = 3;
 
   vector<ParserScript> _scripts[kNbKinds];
-  flat_hash_set<const lxb_dom_node*> _created;  // the script elements created by scripts, not started yet
+  HashSet<const lxb_dom_node*> _created;  // the script elements created by scripts, not started yet
   vector<QueuedScript> _inserted;
   RawChars _insertedText;  // the URL and the text of each entry of _inserted, back to back
   RawChars _written;

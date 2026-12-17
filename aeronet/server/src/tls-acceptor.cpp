@@ -209,7 +209,7 @@ void TlsAcceptor::reportInterruptedHandshake(ConnectionState& state, NativeHandl
   }
 }
 
-void TlsAcceptor::failHandshakeOnce(ConnectionState& state, NativeHandle fd, std::string_view reason) noexcept {
+void TlsAcceptor::failHandshakeOnce(ConnectionState& state, NativeHandle fd, std::string_view reason) {
   if (state.tlsHandshakeEventEmitted) {
     return;
   }

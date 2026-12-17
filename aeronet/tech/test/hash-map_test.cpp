@@ -1,4 +1,4 @@
-#include "aeronet/flat-hash-map.hpp"
+#include "aeronet/hash-map.hpp"
 
 #include <gtest/gtest.h>
 
@@ -28,20 +28,21 @@
 
 namespace aeronet {
 
-using Map = flat_hash_map<std::string, int, std::hash<std::string_view>, std::equal_to<>>;
+using Map = HashMap<std::string, int, CityHash, std::equal_to<>>;
 
-TEST(flat_hash_map, basic_insert_find) {
+TEST(HashMap, basic_insert_find) {
   Map map1;
   EXPECT_TRUE(map1.empty());
   auto [it1, inserted1] = map1.emplace("alpha", 1);
   EXPECT_TRUE(inserted1);
+  EXPECT_EQ(it1->second, 1);
   EXPECT_EQ(map1.size(), 1U);
   auto [it2, inserted2] = map1.insert({"beta", 2});
   EXPECT_TRUE(inserted2);
   EXPECT_EQ(map1.size(), 2U);
   auto [it3, inserted3] = map1.insert({"alpha", 42});
   EXPECT_FALSE(inserted3);
-  EXPECT_EQ(it1->second, 1);
+  EXPECT_EQ(it3->second, 1);
 
   map1["alpha"] = 5;
   EXPECT_EQ(map1.at("alpha"), 5);
@@ -80,9 +81,9 @@ struct TestAlloc {
 
 }  // namespace
 
-TEST(flat_hash_map, move_assignment_allocators_not_equal_emplaces_and_clears_other) {
-  using PairAlloc = TestAlloc<std::pair<std::string, int>>;
-  using PairAllocMap = flat_hash_map<std::string, int, std::hash<std::string_view>, std::equal_to<>, PairAlloc>;
+TEST(HashMap, move_assignment_allocators_not_equal_emplaces_and_clears_other) {
+  using PairAlloc = TestAlloc<std::pair<const std::string, int>>;
+  using PairAllocMap = HashMap<std::string, int, CityHash, std::equal_to<>, PairAlloc>;
 
   PairAllocMap dest(PairAlloc(1));
   PairAllocMap src(PairAlloc(2));
@@ -104,7 +105,7 @@ TEST(flat_hash_map, move_assignment_allocators_not_equal_emplaces_and_clears_oth
   }
 }
 
-TEST(flat_hash_map, heterogeneous_lookup_string_view) {
+TEST(HashMap, heterogeneous_lookup_string_view) {
   Map map1;
   map1["path"] = 10;
   std::string_view sv = "path";
@@ -115,7 +116,7 @@ TEST(flat_hash_map, heterogeneous_lookup_string_view) {
   EXPECT_EQ(map1.count("missing"), 0U);
 }
 
-TEST(flat_hash_map, erase_and_clear) {
+TEST(HashMap, erase_and_clear) {
   Map map1;
   map1.emplace("one", 1);
   map1.emplace("two", 2);
@@ -132,8 +133,8 @@ TEST(flat_hash_map, erase_and_clear) {
 
 // A map of trivially destructible values is cleared block by block: every element is gone, the buckets are kept, and
 // the map works as a new one.
-TEST(flat_hash_map, clear_trivially_destructible_values_keeps_buckets) {
-  flat_hash_map<int, int> map;
+TEST(HashMap, clear_trivially_destructible_values_keeps_buckets) {
+  HashMap<int, int> map;
   map.clear();  // no bucket yet
   EXPECT_TRUE(map.empty());
   for (int key = 0; key < 100; ++key) {
@@ -174,13 +175,13 @@ struct ProgrammableHash {
 
 }  // namespace
 
-TEST(flat_hash_map, erase_iterator_returns_relocated_collision_entry_after_wraparound_collision) {
+TEST(HashMap, erase_iterator_returns_relocated_collision_entry_after_wraparound_collision) {
   std::size_t hashValue = 0;
   bool foundWraparoundCase = false;
 
   for (std::size_t requestedBucketCount = 2; requestedBucketCount <= 64 && !foundWraparoundCase;
        ++requestedBucketCount) {
-    flat_hash_map<int, int, ProgrammableHash> map(requestedBucketCount, ProgrammableHash{&hashValue});
+    HashMap<int, int, ProgrammableHash> map(static_cast<uint32_t>(requestedBucketCount), ProgrammableHash{&hashValue});
 
     for (std::size_t hashCandidate = 0; hashCandidate < map.bucket_count() && !foundWraparoundCase; ++hashCandidate) {
       map.clear();
@@ -192,7 +193,7 @@ TEST(flat_hash_map, erase_iterator_returns_relocated_collision_entry_after_wrapa
       auto it = map.find(1);
       ASSERT_NE(it, map.end());
 
-      flat_hash_map<int, int, ProgrammableHash>::iterator next = map.erase(it);
+      HashMap<int, int, ProgrammableHash>::iterator next = map.erase(it);
 
       if (next != map.end()) {
         ASSERT_EQ(map.size(), 1U);
@@ -207,7 +208,7 @@ TEST(flat_hash_map, erase_iterator_returns_relocated_collision_entry_after_wrapa
                                       "relocated element to avoid skipping it";
 }
 
-TEST(flat_hash_map, iteration_and_contents) {
+TEST(HashMap, iteration_and_contents) {
   Map map1;
   map1["a"] = 1;
   map1["b"] = 2;
@@ -219,7 +220,7 @@ TEST(flat_hash_map, iteration_and_contents) {
   EXPECT_EQ(sum, 6);
 }
 
-TEST(flat_hash_map, reserve_and_rehash_growth) {
+TEST(HashMap, reserve_and_rehash_growth) {
   Map map1;
   map1.reserve(100);
   for (int i = 0; i < 200; ++i) {
@@ -230,7 +231,7 @@ TEST(flat_hash_map, reserve_and_rehash_growth) {
   EXPECT_EQ(map1.at("k199"), 199);
 }
 
-TEST(flat_hash_map, swap_and_move) {
+TEST(HashMap, swap_and_move) {
   Map mapA;
   mapA["x"] = 1;
   mapA["y"] = 2;
@@ -249,7 +250,7 @@ TEST(flat_hash_map, swap_and_move) {
   EXPECT_EQ(mapD.size(), 1U);
 }
 
-TEST(flat_hash_map, equal_range_and_count) {
+TEST(HashMap, equal_range_and_count) {
   Map map1;
   map1["one"] = 1;
   auto range = map1.equal_range("one");
@@ -259,7 +260,7 @@ TEST(flat_hash_map, equal_range_and_count) {
   EXPECT_EQ(missing.first, missing.second);
 }
 
-TEST(flat_hash_map, insert_or_assign_semantics) {
+TEST(HashMap, insert_or_assign_semantics) {
   Map map1;
   auto [it, inserted] = map1.insert({"val", 7});
   EXPECT_TRUE(inserted);
@@ -270,7 +271,7 @@ TEST(flat_hash_map, insert_or_assign_semantics) {
   EXPECT_EQ(map1.at("val"), 9);
 }
 
-TEST(flat_hash_map, heterogeneous_cstring_lookup) {
+TEST(HashMap, heterogeneous_cstring_lookup) {
   Map map1;
   map1["key"] = 42;
   const char* ckey = "key";
@@ -279,7 +280,7 @@ TEST(flat_hash_map, heterogeneous_cstring_lookup) {
   EXPECT_EQ(it->second, 42);
 }
 
-TEST(flat_hash_map, empty_key_support) {
+TEST(HashMap, empty_key_support) {
   Map map1;
   map1[""] = 123;
   EXPECT_EQ(map1.at(""), 123);
@@ -287,12 +288,12 @@ TEST(flat_hash_map, empty_key_support) {
   EXPECT_NE(map1.find(sv), map1.end());
 }
 
-TEST(flat_hash_map, preserves_value_alignment) {
+TEST(HashMap, preserves_value_alignment) {
   struct alignas(64) CacheLineAlignedValue {
     std::uint8_t data[64]{};
   };
 
-  flat_hash_map<int, CacheLineAlignedValue> map;
+  HashMap<int, CacheLineAlignedValue> map;
   static constexpr int expectedAlignment = alignof(CacheLineAlignedValue);
 
   for (int i = 0; i < 128; ++i) {
@@ -314,7 +315,7 @@ TEST(flat_hash_map, preserves_value_alignment) {
   EXPECT_EQ(addr % expectedAlignment, 0U);
 }
 
-TEST(flat_hash_map, try_emplace_inserts_and_returns_iterator_bool) {
+TEST(HashMap, try_emplace_inserts_and_returns_iterator_bool) {
   Map map;
   auto [it, inserted] = map.try_emplace("alpha", 10);
   EXPECT_TRUE(inserted);
@@ -328,8 +329,8 @@ TEST(flat_hash_map, try_emplace_inserts_and_returns_iterator_bool) {
   EXPECT_EQ(map.at("alpha"), 10);
 }
 
-TEST(flat_hash_map, try_emplace_hashed_behaves_like_try_emplace) {
-  using HashedMap = flat_hash_map<std::string_view, int, CityHash>;
+TEST(HashMap, try_emplace_hashed_behaves_like_try_emplace) {
+  using HashedMap = HashMap<std::string_view, int, CityHash>;
   static constexpr std::string_view kKeys[]{"alpha", "beta", "gamma", "delta", "a-much-longer-key-than-the-others", ""};
 
   HashedMap map;
@@ -360,8 +361,8 @@ TEST(flat_hash_map, try_emplace_hashed_behaves_like_try_emplace) {
   EXPECT_EQ(map.size(), std::size(storage));
 }
 
-TEST(flat_hash_map, try_emplace_hashed_constructs_mapped_from_multiple_args) {
-  flat_hash_map<std::string_view, std::string_view, CityHash> map;
+TEST(HashMap, try_emplace_hashed_constructs_mapped_from_multiple_args) {
+  HashMap<std::string_view, std::string_view, CityHash> map;
   static constexpr std::string_view kValue = "value and more";
 
   const auto [it, inserted] = map.try_emplace_hashed(CityHash{}("key"), "key", kValue.data(), 5U);
@@ -371,27 +372,27 @@ TEST(flat_hash_map, try_emplace_hashed_constructs_mapped_from_multiple_args) {
   EXPECT_EQ(map.at("key"), "value");
 }
 
-TEST(flat_hash_map, try_emplace_constructs_mapped_from_multiple_args) {
+TEST(HashMap, try_emplace_constructs_mapped_from_multiple_args) {
   struct MultiArgValue {
     MultiArgValue(int aa, int bb) noexcept : a(aa), b(bb) {}
     int a;
     int b;
   };
 
-  flat_hash_map<std::string, MultiArgValue, std::hash<std::string_view>, std::equal_to<>> map;
+  HashMap<std::string, MultiArgValue, CityHash, std::equal_to<>> map;
   auto [it, inserted] = map.try_emplace("k", 1, 2);
   EXPECT_TRUE(inserted);
   EXPECT_EQ(it->second.a, 1);
   EXPECT_EQ(it->second.b, 2);
 }
 
-TEST(flat_hash_map, try_emplace_does_not_construct_mapped_when_key_exists) {
+TEST(HashMap, try_emplace_does_not_construct_mapped_when_key_exists) {
   struct CountsCtor {
     explicit CountsCtor(int& counterRef, int value) noexcept : value(value) { ++counterRef; }
     int value;
   };
 
-  flat_hash_map<std::string, CountsCtor, std::hash<std::string_view>, std::equal_to<>> map;
+  HashMap<std::string, CountsCtor, CityHash, std::equal_to<>> map;
   int ctorCount = 0;
 
   auto [it, inserted] = map.try_emplace("k", ctorCount, 7);
@@ -406,7 +407,7 @@ TEST(flat_hash_map, try_emplace_does_not_construct_mapped_when_key_exists) {
   EXPECT_EQ(map.at("k").value, 7);
 }
 
-TEST(flat_hash_map, try_emplace_supports_move_only_mapped_type) {
+TEST(HashMap, try_emplace_supports_move_only_mapped_type) {
   struct MoveOnly {
     explicit MoveOnly(int val) noexcept : value(val) {}
     MoveOnly(const MoveOnly&) = delete;
@@ -416,13 +417,13 @@ TEST(flat_hash_map, try_emplace_supports_move_only_mapped_type) {
     int value;
   };
 
-  flat_hash_map<std::string, MoveOnly, std::hash<std::string_view>, std::equal_to<>> map;
+  HashMap<std::string, MoveOnly, CityHash, std::equal_to<>> map;
   auto [it, inserted] = map.try_emplace("k", 5);
   EXPECT_TRUE(inserted);
   EXPECT_EQ(it->second.value, 5);
 }
 
-TEST(flat_hash_map, try_emplace_hint_overload_returns_iterator) {
+TEST(HashMap, try_emplace_hint_overload_returns_iterator) {
   Map map;
 
   auto it = map.try_emplace(map.end(), "alpha", 1);
@@ -434,7 +435,7 @@ TEST(flat_hash_map, try_emplace_hint_overload_returns_iterator) {
   EXPECT_EQ(map.at("alpha"), 1);
 }
 
-TEST(flat_hash_map, try_emplace_supports_heterogeneous_key_lookup_and_insert) {
+TEST(HashMap, try_emplace_supports_heterogeneous_key_lookup_and_insert) {
   Map map;
 
   std::string_view k1 = "alpha";
@@ -450,13 +451,13 @@ TEST(flat_hash_map, try_emplace_supports_heterogeneous_key_lookup_and_insert) {
   EXPECT_EQ(map.at("alpha"), 10);
 }
 
-TEST(flat_hash_map, try_emplace_heterogeneous_does_not_construct_mapped_when_key_exists) {
+TEST(HashMap, try_emplace_heterogeneous_does_not_construct_mapped_when_key_exists) {
   struct CountsCtor {
     explicit CountsCtor(int& counterRef, int value) noexcept : value(value) { ++counterRef; }
     int value;
   };
 
-  flat_hash_map<std::string, CountsCtor, std::hash<std::string_view>, std::equal_to<>> map;
+  HashMap<std::string, CountsCtor, CityHash, std::equal_to<>> map;
   int ctorCount = 0;
 
   std::string_view key = "k";
@@ -473,9 +474,9 @@ TEST(flat_hash_map, try_emplace_heterogeneous_does_not_construct_mapped_when_key
   EXPECT_EQ(map.at("k").value, 7);
 }
 
-TEST(flat_hash_map, proper_iteration_during_erase) {
+TEST(HashMap, proper_iteration_during_erase) {
   vector<std::unique_ptr<int>> pointers;
-  flat_hash_map<const int*, int> testMap;
+  HashMap<const int*, int> testMap;
 
   for (int iteration = 0; iteration < 1000; ++iteration) {
     // Insert some items in the map
@@ -501,7 +502,7 @@ TEST(flat_hash_map, proper_iteration_during_erase) {
   }
 }
 
-TEST(flat_hash_map, fuzz_against_unordered_map) {
+TEST(HashMap, fuzz_against_unordered_map) {
   static constexpr int iterations = 30000;
   static constexpr int keyRange = 300;
   Map map1;
@@ -565,11 +566,11 @@ TEST(flat_hash_map, fuzz_against_unordered_map) {
         float lf = loadFactorDist(rng);
         map1.max_load_factor(lf);
         auto desiredBuckets = reference.size() + static_cast<std::size_t>(reference.size() / 2) + 1;
-        map1.rehash(desiredBuckets);
+        map1.rehash(static_cast<uint32_t>(desiredBuckets));
         break;
       }
       case 14: {
-        map1.rehash(reference.size() + 1);
+        map1.rehash(static_cast<uint32_t>(reference.size() + 1));
         break;
       }
       case 15: {
@@ -588,7 +589,7 @@ TEST(flat_hash_map, fuzz_against_unordered_map) {
   }
 }
 
-TEST(flat_hash_map, insert_or_assign_changes_existing_values) {
+TEST(HashMap, insert_or_assign_changes_existing_values) {
   Map map1;
   auto [it, inserted] = map1.insert_or_assign("alpha", 10);
   EXPECT_TRUE(inserted);
@@ -604,7 +605,7 @@ TEST(flat_hash_map, insert_or_assign_changes_existing_values) {
   EXPECT_EQ(map1.at("beta"), 99);
 }
 
-TEST(flat_hash_map, contains_heterogeneous_keys) {
+TEST(HashMap, contains_heterogeneous_keys) {
   Map map1;
   map1.emplace("alpha", 1);
   map1.emplace("beta", 2);
@@ -619,7 +620,7 @@ TEST(flat_hash_map, contains_heterogeneous_keys) {
   EXPECT_FALSE(map1.contains(ckey));
 }
 
-TEST(flat_hash_map, equality_operators_respect_contents) {
+TEST(HashMap, equality_operators_respect_contents) {
   Map mapA;
   Map mapB;
   mapA["one"] = 1;
@@ -638,7 +639,7 @@ TEST(flat_hash_map, equality_operators_respect_contents) {
   EXPECT_NE(mapA, mapB);
 }
 
-TEST(flat_hash_map, rehash_and_shrink_to_fit_preserve_entries) {
+TEST(HashMap, rehash_and_shrink_to_fit_preserve_entries) {
   Map map1;
   for (int i = 0; i < 200; ++i) {
     map1.emplace("key" + std::to_string(i), i);
@@ -660,10 +661,10 @@ TEST(flat_hash_map, rehash_and_shrink_to_fit_preserve_entries) {
   EXPECT_EQ(map1, reference);
 }
 
-// Regression test: ensure flat_hash_map with std::string_view keys that point
+// Regression test: ensure HashMap with std::string_view keys that point
 // into a single stable backing buffer remains consistent across rehash.
-TEST(flat_hash_map, StringViewKeysStableAcrossRehash) {
-  using KeyMap = flat_hash_map<std::string_view, std::string_view, CityHash>;
+TEST(HashMap, StringViewKeysStableAcrossRehash) {
+  using KeyMap = HashMap<std::string_view, std::string_view, CityHash>;
 
   vector<std::pair<std::string_view, std::string_view>> headers{
       {":status", "200"},         {"content-type", "text/plain"},
@@ -689,7 +690,7 @@ TEST(flat_hash_map, StringViewKeysStableAcrossRehash) {
   }
 }
 
-TEST(flat_hash_map, erase_returns_iterator_to_next) {
+TEST(HashMap, erase_returns_iterator_to_next) {
   Map map1;
   map1["a"] = 1;
   map1["b"] = 2;
@@ -714,9 +715,9 @@ struct CountingValue {
 };
 }  // namespace
 
-TEST(flat_hash_map, bracket_operator_default_constructs_values_once) {
+TEST(HashMap, bracket_operator_default_constructs_values_once) {
   CountingValue::defaultConstructionCount = 0;
-  flat_hash_map<std::string, CountingValue> map;
+  HashMap<std::string, CountingValue> map;
 
   map["missing"].payload = 42;
   EXPECT_EQ(CountingValue::defaultConstructionCount, 1);
@@ -729,7 +730,7 @@ TEST(flat_hash_map, bracket_operator_default_constructs_values_once) {
   EXPECT_EQ(ref.payload, 0);
 }
 
-TEST(flat_hash_map, emplace_default_and_insert_or_assign_hint) {
+TEST(HashMap, emplace_default_and_insert_or_assign_hint) {
   Map map1;
   auto [emptyIt, emptyInserted] = map1.emplace();
   ASSERT_TRUE(emptyInserted);
@@ -757,7 +758,7 @@ TEST(flat_hash_map, emplace_default_and_insert_or_assign_hint) {
 #if AERONET_WANT_MALLOC_OVERRIDES
 
 // Negative tests: simulate allocation failures and throwing constructors.
-TEST(flat_hash_map, rehash_handles_realloc_failure) {
+TEST(HashMap, rehash_handles_realloc_failure) {
   using test::FailNextRealloc;
   Map map1;
   for (int i = 0; i < 100; ++i) {
@@ -779,7 +780,7 @@ TEST(flat_hash_map, rehash_handles_realloc_failure) {
   }
 }
 
-TEST(flat_hash_map, insert_range_handles_malloc_failure) {
+TEST(HashMap, insert_range_handles_malloc_failure) {
   using test::FailNextMalloc;
   Map map1;
   vector<std::pair<std::string, int>> batch;
@@ -830,9 +831,9 @@ struct MaybeThrow {
 // NOLINTNEXTLINE(bugprone-random-generator-seed,bugprone-throwing-static-initialization)
 std::mt19937 MaybeThrow::rng(1337);
 
-TEST(flat_hash_map, insert_object_that_can_throw_and_malloc_failure_mix) {
+TEST(HashMap, insert_object_that_can_throw_and_malloc_failure_mix) {
   using test::FailNextMalloc;
-  flat_hash_map<int, MaybeThrow> map;
+  HashMap<int, MaybeThrow> map;
 
   // Attempt many inserts; randomly simulate malloc failures and throwing constructors.
   for (int i = 0; i < 2000; ++i) {
@@ -859,7 +860,7 @@ TEST(flat_hash_map, insert_object_that_can_throw_and_malloc_failure_mix) {
 
 #endif  // AERONET_WANT_MALLOC_OVERRIDES
 
-TEST(flat_hash_map, copy_ctor_with_alloc_handles_insertion_exception) {
+TEST(HashMap, copy_ctor_with_alloc_handles_insertion_exception) {
   struct ThrowOnCopy {
     int val;
     bool throw_on_copy;
@@ -876,7 +877,7 @@ TEST(flat_hash_map, copy_ctor_with_alloc_handles_insertion_exception) {
     ThrowOnCopy& operator=(const ThrowOnCopy&) = default;
   };
 
-  flat_hash_map<std::string, ThrowOnCopy> src;
+  HashMap<std::string, ThrowOnCopy> src;
   for (int i = 0; i < 50; ++i) {
     src.emplace("ok" + std::to_string(i), ThrowOnCopy(i, false));
   }
@@ -889,7 +890,7 @@ TEST(flat_hash_map, copy_ctor_with_alloc_handles_insertion_exception) {
 
   // Use allocator-argument copy constructor to exercise the path that clears and
   // deallocates on exception during insert(other.begin(), other.end()).
-  using MapType = flat_hash_map<std::string, ThrowOnCopy>;
+  using MapType = HashMap<std::string, ThrowOnCopy>;
   auto alloc = src.get_allocator();
   // We expect the allocator-argument copy constructor to throw when copying the
   // element that is marked to throw on copy. Use EXPECT_ANY_THROW to assert it.
@@ -902,16 +903,16 @@ TEST(flat_hash_map, copy_ctor_with_alloc_handles_insertion_exception) {
 
 #if AERONET_WANT_MALLOC_OVERRIDES
 
-TEST(flat_hash_map, copy_ctor_with_alloc_handles_alloc_failure) {
+TEST(HashMap, copy_ctor_with_alloc_handles_alloc_failure) {
   using test::FailNextMalloc;
-  flat_hash_map<std::string, int> src;
+  HashMap<std::string, int> src;
   for (int i = 0; i < 100; ++i) {
     src.emplace("v" + std::to_string(i), i);
   }
 
   // Force the next malloc used during insert(other.begin(), other.end()) to fail.
   FailNextMalloc(1);
-  using MapType = flat_hash_map<std::string, int>;
+  using MapType = HashMap<std::string, int>;
   auto alloc = src.get_allocator();
   try {
     std::unique_ptr<MapType> copy;

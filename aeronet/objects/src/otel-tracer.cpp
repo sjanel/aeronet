@@ -41,7 +41,7 @@
 #include <opentelemetry/version.h>  // needed for OPENTELEMETRY_ABI_VERSION_NO NOLINT(misc-include-cleaner)
 
 #include "aeronet/city-hash.hpp"
-#include "aeronet/flat-hash-map.hpp"
+#include "aeronet/hash-map.hpp"
 #include "otel-metric-labels.hpp"
 #if OPENTELEMETRY_ABI_VERSION_NO < 2
 #include <opentelemetry/context/context.h>
@@ -199,10 +199,10 @@ class TelemetryContextImpl {
   std::unique_ptr<opentelemetry::sdk::metrics::MeterProvider> _meterProvider;
   opentelemetry::nostd::shared_ptr<opentelemetry::metrics::Meter> _meter;
   // Keyed by views of the names stored in _pendingCounters.
-  flat_hash_map<std::string_view, opentelemetry::nostd::unique_ptr<opentelemetry::metrics::Counter<uint64_t>>, CityHash>
+  HashMap<std::string_view, opentelemetry::nostd::unique_ptr<opentelemetry::metrics::Counter<uint64_t>>, CityHash>
       _counters;
-  flat_hash_map<std::string_view, opentelemetry::nostd::unique_ptr<OtelGauge>, CityHash> _gauges;
-  flat_hash_map<std::string_view, opentelemetry::nostd::unique_ptr<opentelemetry::metrics::Histogram<double>>, CityHash>
+  HashMap<std::string_view, opentelemetry::nostd::unique_ptr<OtelGauge>, CityHash> _gauges;
+  HashMap<std::string_view, opentelemetry::nostd::unique_ptr<opentelemetry::metrics::Histogram<double>>, CityHash>
       _histograms;
 #if OPENTELEMETRY_ABI_VERSION_NO < 2
   detail::GaugeDeltas _gaugeDeltas;

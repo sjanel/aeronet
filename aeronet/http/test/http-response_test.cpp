@@ -35,8 +35,8 @@
 #include "aeronet/file-helpers.hpp"
 #include "aeronet/file-sys-test-support.hpp"
 #include "aeronet/file.hpp"
-#include "aeronet/flat-hash-map.hpp"
 #include "aeronet/format-lite.hpp"
+#include "aeronet/hash-map.hpp"
 #include "aeronet/http-codec-result.hpp"
 #include "aeronet/http-codec.hpp"
 #include "aeronet/http-constants.hpp"
@@ -5037,7 +5037,7 @@ const std::pair<std::string, std::string>* FindHeaderCaseInsensitive(const Parse
 }
 
 auto ExpectedGlobalHeaderValues(const HttpResponse& resp, const ConcatenatedHeaders& globalHeaders) {
-  flat_hash_map<std::string, std::string, CityHash, std::equal_to<>> expected;
+  HashMap<std::string, std::string, CityHash, std::equal_to<>> expected;
   for (std::string_view gh : globalHeaders) {
     std::string_view name = gh.substr(0, gh.find(": "));
     std::string_view value = gh.substr(gh.find(": ") + 2);

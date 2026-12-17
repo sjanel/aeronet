@@ -16,7 +16,7 @@
 
 #include "aeronet/compiler-config.hpp"
 #include "aeronet/cors-policy.hpp"
-#include "aeronet/flat-hash-map.hpp"
+#include "aeronet/hash-map.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/memory-utils-sv.hpp"
@@ -1397,8 +1397,8 @@ void Router::cloneNodesFrom(const Router& other) {
   _literalRouteEntries.clear();
   _charStorage.clear();
 
-  flat_hash_map<const Route*, Route*> routeMap;
-  flat_hash_map<const RadixNode*, RadixNode*> nodeMap;
+  HashMap<const Route*, Route*> routeMap;
+  HashMap<const RadixNode*, RadixNode*> nodeMap;
 
   // Clone strategy using BFS
   vector<std::pair<const RadixNode*, RadixNode*>> workQueue;
@@ -1439,7 +1439,7 @@ void Router::cloneNodesFrom(const Router& other) {
     // Each radix node owns its compiled route. Splits move ownership to the child,
     // so the source tree must not contain two nodes sharing the same Route*.
     if (src->pRoute != nullptr) {
-      assert(routeMap.find(src->pRoute) == routeMap.end());
+      assert(!routeMap.contains(src->pRoute));
       Route* cloned = _compiledRoutePool.allocateAndConstruct();
       cloned->paramNames = src->pRoute->paramNames;
       cloned->paramConstraints.reserve(src->pRoute->paramConstraints.size());

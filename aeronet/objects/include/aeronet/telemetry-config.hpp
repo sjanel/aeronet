@@ -10,7 +10,7 @@
 #include "aeronet/city-hash.hpp"
 #include "aeronet/concatenated-strings.hpp"
 #include "aeronet/dogstatsd.hpp"
-#include "aeronet/flat-hash-map.hpp"
+#include "aeronet/hash-map.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/static-concatenated-strings.hpp"
 #include "aeronet/vector.hpp"
@@ -19,7 +19,7 @@ namespace aeronet {
 
 class TelemetryConfig {
  public:
-  using HistogramBoundariesMap = flat_hash_map<RawChars32, vector<double>, CityHash, std::equal_to<>>;
+  using HistogramBoundariesMap = HashMap<RawChars32, vector<double>, CityHash, std::equal_to<>>;
 
   void validate();
 

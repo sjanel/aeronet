@@ -12,7 +12,7 @@
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/compiler-config.hpp"
 #include "aeronet/concatenated-headers.hpp"
-#include "aeronet/flat-hash-map.hpp"
+#include "aeronet/hash-map.hpp"
 #include "aeronet/hpack.hpp"
 #include "aeronet/http-headers-view.hpp"
 #include "aeronet/http-message-data.hpp"
@@ -347,7 +347,7 @@ class Http2Connection {
  private:
   friend class Http2ConnectionTest;
 
-  using StreamsMap = flat_hash_map<uint32_t, Http2Stream>;
+  using StreamsMap = FlatHashMap<uint32_t, Http2Stream>;
 
   // When the retained closed streams are pruned. Not while a frame is processed: its handler keeps an iterator to its
   // stream across the sink callbacks, which erasing another stream from _streams could move.

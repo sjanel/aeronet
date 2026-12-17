@@ -93,7 +93,7 @@ RateLimitDecision InMemoryTokenBucketRateLimitStore::consume(std::string_view ke
 
     if (shard.buckets.empty()) {
       const std::size_t expectedShardKeys = (static_cast<std::size_t>(config.maxKeys) + _nbShards - 1U) / _nbShards;
-      shard.buckets.reserve(expectedShardKeys);
+      shard.buckets.reserve(static_cast<uint32_t>(expectedShardKeys));
     }
 
     auto [it, wasInserted] = shard.buckets.try_emplace(key, static_cast<double>(config.burst), now);
@@ -128,7 +128,7 @@ RateLimitDecision InMemoryTokenBucketRateLimitStore::consume(std::string_view ke
   }
 
   if (inserted && _size.load(std::memory_order_relaxed) > config.maxKeys) [[unlikely]] {
-    // bytell_hash_map::erase may relocate a different collision-chain element. Do not access bucket or it after this.
+    // The element is destroyed: do not access bucket or it after this.
     evictToLimit(config, now, shardIndex, key);
   }
 

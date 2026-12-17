@@ -20,7 +20,7 @@
 #include "aeronet/cookie-jar.hpp"
 #include "aeronet/event-loop.hpp"
 #include "aeronet/event.hpp"
-#include "aeronet/flat-hash-map.hpp"
+#include "aeronet/hash-map.hpp"
 #include "aeronet/http-client-codec.hpp"
 #include "aeronet/http-client-config.hpp"
 #include "aeronet/http-client-error.hpp"
@@ -624,7 +624,7 @@ class HttpClient {
   SteadyClock::time_point _nextIdleSweep;        // earliest time of the next automatic idle pool sweep
 
   // Idle keep-alive connections keyed by origin ("scheme://host:port"); transparent string_view lookup.
-  flat_hash_map<RawChars32, vector<ActiveConnection>, CityHash, std::equal_to<>> _idle;
+  HashMap<RawChars32, vector<ActiveConnection>, CityHash, std::equal_to<>> _idle;
 
   // A cached response plus the timestamp it was last refreshed (for TTL expiry).
   struct CacheEntry {
@@ -634,7 +634,7 @@ class HttpClient {
 
   // Built-in response cache keyed by request identity (method + url + headers + body); transparent string_view lookup.
   // Empty / unused unless HttpClientConfig::cache is enabled.
-  flat_hash_map<RawChars32, CacheEntry, CityHash, std::equal_to<>> _cache;
+  HashMap<RawChars32, CacheEntry, CityHash, std::equal_to<>> _cache;
 
   // reused buffer to build lookup keys without per-request allocation
   RawChars32 _cacheKeyScratch;

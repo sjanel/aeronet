@@ -15,7 +15,7 @@
 #include "aeronet/compiler-config.hpp"
 #include "aeronet/concatenated-strings.hpp"
 #include "aeronet/cors-policy.hpp"
-#include "aeronet/flat-hash-map.hpp"
+#include "aeronet/hash-map.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/middleware.hpp"
 #include "aeronet/object-array-pool.hpp"
@@ -384,7 +384,7 @@ class Router {
   };
 
   using LiteralRouteEntries = vector<LiteralRouteEntry>;
-  using LiteralRouteMap = flat_hash_map<std::string_view, LiteralRouteEntries::size_type, CityHash, std::equal_to<>>;
+  using LiteralRouteMap = HashMap<std::string_view, LiteralRouteEntries::size_type, CityHash, std::equal_to<>>;
 
   // A radix tree node using common prefix compression
   struct RadixNode {

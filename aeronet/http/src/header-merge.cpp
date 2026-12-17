@@ -65,7 +65,7 @@ bool MergeHeaderInPlace(SvToSvMap& map, SvToSvMap::iterator it, std::string_view
   // Update all pointers in map that are after firstValueLast
   for (auto& [key, val] : map) {
     if (key.data() > pFirstValueEnd) {
-      key = std::string_view(key.data() + szToMove, key.size());
+      const_cast<std::string_view&>(key) = std::string_view(key.data() + szToMove, key.size());
     }
     if (val.data() > pFirstValueEnd) {
       val = std::string_view(val.data() + szToMove, val.size());

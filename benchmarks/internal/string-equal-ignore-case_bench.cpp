@@ -15,7 +15,7 @@
 #include "aeronet/ascii-lower-mask.hpp"
 #include "aeronet/avx2.hpp"
 #include "aeronet/city-hash.hpp"
-#include "aeronet/flat-hash-map.hpp"
+#include "aeronet/hash-map.hpp"
 #include "aeronet/string-equal-ignore-case.hpp"
 #include "aeronet/sv-to-sv-map.hpp"
 #include "aeronet/toupperlower.hpp"
@@ -270,7 +270,7 @@ const auto kStorage = GenerateTestStrings();
 
 template <typename Hash>
 void BuildMap(const std::vector<std::string>& storage, auto& map) {
-  map.reserve(storage.size());
+  map.reserve(static_cast<uint32_t>(storage.size()));
   // map.max_load_factor(0.7f);
 
   for (const auto& value : storage) {
@@ -331,7 +331,7 @@ void UnorderedMap_Find_City(benchmark::State& state) {
   state.SetItemsProcessed(state.iterations() * static_cast<int64_t>(kStorage.size()));
 }
 
-void FlatHashMap_Find_City(benchmark::State& state) {
+void HashMap_Find_City(benchmark::State& state) {
   SvToSvMap map;
   BuildMap<CityHash>(kStorage, map);
 
@@ -344,8 +344,8 @@ void FlatHashMap_Find_City(benchmark::State& state) {
   state.SetItemsProcessed(state.iterations() * static_cast<int64_t>(kStorage.size()));
 }
 
-void FlatHashMap_Find_Sv(benchmark::State& state) {
-  flat_hash_map<std::string_view, std::string_view, std::hash<std::string_view>> map;
+void HashMap_Find_Sv(benchmark::State& state) {
+  HashMap<std::string_view, std::string_view, std::hash<std::string_view>> map;
   BuildMap<std::hash<std::string_view>>(kStorage, map);
 
   for ([[maybe_unused]] auto iter : state) {
@@ -365,8 +365,8 @@ BENCHMARK(Hash_City);
 
 BENCHMARK(UnorderedMap_Find_City);
 
-BENCHMARK(FlatHashMap_Find_City);
-BENCHMARK(FlatHashMap_Find_Sv);
+BENCHMARK(HashMap_Find_City);
+BENCHMARK(HashMap_Find_Sv);
 
 // ------------------------------------------------------------
 // CaseInsensitiveEqual: scalar baseline vs SWAR

@@ -8,7 +8,7 @@
 
 #include "aeronet/city-hash.hpp"
 #include "aeronet/file.hpp"
-#include "aeronet/flat-hash-map.hpp"
+#include "aeronet/hash-map.hpp"
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/object-pool.hpp"
@@ -98,7 +98,7 @@ class StaticFileHandler {
   std::filesystem::path _root;
   StaticFileConfig _config;
 
-  mutable flat_hash_map<RawChars32, CacheNode*, CityHash, std::equal_to<>> _headerCache;
+  mutable HashMap<RawChars32, CacheNode*, CityHash, std::equal_to<>> _headerCache;
   mutable ObjectPool<CacheNode> _headerCachePool;
   mutable CacheNode* _lruHead{nullptr};  // most-recently-used
   mutable CacheNode* _lruTail{nullptr};  // least-recently-used (eviction victim)

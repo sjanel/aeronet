@@ -67,7 +67,7 @@ class TlsAcceptor {
   void reportInterruptedHandshake(ConnectionState& state, NativeHandle fd, TransportHint want = TransportHint::None);
 
   // Reports the failure of the TLS handshake of the connection, once.
-  void failHandshakeOnce(ConnectionState& state, NativeHandle fd, std::string_view reason) noexcept;
+  void failHandshakeOnce(ConnectionState& state, NativeHandle fd, std::string_view reason);
 
   // Whether the TLS handshake of the connection is still in progress after the handshake timeout.
   [[nodiscard]] bool handshakeTimedOut(const ConnectionState& state,

@@ -1465,7 +1465,7 @@ void HpackEncoder::indexDynamicHeader(std::string_view name, std::string_view va
 
 void HpackEncoder::rebuildDynamicIndex() {
   _dynamicIndex.clear();
-  _dynamicIndex.reserve(_dynamicTable.entryCount() * 2U);
+  _dynamicIndex.reserve(static_cast<uint32_t>(_dynamicTable.entryCount() * 2U));
 
   for (std::size_t idx = _dynamicTable.entryCount(); idx != 0U; --idx) {
     const auto tableIdx = idx - 1U;
@@ -1476,7 +1476,7 @@ void HpackEncoder::rebuildDynamicIndex() {
 }
 
 void HpackEncoder::resetDynamicIndex() {
-  _dynamicIndex = {};
+  _dynamicIndex = decltype(_dynamicIndex){};
   _newestDynamicSerial = 0U;
 }
 

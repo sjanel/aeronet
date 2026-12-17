@@ -6,7 +6,7 @@
 #include <string_view>
 
 #include "aeronet/city-hash.hpp"
-#include "aeronet/flat-hash-map.hpp"
+#include "aeronet/hash-map.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/single-writer-counter.hpp"
 
@@ -15,8 +15,8 @@ namespace aeronet {
 // Updated by the server event loop, read by stats() from any thread: counters are single-writer atomics, and the maps
 // (only updated on TLS handshakes) are guarded by mapsMutex.
 struct TlsMetricsInternal {
-  using RawChars32Uint64Map = flat_hash_map<RawChars32, uint64_t, CityHash, std::equal_to<>>;
-  using SvUint64Map = flat_hash_map<std::string_view, uint64_t, CityHash, std::equal_to<>>;
+  using RawChars32Uint64Map = HashMap<RawChars32, uint64_t, CityHash, std::equal_to<>>;
+  using SvUint64Map = HashMap<std::string_view, uint64_t, CityHash, std::equal_to<>>;
   using Counter = SingleWriterCounter<uint64_t>;
 
   // Mutex guarding the maps below. Moves (only made while the server is stopped) start with a fresh mutex.
@@ -37,7 +37,7 @@ struct TlsMetricsInternal {
   template <class Map, class Key>
   void incrementMapCount(Map& map, const Key& key) {
     std::scoped_lock lock(mapsMutex.mutex);
-    auto [it, inserted] = map.emplace(key, 1);
+    auto [it, inserted] = map.try_emplace(key, 1);
     if (!inserted) {
       ++it->second;
     }

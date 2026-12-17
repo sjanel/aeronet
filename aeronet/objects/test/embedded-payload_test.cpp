@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "aeronet/amc-type-traits.hpp"
 #include "aeronet/file-payload.hpp"
 #include "aeronet/file.hpp"
 #include "aeronet/http-payload.hpp"
@@ -43,7 +44,8 @@ std::vector<PayloadCase> PayloadCases() {
   return {
       {[] { return HttpPayload(std::string("short")); }, "short", false},
       {[] { return HttpPayload(std::string(LongBody())); }, LongBody(), false},
-      {[] { return HttpPayload(std::vector<char>{'v', 'e', 'c'}); }, "vec", false},
+      {[] { return HttpPayload(std::vector<char>{'v', 'e', 'c'}); }, "vec",
+       amc::is_trivially_relocatable_v<std::vector<char>>},
       {[] { return HttpPayload(std::string_view("static")); }, "static", true},
       {[] { return HttpPayload(RawChars("raw chars")); }, "raw chars", true},
   };

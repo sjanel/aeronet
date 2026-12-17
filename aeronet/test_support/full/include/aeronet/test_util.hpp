@@ -10,7 +10,8 @@
 
 #include "aeronet/base-fd.hpp"
 #include "aeronet/chrono-lite.hpp"
-#include "aeronet/flat-hash-map.hpp"
+#include "aeronet/city-hash.hpp"
+#include "aeronet/hash-map.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/socket.hpp"
@@ -44,9 +45,8 @@ struct ParsedResponse {
   bool chunked{false};
   std::string reason;
   std::string headersRaw;  // raw header block including final CRLFCRLF (optional)
-  flat_hash_map<std::string, std::string, std::hash<std::string_view>, std::equal_to<>>
-      headers;            // case-sensitive keys (sufficient for tests)
-  std::string body;       // decoded body (if chunked, de-chunked)
+  HashMap<std::string, std::string, CityHash, std::equal_to<>> headers;  // case-sensitive keys (sufficient for tests)
+  std::string body;                                                      // decoded body (if chunked, de-chunked)
   std::string plainBody;  // de-chunked payload (available if Transfer-Encoding: chunked
 };
 

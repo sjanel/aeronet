@@ -12,6 +12,7 @@ All notable changes to aeronet are documented in this file.
 - **`Router::setWebSocket()` throws `std::invalid_argument` for an invalid `WebSocketEndpoint::config`** (a zero `maxMessageSize`, for instance) instead of failing at the first upgrade request. See [Configuration](protocols/websocket.md#configuration).
 - **`upgrade::ComputeWebSocketUpgradeResponseSize()` and `upgrade::BuildWebSocketUpgradeResponse()` are no longer public**: `upgrade::AcceptWebSocketUpgrade()` creates the handler and builds the `101` response.
 - **`HttpServerConfig::withGlobalHeaders()` no longer throws for more than 256 headers**: `validate()` does, when the server is constructed. It now takes any range (or iterator pair) of `http::Header` or `http::HeaderView` instead of a `std::span<const http::Header>`, as `HttpClientConfig::withGlobalHeaders()` and `addGlobalHeader()` do (the client one never threw). See [Global headers](guides/responses.md#global-headers) and the [client configuration](reference/client-configuration.md).
+- **`aeronet::flat_hash_map` is replaced by `aeronet::HashMap`** (`aeronet/hash-map.hpp`, the `HashMap` of amc), also in `TelemetryConfig::HistogramBoundariesMap`: its elements are `std::pair<const K, V>`, iterated in insertion order until an erasure.
 - **Web pages: `Element.attributes` is a live list of `Attr` objects**, as in browsers, instead of an array: scripts given to `WebPage::evaluate()` need `Array.from(element.attributes)` before `map()`. See [What the scripts can use](modules/web.md#what-the-scripts-can-use).
 - **Web pages: the `value` and `checked` that the scripts set no longer change the attributes of the controls**, as in browsers: `outerHTML`, `[value=...]`, `[checked]` and `attribute("value")` in C++ keep the initial ones. Read them with `WebPage::evaluate()`, or `:checked` in the selectors of the scripts and in `untilSelector`. See [What the scripts can use](modules/web.md#what-the-scripts-can-use).
 
@@ -68,9 +69,11 @@ Found by the new fuzz tests, and by a review of their fixes.
 ### Performance
 
 - **`deferWork()` runs on a thread pool** instead of starting a thread per call: about 2 µs of event loop time per call instead of 10 to 15, and no allocation. 2.3 to 3.9 times more requests per second on a trivial deferred handler, 1.9 to 2.3 times with 1 ms of blocking on one core. Threads start on demand, are reused (`thread_local` values persist) and stop after `threadPool.idleThreadTimeout` (10 s) without work. Past `threadPool.maxQueuedTasks` waiting functions (no limit by default), `co_await` throws `std::system_error` (`std::errc::resource_unavailable_try_again`), to answer `503`. See [Performance](guides/async-handlers.md#performance).
+- **Hash maps of amc 2.9.0** instead of the vendored `bytell_hash_map`: about 5% less server CPU per HTTP/2 request and 11 to 14% per HTTP/1.1 request of 50 headers. An idle HTTP/2 connection takes 0.5 to 2.9 KB less memory, an idle HTTP/1.1 one up to 0.9 KB more after a request of 50 headers.
 
 ### Others
 
+- **Dependencies**: amc 2.8.1 to 2.9.0, whose hash maps replace the vendored `flat_hash_map` (no license).
 - **Fuzz tests** with [FuzzTest](https://github.com/google/fuzztest): new `AERONET_BUILD_FUZZ_TESTS` option (Clang on Linux), run briefly by CI and for longer every night: HTTP/2 frame header, HTTP/1.1 request heads, the whole HTTP/1.1 pipeline served in memory, the client response parser, WebSocket frames, connections, compression and handshakes. See [Fuzzing](development/testing.md#fuzzing).
 
 ## [1.8.0] - 2026-12-04
