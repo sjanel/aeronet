@@ -861,6 +861,16 @@ class RawTlsServer {
   std::jthread _thread;  // last: stopped and joined before the other members are destroyed
 };
 
+// Reads the head of the request sent on `ssl`.
+void RecvTlsHead(SSL* ssl) {
+  std::string request;
+  char buf[1024];
+  for (std::size_t nbRead = 0; !request.contains(http::DoubleCRLF);) {
+    ASSERT_EQ(::SSL_read_ex(ssl, buf, sizeof(buf), &nbRead), 1);
+    request.append(buf, nbRead);
+  }
+}
+
 }  // namespace
 
 // OpenSSL writes TLS records on the socket itself, without MSG_NOSIGNAL: when the server closes the connection while
@@ -893,15 +903,11 @@ TEST(HttpClientTlsRawServerTest, BytesAfterTheResponseEndInItsRecordPreventReuse
   static constexpr std::string_view kResponse = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhe";
   static constexpr std::string_view kResponseAndExtra = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhello";
   RawTlsServer server([](SSL* ssl) {
-    std::string request;
-    char buf[1024];
-    for (std::size_t nbRead = 0; !request.contains(http::DoubleCRLF);) {
-      ASSERT_EQ(::SSL_read_ex(ssl, buf, sizeof(buf), &nbRead), 1);
-      request.append(buf, nbRead);
-    }
+    RecvTlsHead(ssl);
     std::size_t nbWritten = 0;
     ASSERT_EQ(::SSL_write_ex(ssl, kResponseAndExtra.data(), kResponseAndExtra.size(), &nbWritten), 1);  // one record
     // The connection stays open until the client closes it: the client must not send it another request.
+    char buf[1024];
     std::size_t nbRead = 0;
     EXPECT_NE(::SSL_read_ex(ssl, buf, sizeof(buf), &nbRead), 1) << std::string_view(buf, nbRead);
   });
@@ -929,12 +935,7 @@ TEST(HttpClientTlsRawServerTest, EarlyRejectionStopsTheUpload) {
       const int receiveBufferSize = 256 * 1024;
       ::setsockopt(::SSL_get_fd(ssl), SOL_SOCKET, SO_RCVBUF, &receiveBufferSize,  // NOLINT(misc-include-cleaner)
                    sizeof(receiveBufferSize));
-      std::string request;
-      char buf[1024];
-      for (std::size_t nbRead = 0; !request.contains(http::DoubleCRLF);) {
-        ASSERT_EQ(::SSL_read_ex(ssl, buf, sizeof(buf), &nbRead), 1);
-        request.append(buf, nbRead);
-      }
+      RecvTlsHead(ssl);
       static constexpr std::string_view kRejection = "HTTP/1.1 413 Content Too Large\r\ncontent-length: 0\r\n\r\n";
       std::size_t nbWritten = 0;
       ASSERT_EQ(::SSL_write_ex(ssl, kRejection.data(), kRejection.size(), &nbWritten), 1);
@@ -967,14 +968,7 @@ TEST(HttpClientTlsRawServerTest, EarlyRejectionStopsTheUpload) {
 // that would block, for OpenSSL, which made the client wait for the hung-up socket to become readable until its
 // deadline.
 TEST(HttpClientTlsRawServerTest, CloseWhileAwaitingContinueFailsTheRequestAtOnce) {
-  RawTlsServer server([](SSL* ssl) {
-    std::string request;
-    char buf[1024];
-    for (std::size_t nbRead = 0; !request.contains(http::DoubleCRLF);) {
-      ASSERT_EQ(::SSL_read_ex(ssl, buf, sizeof(buf), &nbRead), 1);
-      request.append(buf, nbRead);
-    }
-  });
+  RawTlsServer server(RecvTlsHead);
   HttpClientConfig cfg;
   cfg.tlsVerifyPeer = false;  // self-signed server cert
   cfg.expectContinueTimeout = std::chrono::seconds{20};
@@ -988,6 +982,34 @@ TEST(HttpClientTlsRawServerTest, CloseWhileAwaitingContinueFailsTheRequestAtOnce
   EXPECT_EQ(result.error(), HttpClientErrc::connectionClosed) << ErrcToStr(result.error());
 }
 
+// RFC 9112 §9.8: over TLS, a body delimited by the close of the connection is complete after a close_notify only. A
+// close without it may be a truncation attack: the request fails.
+TEST(HttpClientTlsRawServerTest, CloseWithoutCloseNotifyEndsNoBodyDelimitedByTheClose) {
+  static constexpr std::string_view kBody = "body delimited by the close";
+  for (const bool closeNotify : {true, false}) {
+    RawTlsServer server([closeNotify](SSL* ssl) {
+      RecvTlsHead(ssl);
+      const std::string response = "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n" + std::string(kBody);
+      std::size_t nbWritten = 0;
+      ASSERT_EQ(::SSL_write_ex(ssl, response.data(), response.size(), &nbWritten), 1);
+      if (closeNotify) {
+        EXPECT_GE(::SSL_shutdown(ssl), 0);
+      }
+    });
+    HttpClientConfig cfg;
+    cfg.tlsVerifyPeer = false;  // self-signed server cert
+    HttpClient client(cfg);
+    const auto result = client.get("https://127.0.0.1:" + std::to_string(server.port()) + "/");
+    if (closeNotify) {
+      ASSERT_TRUE(result) << ErrcToStr(result.error());
+      EXPECT_EQ(result->bodyInMemory(), kBody);
+    } else {
+      ASSERT_FALSE(result);
+      EXPECT_EQ(result.error(), HttpClientErrc::connectionClosed) << ErrcToStr(result.error());
+    }
+  }
+}
+
 // The TLS handshake of an upgrade is bounded by connectTimeout, then requestTimeout bounds the exchange from its end: a
 // handshake slower than requestTimeout leaves the exchange its whole time.
 TEST(HttpClientTlsRawServerTest, SlowTlsHandshakeOfAnUpgradeLeavesTheRequestTimeoutToTheExchange) {
@@ -995,12 +1017,7 @@ TEST(HttpClientTlsRawServerTest, SlowTlsHandshakeOfAnUpgradeLeavesTheRequestTime
       "HTTP/1.1 101 Switching Protocols\r\nUpgrade: tcp\r\nConnection: Upgrade\r\n\r\n";
   RawTlsServer server(
       [](SSL* ssl) {
-        std::string request;
-        char buf[1024];
-        for (std::size_t nbRead = 0; !request.contains(http::DoubleCRLF);) {
-          ASSERT_EQ(::SSL_read_ex(ssl, buf, sizeof(buf), &nbRead), 1);
-          request.append(buf, nbRead);
-        }
+        RecvTlsHead(ssl);
         std::size_t nbWritten = 0;
         ASSERT_EQ(::SSL_write_ex(ssl, kSwitching.data(), kSwitching.size(), &nbWritten), 1);
       },

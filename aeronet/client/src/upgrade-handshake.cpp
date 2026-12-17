@@ -311,14 +311,15 @@ void UpgradeHandshake::readResponse(HttpClient& client) {
   const HttpClientConfig& config = client.config();
   for (;;) {
     const TransportResult res = ReadAppend(_transport, _in, config.minReadChunkBytes);
-    bool eof = false;
+    InputEnd inputEnd = InputEnd::None;
     if (res.bytesProcessed == 0) {
       if (res.want == TransportHint::ReadReady || res.want == TransportHint::WriteReady) {
         // TLS may have to write before it reads again.
         _interest = InterestFor(res.want);
         return;
       }
-      eof = true;  // closed by the server, or failed: the parser tells whether the response is complete
+      // Closed by the server, or failed: the parser tells whether the response is complete, a failure ending no body.
+      inputEnd = InputEndOf(res.want);
     } else {
       exchangeProgressed(client);
     }
@@ -331,16 +332,19 @@ void UpgradeHandshake::readResponse(HttpClient& client) {
           .pTmp = &client._codec.decompressTmp,
       });
     }
-    switch (_parser.parse(_in, eof, _response, config.maxResponseBytes)) {
+    switch (_parser.parse(_in, inputEnd == InputEnd::Closed, _response, config.maxResponseBytes)) {
       case Http1ResponseParser::Status::NeedMore:
-        assert(!eof);  // once eof is set, the parser always resolves to a final status
-        continue;
-      case Http1ResponseParser::Status::Complete:
-        break;
+        if (inputEnd == InputEnd::None) {
+          continue;
+        }
+        assert(inputEnd == InputEnd::Failed);  // once eof is set, the parser always resolves to a final status
+        [[fallthrough]];
       case Http1ResponseParser::Status::Truncated:
         log::error("Upgrade handshake: {} closed the connection before the end of the response", _request.originKey());
         fail(HttpClientErrc::connectionClosed);
         return;
+      case Http1ResponseParser::Status::Complete:
+        break;
       case Http1ResponseParser::Status::TooLarge:
         log::error("Upgrade handshake: response of {} exceeds maxResponseBytes ({}) or the decompression limits",
                    _request.originKey(), config.maxResponseBytes);
