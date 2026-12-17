@@ -1,16 +1,19 @@
 #include "aeronet/tls-context.hpp"
 
+#include <openssl/asn1.h>  // ASN1_STRING_get0_data
 #include <openssl/crypto.h>
 #include <openssl/err.h>
-#include <openssl/evp.h>  // EVP_PKEY_free
+#include <openssl/evp.h>      // EVP_PKEY_free
+#include <openssl/obj_mac.h>  // NID_subject_alt_name
 #include <openssl/ocsp.h>
+#include <openssl/opensslv.h>  // OPENSSL_VERSION_NUMBER
 #include <openssl/prov_ssl.h>  // TLS1_2_VERSION
 #include <openssl/ssl.h>       // SSL_*, SSL_read/write, handshake, shutdown, SSL_CTX, SSL_get_error
 #include <openssl/tls1.h>      // TLS1_2_VERSION (for OpenSSL < 3.0, safe to include anyway)
 #include <openssl/types.h>     // SSL, SSL_CTX forward declarations
 #include <openssl/x509.h>
 #include <openssl/x509_vfy.h>  // X509_STORE_add_cert
-#include <openssl/x509v3.h>    // X509_check_host
+#include <openssl/x509v3.h>    // GENERAL_NAMES
 
 #include <algorithm>
 #include <cassert>
@@ -100,6 +103,37 @@ bool MatchesSniPattern(std::string_view pattern, bool wildcard, std::string_view
   const std::size_t prefixSize = serverName.size() - pattern.size();
   return !serverName.substr(0, prefixSize).contains('.') &&
          CaseInsensitiveEqual(serverName.substr(prefixSize), pattern);
+}
+
+// A DNS name of a certificate is a wildcard when its first label is "*" and two labels at least follow, as OpenSSL
+// checks it ("*.example.com", never "*.com").
+bool IsWildcardDnsName(std::string_view name) { return name.starts_with("*.") && name.substr(2).contains('.'); }
+
+// ASN1_STRING_length() is deprecated since OpenSSL 4.1, that adds ASN1_STRING_get_length().
+std::size_t Asn1StringSize(const ASN1_STRING* pStr) {
+#if OPENSSL_VERSION_NUMBER >= 0x40100000L
+  return ::ASN1_STRING_get_length(pStr);
+#else
+  return static_cast<std::size_t>(::ASN1_STRING_length(pStr));
+#endif
+}
+
+struct GeneralNamesFree {
+  void operator()(GENERAL_NAMES* pNames) const noexcept { ::GENERAL_NAMES_free(pNames); }
+};
+
+using GeneralNamesPtr = std::unique_ptr<GENERAL_NAMES, GeneralNamesFree>;
+
+// The subject alternative names of 'pCert', null when it has none.
+GeneralNamesPtr SubjectAltNames(const X509* pCert) {
+  int critical = 0;
+  GeneralNamesPtr names(
+      static_cast<GENERAL_NAMES*>(::X509_get_ext_d2i(pCert, NID_subject_alt_name, &critical, nullptr)));
+  // -1 means no such extension. Otherwise, it occurs more than once or could not be decoded (or allocated).
+  if (!names && critical != -1) {
+    throw std::runtime_error("Failed to read the subject alternative names of the TLS certificate");
+  }
+  return names;
 }
 
 // Fails the handshake of a server name refused by the strict SNI mode, flagging it on the TLS handshake observer of
@@ -490,10 +524,16 @@ TlsContext::TlsContext(const TLSConfig& cfg, std::shared_ptr<TlsTicketKeyStore> 
   ConfigureSessionResumption(ctx, cfg, _ticketKeyStore, sessionIdContext.data);
 
   const auto& sniCerts = cfg.sniCertificates();
-  if (!sniCerts.empty()) {
+  // In strict mode, the DNS names of the default certificate follow the routes, as routes without context.
+  GeneralNamesPtr defaultCertNames;
+  int nbDefaultCertNames = 0;
+  if (cfg.sniMustMatch) {
+    defaultCertNames = SubjectAltNames(::SSL_CTX_get0_certificate(ctx));
+    nbDefaultCertNames = defaultCertNames ? sk_GENERAL_NAME_num(defaultCertNames.get()) : 0;
+  }
+  if (!sniCerts.empty() || nbDefaultCertNames != 0) {
     // Keep _sniRoutes.charStorage: it already holds the default OCSP response and the input file paths.
-    _sniRoutes.routes = std::make_unique<SniRoute[]>(sniCerts.size());
-    _sniRoutes.nbRoutes = sniCerts.size();
+    _sniRoutes.routes = std::make_unique<SniRoute[]>(sniCerts.size() + static_cast<std::size_t>(nbDefaultCertNames));
     SniRoute* pRoute = _sniRoutes.routes.get();
     for (const auto& entry : sniCerts) {
       CtxPtr routeCtx{reinterpret_cast<ssl_ctx_st*>(::SSL_CTX_new(::TLS_server_method()))};
@@ -536,6 +576,22 @@ TlsContext::TlsContext(const TLSConfig& cfg, std::shared_ptr<TlsTicketKeyStore> 
       }
       ++pRoute;
     }
+    // The other kinds of names (IP address, e-mail) never match a server name.
+    for (int pos = 0; pos < nbDefaultCertNames; ++pos) {
+      int type = 0;
+      const auto* pValue = static_cast<const ASN1_STRING*>(
+          ::GENERAL_NAME_get0_value(sk_GENERAL_NAME_value(defaultCertNames.get(), pos), &type));
+      const std::size_t nameSize = type == GEN_DNS ? Asn1StringSize(pValue) : 0;
+      if (nameSize == 0) {
+        continue;
+      }
+      char* pName = _sniRoutes.charStorage.allocateAndDefaultConstruct(nameSize);
+      Copy(std::string_view(reinterpret_cast<const char*>(::ASN1_STRING_get0_data(pValue)), nameSize), pName);
+      pRoute->pattern = std::string_view(pName, nameSize);
+      pRoute->wildcard = IsWildcardDnsName(pRoute->pattern);
+      ++pRoute;
+    }
+    _sniRoutes.nbRoutes = static_cast<std::size_t>(pRoute - _sniRoutes.routes.get());
   }
   if (!sniCerts.empty() || cfg.sniMustMatch) {
     _sniRoutes.mustMatch = cfg.sniMustMatch;
@@ -798,29 +854,16 @@ int TlsContext::SelectSniRoute(SSL* ssl, int* alert, void* arg) {
   }
   for (const SniRoute& route : std::span<const SniRoute>(routes.routes.get(), routes.nbRoutes)) {
     if (MatchesSniPattern(route.pattern, route.wildcard, serverName)) {
-      auto* nextCtx = reinterpret_cast<SSL_CTX*>(route.ctx.get());
-      assert(nextCtx != nullptr);
-      // SSL_set_SSL_CTX should always succeed when both the SSL and CTX are valid.
-      [[maybe_unused]] auto* rc = ::SSL_set_SSL_CTX(ssl, nextCtx);
-      assert(rc != nullptr && "SSL_set_SSL_CTX failed during SNI routing");
+      // A route without context is a DNS name of the default certificate (strict mode), already in use.
+      if (route.ctx) {
+        // SSL_set_SSL_CTX should always succeed when both the SSL and CTX are valid.
+        [[maybe_unused]] auto* rc = ::SSL_set_SSL_CTX(ssl, reinterpret_cast<SSL_CTX*>(route.ctx.get()));
+        assert(rc != nullptr && "SSL_set_SSL_CTX failed during SNI routing");
+      }
       return SSL_TLSEXT_ERR_OK;
     }
   }
-  if (!routes.mustMatch) {
-    return SSL_TLSEXT_ERR_NOACK;
-  }
-  // The default certificate serves the DNS names of its subject alternative names, never its subject CN: modern clients
-  // ignore it, and so does the host name verification of OpenSSL since 4.1. An empty name (the client sent ".") would
-  // make X509_check_host() measure the original string.
-  X509* pDefaultCert = ::SSL_get_certificate(ssl);
-  assert(pDefaultCert != nullptr);
-  static constexpr unsigned int kHostCheckFlags =
-      X509_CHECK_FLAG_NEVER_CHECK_SUBJECT | X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS;
-  if (!serverName.empty() &&
-      ::X509_check_host(pDefaultCert, serverName.data(), serverName.size(), kHostCheckFlags, nullptr) == 1) {
-    return SSL_TLSEXT_ERR_OK;
-  }
-  return RejectServerName(ssl, alert, SSL_AD_UNRECOGNIZED_NAME);
+  return routes.mustMatch ? RejectServerName(ssl, alert, SSL_AD_UNRECOGNIZED_NAME) : SSL_TLSEXT_ERR_NOACK;
 }
 
 }  // namespace aeronet

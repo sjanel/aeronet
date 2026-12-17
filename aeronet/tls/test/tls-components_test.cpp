@@ -2888,6 +2888,38 @@ TEST(TlsContextTest, StrictSniMatchesAWildcardDefaultCertificateOnOneLabel) {
   }
 }
 
+TEST(TlsContextTest, StrictSniServesEveryDnsNameOfTheDefaultCertificateAndNothingElse) {
+  const auto certKey = test::MakeEphemeralCertKey(
+      "localhost", 3600, test::KeyAlgorithm::EcdsaP256,
+      "IP:127.0.0.1,DNS:example.com,email:admin@example.com,DNS:*.api.example.com,DNS:*.org");
+  TLSConfig cfg;
+  cfg.enabled = true;
+  cfg.withCertPem(certKey.first).withKeyPem(certKey.second).withTlsSniMustMatch();
+
+  for (const char* serverName : {"example.com", "EXAMPLE.com.", "v1.api.example.com"}) {
+    EXPECT_TRUE(HandshakeWithSni(cfg, serverName).ok) << serverName;
+  }
+  // Neither the subject CN, an IP address, an e-mail address, nor a wildcard followed by a single label.
+  for (const char* serverName : {"localhost", "127.0.0.1", "admin@example.com", "example.org", "api.example.com"}) {
+    const auto result = HandshakeWithSni(cfg, serverName);
+    EXPECT_FALSE(result.ok) << serverName;
+    EXPECT_TRUE(result.strictMismatch) << serverName;
+  }
+}
+
+TEST(TlsContextTest, StrictSniWithADefaultCertificateWithoutSubjectAltNamesOnlyServesTheRoutes) {
+  const auto& certificates = CertKeyCache::Get();
+  const auto certKey = test::MakeEphemeralCertKey("localhost", 3600, test::KeyAlgorithm::EcdsaP256, "");
+  TLSConfig cfg;
+  cfg.enabled = true;
+  cfg.withCertPem(certKey.first).withKeyPem(certKey.second).withTlsSniMustMatch();
+  EXPECT_FALSE(HandshakeWithSni(cfg, "localhost").ok);
+
+  cfg.withTlsSniCertificateMemory("api.example.com", certificates.serverA.first, certificates.serverA.second);
+  EXPECT_TRUE(HandshakeWithSni(cfg, "api.example.com").ok);
+  EXPECT_FALSE(HandshakeWithSni(cfg, "localhost").ok);
+}
+
 TEST(TlsContextTest, CipherPoliciesServeEcdsaCertificatesOverTls12) {
   const auto ecdsaCertKey = test::MakeEphemeralCertKey("localhost", 3600, test::KeyAlgorithm::EcdsaP256);
   for (auto policy :
@@ -3007,8 +3039,8 @@ TEST(TlsContextTest, CertificatesRejectedByTheSecurityLevelThrow) {
 
 #if AERONET_WANT_MALLOC_OVERRIDES
 TEST(TlsContextTest, EveryAllocationFailureDuringConstructionThrowsCleanly) {
-  // A certificate chain, a trusted certificate bundle and session tickets: the allocations of aeronet's own code.
-  // ECDSA certificates only: their parsing allocates much less than RSA ones.
+  // A certificate chain, a trusted certificate bundle, session tickets and the names of the certificate for strict SNI:
+  // the allocations of aeronet's own code. ECDSA certificates only: their parsing allocates much less than RSA ones.
   const auto chain = test::MakeCertificateChain("localhost");
   TLSConfig cfg;
   cfg.enabled = true;
@@ -3016,6 +3048,7 @@ TEST(TlsContextTest, EveryAllocationFailureDuringConstructionThrowsCleanly) {
   cfg.requestClientCert = true;
   cfg.withTlsTrustedClientCert(chain.rootCertPem + chain.intermediateCertPem);
   cfg.withTlsSessionTickets(true);
+  cfg.withTlsSniMustMatch();
   {
     // Lazy global initialization of OpenSSL (it would stay failed for the whole process).
     TlsContext warmUp(cfg);
