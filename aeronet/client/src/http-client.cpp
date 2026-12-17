@@ -1246,7 +1246,10 @@ HttpClientResult HttpClient::requestUncached(HttpRequest&& req, std::string_view
     }
 
     if (rewriteToGet) {
-      req.body(std::string_view{});
+      // Not body({}), which refuses to change a body after its trailers: the trailers go with the content.
+      if (req.hasBodyHeaders()) {
+        req.removeBodyAndItsHeaders();
+      }
       req.method(http::Method::GET);
       // A request without content must not carry the 100-continue expectation (RFC 9110 §10.1.1).
       req.headerRemoveLine(http::Expect);
