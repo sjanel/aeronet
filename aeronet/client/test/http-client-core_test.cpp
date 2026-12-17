@@ -3372,6 +3372,46 @@ TEST(HttpClientRawServerTest, KeepAliveOnSendsNoConnectionHeader) {
   EXPECT_FALSE(head.contains("connection:")) << head;
 }
 
+// RFC 9112 section 9.6: a request with the close option, in any of its Connection lines, is the last one of its
+// connection, even when the server keeps it open. Other options leave it reusable.
+TEST(HttpClientRawServerTest, UserConnectionCloseIsTheLastRequestOfTheConnection) {
+  struct Case {
+    std::string_view firstLine;
+    std::string_view secondLine;  // empty: a single Connection line
+    bool closes;
+  };
+  static constexpr Case kCases[]{
+      {"close", "", true},
+      {"Close", "", true},
+      {"x-custom , CLOSE", "", true},
+      {"x-custom", "close", true},
+      {"keep-alive", "", false},
+      {"x-custom", "keep-alive", false},
+      {"x-closed, unclose", "", false},
+  };
+  for (const Case& testCase : kCases) {
+    std::atomic<int> connections{0};
+    RawServer server([&connections](NativeHandle fd, int) {
+      ++connections;
+      while (!test::RecvHead(fd).empty()) {
+        SendAll(fd, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok");  // the connection stays open
+      }
+    });
+    HttpClient client;
+    auto req = client.makeRequest(http::Method::GET, MakeUrl(server.port()));
+    req.headerAddLine(http::Connection, testCase.firstLine);
+    if (!testCase.secondLine.empty()) {
+      req.headerAddLine(http::Connection, testCase.secondLine);
+    }
+    ASSERT_TRUE(client.request(req)) << testCase.firstLine;
+    EXPECT_EQ(HttpClientTest::IdleConnections(client), testCase.closes ? 0U : 1U) << testCase.firstLine;
+    const auto next = client.get(MakeUrl(server.port()));
+    ASSERT_TRUE(next) << testCase.firstLine;
+    EXPECT_EQ(next->bodyInMemory(), "ok");
+    EXPECT_EQ(connections.load(), testCase.closes ? 2 : 1) << testCase.firstLine;
+  }
+}
+
 namespace {
 
 // What a raw server received on its connections, recorded by its handler and read by the test once the server stopped.

@@ -16,6 +16,8 @@
 #include "aeronet/http-client-error.hpp"
 #include "aeronet/http-client.hpp"
 #include "aeronet/http-constants.hpp"
+#include "aeronet/http-header-value-reverse-tokens-iterator.hpp"
+#include "aeronet/http-header-view.hpp"
 #include "aeronet/http-message.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request.hpp"
@@ -86,6 +88,14 @@ void GrowReceiveBuffer(RawChars& buffer, std::size_t readBytes, std::size_t rema
   buffer.ensureAvailableCapacity(remaining < room - readBytes ? remaining + readBytes : room);
 }
 
+// Whether a Connection line of `req` holds the close option (RFC 9110 §7.6.1). Visits every line: slower than
+// hasHeader(), which tells first whether there is one.
+bool HasCloseOption(const HttpRequest& req) noexcept {
+  return std::ranges::any_of(req.headers(), [](http::HeaderView header) {
+    return header.name == http::Connection && http::HeaderValueListContainsCI(header.value, http::close);
+  });
+}
+
 }  // namespace
 
 // Writes the request of an HTTP/1.1 exchange while watching the connection for its response (RFC 9112 §9.5): a final
@@ -126,7 +136,10 @@ class ClientConnection::Http11RequestWriter {
     // RFC 9112 section 9.6: a client that does not keep its connections alive MUST send the "close" connection option.
     // It also lets the server close first, so that the TIME_WAIT state lands on its side instead of piling up on the
     // client ephemeral ports. The serialization of the chunked copy already writes it.
-    const bool addClose = !chunkedReq.has_value() && !config.keepAlive && !req.hasHeader(http::Connection);
+    const bool hasConnectionHeader = req.hasHeader(http::Connection);
+    const bool addClose = !chunkedReq.has_value() && !config.keepAlive && !hasConnectionHeader;
+    // A client sending the close option MUST NOT send another request on the connection (RFC 9112 section 9.6).
+    _closes = !config.keepAlive || (hasConnectionHeader && HasCloseOption(req));
     const std::string_view cookies = _client.requestCookies();
     if (addClose || !cookies.empty()) {
       // Into the request scratch buffer of the client, idle until the response phase. The request itself stays
@@ -153,6 +166,9 @@ class ClientConnection::Http11RequestWriter {
   // Whether the request was not written whole: stopped by a response or by the closing of the connection, or after a
   // failed write.
   [[nodiscard]] bool interrupted() const noexcept { return _interrupted; }
+
+  // Whether the request was the last one of the connection: it has the close option, or keep-alive is disabled.
+  [[nodiscard]] bool closes() const noexcept { return _closes; }
 
   // How the connection ended on the server side while the request was written, if it did.
   [[nodiscard]] InputEnd inputEnd() const noexcept { return _inputEnd; }
@@ -360,6 +376,7 @@ class ClientConnection::Http11RequestWriter {
   bool _watchResponse{true};
   bool _interrupted{false};
   bool _writeFailed{false};
+  bool _closes{false};
 };
 
 HttpClientResult ClientConnection::exchangeForHttp11(HttpClient& client, Transport& transport, NativeHandle fd,
@@ -505,7 +522,7 @@ HttpClientResult ClientConnection::exchangeForHttp11(HttpClient& client, Transpo
   // like the ones following it in the receive buffer (see Http1ResponseParser::keepAlive()). The ones still in the
   // socket are found by the probe of the idle connection before its reuse. A request not written whole leaves the
   // server expecting its end.
-  _keepAlive = parser.keepAlive() && !transport.hasPendingReadData() && !writer.interrupted();
+  _keepAlive = parser.keepAlive() && !transport.hasPendingReadData() && !writer.interrupted() && !writer.closes();
   return resp;
 }
 
