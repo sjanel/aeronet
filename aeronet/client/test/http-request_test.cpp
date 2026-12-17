@@ -1563,6 +1563,43 @@ TEST_F(HttpRequestTest, ResolveRedirectRelativeWithQuestionMarkNonEmptyPath) {
   EXPECT_EQ(req.target(), "/y?q=1");
 }
 
+// A "://" after the first '/', '?' or '#' does not make a reference absolute.
+TEST_F(HttpRequestTest, ResolveRedirectRelativeHoldingASchemeSeparator) {
+  struct Redirect {
+    std::string_view location;
+    std::string_view target;
+  };
+  static constexpr Redirect kRedirects[]{
+      {"/login?next=https://other.com/y", "/login?next=https://other.com/y"},
+      {"?next=http://other.com", "/dir/page?next=http://other.com"},
+      {"next/http://other.com", "/dir/next/http://other.com"},
+      {"#https://other.com", "/dir/page?q=1"},
+  };
+  for (bool withProxy : {false, true}) {
+    if (withProxy) {
+      config.withProxy("http://proxy.example.com:8080");
+    }
+    for (const Redirect& redirect : kRedirects) {
+      SCOPED_TRACE(redirect.location);
+      auto req = makeRequest(http::Method::GET, "http://example.com/dir/page?q=1");
+      EXPECT_EQ(ResolveRedirectOutcome(req, redirect.location), RedirectOutcome::SameOrigin);
+      EXPECT_EQ(req.originKey(), "http://example.com:80");
+      EXPECT_EQ(req.target(), (withProxy ? "http://example.com:80" : "") + std::string(redirect.target));
+    }
+  }
+}
+
+// A ':' before the first '/', '?' or '#' ends a scheme, not followed by "//" or other than http(s) here.
+TEST_F(HttpRequestTest, ResolveRedirectRejectsOtherSchemes) {
+  auto req = makeRequest(http::Method::GET, "http://example.com/dir/page");
+  const HttpRequest before = req;
+  for (std::string_view location : {"ftp://other.com/y", "mailto:a@other.com", "http:/y", "https:y", "a:b/c?d=e://f"}) {
+    SCOPED_TRACE(location);
+    EXPECT_EQ(ResolveRedirectOutcome(req, location), RedirectOutcome::Invalid);
+    ExpectSameRequest(req, before);
+  }
+}
+
 // A query reference replaces the query of the target (RFC 3986 §5.2.2).
 TEST_F(HttpRequestTest, ResolveRedirectQueryReplacesTheQuery) {
   auto req = makeRequest(http::Method::GET, "https://example.com/x?old=1");
