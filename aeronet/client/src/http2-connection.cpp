@@ -397,9 +397,10 @@ class Http2ClientEngine : private EventSink {
       }
 
       // 1xx interim block: skip it and await the final response headers, which cannot follow an interim block ending
-      // the stream (RFC 9113 §8.1)
+      // the stream (RFC 9113 §8.1). HTTP/2 has no 101 (Switching Protocols) (RFC 9113 §8.6): it makes the response
+      // malformed, as for nghttp2, instead of being skipped as an interim response.
       if (statusCode < 200) {
-        if (statusCode < 100 || endStream) {
+        if (statusCode < 100 || statusCode == http::StatusCodeSwitchingProtocols || endStream) {
           log::error("HTTP/2 client: invalid interim response {} on stream {}{}", statusValue, streamId,
                      endStream ? " (it ends the stream)" : "");
           setFailure(Failure::Malformed);

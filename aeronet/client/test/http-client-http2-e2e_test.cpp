@@ -450,6 +450,7 @@ class LoopbackHttp2Transport final : public TransportBackend<LoopbackHttp2Transp
     InvalidStatus3,
     InvalidStatus4,
     InterimEndingTheStream,
+    SwitchingProtocolsThenOk,
     InterimThenOk,
     EmptyData,
     NoContentType,
@@ -557,6 +558,12 @@ class LoopbackHttp2Transport final : public TransportBackend<LoopbackHttp2Transp
         // No final response can follow (RFC 9113 §8.1).
         EXPECT_EQ(_server.sendHeaders(streamId, http::StatusCodeEarlyHints, HeadersView{}, true),
                   http2::ErrorCode::NoError);
+        break;
+      case ResponseMode::SwitchingProtocolsThenOk:
+        // HTTP/2 has no 101 (RFC 9113 §8.6): the valid final response after it does not make it an interim one.
+        EXPECT_EQ(_server.sendHeaders(streamId, http::StatusCodeSwitchingProtocols, HeadersView{}, false),
+                  http2::ErrorCode::NoError);
+        EXPECT_EQ(_server.sendHeaders(streamId, http::StatusCodeOK, HeadersView{}, true), http2::ErrorCode::NoError);
         break;
       case ResponseMode::InterimThenOk:
         EXPECT_EQ(_server.sendHeaders(streamId, http::StatusCodeContinue, HeadersView{}, false),
@@ -907,6 +914,7 @@ TEST(HttpClientHttp2TransportTest, MissingAndInvalidStatusAreMalformedResponses)
            LoopbackHttp2Transport::ResponseMode::InvalidStatus3,
            LoopbackHttp2Transport::ResponseMode::InvalidStatus4,
            LoopbackHttp2Transport::ResponseMode::InterimEndingTheStream,
+           LoopbackHttp2Transport::ResponseMode::SwitchingProtocolsThenOk,
        }) {
     LoopbackHttp2Transport transport(config.http2, mode);
     internal::ClientConnection connection(config);
