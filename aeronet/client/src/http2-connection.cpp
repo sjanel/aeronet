@@ -433,11 +433,18 @@ class Http2ClientEngine : private EventSink {
     }
     _receivedBytes += decodedHeaders.namesAndValuesSize;
 
-    // Regular header and trailer values are preserved, except Content-Type and Content-Length which HttpResponse
-    // reconstructs via body(), mirroring the HTTP/1.1 response parser: those of a response without content describe the
-    // content of another response (RFC 9110 §8.6, §9.3.2), and are kept as received. Names are normalized to
-    // lower-case. The decoded views only live for this callback, so values are copied.
-    const bool keepBodyHeaders = finalHead && _bodyless;
+    if (!finalHead) {
+      // Trailers, which end the stream, are discarded as by the HTTP/1.1 response parser: a recipient must not merge
+      // them into the head (RFC 9110 §6.5.2), where a content-type or content-encoding trailer would replace the
+      // description of the body, and set-cookie or location ones would reach the cookie jar and the redirects.
+      endResponse(streamId);
+      return;
+    }
+
+    // Regular header values are preserved, except Content-Type and Content-Length which HttpResponse reconstructs via
+    // body(), mirroring the HTTP/1.1 response parser: those of a response without content describe the content of
+    // another response (RFC 9110 §8.6, §9.3.2), and are kept as received. Names are normalized to lower-case. The
+    // decoded views only live for this callback, so values are copied.
     for (const auto& [name, value] : decodedHeaders.headers) {
       assert(!name.empty());
 
@@ -446,13 +453,13 @@ class Http2ClientEngine : private EventSink {
         if (!IsValidContentType(value)) {
           continue;
         }
-        if (!keepBodyHeaders) {
+        if (!_bodyless) {
           _contentType.assign(value);
           continue;
         }
       } else if (name == http::ContentLength) {
-        if (!keepBodyHeaders) {
-          if (finalHead && !parseContentLength(streamId, value)) {
+        if (!_bodyless) {
+          if (!parseContentLength(streamId, value)) {
             return;
           }
           continue;
@@ -480,12 +487,10 @@ class Http2ClientEngine : private EventSink {
       ::aeronet::internal::HttpResponseAccess::HeaderAddLineUnchecked(*_resp, LowerAsciiKey{name}, value);
     }
     if (endStream) {
-      endResponse(streamId);  // response (or its trailers block) carried END_STREAM
+      endResponse(streamId);  // response head carrying END_STREAM
     } else if (_streamer != nullptr && !_bodyless) {
-      // Final response head of a sink request (trailers end the stream), with a body to come: deliver it as it arrives,
-      // unless it is buffered. A response without content is received whole, even when its HEADERS frame does not end
-      // the stream.
-      assert(finalHead);
+      // Final response head of a sink request, with a body to come: deliver it as it arrives, unless it is buffered. A
+      // response without content is received whole, even when its HEADERS frame does not end the stream.
       if (_streamer->startResponse(*_resp, {.contentType = _contentType, .size = _contentLength}, _streamingBody) !=
           HttpClientErrc::noError) {
         setFailure(Failure::Sink);

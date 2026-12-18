@@ -37,7 +37,7 @@ Sorted by category, then by priority.
 
 #### HTTP and WebSocket clients
 
-- **`TE: trailers`**: a client config flag to send it (`TE` is reserved today), with `Connection: TE` in HTTP/1.1.
+- **`TE: trailers`**: a client config flag to send it (`TE` is reserved today), with `Connection: TE` in HTTP/1.1, and the trailers of the responses kept apart from their headers (`trailers()` of the `HttpResponse`), discarded today.
 - **Cancel an exchange from another thread** (today only a `ResponseBodySink` or `inactivityTimeout` stop one).
 - **Client telemetry**: pool hits and misses, retries, cache hits, redirects, decompression, through `TelemetryContext`.
 - **Cookie jar** ([today](modules/http-client.md#cookies) in memory only): Netscape `cookies.txt` import and export; the public suffix list (optional libpsl) behind `RegistrableDomain()`, and same-site checks on registrable domains.

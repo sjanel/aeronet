@@ -142,7 +142,8 @@ struct PageRequestContext {
 // reconstructed via body(), and chunked framing is de-framed away. A decoded body (see HttpClientConfig::decompression)
 // has its Content-Encoding header replaced by x-aeronet-original-encoding (same value), and its size before decoding in
 // x-aeronet-original-encoded-length. Every other header (Connection, Date, Trailer, Upgrade, Location, ETag,
-// Set-Cookie, custom ...) is available as usual, with its field name in lower-case.
+// Set-Cookie, custom ...) is available as usual, with its field name in lower-case. The trailers of a response are
+// discarded: a recipient must not merge them into its headers (RFC 9110 §6.5.2).
 //
 // Thread-safety: a single HttpClient instance is NOT thread-safe (it owns one event loop and a
 // connection pool). Use one instance per thread, or guard externally.
