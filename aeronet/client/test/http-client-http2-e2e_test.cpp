@@ -247,6 +247,7 @@ class ScriptedHttp2Transport final : public TransportBackend<ScriptedHttp2Transp
     WriteWriteReady,
     ReadWriteReady,
     RespondWithField,
+    RespondWithData,                // a final head, then one DATA frame (see Response)
     DataWithoutHeaders,             // DATA ending the stream, no HEADERS at all
     EmptyDataWithoutHeaders,        // an empty DATA ending the stream, no HEADERS at all
     DataAfterInterimHead,           // a 103, DATA, then the final 200 and its body
@@ -316,6 +317,25 @@ class ScriptedHttp2Transport final : public TransportBackend<ScriptedHttp2Transp
     if (inTrailers) {
       addHeadersFrame(trailers, endStream);
     }
+  }
+
+  // A final response: its head (the :status, then the fields), not ending the stream, then one DATA frame.
+  struct Response {
+    std::string_view status;
+    std::span<const http::HeaderView> fields;
+    std::string_view data;
+    bool dataEndsStream;
+  };
+
+  explicit ScriptedHttp2Transport(const Response& response) : _action(Action::RespondWithData) {
+    addSettings();
+
+    RawBytes head = StatusBlock(response.status);
+    for (const http::HeaderView& field : response.fields) {
+      http2::AppendLiteralField(head, field.name, field.value);
+    }
+    addHeadersFrame(head, /*endStream=*/false);
+    addDataFrame(response.data, response.dataEndsStream);
   }
 
   TransportResult read(char* buf, std::size_t len) {
@@ -614,8 +634,8 @@ class LoopbackHttp2Transport final : public TransportBackend<LoopbackHttp2Transp
   bool _idleWouldBlock{false};
 };
 
-HttpRequest MakeFinalizedHttp2Request(HttpClient& client) {
-  auto req = client.makeRequest(http::Method::GET, "http://example.test/resource");
+HttpRequest MakeFinalizedHttp2Request(HttpClient& client, http::Method method = http::Method::GET) {
+  auto req = client.makeRequest(method, "http://example.test/resource");
   HttpRequestTest::Finalize(req);
   return req;
 }
@@ -798,7 +818,7 @@ class StalledWriteTransport final : public TransportBackend<StalledWriteTranspor
     return {data.size(), TransportHint::None};
   }
 
-  static TransportResult write(std::string_view) noexcept { return {0, TransportHint::WriteReady}; }
+  static TransportResult write(std::string_view /*data*/) noexcept { return {0, TransportHint::WriteReady}; }
 
   static bool hasPendingReadData() noexcept { return false; }
 
@@ -1012,6 +1032,72 @@ TEST(HttpClientHttp2TransportTest, DataBeforeTheFinalHeadIsAMalformedResponse) {
     }
     EXPECT_TRUE(connection.keepAlive());  // the malformed response only concerns its stream
     EXPECT_EQ(transport.written().ends_with(protocolErrorResetView), testCase.streamOpen);
+  }
+}
+
+// RFC 9110 §6.4.1 and RFC 9113 §8.1.1: the response to a HEAD request, a 204 and a 304 have no content, whatever their
+// content-length, even when their HEADERS frame does not end the stream. DATA holding content makes the response
+// malformed: it was installed as its body, next to the content-type and content-length received, which describe
+// another response (the response then had two of each). A stream still open is reset with PROTOCOL_ERROR. An empty
+// DATA frame ending the stream completes the response, its content-type and content-length kept as received.
+TEST(HttpClientHttp2TransportTest, DataOnAResponseWithoutContentIsAMalformedResponse) {
+  HttpClientConfig config;
+  config.withHttpVersion(HttpVersionMode::Http2);
+  HttpClient client(config);
+
+  RawBytes protocolErrorReset;
+  http2::WriteRstStreamFrame(protocolErrorReset, 1, http2::ErrorCode::ProtocolError);
+  const std::string_view protocolErrorResetView(reinterpret_cast<const char*>(protocolErrorReset.data()),
+                                                protocolErrorReset.size());
+
+  static constexpr http::HeaderView kBodyFields[]{{"content-type", "text/html"}, {"content-length", "10"}};
+  struct Case {
+    http::Method method;
+    http::StatusCode status;
+    std::span<const http::HeaderView> fields;
+  };
+  struct Data {
+    std::string_view payload;
+    bool endsStream;
+  };
+  for (const Case& testCase : {
+           Case{http::Method::HEAD, http::StatusCodeOK, kBodyFields},
+           Case{http::Method::GET, http::StatusCodeNoContent, {}},
+           Case{http::Method::GET, http::StatusCodeNotModified, kBodyFields},
+       }) {
+    for (const Data& data : {Data{"", true}, Data{"hello", true}, Data{"hello", false}}) {
+      SCOPED_TRACE(testing::Message() << testCase.status << " with " << data.payload.size() << " bytes of DATA"
+                                      << (data.endsStream ? " ending the stream" : ""));
+      HttpRequest req = MakeFinalizedHttp2Request(client, testCase.method);
+      const std::string status = std::to_string(testCase.status);
+      ScriptedHttp2Transport transport(
+          {.status = status, .fields = testCase.fields, .data = data.payload, .dataEndsStream = data.endsStream});
+      internal::ClientConnection connection(config);
+      bool requestSent = false;
+
+      test::LogCapture capture;
+      auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+      const std::string logs = capture.take();
+
+      EXPECT_TRUE(connection.keepAlive());  // a malformed response only concerns its stream
+      if (data.payload.empty()) {
+        ASSERT_TRUE(result) << ErrcToStr(result.error());
+        EXPECT_EQ(result->status(), testCase.status);
+        EXPECT_FALSE(result->hasBody());
+        const bool withBodyFields = !testCase.fields.empty();
+        EXPECT_EQ(result->headerValue(http::ContentType),
+                  withBodyFields ? std::optional<std::string_view>("text/html") : std::nullopt);
+        EXPECT_EQ(result->headerValue(http::ContentLength),
+                  withBodyFields ? std::optional<std::string_view>("10") : std::nullopt);
+        continue;
+      }
+      ASSERT_FALSE(result);
+      EXPECT_EQ(result.error(), HttpClientErrc::malformedResponse);
+      if constexpr (test::LogCapture::kCapturesLogs) {
+        EXPECT_TRUE(logs.contains("of a response without content")) << logs;
+      }
+      EXPECT_EQ(transport.written().ends_with(protocolErrorResetView), !data.endsStream);
+    }
   }
 }
 
@@ -2312,6 +2398,20 @@ constexpr uint32_t kEarlyDataFrameSize = 16384;  // the default SETTINGS_MAX_FRA
 constexpr std::size_t kNbEarlyDataFrames = 60;   // 960 KiB: within the 1 MiB receive windows of the client
 constexpr uint32_t kLargeUploadWindow = 16U << 20U;
 
+// Serves the h2c connection 'fd' of a raw server: once the head of the request arrived (the client writes its
+// connection preface and the head of its request before any body), sends 'frames', then reads until the client closes
+// the connection.
+void RespondWith(NativeHandle fd, std::span<const std::byte> frames) {
+  char buf[16384];
+  if (!test::WaitReadable(fd, 5000) || ::recv(fd, buf, static_cast<int>(sizeof(buf)), 0) <= 0) {
+    ADD_FAILURE() << "no request";
+    return;
+  }
+  SendAll(fd, frames);
+  while (test::WaitReadable(fd, 5000) && ::recv(fd, buf, static_cast<int>(sizeof(buf)), 0) > 0) {
+  }
+}
+
 // Serves the h2c connection 'fd' of a raw server writing a 200 response larger than its send buffer before it reads the
 // request body: once the head of the request arrived, it writes the whole response, then reads until the client closes
 // the connection. Its windows let the client upload kLargeUploadWindow bytes without waiting for credit.
@@ -2337,16 +2437,7 @@ void RespondBeforeReadingTheUpload(NativeHandle fd) {
                       frameNb == kNbEarlyDataFrames ? http2::FrameFlags::DataEndStream : 0, 1, kEarlyDataFrameSize);
     response.unchecked_append(std::as_bytes(std::span<const char>(payload)));
   }
-
-  char buf[16384];
-  // The client writes its connection preface and the head of its request before the body.
-  if (!test::WaitReadable(fd, 5000) || ::recv(fd, buf, static_cast<int>(sizeof(buf)), 0) <= 0) {
-    ADD_FAILURE() << "no request";
-    return;
-  }
-  SendAll(fd, response);
-  while (test::WaitReadable(fd, 5000) && ::recv(fd, buf, static_cast<int>(sizeof(buf)), 0) > 0) {
-  }
+  RespondWith(fd, response);
 }
 
 }  // namespace
@@ -2375,6 +2466,77 @@ TEST(HttpClientHttp2E2ETest, ResponseWrittenBeforeReadingTheUploadIsReadDuringIt
     const std::string_view received = toSink ? std::string_view(sink.body) : result->bodyInMemory();
     EXPECT_EQ(received.size(), expected.size());
     EXPECT_TRUE(received == expected);
+  }
+}
+
+namespace {
+
+// The frames of a raw h2c server answering stream 1: its SETTINGS and the acknowledgment of those of the client, a
+// head holding 'status' and 'fields' that does not end the stream, then a DATA frame holding 'data' that ends it.
+RawBytes HeadThenDataResponse(std::string_view status, std::span<const http::HeaderView> fields,
+                              std::string_view data) {
+  RawBytes frames;
+  http2::WriteSettingsFrame(frames, std::span<const http2::SettingsEntry>{});
+  http2::WriteSettingsAckFrame(frames);
+  RawBytes head;
+  http2::AppendLiteralField(head, http::PseudoHeaderStatus, status);
+  for (const http::HeaderView& field : fields) {
+    http2::AppendLiteralField(head, field.name, field.value);
+  }
+  http2::WriteFrame(frames, http2::FrameType::Headers,
+                    http2::ComputeHeaderFrameFlags(/*endStream=*/false, /*endHeaders=*/true), 1,
+                    static_cast<uint32_t>(head.size()));
+  frames.unchecked_append(head);
+  http2::WriteFrame(frames, http2::FrameType::Data, http2::FrameFlags::DataEndStream, 1,
+                    static_cast<uint32_t>(data.size()));
+  frames.unchecked_append(std::as_bytes(std::span<const char>(data)));
+  return frames;
+}
+
+}  // namespace
+
+// A sink receives a response without content (to a HEAD request, a 204, a 304) whole, as over HTTP/1.1, also when its
+// HEADERS frame does not end the stream: without body size nor content-type, its content-encoding kept as received
+// (it describes another response, here with a coding the client cannot decode). DATA holding content makes the
+// response malformed before the sink sees anything (RFC 9113 §8.1.1): it was delivered as its body.
+TEST(HttpClientHttp2E2ETest, SinkGetsResponsesWithoutContentWhole) {
+  static constexpr http::HeaderView kBodyFields[]{
+      {"content-type", "text/html"}, {"content-length", "42"}, {"content-encoding", "x-unknown"}};
+  struct Case {
+    http::Method method;
+    http::StatusCode status;
+  };
+  for (const Case& testCase : {
+           Case{http::Method::HEAD, http::StatusCodeOK},
+           Case{http::Method::GET, http::StatusCodeNoContent},
+           Case{http::Method::GET, http::StatusCodeNotModified},
+       }) {
+    for (const std::string_view data : {std::string_view{}, std::string_view{"abc"}}) {
+      SCOPED_TRACE(testing::Message() << testCase.status << " with " << data.size() << " bytes of DATA");
+      const RawBytes frames = HeadThenDataResponse(std::to_string(testCase.status), kBodyFields, data);
+      const test::RawServer server([&frames](NativeHandle fd, int) { RespondWith(fd, frames); });
+      HttpClient client = MakeHttp2Client();
+      test::CollectingBodySink sink;
+
+      const auto result = client.request(
+          client.makeRequest(testCase.method, "http://127.0.0.1:" + std::to_string(server.port()) + "/"), sink);
+
+      if (!data.empty()) {
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), HttpClientErrc::malformedResponse);
+        EXPECT_EQ(sink.headCalls, 0U);
+        continue;
+      }
+      ASSERT_TRUE(result) << ErrcToStr(result.error());
+      EXPECT_EQ(result->status(), testCase.status);
+      EXPECT_EQ(result->headerValueOrEmpty(http::ContentLength), "42");
+      EXPECT_EQ(sink.headCalls, 1U);
+      EXPECT_EQ(sink.status, testCase.status);
+      EXPECT_EQ(sink.bodySize, 0U);
+      EXPECT_TRUE(sink.contentType.empty());
+      EXPECT_EQ(sink.contentEncoding, "x-unknown");
+      EXPECT_EQ(sink.bodyCalls, 0U);
+    }
   }
 }
 
