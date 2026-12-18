@@ -185,6 +185,8 @@ std::string MakeOcspResponseDer(int status) {
   return {reinterpret_cast<const char*>(owned.get()), static_cast<std::size_t>(size)};
 }
 
+// OpenSSL 4 never staples an OCSP response for a self-signed certificate: the stapling tests serve the CA-signed leaf
+// of test::MakeCertificateChain. This response has no BasicOCSPResponse, so OpenSSL does not match it to the leaf.
 std::string MakeSuccessfulOcspResponseDer() { return MakeOcspResponseDer(OCSP_RESPONSE_STATUS_SUCCESSFUL); }
 
 // A CRL signed by 'issuer' {certificate, key}, revoking 'revokedCertPem' unless empty. A CA issues the revoked
@@ -416,7 +418,9 @@ TEST(TlsContextTest, StaplesCachedOcspResponseWhenClientRequestsIt) {
   const std::string responseDer = MakeSuccessfulOcspResponseDer();
   test::ScopedTempDir tmpDir;
   test::ScopedTempFile responseFile(tmpDir, responseDer);
+  const auto chain = test::MakeCertificateChain("localhost");
   TLSConfig cfg = MakeTlsConfig({"http/1.1"}, false);
+  cfg.withCertPem(chain.leafCertPem).withKeyPem(chain.leafKeyPem);
   cfg.withTlsOcspStapleFile(responseFile.filePath().string());
   SslTestPair pair(std::move(cfg), {"http/1.1"});
   ASSERT_EQ(::SSL_set_tlsext_status_type(pair.clientSsl.get(), TLSEXT_STATUSTYPE_ocsp), 1);
@@ -455,9 +459,9 @@ TEST(TlsContextTest, SniRouteCachesItsOwnOcspResponse) {
   const std::string responseDer = MakeSuccessfulOcspResponseDer();
   test::ScopedTempDir tmpDir;
   test::ScopedTempFile responseFile(tmpDir, responseDer);
-  auto sniCert = CertKeyCache::Get().serverA;
+  const auto sniChain = test::MakeCertificateChain("api.example.com");
   TLSConfig cfg = MakeTlsConfig({"http/1.1"}, false);
-  cfg.withTlsSniCertificateMemory("api.example.com", sniCert.first, sniCert.second)
+  cfg.withTlsSniCertificateMemory("api.example.com", sniChain.leafCertPem, sniChain.leafKeyPem)
       .withTlsSniOcspStapleFile("api.example.com", responseFile.filePath().string());
   SslTestPair pair(std::move(cfg), {"http/1.1"});
   ASSERT_EQ(::SSL_set_tlsext_host_name(pair.clientSsl.get(), "api.example.com"), 1);
@@ -477,7 +481,9 @@ TEST(TlsContextTest, DefaultOcspResponseIsKeptWithSniCertificates) {
   test::ScopedTempDir tmpDir;
   test::ScopedTempFile responseFile(tmpDir, responseDer);
   auto sniCert = CertKeyCache::Get().serverA;
+  const auto chain = test::MakeCertificateChain("localhost");
   TLSConfig cfg = MakeTlsConfig({"http/1.1"}, false);
+  cfg.withCertPem(chain.leafCertPem).withKeyPem(chain.leafKeyPem);
   cfg.withTlsOcspStapleFile(responseFile.filePath().string());
   cfg.withTlsSniCertificateMemory("api.example.com", sniCert.first, sniCert.second);
   SslTestPair pair(std::move(cfg), {"http/1.1"});
