@@ -10,6 +10,7 @@
 #include "aeronet/http-client-codec.hpp"
 #include "aeronet/http-client-config.hpp"
 #include "aeronet/http-client-error.hpp"
+#include "aeronet/http-codec.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-header-value-reverse-tokens-iterator.hpp"
 #include "aeronet/http-response.hpp"
@@ -68,6 +69,7 @@ void ResponseStreamer::beginExchange(bool redirectFollowed, bool statusRetried, 
   _decodedBytes = 0;
   _error = HttpClientErrc::noError;
   _encoding = Encoding::none;
+  _encodedLengthAtEnd = false;
   _bufferedBody = {};
   _bufferRedirects = redirectFollowed;
   _bufferRetries = statusRetried;
@@ -138,10 +140,14 @@ HttpClientErrc ResponseStreamer::startResponse(HttpResponse& head, ResponseBodyI
       default:
         break;
     }
+    // The sink receives the decoded body, the head telling how it was received. Its Content-Length counts the coded
+    // bytes, which are otherwise only known at the end (see finish()).
+    const std::size_t encodedLength = body.sizeKnown() ? body.size : 0;
+    _encodedLengthAtEnd = !body.sizeKnown();
     if (_encoding != Encoding::none) {
-      body.size = ResponseBodyInfo::kUnknownSize;  // the Content-Length counts the coded bytes
+      body.size = ResponseBodyInfo::kUnknownSize;  // the size of the decoded body is not known in advance
     }
-    head.headerRemoveLine(http::ContentEncoding);  // the sink receives the decoded body
+    HttpCodec::RecordOriginalEncoding(head, contentEncoding, encodedLength);
   }
   if (body.contentType.empty()) {
     body.contentType = http::ContentTypeApplicationOctetStream;
@@ -233,6 +239,7 @@ bool ResponseStreamer::decode(std::string_view chunk, bool finalChunk) {
 bool ResponseStreamer::feed(std::string_view data) {
   assert(!data.empty());
   if (_encoding == Encoding::none) {
+    _compressedBytes += data.size();
     return deliver(data);
   }
   RawChars& out = _pCodec->decompressOut;
@@ -240,11 +247,18 @@ bool ResponseStreamer::feed(std::string_view data) {
   return decode(data, false) && (out.empty() || deliver(out));
 }
 
-bool ResponseStreamer::finish() {
+bool ResponseStreamer::finish(HttpResponse& head) {
   // Nothing to check for an identity body, or an empty content-coded one. Otherwise, all the received bytes are
   // decoded already: an empty final chunk checks that they complete the coded stream, and the expansion ratio of the
   // whole body.
-  return _encoding == Encoding::none || _compressedBytes == 0 || decode({}, true);
+  if (_encoding != Encoding::none && _compressedBytes != 0 && !decode({}, true)) {
+    return false;
+  }
+  if (_encodedLengthAtEnd && _compressedBytes != 0) {
+    // The head has no body: the line is appended cheaply.
+    head.headerAddLine(http::OriginalEncodedLengthHeaderName, _compressedBytes);
+  }
+  return true;
 }
 
 void ResponseStreamer::setBufferedBody(std::string_view body, std::string_view contentType) {

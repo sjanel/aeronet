@@ -23,7 +23,7 @@ struct ResponseBodyInfo {
   // Exact number of bytes onBody() will deliver: the Content-Length of a body delivered as received (no content
   // coding, or decompression disabled), the size of a body buffered before its delivery, 0 for an empty body.
   // kUnknownSize when the body is chunked, delimited by the closing of the connection, or decoded as it arrives (its
-  // Content-Length then counts the coded bytes).
+  // Content-Length then counts the coded bytes, given by the x-aeronet-original-encoded-length header of the head).
   std::size_t size{kUnknownSize};
 };
 
@@ -44,11 +44,16 @@ class ResponseBodySink {
 
   // Called once, before any body byte, with the status and headers of the final response (without body), and the
   // description of its body. Return false to stop the transfer: the request then fails with HttpClientErrc::aborted.
+  // The head of a decoded body has x-aeronet-original-encoding instead of Content-Encoding and, unless the body is
+  // empty, the number of bytes received before decoding in x-aeronet-original-encoded-length when known in advance:
+  // always for a body decoded whole (stacked codings), from its Content-Length for one decoded as it arrives.
+  // Otherwise, only the HttpResponse returned by HttpClient::request() has it, once the body is complete.
   virtual bool onHead(const HttpResponse& head, const ResponseBodyInfo& body) = 0;
 
-  // Called with each consecutive piece of the body, de-chunked and decoded like a buffered body (Content-Encoding is
-  // then absent from the head). Never called with an empty piece. The view is only valid during the call. Return false
-  // to stop the transfer: the request then fails with HttpClientErrc::aborted.
+  // Called with each consecutive piece of the body, de-chunked and decoded like a buffered body (see
+  // HttpClientConfig::decompression and onHead() for the headers telling the coding of the received body). Never called
+  // with an empty piece. The view is only valid during the call. Return false to stop the transfer: the request then
+  // fails with HttpClientErrc::aborted.
   virtual bool onBody(std::string_view chunk) = 0;
 
  protected:

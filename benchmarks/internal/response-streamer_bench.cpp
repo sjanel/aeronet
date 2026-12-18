@@ -76,7 +76,7 @@ void BM_StreamDecodedBody(benchmark::State& state) {
         return;
       }
     }
-    if (!streamer.finish()) {
+    if (!streamer.finish(head)) {
       state.SkipWithError("incomplete coded body");
       return;
     }

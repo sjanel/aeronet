@@ -208,10 +208,14 @@ class HttpClientConfig {
   //
   // Reuses the very same DecompressionConfig knobs as the server's inbound request decompression
   // (size caps, ratio guards, streaming threshold, ...). When enabled (the default whenever at least
-  // one codec is compiled in) the client transparently decodes a Content-Encoding'd response body,
-  // replaces it with the decoded bytes and drops the Content-Encoding header. In addition, unless the
-  // user provides an explicit defaultAcceptEncoding, the client advertises the codecs it can decode in
-  // the Accept-Encoding request header so origins know they may compress.
+  // one codec is compiled in) the client transparently decodes a Content-Encoding'd response body and
+  // replaces it with the decoded bytes. Like the server for a decoded request body, it replaces the
+  // Content-Encoding header by 'x-aeronet-original-encoding' (its value, lower-cased, stacked codings as
+  // received), and tells the number of body bytes received before decoding in
+  // 'x-aeronet-original-encoded-length' (absent for an empty body). Disabled, the body and the
+  // Content-Encoding header are left as received. In addition, unless the user provides an explicit
+  // defaultAcceptEncoding, the client advertises the codecs it can decode in the Accept-Encoding request
+  // header so origins know they may compress.
   DecompressionConfig decompression;
 
   // --- Automatic request body compression (large outbound payloads, e.g. big POST/PUT) ---

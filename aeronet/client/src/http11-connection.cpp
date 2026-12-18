@@ -583,7 +583,7 @@ HttpClientResult ClientConnection::exchangeForHttp11(HttpClient& client, Transpo
       return std::unexpected(HttpClientErrc::malformedResponse);
   }
   if (parser.streaming()) {
-    if (!streamer.finish()) {
+    if (!streamer.finish(resp)) {
       return std::unexpected(streamer.error());
     }
   } else if (streamer.active()) {

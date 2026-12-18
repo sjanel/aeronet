@@ -159,6 +159,14 @@ class HttpCodec {
                                                        std::string_view contentEncoding,
                                                        std::string_view compressedBody, RawChars& outBuffer,
                                                        RawChars& tmpBuffer, std::string_view& outDecompressed);
+
+  /// Tells, in the head of a message whose body is delivered decoded, how it was received, as
+  /// MaybeDecompressRequestBody() does for a request: its Content-Encoding line becomes an
+  /// x-aeronet-original-encoding line with the same value, at the same place, followed by
+  /// x-aeronet-original-encoded-length: `encodedLength` (the body bytes before decoding) unless it is 0 (an empty body,
+  /// or a coded size not known yet). `contentEncoding` is the value of the Content-Encoding line, a non-empty view into
+  /// `msg`. Only before a body is set: the head grows at most once, by the bytes of the new header lines.
+  static void RecordOriginalEncoding(HttpMessage& msg, std::string_view contentEncoding, std::size_t encodedLength);
 };
 
 }  // namespace aeronet

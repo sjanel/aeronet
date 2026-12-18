@@ -51,18 +51,21 @@ class ResponseStreamer {
 
   // Called once the head of a final response announcing a body is received, `body` holding its raw Content-Type value
   // (empty when absent) and its Content-Length (ResponseBodyInfo::kUnknownSize when absent, or for chunked framing).
-  // Sets `stream` when the body must go through feed() / finish(): onHead() was then called, and the
-  // Content-Encoding header removed when the body is decoded. Clears it when the body must be buffered. Returns an
-  // error (also reported by error()) when the sink refused the head (aborted), or when the content coding is not
-  // supported (malformedResponse, without receiving the body).
+  // Sets `stream` when the body must go through feed() / finish(): onHead() was then called, and when the body is
+  // decoded, the Content-Encoding header replaced by x-aeronet-original-encoding, plus
+  // x-aeronet-original-encoded-length for a non-empty Content-Length (see HttpCodec::RecordOriginalEncoding()). Clears
+  // it when the body must be buffered. Returns an error (also reported by error()) when the sink refused the head
+  // (aborted), or when the content coding is not supported (malformedResponse, without receiving the body).
   [[nodiscard]] HttpClientErrc startResponse(HttpResponse& head, ResponseBodyInfo body, bool& stream);
 
   // Deliver the next received bytes of the body (as received, so still content-coded). Returns false on failure, whose
   // cause is then given by error().
   [[nodiscard]] bool feed(std::string_view data);
 
-  // Signal the end of the body. Returns false on failure (such as a truncated content coding), see error().
-  [[nodiscard]] bool finish();
+  // Signal the end of the body, whose head given to startResponse() is `head`. Returns false on failure (such as a
+  // truncated content coding), see error(). For a body decoded without Content-Length, adds to `head` the number of
+  // bytes received before decoding (x-aeronet-original-encoded-length), unless none was.
+  [[nodiscard]] bool finish(HttpResponse& head);
 
   [[nodiscard]] HttpClientErrc error() const noexcept { return _error; }
 
@@ -94,7 +97,7 @@ class ResponseStreamer {
   std::string_view _bufferedBody;   // see setBufferedBody()
   RawChars32 _bufferedContentType;  // raw Content-Type value of the response received whole
   void* _decoder{nullptr};          // context of the decoder of _coding
-  std::size_t _compressedBytes{0};  // content-coded bytes decoded so far
+  std::size_t _compressedBytes{0};  // body bytes received so far, before decoding
   std::size_t _decodedBytes{0};
   HttpClientErrc _error{HttpClientErrc::noError};
   Encoding _encoding{Encoding::none};  // none: the body is delivered as received
@@ -102,6 +105,7 @@ class ResponseStreamer {
   bool _bufferRetries{false};
   bool _bufferExpectationFailed{false};
   bool _headDelivered{false};
+  bool _encodedLengthAtEnd{false};  // finish() tells the coded size of a decoded body (no Content-Length)
 };
 
 }  // namespace internal

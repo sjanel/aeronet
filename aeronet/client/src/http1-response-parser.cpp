@@ -122,8 +122,8 @@ Http1ResponseParser::Status Http1ResponseParser::installBody(HttpResponse& resp,
       _framing == Framing::Chunked ? std::string_view(_bodyBuf) : buffer.substr(_bodyStart, _pos - _bodyStart);
 
   // Automatic decompression: decode straight from `body` (receive buffer / de-framed chunks) into the
-  // borrowed scratch buffer and drop the now-stale Content-Encoding header (the body is not installed yet, so
-  // removal is cheap and legal). No intermediate copy of the compressed body.
+  // borrowed scratch buffer and replace the now-stale Content-Encoding header by the x-aeronet-original-* ones (the
+  // body is not installed yet, so the head changes cheaply). No intermediate copy of the compressed body.
   std::string_view decoded = body;
   if (_decode.pState != nullptr) {
     const std::string_view contentEncoding = resp.headerValueOrEmpty(http::ContentEncoding);
@@ -136,7 +136,7 @@ Http1ResponseParser::Status Http1ResponseParser::installBody(HttpResponse& resp,
           return res.status == http::StatusCodePayloadTooLarge ? Status::TooLarge : Status::Error;
         }
       }
-      resp.headerRemoveLine(http::ContentEncoding);
+      HttpCodec::RecordOriginalEncoding(resp, contentEncoding, body.size());
     }
   }
 

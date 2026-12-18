@@ -809,7 +809,7 @@ HttpClientResult ClientConnection::exchangeForHttp2(HttpClient& client, Transpor
   if (ioRes == HttpClientErrc::noError) {
     if (engine.failure() != http2::internal::Http2ClientEngine::Failure::None) {
       streamErr = engine.failureErrc();
-    } else if (streamedBody && !streamer.finish()) {
+    } else if (streamedBody && !streamer.finish(resp)) {
       streamErr = streamer.error();
     }
   }
@@ -865,28 +865,30 @@ HttpClientResult ClientConnection::exchangeForHttp2(HttpClient& client, Transpor
   }
 
   const std::string_view bodyView{bodyBuf};
-  if (bodyView.empty() && config.decompression.enable && !isHead && resp.status() != http::StatusCodeNoContent &&
-      resp.status() != http::StatusCodeNotModified) {
-    // Nothing to decode: the (empty) body is delivered like a decoded one, without its coding (as over HTTP/1.1).
-    resp.headerRemoveLine(http::ContentEncoding);
-  }
   std::string_view respBody = bodyView;
   RawChars* owner = &bodyBuf;
-  if (config.decompression.enable && !bodyView.empty()) {
+  // A response without content keeps its coding: it describes the content that a GET would receive.
+  if (config.decompression.enable && !isHead && resp.status() != http::StatusCodeNoContent &&
+      resp.status() != http::StatusCodeNotModified) {
     const std::string_view respEncoding = resp.headerValueOrEmpty(http::ContentEncoding);
     if (!respEncoding.empty()) {
-      const auto decodeRes =
-          HttpCodec::DecompressFullBody(client._codec.decompressionState, config.decompression, respEncoding, bodyView,
-                                        client._codec.decompressOut, client._codec.decompressTmp, respBody);
-      if (decodeRes.status != http::StatusCodeOK) {
-        return std::unexpected(decodeRes.status == http::StatusCodePayloadTooLarge ? HttpClientErrc::responseTooLarge
-                                                                                   : HttpClientErrc::malformedResponse);
+      // An empty body has nothing to decode: it is delivered like a decoded one, without its coding (as over HTTP/1.1).
+      if (!bodyView.empty()) {
+        const auto decodeRes =
+            HttpCodec::DecompressFullBody(client._codec.decompressionState, config.decompression, respEncoding,
+                                          bodyView, client._codec.decompressOut, client._codec.decompressTmp, respBody);
+        if (decodeRes.status != http::StatusCodeOK) {
+          return std::unexpected(decodeRes.status == http::StatusCodePayloadTooLarge
+                                     ? HttpClientErrc::responseTooLarge
+                                     : HttpClientErrc::malformedResponse);
+        }
+        owner = Http1ResponseParser::WholeBufferOwner(respBody, client._codec.decompressOut);
+        if (owner == nullptr) {
+          owner = Http1ResponseParser::WholeBufferOwner(respBody, bodyBuf);
+        }
       }
-      resp.headerRemoveLine(http::ContentEncoding);  // body not installed yet => legal & cheap
-      owner = Http1ResponseParser::WholeBufferOwner(respBody, client._codec.decompressOut);
-      if (owner == nullptr) {
-        owner = Http1ResponseParser::WholeBufferOwner(respBody, bodyBuf);
-      }
+      // The body is not installed yet: the head changes cheaply.
+      HttpCodec::RecordOriginalEncoding(resp, respEncoding, bodyView.size());
     }
   }
   if (streamer.active()) {

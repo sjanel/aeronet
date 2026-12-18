@@ -1935,4 +1935,72 @@ TEST(HttpCodecFullBody, XGzipIsGzip) {
 }
 #endif  // AERONET_ENABLE_ZLIB
 
+namespace {
+
+// The header lines of 'resp' but its Date, as "name: value\n" lines.
+std::string HeaderLinesButDate(const HttpResponse& resp) {
+  std::string lines;
+  for (const auto& [name, value] : resp.headers()) {
+    if (name != http::Date) {
+      lines.append(name).append(": ").append(value).push_back('\n');
+    }
+  }
+  return lines;
+}
+
+}  // namespace
+
+// The Content-Encoding line of a message whose body is delivered decoded becomes an x-aeronet-original-encoding line,
+// with its value and at its place, followed by an x-aeronet-original-encoded-length line unless the length is 0. The
+// head does not move when it has the room of both, and a body can be set afterwards.
+TEST(HttpCodecOriginalEncoding, ContentEncodingLineIsRenamedAndTheEncodedLengthAdded) {
+  struct Case {
+    std::size_t encodedLength;
+    std::string lengthLine;  // empty: no line
+  };
+  for (const Case& testCase : {
+           Case{0, ""},
+           Case{1, "x-aeronet-original-encoded-length: 1\n"},
+           Case{123456, "x-aeronet-original-encoded-length: 123456\n"},
+           Case{std::numeric_limits<std::size_t>::max(),
+                "x-aeronet-original-encoded-length: " + std::to_string(std::numeric_limits<std::size_t>::max()) + "\n"},
+       }) {
+    // The Content-Encoding line first, in the middle, or last.
+    for (std::size_t codingPos = 0; codingPos < 3; ++codingPos) {
+      for (const bool room : {false, true}) {
+        const std::string ctx = std::to_string(testCase.encodedLength) + " at " + std::to_string(codingPos) +
+                                (room ? " with room" : " without room");
+        HttpResponse resp(room ? 256U : 0U, http::StatusCodeOK);
+        std::string expectedLines;
+        for (std::size_t pos = 0; pos < 3; ++pos) {
+          if (pos == codingPos) {
+            resp.headerAddLine(http::ContentEncoding, "gzip, br");
+            expectedLines.append("x-aeronet-original-encoding: gzip, br\n");
+          } else {
+            resp.headerAddLine("x-other", "value");
+            expectedLines.append("x-other: value\n");
+          }
+        }
+        expectedLines.append(testCase.lengthLine);
+        ASSERT_TRUE(resp.hasContentEncoding()) << ctx;
+        const char* const headBefore = resp.headersFlatView().data();
+
+        HttpCodec::RecordOriginalEncoding(resp, resp.headerValueOrEmpty(http::ContentEncoding), testCase.encodedLength);
+
+        EXPECT_EQ(HeaderLinesButDate(resp), expectedLines) << ctx;
+        EXPECT_FALSE(resp.hasContentEncoding()) << ctx;
+        EXPECT_FALSE(resp.headerValue(http::ContentEncoding)) << ctx;
+        if (room) {
+          EXPECT_EQ(resp.headersFlatView().data(), headBefore) << ctx;  // no allocation
+        }
+
+        resp.body("decoded body", "text/plain");
+        EXPECT_EQ(resp.bodyInMemory(), "decoded body") << ctx;
+        EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodingHeaderName), "gzip, br") << ctx;
+        EXPECT_EQ(resp.headerValueOrEmpty(http::ContentLength), "12") << ctx;
+      }
+    }
+  }
+}
+
 }  // namespace aeronet
