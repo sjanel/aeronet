@@ -63,6 +63,7 @@
 #ifdef AERONET_LINUX
 #define AERONET_WANT_SOCKET_OVERRIDES
 #define AERONET_WANT_READ_WRITE_OVERRIDES
+#include "aeronet/base-fd.hpp"
 #include "aeronet/sys-test-support.hpp"
 #endif
 
@@ -2456,6 +2457,46 @@ TEST(SingleHttpServer, EpollPollFailure) {
   // A fatal poll error must stop the event loop and make the synchronous run return.
   server.run();
   EXPECT_FALSE(server.isRunning());
+}
+
+// The stop wakeup closes the listener in the middle of a batch that polled it too: a slow batch, restarting the idle
+// windows of its connections at its end, must not take the listener's event for the one of a connection (its fd, past
+// every connection slot here, was read out of bounds).
+TEST(SingleHttpServer, StopWakeupClosingListenerInSlowBatch) {
+  // Free fds below the listener: the connections take them, the listener's fd stays past their slots.
+  std::vector<BaseFd> placeholders;
+  for (int idx = 0; idx < 8; ++idx) {
+    placeholders.emplace_back(::dup(STDERR_FILENO));
+  }
+  // Batches of 640 / 64 = 10 ms or more restart the idle windows. The maintenance timer ticks every 500 ms.
+  SingleHttpServer server(TestServerConfig().withKeepAliveTimeout(640ms));
+  auto nbHandled = std::make_shared<std::atomic<int>>(0);
+  server.router().setDefault([nbHandled](const HttpRequestView&) {
+    nbHandled->fetch_add(1);
+    std::this_thread::sleep_for(50ms);
+    return HttpResponse("OK");
+  });
+  // run() on a thread of its own: stop() then has no stop token ending the loop before its wakeup is served.
+  std::jthread loop([&server] { server.run(); });
+  ASSERT_TRUE(test::WaitForServer(server));
+  placeholders.clear();
+
+  static constexpr std::string_view kRequest = "GET / HTTP/1.1\r\nhost: x\r\n\r\n";
+  test::ClientConnection clientA(server.port());
+  std::this_thread::sleep_for(20ms);  // accepted: its request is then served in a batch of its own
+  test::sendAll(clientA.fd(), kRequest);
+  for (const auto deadline = std::chrono::steady_clock::now() + 5s;
+       nbHandled->load() == 0 && std::chrono::steady_clock::now() < deadline;) {
+    std::this_thread::sleep_for(1ms);
+  }
+  // While the handler of A blocks the loop, B connects with its request (served at its accept), then stop() wakes the
+  // loop: the next batch is [listener, wakeup], slow enough to restart the idle windows after the listener closed.
+  test::ClientConnection clientB(server.port());
+  test::sendAll(clientB.fd(), kRequest);
+  server.stop();
+  loop.join();
+  EXPECT_FALSE(server.isRunning());
+  EXPECT_GE(nbHandled->load(), 1);
 }
 
 TEST(SingleHttpServer, EpollRdhupWithoutInTriggersClose) {

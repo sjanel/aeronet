@@ -240,6 +240,21 @@ test::TestServer CreateTestServer() {
     resp.location("/hello");
     return resp;
   });
+  // A redirect of every method to /method-echo, with the status of the 'status' query parameter.
+  static constexpr http::MethodBmp kRedirectedMethods = http::Method::GET | http::Method::HEAD | http::Method::POST |
+                                                        http::Method::PUT | http::Method::PATCH | http::Method::DELETE;
+  routerProxy.setPath(kRedirectedMethods, "/method-redirect", [](const HttpRequestView& req) {
+    auto resp =
+        req.makeResponse(static_cast<http::StatusCode>(std::stoi(std::string(req.queryParamValueOrEmpty("status")))));
+    resp.location("/method-echo");
+    return resp;
+  });
+  // The method of the request in x-method, its body as the body.
+  routerProxy.setPath(kRedirectedMethods, "/method-echo", [](const HttpRequestView& req) {
+    auto resp = req.makeResponse(http::StatusCodeOK, req.body(), "text/plain");
+    resp.headerAddLine("x-method", http::MethodToStr(req.method()));
+    return resp;
+  });
   // A 3xx with no Location header: the client gives up redirecting and returns the 3xx as-is.
   routerProxy.setPath(http::Method::GET, "/redirect-no-location",
                       [](const HttpRequestView& req) { return req.makeResponse(http::StatusCodeFound); });
@@ -252,6 +267,11 @@ test::TestServer CreateTestServer() {
   routerProxy.setPath(http::Method::GET, "/redirect-url-in-query", [](const HttpRequestView& req) {
     auto resp = req.makeResponse(http::StatusCodeFound);
     resp.location("/hello?next=https://other.example.com/y");
+    return resp;
+  });
+  routerProxy.setPath(http::Method::GET, "/dir/sub/redirect-dot-segments", [](const HttpRequestView& req) {
+    auto resp = req.makeResponse(http::StatusCodeFound);
+    resp.location("../.././hello");
     return resp;
   });
   routerProxy.setPath(http::Method::GET, "/redirect-invalid-path", [](const HttpRequestView& req) {
@@ -275,7 +295,7 @@ test::TestServer CreateTestServer() {
     return req.makeResponse(http::StatusCodeOK, "deleted", "text/plain");
   });
   // The remaining redirect status codes a GET follows to /hello. 301 keeps the method (the method
-  // rewrite only fires for non-GET/HEAD); 307/308 always preserve the method + body.
+  // rewrite only fires for a POST); 307/308 always preserve the method + body.
   routerProxy.setPath(http::Method::GET, "/moved-permanently", [](const HttpRequestView& req) {
     auto resp = req.makeResponse(http::StatusCodeMovedPermanently);
     resp.location("/hello");
@@ -1034,6 +1054,46 @@ TEST_F(HttpClientE2ETest, FoundFromPostRewritesToGet) {
   EXPECT_EQ(resp.bodyInMemory(), "world");
 }
 
+// A 303 turns every method but HEAD into a GET, a 301 or 302 only a POST (RFC 9110 §15.4, Fetch Standard): the other
+// methods are redirected with their body.
+TEST_F(HttpClientE2ETest, RedirectRewritesTheMethodAsTheFetchStandard) {
+  struct Redirect {
+    http::Method method;
+    http::StatusCode status;
+    http::Method sentMethod;
+    std::string_view sentBody;
+  };
+  static constexpr std::string_view kBody = "payload";
+  static constexpr Redirect kRedirects[] = {
+      {http::Method::HEAD, http::StatusCodeSeeOther, http::Method::HEAD, ""},
+      {http::Method::GET, http::StatusCodeSeeOther, http::Method::GET, ""},
+      {http::Method::PUT, http::StatusCodeSeeOther, http::Method::GET, ""},
+      {http::Method::DELETE, http::StatusCodeSeeOther, http::Method::GET, ""},
+      {http::Method::POST, http::StatusCodeMovedPermanently, http::Method::GET, ""},
+      {http::Method::POST, http::StatusCodeFound, http::Method::GET, ""},
+      {http::Method::HEAD, http::StatusCodeFound, http::Method::HEAD, ""},
+      {http::Method::GET, http::StatusCodeFound, http::Method::GET, kBody},
+      {http::Method::PUT, http::StatusCodeMovedPermanently, http::Method::PUT, kBody},
+      {http::Method::PUT, http::StatusCodeFound, http::Method::PUT, kBody},
+      {http::Method::PATCH, http::StatusCodeFound, http::Method::PATCH, kBody},
+      {http::Method::DELETE, http::StatusCodeMovedPermanently, http::Method::DELETE, kBody},
+  };
+  HttpClient client;
+  for (const Redirect& redirect : kRedirects) {
+    SCOPED_TRACE(std::string(http::MethodToStr(redirect.method)) + ' ' + std::to_string(redirect.status));
+    auto req = client.makeRequest(redirect.method, Url("/method-redirect?status=" + std::to_string(redirect.status)));
+    if (redirect.method != http::Method::HEAD) {
+      req.body(kBody, "text/plain");
+    }
+    auto resp = client.requestUpdating(req).value();
+    EXPECT_EQ(resp.status(), http::StatusCodeOK);
+    EXPECT_EQ(resp.headerValueOrEmpty("x-method"), http::MethodToStr(redirect.sentMethod));
+    EXPECT_EQ(resp.bodyInMemory(), redirect.sentBody);
+    EXPECT_EQ(req.method(), redirect.sentMethod);
+    EXPECT_EQ(req.bodyInMemory(), redirect.sentBody);
+  }
+}
+
 TEST_F(HttpClientE2ETest, RedirectWithoutLocationReturnsAsIs) {
   HttpClient client;
   auto resp = client.get(Url("/redirect-no-location")).value();
@@ -1052,6 +1112,13 @@ TEST_F(HttpClientE2ETest, RedirectWithUnresolvableLocationReturnsError) {
 TEST_F(HttpClientE2ETest, RedirectToRelativeLocationHoldingAUrlInItsQuery) {
   HttpClient client;
   auto resp = client.get(Url("/redirect-url-in-query")).value();
+  EXPECT_EQ(resp.status(), 200);
+  EXPECT_EQ(resp.bodyInMemory(), "world");
+}
+
+TEST_F(HttpClientE2ETest, RedirectToRelativeLocationWithDotSegments) {
+  HttpClient client;
+  auto resp = client.get(Url("/dir/sub/redirect-dot-segments")).value();
   EXPECT_EQ(resp.status(), 200);
   EXPECT_EQ(resp.bodyInMemory(), "world");
 }
@@ -3372,6 +3439,46 @@ TEST(HttpClientRawServerTest, KeepAliveOnSendsNoConnectionHeader) {
   EXPECT_FALSE(head.contains("connection:")) << head;
 }
 
+// RFC 9112 section 9.6: a request with the close option, in any of its Connection lines, is the last one of its
+// connection, even when the server keeps it open. Other options leave it reusable.
+TEST(HttpClientRawServerTest, UserConnectionCloseIsTheLastRequestOfTheConnection) {
+  struct Case {
+    std::string_view firstLine;
+    std::string_view secondLine;  // empty: a single Connection line
+    bool closes;
+  };
+  static constexpr Case kCases[]{
+      {"close", "", true},
+      {"Close", "", true},
+      {"x-custom , CLOSE", "", true},
+      {"x-custom", "close", true},
+      {"keep-alive", "", false},
+      {"x-custom", "keep-alive", false},
+      {"x-closed, unclose", "", false},
+  };
+  for (const Case& testCase : kCases) {
+    std::atomic<int> connections{0};
+    RawServer server([&connections](NativeHandle fd, int) {
+      ++connections;
+      while (!test::RecvHead(fd).empty()) {
+        SendAll(fd, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok");  // the connection stays open
+      }
+    });
+    HttpClient client;
+    auto req = client.makeRequest(http::Method::GET, MakeUrl(server.port()));
+    req.headerAddLine(http::Connection, testCase.firstLine);
+    if (!testCase.secondLine.empty()) {
+      req.headerAddLine(http::Connection, testCase.secondLine);
+    }
+    ASSERT_TRUE(client.request(req)) << testCase.firstLine;
+    EXPECT_EQ(HttpClientTest::IdleConnections(client), testCase.closes ? 0U : 1U) << testCase.firstLine;
+    const auto next = client.get(MakeUrl(server.port()));
+    ASSERT_TRUE(next) << testCase.firstLine;
+    EXPECT_EQ(next->bodyInMemory(), "ok");
+    EXPECT_EQ(connections.load(), testCase.closes ? 2 : 1) << testCase.firstLine;
+  }
+}
+
 namespace {
 
 // What a raw server received on its connections, recorded by its handler and read by the test once the server stopped.
@@ -3420,6 +3527,32 @@ void WaitFor(const std::atomic<bool>& flag) {
     std::this_thread::sleep_for(std::chrono::milliseconds{1});
   }
 }
+
+#ifndef AERONET_WINDOWS
+// Server answering 200 from the head, then sending back each piece of the request body of `bodySize` bytes as a chunk
+// before reading the next one: it reads the request only while the client reads the response.
+void ChunkedEcho(NativeHandle fd, std::size_t bodySize) {
+  test::SetReceiveBufferSize(fd, kSmallReceiveBuffer);
+  const int sendBufferSize = kSmallReceiveBuffer;
+  ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sendBufferSize, sizeof(sendBufferSize));
+  std::string piece = test::RecvHead(fd);
+  piece.erase(0, piece.find(http::DoubleCRLF) + http::DoubleCRLF.size());
+  SendAll(fd, "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n");
+  for (std::size_t received = piece.size();; received += piece.size()) {
+    if (!piece.empty()) {
+      char chunkSize[2 * sizeof(std::size_t)];
+      std::string chunk(chunkSize, ToLowerHex(piece.size(), chunkSize));
+      SendAll(fd, chunk.append(http::CRLF).append(piece).append(http::CRLF));
+    }
+    piece.clear();
+    if (received >= bodySize || test::RecvAppend(fd, piece, 64UL * 1024) <= 0) {
+      break;
+    }
+  }
+  SendAll(fd, "0\r\n\r\n");
+  test::RecvUntilEnd(fd);  // until the client closes the connection
+}
+#endif
 
 }  // namespace
 
@@ -3543,6 +3676,82 @@ TEST(HttpClientRawServerTest, EarlySuccessDoesNotStopTheUpload) {
   ASSERT_EQ(entries.size(), 1U);
   EXPECT_TRUE(entries[0].ends_with(body));
 }
+
+#ifndef AERONET_WINDOWS
+// A 2xx response sent while the server reads the request (full duplex), here an echo of its body, is read during the
+// upload, buffered or streamed to a sink. An inline body with the close option is written from the scratch buffer that
+// the response parser then takes. Not on Windows, where TransmitFile sends a whole file before the response is read.
+TEST(HttpClientRawServerTest, SuccessSentDuringTheUploadIsReadAsItArrives) {
+  const std::string body = MakeFilePayload(kLargeUploadSize);
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, body);
+  enum class BodyKind : uint8_t { Captured, File, InlineWithClose };
+  for (const BodyKind bodyKind : {BodyKind::Captured, BodyKind::File, BodyKind::InlineWithClose}) {
+    for (const bool toSink : {false, true}) {
+      RawServer server([bodySize = body.size()](NativeHandle fd, int) { ChunkedEcho(fd, bodySize); });
+      HttpClientConfig cfg;
+      cfg.requestTimeout = std::chrono::seconds{10};
+      cfg.keepAlive = bodyKind != BodyKind::InlineWithClose;
+      HttpClient client(cfg);
+      auto req = client.makeRequest(http::Method::POST, MakeUrl(server.port(), "/echo"));
+      if (bodyKind == BodyKind::File) {
+        req.file(File(tmp.filePath().string()), "application/octet-stream");
+      } else if (bodyKind == BodyKind::Captured) {
+        req.bodyStatic(body, "application/octet-stream");
+      } else {
+        req.body(std::string_view(body), "application/octet-stream");
+      }
+      test::CollectingBodySink sink;
+      const auto result = toSink ? client.request(std::move(req), sink) : client.request(std::move(req));
+      ASSERT_TRUE(result) << static_cast<int>(bodyKind) << ' ' << toSink << ' ' << ErrcToStr(result.error());
+      EXPECT_EQ(result->status(), http::StatusCodeOK);
+      if (toSink) {
+        EXPECT_EQ(sink.body, body) << static_cast<int>(bodyKind);
+        EXPECT_LT(HttpClientTest::ScratchCapacity(client), kLargeUploadSize / 8);  // never buffered whole
+      } else {
+        EXPECT_EQ(result->bodyInMemory(), body) << static_cast<int>(bodyKind);
+      }
+    }
+  }
+}
+
+// A 2xx response failing during the upload stops it at once, with the error of the response: here a malformed chunk,
+// or a sink stopping the transfer at its head or at its body. The server reads nothing meanwhile.
+TEST(HttpClientRawServerTest, SuccessFailingDuringTheUploadStopsIt) {
+  const std::string body = MakeFilePayload(kLargeUploadSize);
+  struct Case {
+    std::string_view response;
+    bool acceptHead;
+    HttpClientErrc expected;
+  };
+  static constexpr std::string_view kChunked = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
+  const std::string malformed = std::string(kChunked) + "zz\r\n";
+  const std::string oneChunk = std::string(kChunked) + "5\r\nhello\r\n";
+  for (const Case& testCase :
+       {Case{malformed, true, HttpClientErrc::malformedResponse}, Case{oneChunk, false, HttpClientErrc::aborted},
+        Case{oneChunk, true, HttpClientErrc::aborted}}) {
+    std::atomic<bool> clientDone{false};
+    RawServer server([&clientDone, &testCase](NativeHandle fd, int) {
+      test::SetReceiveBufferSize(fd, kSmallReceiveBuffer);
+      test::RecvHead(fd);
+      SendAll(fd, testCase.response);
+      WaitFor(clientDone);
+    });
+    HttpClientConfig cfg;
+    cfg.requestTimeout = std::chrono::seconds{10};
+    HttpClient client(cfg);
+    test::CollectingBodySink sink;
+    sink.acceptHead = testCase.acceptHead;
+    sink.stopAfterBytes = 1;
+    const auto result = client.request(
+        client.makeRequest(http::Method::POST, MakeUrl(server.port(), "/upload")).bodyStatic(body), sink);
+    clientDone = true;
+    ASSERT_FALSE(result) << testCase.response;
+    EXPECT_EQ(result.error(), testCase.expected) << testCase.response;
+    EXPECT_EQ(HttpClientTest::IdleConnections(client), 0U);
+  }
+}
+#endif
 
 #ifdef AERONET_LINUX
 // A server rejecting a request may also close the connection at once, without reading the rest of it, which resets
@@ -4191,7 +4400,7 @@ TEST(HttpClientErrorE2ETest, StatusNotInRetrySetIsNotRetried) {
 }
 
 // A delta-seconds Retry-After is honored (and capped at maxDelay): with maxDelay = 10ms a "retry-after: 5"
-// is clamped to (effectively) no wait, so the retry still happens promptly and recovers on the same conn.
+// is clamped to 10 ms, so the retry still happens promptly and recovers on the same conn.
 TEST(HttpClientErrorE2ETest, StatusRetryHonorsRetryAfter) {
   for (std::string_view retryAfterValue : {"5", "5invalid"}) {
     RawServer server([retryAfterValue](NativeHandle fd, int) {

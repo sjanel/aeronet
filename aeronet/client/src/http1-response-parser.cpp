@@ -386,6 +386,7 @@ Http1ResponseParser::Status Http1ResponseParser::parseChunkedBody(std::string_vi
       if (bodySize > maxResponseBytes || take > maxResponseBytes - bodySize) {
         return Status::TooLarge;
       }
+      GrowForAppend(_bodyBuf, take, maxResponseBytes - bodySize - take);
       _bodyBuf.append(buffer.data() + _pos, take);
       _pos += take;
       _bodyRemaining -= take;

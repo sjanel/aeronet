@@ -218,6 +218,34 @@ constexpr char* InitData(http::Method method, bool hasNonTlsProxy, bool hostIsIp
   return pData;
 }
 
+// Removes the dot segments of the path starting at pPath, ended by a '?' or a ' ' (RFC 3986 §5.2.4), then moves the
+// data up to pDataEnd back over the removed chars. Returns their number.
+std::size_t RemoveDotSegments(char* pPath, char* pDataEnd) {
+  char* const pPathEnd = std::find_if(pPath, pDataEnd, [](char ch) { return ch == '?' || ch == ' '; });
+  char* pOut = pPath;
+  for (char* pIn = pPath; pIn != pPathEnd;) {
+    char* const pSegmentEnd = std::find(pIn + 1, pPathEnd, '/');
+    const std::string_view segment(pIn + 1, pSegmentEnd);
+    if (segment != "." && segment != "..") {
+      std::memmove(pOut, pIn, static_cast<std::size_t>(pSegmentEnd - pIn));
+      pOut += pSegmentEnd - pIn;
+    } else {
+      if (segment.size() == 2U && pOut != pPath) {
+        // The output starts with '/': its last segment goes with the '/' before it.
+        pOut = pPath + std::string_view(pPath, pOut).rfind('/');
+      }
+      if (pSegmentEnd == pPathEnd) {
+        *pOut++ = '/';
+      }
+    }
+    pIn = pSegmentEnd;
+  }
+  if (pOut != pPathEnd) {
+    std::memmove(pOut, pPathEnd, static_cast<std::size_t>(pDataEnd - pPathEnd));
+  }
+  return static_cast<std::size_t>(pPathEnd - pOut);
+}
+
 std::size_t ComputeHostHeaderSize(std::string_view host, bool hostIsIpv6, bool hasNonDefaultPort,
                                   std::uint8_t portNbDigits) {
   std::size_t sz = http::HeaderSize(http::Host.size(), host.size());
@@ -417,9 +445,13 @@ const char* HttpRequest::setNewUrl(const internal::UrlParseResult& res) {
 
   char* pInsert = InitData(method, hasNonTlsProxy, hostIsIpv6, res, pData);
 
-  setHeadersStartPosNoCheck(static_cast<uint64_t>(pInsert - pData) - hostHeaderSize);
-  adjustBodyStart(diffLen);
-  _data.adjustSize(diffLen);
+  // The path of an absolute reference has no dot segments either (RFC 3986 §5.2.2).
+  const auto removedLen = static_cast<int64_t>(RemoveDotSegments(
+      pData + _originKeyLen + methodLen + 1U + (hasNonTlsProxy ? _originKeyLen : 0U), _data.end() + diffLen));
+
+  setHeadersStartPosNoCheck(static_cast<uint64_t>(pInsert - pData - removedLen) - hostHeaderSize);
+  adjustBodyStart(diffLen - removedLen);
+  _data.adjustSize(diffLen - removedLen);
   return nullptr;
 }
 
@@ -493,7 +525,7 @@ HttpRequest::RedirectOutcome HttpRequest::resolveRedirect(std::string_view locat
     return RedirectOutcome::Invalid;
   }
 
-  const int64_t diffLen = static_cast<int64_t>(newTargetLen) - static_cast<int64_t>(oldTargetLen);
+  int64_t diffLen = static_cast<int64_t>(newTargetLen) - static_cast<int64_t>(oldTargetLen);
 
   HeadGrowthManager headGrowthManager(*this, diffLen);
 
@@ -509,6 +541,11 @@ HttpRequest::RedirectOutcome HttpRequest::resolveRedirect(std::string_view locat
     *pTarget++ = '/';
   }
   Copy(location, pTarget);
+
+  // A query reference keeps the path of the target, another one has no dot segments (RFC 3986 §5.2.2).
+  if (!location.starts_with('?')) {
+    diffLen -= static_cast<int64_t>(RemoveDotSegments(targetBeg() + originFormPos, _data.end() + diffLen));
+  }
 
   adjustHeadersAndBodyStart(diffLen);
   _data.adjustSize(diffLen);

@@ -16,6 +16,8 @@
 #include "aeronet/http-client-error.hpp"
 #include "aeronet/http-client.hpp"
 #include "aeronet/http-constants.hpp"
+#include "aeronet/http-header-value-reverse-tokens-iterator.hpp"
+#include "aeronet/http-header-view.hpp"
 #include "aeronet/http-message.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request.hpp"
@@ -74,29 +76,115 @@ std::size_t SpliceRequestHeadLines(std::string_view wire, std::size_t headEnd, s
 
 namespace {
 
-// Before a read of `readBytes` at the end of the receive buffer `buffer`, grows it when it lacks the room: doubles its
-// capacity, which RawChars does not do with AERONET_ENABLE_ADDITIONAL_MEMORY_CHECKS (it grows exactly: a 6 MiB body
-// read 16 KiB at a time would be copied 384 times), but not beyond the `remaining` bytes of the body and the room of a
-// read more, which sees the bytes following its end (`remaining` is ResponseBodyInfo::kUnknownSize when unknown).
-void GrowReceiveBuffer(RawChars& buffer, std::size_t readBytes, std::size_t remaining) {
-  if (buffer.capacity() - buffer.size() >= readBytes) {
-    return;
-  }
-  const std::size_t room = std::max<std::size_t>(readBytes, (2U * buffer.capacity()) - buffer.size());
-  buffer.ensureAvailableCapacity(remaining < room - readBytes ? remaining + readBytes : room);
+// Whether a Connection line of `req` holds the close option (RFC 9110 §7.6.1). Visits every line: slower than
+// hasHeader(), which tells first whether there is one.
+bool HasCloseOption(const HttpRequest& req) noexcept {
+  return std::ranges::any_of(req.headers(), [](http::HeaderView header) {
+    return header.name == http::Connection && http::HeaderValueListContainsCI(header.value, http::close);
+  });
 }
 
 }  // namespace
 
+// Parses the response of an HTTP/1.1 exchange from the receive buffer of the client, delivering the body of a sink
+// request as it arrives: after the request is written, and while it is written once a 2xx response started.
+class ClientConnection::Http11ResponseReader {
+ public:
+  using Status = Http1ResponseParser::Status;
+
+  Http11ResponseReader(HttpClient& client, Transport& transport, const HttpRequest& req, HttpResponse& resp) noexcept
+      : _client(client), _transport(transport), _resp(resp), _parser(client.bodyBuffer()) {
+    _parser.reset(req.method() == http::Method::HEAD, client._streamer.active());
+    if (client.config().decompression.enable) {
+      // Decode Content-Encoding'd response bodies in place at install time (straight from the receive
+      // buffer / de-framed chunk buffer, no intermediate copy of the compressed bytes).
+      _parser.setDecodeContext({
+          .pState = &client._codec.decompressionState,
+          .pConfig = &client.config().decompression,
+          .pOut = &client._codec.decompressOut,
+          .pTmp = &client._codec.decompressTmp,
+      });
+    }
+  }
+
+  // Read the next response bytes at the end of the receive buffer.
+  TransportResult read() {
+    RawChars& received = _client.responseBuffer();
+    const std::size_t minReadChunkBytes = _client.config().minReadChunkBytes;
+    // Not beyond the rest of the body and a read more, which sees the bytes following its end.
+    GrowForAppend(received, minReadChunkBytes, _parser.bufferedBodyRemaining());
+    return ReadAppend(_transport, received, minReadChunkBytes);
+  }
+
+  // Parse the received bytes, `eof` when the input ended with an orderly close, delivering the pieces of a streamed
+  // body. Returns the status of the parser, Error also when the sink failed (see sinkError()).
+  Status parse(bool eof) {
+    RawChars& received = _client.responseBuffer();
+    const std::size_t maxResponseBytes = _client.config().maxResponseBytes;
+    ResponseStreamer& streamer = _client._streamer;
+    _status = _parser.parse(received, eof, _resp, maxResponseBytes);
+    if (_status == Status::HeadComplete) {
+      // Final response head of a sink request: deliver its body as it arrives, unless it is buffered (a redirect to
+      // follow, a status to retry, stacked content codings).
+      bool stream;
+      _sinkError = streamer.startResponse(
+          _resp, {.contentType = _parser.contentType(received), .size = _parser.announcedBodySize()}, stream);
+      if (_sinkError != HttpClientErrc::noError) {
+        _status = Status::Error;
+        return _status;
+      }
+      if (stream) {
+        _parser.startStreaming();
+      }
+      _status = _parser.parse(received, eof, _resp, maxResponseBytes);
+    }
+    // A streamed body comes in pieces, each delivered as soon as it is parsed (also before a failure that follows it).
+    while (_status == Status::BodyPiece) {
+      if (!streamer.feed(_parser.streamedBody(received))) {
+        _sinkError = streamer.error();
+        _status = Status::Error;
+        return _status;
+      }
+      _status = _parser.parse(received, eof, _resp, maxResponseBytes);
+    }
+    if (_parser.streaming()) {
+      _parser.discardStreamed(received);  // so that the receive buffer never grows beyond a read
+    }
+    return _status;
+  }
+
+  // The status returned by the last parse(), NeedMore before the first.
+  [[nodiscard]] Status status() const noexcept { return _status; }
+
+  // The error of the sink that failed the parsing (with Error), noError otherwise.
+  [[nodiscard]] HttpClientErrc sinkError() const noexcept { return _sinkError; }
+
+  [[nodiscard]] const Http1ResponseParser& parser() const noexcept { return _parser; }
+
+ private:
+  HttpClient& _client;
+  Transport& _transport;
+  HttpResponse& _resp;
+  Http1ResponseParser _parser;
+  Status _status{Status::NeedMore};
+  HttpClientErrc _sinkError{HttpClientErrc::noError};
+};
+
 // Writes the request of an HTTP/1.1 exchange while watching the connection for its response (RFC 9112 §9.5): a final
 // response from 300 received before the end of the request, or the closing of the connection, stops the writing, as the
-// server will not read the rest. A 2xx response does not: the server may still read the request content. The response
-// bytes received meanwhile stay in the receive buffer of the client, where the parsing of the response starts.
+// server will not read the rest. A 2xx response does not: the server may still read the request content, and it is
+// parsed as it arrives, so that a server sending it while reading the request (full duplex) never waits for the client.
+// The other response bytes received meanwhile stay in the receive buffer of the client, parsed after the writing.
 class ClientConnection::Http11RequestWriter {
  public:
-  Http11RequestWriter(HttpClient& client, Transport& transport, NativeHandle fd, SteadyClock::time_point deadline,
-                      bool& requestSent) noexcept
-      : _client(client), _transport(transport), _deadline(deadline), _requestSent(requestSent), _fd(fd) {}
+  Http11RequestWriter(HttpClient& client, Transport& transport, Http11ResponseReader& reader, NativeHandle fd,
+                      SteadyClock::time_point deadline, bool& requestSent) noexcept
+      : _client(client),
+        _transport(transport),
+        _reader(reader),
+        _deadline(deadline),
+        _requestSent(requestSent),
+        _fd(fd) {}
 
   // Write `req`: its head, possibly followed by the start of its body (inlined body or chunked framing), then its
   // captured body, then its file payload. With the 100-continue expectation, what follows the head is only sent once
@@ -126,13 +214,16 @@ class ClientConnection::Http11RequestWriter {
     // RFC 9112 section 9.6: a client that does not keep its connections alive MUST send the "close" connection option.
     // It also lets the server close first, so that the TIME_WAIT state lands on its side instead of piling up on the
     // client ephemeral ports. The serialization of the chunked copy already writes it.
-    const bool addClose = !chunkedReq.has_value() && !config.keepAlive && !req.hasHeader(http::Connection);
+    const bool hasConnectionHeader = req.hasHeader(http::Connection);
+    const bool addClose = !chunkedReq.has_value() && !config.keepAlive && !hasConnectionHeader;
+    // A client sending the close option MUST NOT send another request on the connection (RFC 9112 section 9.6).
+    _closes = !config.keepAlive || (hasConnectionHeader && HasCloseOption(req));
     const std::string_view cookies = _client.requestCookies();
     if (addClose || !cookies.empty()) {
-      // Into the request scratch buffer of the client, idle until the response phase. The request itself stays
-      // protocol-neutral, because a retry or redirect may select HTTP/2, which sends the cookies apart and forbids the
-      // Connection header. The captured body, if any, is still written straight from the request.
-      RawChars& out = _client.bodyBuffer();
+      // Into a scratch buffer (see scratch()). The request itself stays protocol-neutral, because a retry or redirect
+      // may select HTTP/2, which sends the cookies apart and forbids the Connection header. The captured body, if any,
+      // is still written straight from the request.
+      RawChars& out = scratch();
       out.clear();
       headEnd = SpliceRequestHeadLines(wire, headEnd, cookies, {}, addClose, out);
       wire = out;
@@ -143,6 +234,9 @@ class ClientConnection::Http11RequestWriter {
         config.expectContinueTimeout != HttpClientConfig::Duration::zero() && req.expectsContinue();
     const Step step =
         writeRequest(wire, headEnd + http::DoubleCRLF.size(), body, wireReq.filePayloadPtr(), expectContinue);
+    if (_pScratch == &_client.bodyBuffer()) {
+      _pScratch->clear();  // the response parser finds it empty, as after its reset
+    }
     _interrupted = step == Step::Stop;
     if (step == Step::Timeout) {
       return HttpClientErrc::timeout;
@@ -153,6 +247,9 @@ class ClientConnection::Http11RequestWriter {
   // Whether the request was not written whole: stopped by a response or by the closing of the connection, or after a
   // failed write.
   [[nodiscard]] bool interrupted() const noexcept { return _interrupted; }
+
+  // Whether the request was the last one of the connection: it has the close option, or keep-alive is disabled.
+  [[nodiscard]] bool closes() const noexcept { return _closes; }
 
   // How the connection ended on the server side while the request was written, if it did.
   [[nodiscard]] InputEnd inputEnd() const noexcept { return _inputEnd; }
@@ -249,12 +346,11 @@ class ClientConnection::Http11RequestWriter {
     // transport, which encrypts in user space. Stream at most this many bytes per read + write iteration so
     // a large file is never fully materialized in memory (the head already declared the exact Content-Length).
     static constexpr std::size_t kFileChunk = 64UL * 1024UL;
-    // Reuse the client's request/body scratch buffer as the file read staging area: it is idle during the
-    // send phase (only borrowed later by Http1ResponseParser, which clears it) and reused across requests.
-    RawChars& chunkBuf = _client.bodyBuffer();
-    chunkBuf.clear();
+    // Staged in a scratch buffer reused across requests (see scratch()), which the head written before no longer needs.
+    scratch().clear();
     while (remaining != 0) {
       const std::size_t toRead = std::min(remaining, kFileChunk);
+      RawChars& chunkBuf = scratch();  // for each chunk: the response parser may take the one of the client meanwhile
       chunkBuf.ensureAvailableCapacityExponential(toRead);
       const std::size_t nread =
           file.readAt(std::as_writable_bytes(std::span<char>(chunkBuf.data(), toRead)), fileOffset);
@@ -298,7 +394,7 @@ class ClientConnection::Http11RequestWriter {
       return Step::Timeout;
     }
     if ((events & ~EventOut) != 0U) {
-      return readEarlyResponse();  // readable, or error / hang-up, that the read tells
+      return readResponse();  // readable, or error / hang-up, that the read tells
     }
     return Step::Continue;
   }
@@ -313,7 +409,7 @@ class ClientConnection::Http11RequestWriter {
       if (_client.waitExchangeEvents(_fd, EventIn, continueDeadline) == 0U) {
         return SteadyClock::now() < _deadline ? Step::Continue : Step::Timeout;
       }
-      if (const Step step = readEarlyResponse(); step != Step::Continue) {
+      if (const Step step = readResponse(); step != Step::Continue) {
         return step;
       }
     }
@@ -321,78 +417,99 @@ class ClientConnection::Http11RequestWriter {
   }
 
   // Read the response bytes received while the request is written, and tell whether they stop it.
-  Step readEarlyResponse() {
-    const HttpClientConfig& config = _client.config();
-    RawChars& received = _client.responseBuffer();
+  Step readResponse() {
     do {
-      const TransportResult transportRes = ReadAppend(_transport, received, config.minReadChunkBytes);
+      const TransportResult transportRes = _reader.read();
       if (transportRes.bytesProcessed == 0) {
         if (transportRes.want == TransportHint::None || transportRes.want == TransportHint::Error) {
           // Closed (or failed) on the server side: what it answered, if anything, is all there is.
           _inputEnd = InputEndOf(transportRes.want);
           return Step::Stop;
         }
-        break;
+        return Step::Continue;
+      }
+      if (const Step step = parseResponse(); step != Step::Continue) {
+        return step;
       }
       // TLS may hold more decrypted bytes than read, which the readiness of the socket does not signal.
-    } while (_transport.hasPendingReadData() && received.size() <= config.maxResponseBytes);
-    if (received.size() > config.maxResponseBytes) {
-      return Step::Stop;  // the response is too large anyway
-    }
-    _early = Http1ResponseParser::PeekEarlyResponse(received);
-    if (_early == Http1ResponseParser::EarlyResponse::Rejection) {
-      return Step::Stop;
-    }
-    if (_early == Http1ResponseParser::EarlyResponse::Success) {
-      // The rest of the response is not needed before the end of the request.
-      _watchResponse = false;
-    }
+    } while (_watchResponse && _transport.hasPendingReadData());
     return Step::Continue;
+  }
+
+  // Tell whether the response bytes received so far stop the request. Those of a 2xx response are parsed: the server
+  // may send it while it reads the request (full duplex), and would wait for the client to read it.
+  Step parseResponse() {
+    using Status = Http1ResponseParser::Status;
+    if (_early != Http1ResponseParser::EarlyResponse::Success) {
+      const RawChars& received = _client.responseBuffer();
+      _early = Http1ResponseParser::PeekEarlyResponse(received);
+      if (_early == Http1ResponseParser::EarlyResponse::Rejection) {
+        return Step::Stop;
+      }
+      if (_early != Http1ResponseParser::EarlyResponse::Success) {
+        // Interim responses so far: when too large, the response is anyway.
+        return received.size() > _client.config().maxResponseBytes ? Step::Stop : Step::Continue;
+      }
+      // The response parser takes the scratch buffer of the client: the bytes still to write from it move with it.
+      if (_pScratch == &_client.bodyBuffer()) {
+        _ownScratch.swap(*_pScratch);
+      }
+      _pScratch = &_ownScratch;
+    }
+    const Status status = _reader.parse(false);
+    if (status == Status::Complete) {
+      _watchResponse = false;  // the server may still read the rest of the request
+    }
+    return status == Status::NeedMore || status == Status::Complete ? Step::Continue : Step::Stop;
+  }
+
+  // The buffer of the head with its spliced lines, and of the file chunks staged for TLS: the request scratch of the
+  // client, reused across requests, unless the response parser already uses it.
+  RawChars& scratch() noexcept {
+    if (_pScratch == nullptr) {
+      _pScratch = &_client.bodyBuffer();
+    }
+    return *_pScratch;
   }
 
   HttpClient& _client;
   Transport& _transport;
+  Http11ResponseReader& _reader;
   SteadyClock::time_point _deadline;
   bool& _requestSent;
+  RawChars* _pScratch{nullptr};  // see scratch(), nullptr until used
+  RawChars _ownScratch;          // the scratch of the writer once the response parser uses the one of the client
   NativeHandle _fd;
   Http1ResponseParser::EarlyResponse _early{Http1ResponseParser::EarlyResponse::None};
   InputEnd _inputEnd{InputEnd::None};
   bool _watchResponse{true};
   bool _interrupted{false};
   bool _writeFailed{false};
+  bool _closes{false};
 };
 
 HttpClientResult ClientConnection::exchangeForHttp11(HttpClient& client, Transport& transport, NativeHandle fd,
                                                      HttpRequest& req, SteadyClock::time_point ioDeadline,
                                                      bool& requestSent) {
+  using Status = Http1ResponseParser::Status;
   const HttpClientConfig& config = client.config();
   _keepAlive = false;  // until the response is complete: a failed exchange never leaves the connection reusable
   _unanswered = Unanswered::No;
   RawChars& responseBuffer = client.responseBuffer();
   responseBuffer.clear();  // reuse the buffer's allocation across requests (the response may arrive during the write)
-  Http11RequestWriter writer(client, transport, fd, ioDeadline, requestSent);
+  // The chunked-body reassembly and raw receive buffers are borrowed from the client. Suitably-sized allocations move
+  // into the response and get an equal-capacity replacement; oversized scratch stays with the client while its small
+  // body is copied. Both paths preserve reuse without making a later request invalidate the returned response.
+  HttpResponse resp;
+  Http11ResponseReader reader(client, transport, req, resp);
+  Http11RequestWriter writer(client, transport, reader, fd, ioDeadline, requestSent);
   if (const HttpClientErrc writeErr = writer.write(req); writeErr != HttpClientErrc::noError) {
     return std::unexpected(writeErr);
   }
 
-  // The chunked-body reassembly and raw receive buffers are borrowed from the client. Suitably-sized allocations move
-  // into the response and get an equal-capacity replacement; oversized scratch stays with the client while its small
-  // body is copied. Both paths preserve reuse without making a later request invalidate the returned response.
+  const Http1ResponseParser& parser = reader.parser();
   ResponseStreamer& streamer = client._streamer;
-  Http1ResponseParser parser(client.bodyBuffer());
-  parser.reset(req.method() == http::Method::HEAD, streamer.active());
-  if (config.decompression.enable) {
-    // Decode Content-Encoding'd response bodies in place at install time (straight from the receive
-    // buffer / de-framed chunk buffer, no intermediate copy of the compressed bytes).
-    parser.setDecodeContext({
-        .pState = &client._codec.decompressionState,
-        .pConfig = &config.decompression,
-        .pOut = &client._codec.decompressOut,
-        .pTmp = &client._codec.decompressTmp,
-    });
-  }
   InputEnd inputEnd = writer.inputEnd();
-  const auto minReadChunkBytes = config.minReadChunkBytes;
   // Fails the exchange with `errc` (writeError or connectionClosed), the server having closed or reset the connection:
   // records whether it sent no byte of the response (see closedUnanswered()), only streamed body bytes being discarded
   // from the receive buffer.
@@ -414,18 +531,17 @@ HttpClientResult ClientConnection::exchangeForHttp11(HttpClient& client, Transpo
   // mostly fail with EAGAIN before a wait (a wasted system call per exchange), so the wait comes first. It is
   // level-triggered, so it returns at once if the response is already there, but it does not see the bytes that TLS
   // already holds: they are read first. After an interrupted write, what was received is read without waiting.
-  if (responseBuffer.empty() && !writer.interrupted() && !transport.hasPendingReadData() &&
+  Status st = reader.status();  // NeedMore, unless the response ended or failed while the request was written
+  if (st == Status::NeedMore && responseBuffer.empty() && !writer.interrupted() && !transport.hasPendingReadData() &&
       !client.waitExchangeIo(fd, EventIn, ioDeadline)) {
     return std::unexpected(HttpClientErrc::timeout);
   }
 
-  HttpResponse resp;
   // The response bytes received while the request was written are parsed before any read. Nothing is read after the end
   // of the input: a plain socket reports a reset once, then 0 bytes as after a FIN.
-  for (bool read = responseBuffer.empty() && inputEnd == InputEnd::None;; read = true) {
+  for (bool read = responseBuffer.empty() && inputEnd == InputEnd::None; st == Status::NeedMore; read = true) {
     if (read) {
-      GrowReceiveBuffer(responseBuffer, minReadChunkBytes, parser.bufferedBodyRemaining());
-      const TransportResult transportRes = ReadAppend(transport, responseBuffer, minReadChunkBytes);
+      const TransportResult transportRes = reader.read();
       if (transportRes.bytesProcessed == 0) {
         if (transportRes.want == TransportHint::ReadReady || transportRes.want == TransportHint::WriteReady) {
           if (writer.writeFailed()) {
@@ -440,72 +556,46 @@ HttpClientResult ClientConnection::exchangeForHttp11(HttpClient& client, Transpo
         inputEnd = InputEndOf(transportRes.want);
       }
     }
-
     // A failed connection ends no body: the response is complete without the end of the input, or cut.
-    const bool eof = inputEnd == InputEnd::Closed;
-    Http1ResponseParser::Status st = parser.parse(responseBuffer, eof, resp, config.maxResponseBytes);
-    if (st == Http1ResponseParser::Status::HeadComplete) {
-      // Final response head of a sink request: deliver its body as it arrives, unless it is buffered (a redirect to
-      // follow, a status to retry, stacked content codings).
-      bool stream;
-      if (const HttpClientErrc err = streamer.startResponse(
-              resp, {.contentType = parser.contentType(responseBuffer), .size = parser.announcedBodySize()}, stream);
-          err != HttpClientErrc::noError) {
-        return std::unexpected(err);
+    st = reader.parse(inputEnd == InputEnd::Closed);
+    if (st == Status::NeedMore && inputEnd != InputEnd::None) {
+      // Guaranteed by the parser: once eof is set, it always resolves to a final status.
+      assert(inputEnd == InputEnd::Failed);
+      st = Status::Truncated;
+    }
+  }
+  switch (st) {
+    case Status::Truncated:
+      return closedFailure(writer.writeFailed() ? HttpClientErrc::writeError : HttpClientErrc::connectionClosed);
+    case Status::Complete:
+      break;
+    case Status::TooLarge:
+      log::error("HTTP/1.1 client: response of {} exceeds maxResponseBytes ({}) or the decompression limits",
+                 req.originKey(), config.maxResponseBytes);
+      return std::unexpected(HttpClientErrc::responseTooLarge);
+    default:
+      // HeadComplete and BodyPiece are consumed by the reader.
+      assert(st == Status::Error);
+      if (reader.sinkError() != HttpClientErrc::noError) {
+        return std::unexpected(reader.sinkError());
       }
-      if (stream) {
-        parser.startStreaming();
-      }
-      st = parser.parse(responseBuffer, eof, resp, config.maxResponseBytes);
+      log::error("HTTP/1.1 client: malformed response from {}", req.originKey());
+      return std::unexpected(HttpClientErrc::malformedResponse);
+  }
+  if (parser.streaming()) {
+    if (!streamer.finish()) {
+      return std::unexpected(streamer.error());
     }
-    // A streamed body comes in pieces, each delivered as soon as it is parsed (also before a failure that follows it).
-    while (st == Http1ResponseParser::Status::BodyPiece) {
-      if (!streamer.feed(parser.streamedBody(responseBuffer))) {
-        return std::unexpected(streamer.error());
-      }
-      st = parser.parse(responseBuffer, eof, resp, config.maxResponseBytes);
-    }
-    if (parser.streaming()) {
-      parser.discardStreamed(responseBuffer);  // so that the receive buffer never grows beyond a read
-    }
-    switch (st) {
-      case Http1ResponseParser::Status::NeedMore:
-        if (inputEnd == InputEnd::None) {
-          continue;
-        }
-        // Guaranteed by the parser: once eof is set, it always resolves to a final status.
-        assert(inputEnd == InputEnd::Failed);
-        [[fallthrough]];
-      case Http1ResponseParser::Status::Truncated:
-        return closedFailure(writer.writeFailed() ? HttpClientErrc::writeError : HttpClientErrc::connectionClosed);
-      case Http1ResponseParser::Status::Complete:
-        break;
-      case Http1ResponseParser::Status::TooLarge:
-        log::error("HTTP/1.1 client: response of {} exceeds maxResponseBytes ({}) or the decompression limits",
-                   req.originKey(), config.maxResponseBytes);
-        return std::unexpected(HttpClientErrc::responseTooLarge);
-      default:
-        // HeadComplete is only returned once per response, and BodyPiece until the pieces are consumed: both above.
-        assert(st == Http1ResponseParser::Status::Error);
-        log::error("HTTP/1.1 client: malformed response from {}", req.originKey());
-        return std::unexpected(HttpClientErrc::malformedResponse);
-    }
-    if (parser.streaming()) {
-      if (!streamer.finish()) {
-        return std::unexpected(streamer.error());
-      }
-    } else if (streamer.active()) {
-      // Received whole: the body stays in the scratch buffers, delivered by HttpClient if it is the final response.
-      streamer.setBufferedBody(parser.bufferedBody(), parser.contentType(responseBuffer));
-    }
-    break;
+  } else if (streamer.active()) {
+    // Received whole: the body stays in the scratch buffers, delivered by HttpClient if it is the final response.
+    streamer.setBufferedBody(parser.bufferedBody(), parser.contentType(responseBuffer));
   }
 
   // Bytes still held by the transport (decrypted by TLS but not read yet) were received after the end of the response,
   // like the ones following it in the receive buffer (see Http1ResponseParser::keepAlive()). The ones still in the
   // socket are found by the probe of the idle connection before its reuse. A request not written whole leaves the
   // server expecting its end.
-  _keepAlive = parser.keepAlive() && !transport.hasPendingReadData() && !writer.interrupted();
+  _keepAlive = parser.keepAlive() && !transport.hasPendingReadData() && !writer.interrupted() && !writer.closes();
   return resp;
 }
 

@@ -529,11 +529,9 @@ class SingleHttpServer {
 
   // Restarts the keep-alive idle windows of the connections of a processed batch of events, read at batchStart: a
   // single clock read when the whole batch was served in a small part of keepAliveTimeout, the common case.
-  void restartKeepAliveIdleWindows(std::span<const EventLoop::EventFd> events,
+  // listenFd: the listener of the batch, read before it (the stop wakeup closes the listener).
+  void restartKeepAliveIdleWindows(std::span<const EventLoop::EventFd> events, NativeHandle listenFd,
                                    std::chrono::steady_clock::time_point batchStart);
-
-  // Listener, wakeup and maintenance timer fds, polled along with the connections.
-  [[nodiscard]] bool isServerInternalFd(NativeHandle fd) const noexcept;
 
 #ifdef AERONET_ENABLE_HTTP2
   // Installs the HTTP/2 protocol handler of a connection (ALPN "h2" or h2c prior knowledge), with its CONNECT tunnel

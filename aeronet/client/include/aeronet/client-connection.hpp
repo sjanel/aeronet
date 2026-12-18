@@ -153,6 +153,9 @@ class ClientConnection {
   // http11-connection.cpp).
   class Http11RequestWriter;
 
+  // Parses the response of an HTTP/1.1 exchange as it is received (defined in http11-connection.cpp).
+  class Http11ResponseReader;
+
 #ifdef AERONET_ENABLE_HTTP2
   [[nodiscard]] HttpClientResult exchangeForHttp2(HttpClient& client, Transport& transport, NativeHandle fd,
                                                   const HttpRequest& req, SteadyClock::time_point ioDeadline,

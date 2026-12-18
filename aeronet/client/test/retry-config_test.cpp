@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/http-status-code.hpp"
@@ -136,6 +137,38 @@ TEST(RetryConfigTest, JitterIsClampedToMaxDelay) {
   retry.multiplier = 1.0F;
   retry.jitter = 1.0F;  // factor up to 2.0 -> 200ms, clamped to 120ms
   EXPECT_EQ(retry.delayFor(0, 1.0), 120ms);
+}
+
+TEST(RetryConfigTest, StatusRetryDelayIsRetryAfterCappedAtMaxDelay) {
+  RetryConfig retry;
+  retry.maxDelay = 2500ms;
+  EXPECT_EQ(retry.statusRetryDelay("0", 7ms), 0ms);
+  EXPECT_EQ(retry.statusRetryDelay("2", 7ms), 2s);
+  EXPECT_EQ(retry.statusRetryDelay("3", 7ms), 2500ms);
+  EXPECT_EQ(retry.statusRetryDelay("18446744073709551615", 7ms), 2500ms);
+  EXPECT_EQ(retry.statusRetryDelay("18446744073709551616", 7ms), 2500ms);  // beyond uint64_t
+  retry.maxDelay = 500ms;
+  EXPECT_EQ(retry.statusRetryDelay("0", 7ms), 0ms);
+  EXPECT_EQ(retry.statusRetryDelay("1", 7ms), 500ms);
+}
+
+TEST(RetryConfigTest, StatusRetryDelayIsTheComputedOneWithoutDeltaSeconds) {
+  RetryConfig retry;
+  for (std::string_view retryAfter : {
+           "",
+           "1.5",
+           "-1",
+           "+1",
+           " 1",
+           "1 ",
+           "1s",
+           "Wed, 21 Oct 2026 07:28:00 GMT",
+           "18446744073709551616x",
+       }) {
+    EXPECT_EQ(retry.statusRetryDelay(retryAfter, 7ms), 7ms) << retryAfter;
+  }
+  retry.honorRetryAfter = false;
+  EXPECT_EQ(retry.statusRetryDelay("1", 7ms), 7ms);
 }
 
 TEST(RetryConfigTest, RetryStatusesAreConfigurable) {

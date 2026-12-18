@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdio>
 #include <initializer_list>
@@ -270,6 +271,34 @@ TEST(ResponseParserTest, ChunkedDecoding) {
   auto st = parseAll(raw, resp);
   EXPECT_EQ(st, Http1ResponseParser::Status::Complete);
   EXPECT_EQ(resp.bodyInMemory(), "hello world");
+}
+
+// The de-framed body of a buffered chunked response doubles its buffer: a logarithmic number of moves, also where
+// RawChars grows exactly (AERONET_ENABLE_ADDITIONAL_MEMORY_CHECKS), and no capacity beyond maxResponseBytes.
+TEST(ResponseParserTest, ChunkedBodyBufferDoublesUpToMaxResponseBytes) {
+  static constexpr std::size_t kChunkSize = 0x3e8;
+  static constexpr std::size_t kNbChunks = 1000;
+  static constexpr std::size_t kMaxBytes = kChunkSize * kNbChunks;
+  const std::string chunk = "3e8\r\n" + std::string(kChunkSize, 'x') + "\r\n";
+  std::string received = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
+  RawChars bodyBuf;
+  Http1ResponseParser parser(bodyBuf);
+  parser.reset(false);
+  HttpResponse resp;
+  std::size_t moves = 0;
+  for (std::size_t chunkIdx = 0; chunkIdx < kNbChunks; ++chunkIdx) {
+    const char* const pBodyBefore = bodyBuf.data();
+    received.append(chunk);
+    ASSERT_EQ(parser.parse(received, false, resp, kMaxBytes), Http1ResponseParser::Status::NeedMore) << chunkIdx;
+    moves += bodyBuf.data() != pBodyBefore ? 1U : 0U;
+  }
+  // The first chunk, then 10 doublings, the last one stopped at maxResponseBytes. A growth per chunk: 1000 moves.
+  EXPECT_LE(moves, static_cast<std::size_t>(std::bit_width(kNbChunks)) + 1U);
+  EXPECT_LE(bodyBuf.capacity(), kMaxBytes);
+  received.append("0\r\n\r\n");
+  ASSERT_EQ(parser.parse(received, false, resp, kMaxBytes), Http1ResponseParser::Status::Complete);
+  EXPECT_EQ(resp.bodyInMemory().size(), kMaxBytes);
+  EXPECT_EQ(resp.bodyInMemory().find_first_not_of('x'), std::string_view::npos);
 }
 
 TEST(ResponseParserTest, ChunkedWithExtensionAndInvalidTrailer) {

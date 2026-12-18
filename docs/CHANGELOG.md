@@ -58,6 +58,11 @@ All notable changes to aeronet are documented in this file.
 - **HTTP client: a redirect turning a request with trailers into a `GET` drops them with its body** (`303`, or `301` / `302` of a `POST`): `request()` threw `std::logic_error`. See [Redirects](modules/http-client.md#redirects).
 - **HTTP client: a response to `HEAD`, a `204` or a `304` keeps its `Content-Type` and `Content-Length`** (HTTP/1.1 and HTTP/2), which describe the content that a `GET` would receive: they were dropped. See [Responses](modules/http-client.md#responses).
 - **GCC no longer warns about `RawChars::append()` of a small buffer** whose size is only known at runtime, the result of `std::to_chars()` in a `char[11]` for instance: with optimizations, the copies for larger sizes of `aeronet/memory-utils.hpp`, never taken, gave false `-Warray-bounds`, `-Wstringop-overflow` or `-Wstringop-overread` warnings.
+- **HTTP client: a request with `Connection: close` no longer leaves its HTTP/1.1 connection in the pool** (RFC 9112 §9.6): the next request reused it when the server kept it open. See [Connections](modules/http-client.md#connections).
+- **HTTP client: a `301` or `302` turns only a `POST` into a `GET`, and a `303` keeps a `HEAD`** (RFC 9110 §15.4, Fetch Standard): a `PUT`, `PATCH` or `DELETE` was sent to the new URL as a `GET` without its body, and a `HEAD` as a `GET`. See [Redirects](modules/http-client.md#redirects).
+- **HTTP client: the dot segments of a redirect `Location` are removed** (RFC 3986 §5.2.4): `../b/./c` from `/a/x/y` requested `/a/x/../b/./c` instead of `/a/b/c`. See [Redirects](modules/http-client.md#redirects).
+- **HTTP client: a `Retry-After` longer than `maxDelay` waits `maxDelay`** (also for the WebSocket client): the cap was rounded down to whole seconds, so a `maxDelay` below one second retried at once. A value beyond 64 bits waits `maxDelay` too, instead of the computed backoff. See [Retries](modules/http-client.md#retries).
+- **HTTP client: a `2xx` response sent during the upload of the request body is read as it arrives** (HTTP/1.1): a server sending it while reading the body, such as an echo, waited for the client to read it, and the request failed with `timeout`. A sink receives its body during the upload. See [Early responses](modules/http-client.md#early-responses-and-expect-100-continue).
 
 Found by the new fuzz tests, and by a review of their fixes.
 
@@ -70,6 +75,7 @@ Found by the new fuzz tests, and by a review of their fixes.
 - **HTTP client: the framing of a chunked response is bounded**: received whole, its chunk-size lines (with their extensions) and trailers may take up to `maxResponseBytes` plus 5 bytes per byte of data, as on the server, then fail with `responseTooLarge`: endless trailer lines made the client buffer them without limit. See [Responses](modules/http-client.md#responses).
 - **WebSocket: a compressed message of at most `maxMessageSize` is always accepted** (server and client): an incompressible one, larger once compressed, failed the connection with `1009`. See [Configuration](protocols/websocket.md#configuration).
 - **`keepAliveTimeout` no longer counts the time spent by the handlers**: after a synchronous handler shorter than the timeout, the client only had the rest of it to send its next request, and a slow one pipelined behind an async handler closed the connection right after its response. See [Connections and keep-alive](guides/server-lifecycle.md#connections-and-keep-alive).
+- **`stop()` no longer reads out of bounds when a connection arrives while a handler blocks the event loop** (Linux): the event of the listening socket, closed by `stop()`, was taken for the one of a connection, which could crash the server. See [Stopping](guides/server-lifecycle.md#stopping).
 
 ### Performance
 

@@ -642,9 +642,10 @@ class HttpClient {
   // Cookies set by the responses, used when HttpClientConfig::cookies is enabled.
   CookieJar _cookieJar;
 
-  // Scratch shared by two phases that are never live at once: first the outgoing request (HTTP/1.1 head, HTTP/2 header
-  // block or proxy CONNECT line), then, once it is written, the HTTP/1.1 chunked de-framing target (HTTP/2 only uses
-  // the first role). Distinct from _responseBuffer, which de-framing reads from while writing here. When the body is
+  // Scratch shared by two phases: first the outgoing request (HTTP/1.1 head, HTTP/2 header block or proxy CONNECT
+  // line), then the HTTP/1.1 chunked de-framing target (HTTP/2 only uses the first role), from the end of the write, or
+  // from a 2xx response received during it, the writer then moving what it still sends from here into its own buffer.
+  // Distinct from _responseBuffer, which de-framing reads from while writing here. When the body is
   // complete, a suitably-sized scratch moves into the response and is replaced by one of equal capacity; an oversized
   // one is kept and the body copied. See requestBuffer() / bodyBuffer().
   RawChars _reqBodyScratch;

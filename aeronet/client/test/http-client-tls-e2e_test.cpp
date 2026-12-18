@@ -37,6 +37,7 @@
 #include <utility>
 
 #include "aeronet/base-fd.hpp"
+#include "aeronet/char-hexadecimal-converter.hpp"
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/client-connection.hpp"
 #include "aeronet/file.hpp"
@@ -871,6 +872,48 @@ void RecvTlsHead(SSL* ssl) {
   }
 }
 
+// Writes `data` on `ssl`, returning whether it was written whole.
+bool TlsWrite(SSL* ssl, std::string_view data) {
+  std::size_t nbWritten = 0;
+  return ::SSL_write_ex(ssl, data.data(), data.size(), &nbWritten) == 1;
+}
+
+// Server answering 200 from the head, then sending back each piece of the request body of `bodySize` bytes as a chunk
+// before reading the next one: it reads the request only while the client reads the response.
+void TlsChunkedEcho(SSL* ssl, std::size_t bodySize) {
+  const int fd = ::SSL_get_fd(ssl);
+  const int bufferSize = 256 * 1024;
+  ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufferSize, sizeof(bufferSize));  // NOLINT(misc-include-cleaner)
+  ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufferSize, sizeof(bufferSize));  // NOLINT(misc-include-cleaner)
+  std::string piece(64UL * 1024, '\0');
+  std::string head;
+  std::size_t nbRead = 0;
+  while (!head.contains(http::DoubleCRLF) && ::SSL_read_ex(ssl, piece.data(), piece.size(), &nbRead) == 1) {
+    head.append(piece.data(), nbRead);
+  }
+  const std::size_t bodyStart = head.find(http::DoubleCRLF) + http::DoubleCRLF.size();
+  ASSERT_TRUE(TlsWrite(ssl, "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"));
+  piece.assign(head, bodyStart);
+  for (std::size_t received = piece.size();;) {
+    if (!piece.empty()) {
+      char chunkSize[2 * sizeof(std::size_t)];
+      std::string chunk(chunkSize, ToLowerHex(piece.size(), chunkSize));
+      if (!TlsWrite(ssl, chunk.append(http::CRLF).append(piece).append(http::CRLF))) {
+        return;
+      }
+    }
+    piece.resize(64UL * 1024);
+    if (received >= bodySize || ::SSL_read_ex(ssl, piece.data(), piece.size(), &nbRead) != 1) {
+      break;
+    }
+    piece.resize(nbRead);
+    received += nbRead;
+  }
+  ASSERT_TRUE(TlsWrite(ssl, "0\r\n\r\n"));
+  while (::SSL_read_ex(ssl, piece.data(), piece.size(), &nbRead) == 1) {  // until the client closes the connection
+  }
+}
+
 }  // namespace
 
 // OpenSSL writes TLS records on the socket itself, without MSG_NOSIGNAL: when the server closes the connection while
@@ -960,6 +1003,41 @@ TEST(HttpClientTlsRawServerTest, EarlyRejectionStopsTheUpload) {
     ASSERT_TRUE(result) << fileBody << ' ' << ErrcToStr(result.error());
     EXPECT_EQ(result->status(), http::StatusCodePayloadTooLarge);
     EXPECT_EQ(HttpClientTest::IdleConnections(client), 0U);
+  }
+}
+
+// Over TLS, a 2xx response sent while the server reads the request (full duplex), here an echo of its body, is read
+// during the upload, buffered or streamed to a sink, in reads smaller than a record for the latter. A file body is
+// staged in the scratch buffer that the response parser takes.
+TEST(HttpClientTlsRawServerTest, SuccessSentDuringTheUploadIsReadAsItArrives) {
+  std::string body(8UL << 20U, '\0');  // more than the socket buffers hold
+  for (std::size_t pos = 0; pos < body.size(); ++pos) {
+    body[pos] = static_cast<char>('a' + (pos % 23));
+  }
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, body);
+  for (const bool fileBody : {false, true}) {
+    for (const bool toSink : {false, true}) {
+      RawTlsServer server([bodySize = body.size()](SSL* ssl) { TlsChunkedEcho(ssl, bodySize); });
+      HttpClientConfig cfg;
+      cfg.tlsVerifyPeer = false;  // self-signed server cert
+      cfg.requestTimeout = std::chrono::seconds{10};
+      if (toSink) {
+        cfg.minReadChunkBytes = 4096;  // the rest of a record stays in TLS, read before the next wait
+      }
+      HttpClient client(cfg);
+      auto req = client.makeRequest(http::Method::POST, "https://127.0.0.1:" + std::to_string(server.port()) + "/echo");
+      if (fileBody) {
+        req.file(File(tmp.filePath().string()), "application/octet-stream");
+      } else {
+        req.bodyStatic(body, "application/octet-stream");
+      }
+      test::CollectingBodySink sink;
+      const auto result = toSink ? client.request(std::move(req), sink) : client.request(std::move(req));
+      ASSERT_TRUE(result) << fileBody << ' ' << toSink << ' ' << ErrcToStr(result.error());
+      const std::string_view received = toSink ? std::string_view(sink.body) : result->bodyInMemory();
+      EXPECT_TRUE(received == body) << fileBody << ' ' << toSink << ' ' << received.size();  // never print 8 MiB
+    }
   }
 }
 

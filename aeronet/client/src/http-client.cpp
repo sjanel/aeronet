@@ -479,7 +479,7 @@ EventBmp HttpClient::waitEvents(NativeHandle fd, EventBmp interest, SteadyClock:
     // kqueue (macOS) reports the read and write readiness of a fd as separate events: all of them are merged, so that a
     // writer waiting for both does not miss a readable response behind a writable event.
     EventBmp signaled = 0;
-    for (const auto& ev : events) {
+    for (EventLoop::EventFd ev : events) {
       if (ev.fd == fd) {
         signaled |= ev.eventBmp & (interest | EventErr | EventHup | EventRdHup);
       }
@@ -1208,13 +1208,14 @@ HttpClientResult HttpClient::requestUncached(HttpRequest&& req, std::string_view
       return result;  // 3xx without a Location: hand the response back rather than following.
     }
 
-    // Method/body rewriting per RFC 9110, applied once the redirect is accepted: a rejected one leaves the request
-    // unchanged.
+    // Method/body rewriting per RFC 9110 §15.4 and the Fetch Standard, applied once the redirect is accepted: a
+    // rejected one leaves the request unchanged. A 303 asks for a retrieval (GET, or HEAD for a HEAD), a 301 or 302
+    // turns only a POST into a GET: the other methods are redirected with their content.
     const http::StatusCode code = resp.status();
     const http::Method method = req.method();
-    const bool rewriteToGet = code == http::StatusCodeSeeOther ||
-                              ((code == http::StatusCodeMovedPermanently || code == http::StatusCodeFound) &&
-                               method != http::Method::GET && method != http::Method::HEAD);
+    const bool dropContent =
+        code == http::StatusCodeSeeOther ||
+        ((code == http::StatusCodeMovedPermanently || code == http::StatusCodeFound) && method == http::Method::POST);
 
     if (pCacheKey != nullptr && pCacheKey->data() == req._data.data()) {
       // The cache key is the request itself (see buildCacheKey()), which the redirect rewrites in place: the response
@@ -1245,12 +1246,14 @@ HttpClientResult HttpClient::requestUncached(HttpRequest&& req, std::string_view
         break;
     }
 
-    if (rewriteToGet) {
+    if (dropContent) {
       // Not body({}), which refuses to change a body after its trailers: the trailers go with the content.
       if (req.hasBodyHeaders()) {
         req.removeBodyAndItsHeaders();
       }
-      req.method(http::Method::GET);
+      if (method != http::Method::HEAD) {
+        req.method(http::Method::GET);
+      }
       // A request without content must not carry the 100-continue expectation (RFC 9110 §10.1.1).
       req.headerRemoveLine(http::Expect);
     }

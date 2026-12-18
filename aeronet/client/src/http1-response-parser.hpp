@@ -249,4 +249,16 @@ class Http1ResponseParser {
   HeaderFlags _headerFlags;
 };
 
+// Before an append of `bytes` to `buffer`, grows it when it lacks the room: doubles its capacity, which RawChars does
+// not do with AERONET_ENABLE_ADDITIONAL_MEMORY_CHECKS (it grows exactly, copying a large body once per append), but
+// not beyond the room of `bytes` and of the `remaining` bytes that can follow them.
+inline void GrowForAppend(RawChars& buffer, std::size_t bytes, std::size_t remaining) {
+  if (buffer.capacity() - buffer.size() >= bytes) {
+    return;
+  }
+  const std::size_t doubled = (2U * buffer.capacity()) - buffer.size();
+  const std::size_t room = bytes < doubled ? doubled : bytes;
+  buffer.ensureAvailableCapacity(remaining < room - bytes ? remaining + bytes : room);
+}
+
 }  // namespace aeronet
