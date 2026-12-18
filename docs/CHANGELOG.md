@@ -21,6 +21,7 @@ All notable changes to aeronet are documented in this file.
 - **Web pages: what React and Next.js sites read from the forms**: `options`, `selectedIndex`, `selectedOptions`, `multiple`, `selected` and the `default*` members. Without them, React emptied the pages with a `<select>`. See [What the scripts can use](modules/web.md#what-the-scripts-can-use).
 - **Web pages: other documents and ranges**: `DOMParser`, `document.implementation.createHTMLDocument()`, `document.createRange()` with `createContextualFragment()`, `createNodeIterator()`, `importNode()`, `adoptNode()`, `isEqualNode()`, `getAttributeNode()` and `removeAttributeNode()`. See [What the scripts can use](modules/web.md#what-the-scripts-can-use).
 - **Web pages: prefetches are not sent** (`Purpose` or `Sec-Purpose: prefetch`): they fail at once, and no longer fill the memory of the scripts. `WebClientConfig::maxRequests` only counts the requests sent. See [Requests of the scripts](modules/web.md#requests-of-the-scripts).
+- **HTTP client: a decoded response tells how it was received**: its `Content-Encoding` header, which was dropped, is replaced by `x-aeronet-original-encoding` (the codings) and `x-aeronet-original-encoded-length` (the bytes received before decoding), over HTTP/1.1 and HTTP/2, also in the head given to a `ResponseBodySink`. Nothing changes when decompression is disabled. See [Decoded bodies](modules/http-client.md#decoded-bodies).
 
 ### Bug fixes
 

@@ -139,8 +139,10 @@ struct PageRequestContext {
 //
 // The returned response is an HttpResponse. Received header values are preserved except Content-Type,
 // Content-Length and Transfer-Encoding, which are normalized: Content-Type and the decoded Content-Length are
-// reconstructed via body(), and chunked framing is de-framed away. Every other header (Connection, Date, Trailer,
-// Upgrade, Location, ETag, Set-Cookie, custom ...) is available as usual, with its field name in lower-case.
+// reconstructed via body(), and chunked framing is de-framed away. A decoded body (see HttpClientConfig::decompression)
+// has its Content-Encoding header replaced by x-aeronet-original-encoding (same value), and its size before decoding in
+// x-aeronet-original-encoded-length. Every other header (Connection, Date, Trailer, Upgrade, Location, ETag,
+// Set-Cookie, custom ...) is available as usual, with its field name in lower-case.
 //
 // Thread-safety: a single HttpClient instance is NOT thread-safe (it owns one event loop and a
 // connection pool). Use one instance per thread, or guard externally.
@@ -329,8 +331,9 @@ class HttpClient {
   }
 
   // Execute a request, delivering the body of its final response to `sink` as it arrives instead of buffering it (see
-  // ResponseBodySink). The returned response then holds the status and headers only. The response cache is not used.
-  // An exception thrown by the sink propagates out of this call.
+  // ResponseBodySink). The returned response then holds the status and headers only, with the
+  // x-aeronet-original-encoded-length of a body decoded without Content-Length, only known at its end. The response
+  // cache is not used. An exception thrown by the sink propagates out of this call.
   HttpClientResult request(const HttpRequest& req, ResponseBodySink& sink) {
     return requestProcess(req.finalizeHeadersAndBody(_codec, _config.decompression), &sink);
   }

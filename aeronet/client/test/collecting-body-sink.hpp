@@ -25,6 +25,8 @@ class CollectingBodySink final : public ResponseBodySink {
     contentType.assign(info.contentType);
     bodySize = info.size;
     contentEncoding.assign(head.headerValueOrEmpty(http::ContentEncoding));
+    originalEncoding.assign(head.headerValueOrEmpty(http::OriginalEncodingHeaderName));
+    originalEncodedLength.assign(head.headerValueOrEmpty(http::OriginalEncodedLengthHeaderName));
     headHasBody = !head.bodyInMemory().empty();
     return acceptHead;
   }
@@ -50,6 +52,8 @@ class CollectingBodySink final : public ResponseBodySink {
   std::string body;
   std::string contentType;
   std::string contentEncoding;
+  std::string originalEncoding;       // x-aeronet-original-encoding of the head, empty when absent
+  std::string originalEncodedLength;  // x-aeronet-original-encoded-length of the head, empty when absent
   std::size_t headCalls{0};
   std::size_t bodyCalls{0};
   std::size_t largestChunk{0};

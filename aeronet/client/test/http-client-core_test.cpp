@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -16,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -2219,6 +2221,12 @@ TEST_F(HttpClientCacheE2ETest, PeriodicPruneKeepsServingHits) {
 
 namespace {
 
+// Number of header lines of 'resp' named 'name'.
+std::size_t NbHeaderLines(const HttpResponse& resp, std::string_view name) {
+  return static_cast<std::size_t>(
+      std::ranges::count_if(resp.headers(), [name](const auto& header) { return header.name == name; }));
+}
+
 class HttpClientCompressionE2E : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -2266,6 +2274,29 @@ TEST_F(HttpClientCompressionE2E, AutoDecompressesResponseByDefault) {
   EXPECT_EQ(resp.status(), 200);
   EXPECT_EQ(resp.bodyInMemory(), _blob);                             // transparently decoded
   EXPECT_TRUE(resp.headerValueOrEmpty("content-encoding").empty());  // header dropped after decode
+  if (test::SupportedEncodings().empty()) {
+    EXPECT_FALSE(resp.headerValue(http::OriginalEncodingHeaderName));  // sent as is
+    return;
+  }
+  // The coding chosen by the server, and the size of the body it sent.
+  EXPECT_FALSE(resp.headerValueOrEmpty(http::OriginalEncodingHeaderName).empty());
+  EXPECT_EQ(NbHeaderLines(resp, http::OriginalEncodedLengthHeaderName), 1U);
+  const std::string_view encodedLengthStr = resp.headerValueOrEmpty(http::OriginalEncodedLengthHeaderName);
+  std::size_t encodedLength = 0;
+  EXPECT_EQ(
+      std::from_chars(encodedLengthStr.data(), encodedLengthStr.data() + encodedLengthStr.size(), encodedLength).ec,
+      std::errc{});
+  EXPECT_GT(encodedLength, 0U);
+  EXPECT_LT(encodedLength, _blob.size());
+
+  // A sink receives the same head, its Content-Length giving the size of the coded body in advance.
+  test::CollectingBodySink sink;
+  const auto streamed = client.get(Url("/blob"), sink);
+  ASSERT_TRUE(streamed) << ErrcToStr(streamed.error());
+  EXPECT_EQ(sink.body, _blob);
+  EXPECT_EQ(sink.originalEncoding, resp.headerValueOrEmpty(http::OriginalEncodingHeaderName));
+  EXPECT_EQ(sink.originalEncodedLength, resp.headerValueOrEmpty(http::OriginalEncodedLengthHeaderName));
+  EXPECT_EQ(NbHeaderLines(*streamed, http::OriginalEncodedLengthHeaderName), 1U);
 }
 
 // The decompression scratch buffers are shrunk too, and decoding keeps working afterwards.
@@ -2296,6 +2327,9 @@ TEST_F(HttpClientCompressionE2E, DisabledDecompressionLeavesBodyEncoded) {
   ASSERT_LT(resp.bodyInMemory().size(), _blob.size());
   EXPECT_NE(resp.bodyInMemory(), _blob);
   EXPECT_FALSE(resp.headerValueOrEmpty("content-encoding").empty());
+  // The head stays as received.
+  EXPECT_FALSE(resp.headerValue(http::OriginalEncodingHeaderName));
+  EXPECT_FALSE(resp.headerValue(http::OriginalEncodedLengthHeaderName));
 }
 
 // --- Accept-Encoding advertising -------------------------------------------
@@ -4668,9 +4702,19 @@ TEST(HttpClientSinkE2ETest, ContentCodedBodiesAreDecodedAsTheyArrive) {
           EXPECT_TRUE(result->headerValueOrEmpty(http::ContentEncoding).empty()) << ctx;
           // The Content-Length counts the coded bytes: the size of the decoded body is not known in advance.
           EXPECT_EQ(sink.bodySize, ResponseBodyInfo::kUnknownSize) << ctx;
+          // The coding, lower-cased, and the size of the coded body: in the head from its Content-Length, at the end of
+          // the body otherwise.
+          EXPECT_EQ(sink.originalEncoding, GetEncodingStr(enc)) << ctx;
+          EXPECT_EQ(sink.originalEncodedLength, chunked ? std::string() : std::to_string(encoded.size())) << ctx;
+          EXPECT_EQ(result->headerValueOrEmpty(http::OriginalEncodedLengthHeaderName), std::to_string(encoded.size()))
+              << ctx;
+          EXPECT_EQ(NbHeaderLines(*result, http::OriginalEncodedLengthHeaderName), 1U) << ctx;
         } else {
           EXPECT_TRUE(sink.body == std::string_view(encoded)) << ctx;
           EXPECT_EQ(sink.contentEncoding, GetEncodingStr(enc)) << ctx;
+          EXPECT_TRUE(sink.originalEncoding.empty()) << ctx;
+          EXPECT_FALSE(result->headerValue(http::OriginalEncodingHeaderName)) << ctx;
+          EXPECT_FALSE(result->headerValue(http::OriginalEncodedLengthHeaderName)) << ctx;
           EXPECT_EQ(sink.bodySize, chunked ? ResponseBodyInfo::kUnknownSize : static_cast<std::size_t>(encoded.size()))
               << ctx;
         }
@@ -4724,6 +4768,10 @@ TEST(HttpClientSinkE2ETest, EmptyStreamedContentCodedBodyIsAccepted) {
     EXPECT_EQ(sink.headCalls, 1U) << GetEncodingStr(enc);
     EXPECT_EQ(sink.bodyCalls, 0U) << GetEncodingStr(enc);
     EXPECT_TRUE(sink.contentEncoding.empty()) << GetEncodingStr(enc);
+    // The coding is told, not the size of an empty body.
+    EXPECT_EQ(sink.originalEncoding, GetEncodingStr(enc));
+    EXPECT_TRUE(sink.originalEncodedLength.empty());
+    EXPECT_FALSE(result->headerValue(http::OriginalEncodedLengthHeaderName));
   }
 }
 
@@ -4862,6 +4910,10 @@ TEST(HttpClientSinkE2ETest, StackedContentCodingsAreBufferedThenDelivered) {
   EXPECT_EQ(sink.bodySize, payload.size());                             // decoded whole before its delivery
   EXPECT_TRUE(HttpClientTest::InScratch(client, sink.firstChunkData));  // delivered from the decoding buffer
   EXPECT_TRUE(sink.contentEncoding.empty());
+  // Decoded whole: the head tells the codings as received, and the size of the coded body.
+  EXPECT_EQ(sink.originalEncoding, "identity, " + std::string(GetEncodingStr(enc)));
+  EXPECT_EQ(sink.originalEncodedLength, std::to_string(encoded.size()));
+  EXPECT_EQ(NbHeaderLines(*result, http::OriginalEncodedLengthHeaderName), 1U);
   EXPECT_FALSE(sink.headHasBody);
   EXPECT_TRUE(result->bodyInMemory().empty());
 
@@ -4915,8 +4967,101 @@ TEST(HttpClientSinkE2ETest, IdentityContentCodingIsStreamed) {
   EXPECT_EQ(sink.bodySize, payload.size());  // the identity coding leaves the body as received
   if (test::SupportedEncodings().empty()) {
     EXPECT_EQ(sink.contentEncoding, "identity");  // without decompression, the head is delivered as received
+    EXPECT_TRUE(sink.originalEncoding.empty());
   } else {
     EXPECT_TRUE(sink.contentEncoding.empty());
+    EXPECT_EQ(sink.originalEncoding, http::identity);
+    EXPECT_EQ(sink.originalEncodedLength, std::to_string(payload.size()));
+    EXPECT_EQ(NbHeaderLines(*result, http::OriginalEncodedLengthHeaderName), 1U);
+  }
+}
+
+// A decoded body without Content-Length (chunked, or delimited by the close of the connection), identity coded too,
+// tells its size before decoding once received: in the response returned by request() after its delivery to a sink, in
+// the head of a buffered one.
+TEST(HttpClientSinkE2ETest, DecodedBodyWithoutContentLengthTellsItsSizeAtTheEnd) {
+  if (test::SupportedEncodings().empty()) {
+    GTEST_SKIP() << "no codec compiled in";  // no decompression: the identity coding is kept
+  }
+  const std::string payload = test::MakePatternedPayload(100000);
+  struct CodedBody {
+    std::string_view coding;
+    std::string body;
+  };
+  std::vector<CodedBody> codedBodies{{http::identity, payload}};
+  for (const Encoding enc : test::SupportedEncodings()) {
+    codedBodies.push_back({GetEncodingStr(enc), std::string(std::string_view(test::Compress(enc, payload)))});
+  }
+  for (const CodedBody& coded : codedBodies) {
+    for (const bool chunked : {false, true}) {
+      RawServer server([&coded, chunked](NativeHandle fd, int) {
+        test::RecvHead(fd);
+        const std::string head =
+            "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-encoding: " + std::string(coded.coding) + "\r\n";
+        SendAll(fd, chunked ? head + "transfer-encoding: chunked\r\n\r\n" + Chunked(coded.body, 4093)
+                            : head + "\r\n" + coded.body);
+      });
+      const std::string ctx = std::string(coded.coding) + (chunked ? " chunked" : " until close");
+      HttpClient client;
+      test::CollectingBodySink sink;
+      const auto streamed = client.get(MakeUrl(server.port()), sink);
+      ASSERT_TRUE(streamed) << ctx << ' ' << ErrcToStr(streamed.error());
+      EXPECT_TRUE(sink.body == payload) << ctx;
+      EXPECT_EQ(sink.originalEncoding, coded.coding) << ctx;
+      EXPECT_TRUE(sink.originalEncodedLength.empty()) << ctx;  // not known in advance
+      EXPECT_EQ(streamed->headerValueOrEmpty(http::OriginalEncodingHeaderName), coded.coding) << ctx;
+      EXPECT_EQ(streamed->headerValueOrEmpty(http::OriginalEncodedLengthHeaderName), std::to_string(coded.body.size()))
+          << ctx;
+
+      const auto buffered = client.get(MakeUrl(server.port()));
+      ASSERT_TRUE(buffered) << ctx << ' ' << ErrcToStr(buffered.error());
+      EXPECT_TRUE(buffered->bodyInMemory() == payload) << ctx;
+      EXPECT_EQ(buffered->headerValueOrEmpty(http::OriginalEncodingHeaderName), coded.coding) << ctx;
+      EXPECT_EQ(buffered->headerValueOrEmpty(http::OriginalEncodedLengthHeaderName), std::to_string(coded.body.size()))
+          << ctx;
+    }
+  }
+}
+
+// Only the final response tells how its body was received: a followed redirect with a coded body is decoded and
+// discarded, buffered or not, and the final response carries a single line of each header, with its own values.
+TEST(HttpClientSinkE2ETest, OnlyTheFinalResponseTellsItsOriginalEncoding) {
+  if (test::SupportedEncodings().empty()) {
+    GTEST_SKIP() << "no codec compiled in";
+  }
+  const Encoding enc = test::SupportedEncodings().front();
+  const std::string coding(GetEncodingStr(enc));
+  const RawChars movedBody = test::Compress(enc, "moved to /next, moved to /next, moved to /next");
+  const std::string payload = test::MakePatternedPayload(20000);
+  const RawChars finalBody = test::Compress(enc, payload);
+  RawServer server([&](NativeHandle fd, int idx) {
+    test::RecvHead(fd);
+    if (idx % 2 == 0) {
+      SendAll(fd, "HTTP/1.1 302 Found\r\nlocation: /next\r\nconnection: close\r\ncontent-encoding: " + coding +
+                      "\r\ncontent-length: " + std::to_string(movedBody.size()) + "\r\n\r\n" +
+                      std::string(std::string_view(movedBody)));
+    } else {
+      SendAll(fd, EncodedResponse(coding, std::string_view(finalBody)));
+    }
+  });
+  HttpClient client;
+  for (const bool toSink : {false, true}) {
+    test::CollectingBodySink sink;
+    const auto result = toSink ? client.get(MakeUrl(server.port()), sink) : client.get(MakeUrl(server.port()));
+    ASSERT_TRUE(result) << toSink << ' ' << ErrcToStr(result.error());
+    EXPECT_EQ(result->status(), http::StatusCodeOK) << toSink;
+    EXPECT_EQ(NbHeaderLines(*result, http::OriginalEncodingHeaderName), 1U) << toSink;
+    EXPECT_EQ(result->headerValueOrEmpty(http::OriginalEncodingHeaderName), coding) << toSink;
+    EXPECT_EQ(NbHeaderLines(*result, http::OriginalEncodedLengthHeaderName), 1U) << toSink;
+    EXPECT_EQ(result->headerValueOrEmpty(http::OriginalEncodedLengthHeaderName), std::to_string(finalBody.size()))
+        << toSink;
+    if (toSink) {
+      EXPECT_EQ(sink.headCalls, 1U);
+      EXPECT_EQ(sink.body, payload);
+      EXPECT_EQ(sink.originalEncodedLength, std::to_string(finalBody.size()));
+    } else {
+      EXPECT_EQ(result->bodyInMemory(), payload);
+    }
   }
 }
 
@@ -5438,8 +5583,12 @@ TEST(HttpClientSinkE2ETest, Http2ContentCodedBodiesAreDecodedOrRejected) {
           EXPECT_EQ(sink.contentType, "text/csv");
           EXPECT_TRUE(sink.contentEncoding.empty());
           EXPECT_EQ(sink.bodySize, ResponseBodyInfo::kUnknownSize);  // decoded as it arrives
+          EXPECT_EQ(sink.originalEncoding, GetEncodingStr(enc));
+          EXPECT_TRUE(sink.originalEncodedLength.empty());  // no content-length
           if (valid) {
             EXPECT_TRUE(sink.body == payload) << GetEncodingStr(enc);
+            // Known at the end of the body.
+            EXPECT_EQ(result->headerValueOrEmpty(http::OriginalEncodedLengthHeaderName), std::to_string(data.size()));
           } else {
             EXPECT_EQ(result.error(), HttpClientErrc::malformedResponse) << GetEncodingStr(enc) << ' ' << data.size();
           }
@@ -5451,6 +5600,8 @@ TEST(HttpClientSinkE2ETest, Http2ContentCodedBodiesAreDecodedOrRejected) {
         ASSERT_EQ(buffered.has_value(), valid) << GetEncodingStr(enc) << ' ' << data.size();
         if (valid) {
           EXPECT_TRUE(buffered->bodyInMemory() == payload) << GetEncodingStr(enc);
+          EXPECT_EQ(buffered->headerValueOrEmpty(http::OriginalEncodingHeaderName), GetEncodingStr(enc));
+          EXPECT_EQ(buffered->headerValueOrEmpty(http::OriginalEncodedLengthHeaderName), std::to_string(data.size()));
         } else {
           EXPECT_EQ(buffered.error(), HttpClientErrc::malformedResponse) << GetEncodingStr(enc) << ' ' << data.size();
         }
@@ -5511,12 +5662,16 @@ TEST(HttpClientSinkE2ETest, RepeatedContentEncodingLinesAreDecoded) {
   ASSERT_TRUE(buffered) << ErrcToStr(buffered.error());
   EXPECT_EQ(buffered->bodyInMemory(), payload);
   EXPECT_FALSE(buffered->headerValue(http::ContentEncoding));
+  EXPECT_EQ(buffered->headerValueOrEmpty(http::OriginalEncodingHeaderName), coding + ", " + coding);
+  EXPECT_EQ(buffered->headerValueOrEmpty(http::OriginalEncodedLengthHeaderName), std::to_string(twice.size()));
 
   test::CollectingBodySink sink;
   const auto streamed = client.get(MakeUrl(server.port()), sink);
   ASSERT_TRUE(streamed) << ErrcToStr(streamed.error());
   EXPECT_EQ(sink.body, payload);
   EXPECT_TRUE(sink.contentEncoding.empty());
+  EXPECT_EQ(sink.originalEncoding, coding + ", " + coding);
+  EXPECT_EQ(sink.originalEncodedLength, std::to_string(twice.size()));
 }
 
 // Over HTTP/2, stacked content codings are buffered, decoded whole, then delivered.
@@ -5542,6 +5697,80 @@ TEST(HttpClientSinkE2ETest, Http2StackedContentCodingsAreBufferedThenDelivered) 
   EXPECT_EQ(sink.contentType, "text/csv");
   EXPECT_EQ(sink.bodySize, payload.size());
   EXPECT_TRUE(HttpClientTest::InScratch(client, sink.firstChunkData));  // delivered from the decoding buffer
+  EXPECT_EQ(sink.originalEncoding, "identity, " + std::string(GetEncodingStr(enc)));
+  EXPECT_EQ(sink.originalEncodedLength, std::to_string(encoded.size()));
+}
+
+// Over HTTP/2, the head of a decoded body tells its codings, and its size before decoding: from its content-length to a
+// sink, once received otherwise. An empty body only tells its codings. Without decompression, the head stays as
+// received.
+TEST(HttpClientSinkE2ETest, Http2DecodedBodiesTellTheirOriginalEncoding) {
+  if (test::SupportedEncodings().empty()) {
+    GTEST_SKIP() << "no codec compiled in";
+  }
+  const Encoding enc = test::SupportedEncodings().front();
+  const std::string payload = test::MakePatternedPayload(30000);  // within the default flow-control window
+  const RawChars encoded = test::Compress(enc, payload);
+  struct Case {
+    std::string_view coding;
+    std::string_view data;  // empty: the HEADERS frame ends the stream
+    bool withContentLength;
+  };
+  for (const Case& testCase : {
+           Case{GetEncodingStr(enc), std::string_view(encoded), true},
+           Case{GetEncodingStr(enc), std::string_view(encoded), false},
+           Case{http::identity, payload, true},
+           Case{http::identity, payload, false},
+           Case{GetEncodingStr(enc), {}, false},
+           Case{GetEncodingStr(enc), {}, true},
+       }) {
+    std::string headerBlock = "\x88" + HpackLiteral("content-encoding", testCase.coding);
+    if (testCase.withContentLength) {
+      headerBlock.append(HpackLiteral("content-length", std::to_string(testCase.data.size())));
+    }
+    const std::string response = Http2Response(headerBlock, testCase.data);
+    RawServer server([&response](NativeHandle fd, int) {
+      test::RecvHead(fd);
+      SendAll(fd, response);
+      DrainUntilClosed(fd, 500);  // keep the connection open until the client is done
+    });
+    const std::string expectedLength = testCase.data.empty() ? std::string() : std::to_string(testCase.data.size());
+    for (const bool decode : {true, false}) {
+      for (const bool toSink : {false, true}) {
+        const std::string ctx = std::string(testCase.coding) + ' ' + std::to_string(testCase.data.size()) +
+                                (testCase.withContentLength ? " with" : " without") + " content-length" +
+                                (decode ? " decoded" : " raw") + (toSink ? " sink" : " buffered");
+        HttpClientConfig cfg = Http2RawConfig();
+        cfg.decompression.enable = decode;
+        test::CollectingBodySink sink;
+        const auto fetch = [&]() {
+          HttpClient client(cfg);  // closes its connection when done, releasing the server
+          return toSink ? client.get(MakeUrl(server.port()), sink) : client.get(MakeUrl(server.port()));
+        };
+        const auto result = fetch();
+        ASSERT_TRUE(result) << ctx << ' ' << ErrcToStr(result.error());
+        const std::string_view body = toSink ? std::string_view(sink.body) : result->bodyInMemory();
+        if (!decode) {
+          EXPECT_TRUE(body == testCase.data) << ctx;
+          EXPECT_EQ(result->headerValueOrEmpty(http::ContentEncoding), testCase.coding) << ctx;
+          EXPECT_FALSE(result->headerValue(http::OriginalEncodingHeaderName)) << ctx;
+          EXPECT_FALSE(result->headerValue(http::OriginalEncodedLengthHeaderName)) << ctx;
+          EXPECT_TRUE(sink.originalEncoding.empty()) << ctx;
+          continue;
+        }
+        EXPECT_TRUE(body == (testCase.data.empty() ? std::string_view() : std::string_view(payload))) << ctx;
+        EXPECT_FALSE(result->headerValue(http::ContentEncoding)) << ctx;
+        EXPECT_EQ(result->headerValueOrEmpty(http::OriginalEncodingHeaderName), testCase.coding) << ctx;
+        EXPECT_EQ(result->headerValueOrEmpty(http::OriginalEncodedLengthHeaderName), expectedLength) << ctx;
+        EXPECT_LE(NbHeaderLines(*result, http::OriginalEncodedLengthHeaderName), 1U) << ctx;
+        if (toSink) {
+          EXPECT_EQ(sink.headCalls, 1U) << ctx;
+          EXPECT_EQ(sink.originalEncoding, testCase.coding) << ctx;
+          EXPECT_EQ(sink.originalEncodedLength, testCase.withContentLength ? expectedLength : std::string()) << ctx;
+        }
+      }
+    }
+  }
 }
 
 // Over HTTP/2, the content-length of the final response is given to the sink, and the received DATA must match it

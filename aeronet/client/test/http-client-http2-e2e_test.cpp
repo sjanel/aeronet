@@ -185,6 +185,15 @@ test::TestServer CreateTestServer() {
     Observe(req);
     return req.makeResponse(http::StatusCodeFound, "", "text/plain").location("/hello");
   });
+  // A redirect with a body compressed by the handler, to the large body compressed by the handler.
+  routerProxy.setPath(http::Method::GET, "/coded-redirect", [](const HttpRequestView& req) {
+    Observe(req);
+    const Encoding enc = test::SupportedEncodings().front();
+    return req.makeResponse(http::StatusCodeFound)
+        .location("/upper-case-coding")
+        .contentEncoding(GetEncodingStr(enc))
+        .body(std::string_view(test::Compress(enc, "moved to /upper-case-coding")), "text/plain");
+  });
   // A redirect carrying a body, which a sink must never receive when the redirect is followed.
   routerProxy.setPath(http::Method::GET, "/redirect-with-body", [](const HttpRequestView& req) {
     Observe(req);
@@ -1768,31 +1777,81 @@ TEST(HttpClientHttp2E2ETest, TransparentResponseDecompression) {
   EXPECT_EQ(resp.bodyInMemory(), MakeLargeBody());
   EXPECT_TRUE(resp.hasBodyCaptured());
   EXPECT_TRUE(resp.headerValueOrEmpty(http::ContentEncoding).empty());
+  if (test::SupportedEncodings().empty()) {
+    EXPECT_FALSE(resp.headerValue(http::OriginalEncodingHeaderName));  // sent as is
+  } else {
+    // The coding chosen by the server, and the size of the body it sent.
+    EXPECT_FALSE(resp.headerValueOrEmpty(http::OriginalEncodingHeaderName).empty());
+    EXPECT_FALSE(resp.headerValueOrEmpty(http::OriginalEncodedLengthHeaderName).empty());
+  }
 }
 
 TEST(HttpClientHttp2E2ETest, UpperCaseCodingIsDecoded) {
   if (test::SupportedEncodings().empty()) {
     GTEST_SKIP() << "no codec compiled in";
   }
+  const Encoding enc = test::SupportedEncodings().front();
+  const std::string encodedLength = std::to_string(test::Compress(enc, MakeLargeBody()).size());
   HttpClient client = MakeHttp2Client();
   auto resp = client.get(Url("/upper-case-coding")).value();
   EXPECT_EQ(resp.status(), 200);
   EXPECT_EQ(resp.bodyInMemory(), MakeLargeBody());
   EXPECT_TRUE(resp.headerValueOrEmpty(http::ContentEncoding).empty());
+  // The coding as stored by the client: lower-cased.
+  EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodingHeaderName), GetEncodingStr(enc));
+  EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodedLengthHeaderName), encodedLength);
 
-  // Streamed to a sink, the body is decoded as it arrives.
+  // Streamed to a sink, the body is decoded as it arrives, its content-length giving the coded size in the head.
   test::CollectingBodySink sink;
   auto result = client.get(Url("/upper-case-coding"), sink);
   ASSERT_TRUE(result) << ErrcToStr(result.error());
   EXPECT_TRUE(sink.contentEncoding.empty());
   EXPECT_TRUE(sink.body == MakeLargeBody());
+  EXPECT_EQ(sink.originalEncoding, GetEncodingStr(enc));
+  EXPECT_EQ(sink.originalEncodedLength, encodedLength);
+  EXPECT_EQ(result->headerValueOrEmpty(http::OriginalEncodedLengthHeaderName), encodedLength);
 
   // Without decompression, the coding is kept, lower-cased.
   HttpClientConfig cfg;
   cfg.withHttpVersion(HttpVersionMode::Http2).withDecompression(false);
   HttpClient rawClient(cfg);
   auto raw = rawClient.get(Url("/upper-case-coding")).value();
-  EXPECT_EQ(raw.headerValueOrEmpty(http::ContentEncoding), GetEncodingStr(test::SupportedEncodings().front()));
+  EXPECT_EQ(raw.headerValueOrEmpty(http::ContentEncoding), GetEncodingStr(enc));
+  EXPECT_FALSE(raw.headerValue(http::OriginalEncodingHeaderName));
+  EXPECT_FALSE(raw.headerValue(http::OriginalEncodedLengthHeaderName));
+}
+
+// Only the final response of a redirect tells how its body was received: the coded body of the followed redirect is
+// decoded and discarded, buffered or not.
+TEST(HttpClientHttp2E2ETest, RedirectToACodedResponseTellsTheFinalCoding) {
+  if (test::SupportedEncodings().empty()) {
+    GTEST_SKIP() << "no codec compiled in";
+  }
+  const Encoding enc = test::SupportedEncodings().front();
+  const std::string encodedLength = std::to_string(test::Compress(enc, MakeLargeBody()).size());
+  HttpClient client = MakeHttp2Client();
+  for (const bool toSink : {false, true}) {
+    test::CollectingBodySink sink;
+    auto result = toSink ? client.get(Url("/coded-redirect"), sink) : client.get(Url("/coded-redirect"));
+    ASSERT_TRUE(result) << toSink << ' ' << ErrcToStr(result.error());
+    EXPECT_EQ(result->status(), http::StatusCodeOK) << toSink;
+    int nbOriginalEncodingLines = 0;
+    int nbOriginalEncodedLengthLines = 0;
+    for (const http::HeaderView header : result->headers()) {
+      nbOriginalEncodingLines += static_cast<int>(header.name == http::OriginalEncodingHeaderName);
+      nbOriginalEncodedLengthLines += static_cast<int>(header.name == http::OriginalEncodedLengthHeaderName);
+    }
+    EXPECT_EQ(nbOriginalEncodingLines, 1) << toSink;
+    EXPECT_EQ(nbOriginalEncodedLengthLines, 1) << toSink;
+    EXPECT_EQ(result->headerValueOrEmpty(http::OriginalEncodingHeaderName), GetEncodingStr(enc)) << toSink;
+    EXPECT_EQ(result->headerValueOrEmpty(http::OriginalEncodedLengthHeaderName), encodedLength) << toSink;
+    if (toSink) {
+      EXPECT_EQ(sink.headCalls, 1U);
+      EXPECT_TRUE(sink.body == MakeLargeBody());
+    } else {
+      EXPECT_TRUE(result->bodyInMemory() == MakeLargeBody());
+    }
+  }
 }
 
 // Identity-only codings decode nothing: the body is installed from the receive buffer, never from the decompression
@@ -1806,10 +1865,13 @@ TEST(HttpClientHttp2E2ETest, IdentityCodingInstallsTheReceivedBody) {
 
   if (test::SupportedEncodings().empty()) {
     EXPECT_EQ(resp.headerValueOrEmpty(http::ContentEncoding), http::identity);
+    EXPECT_FALSE(resp.headerValue(http::OriginalEncodingHeaderName));
     return;
   }
 
   EXPECT_TRUE(resp.headerValueOrEmpty(http::ContentEncoding).empty());
+  EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodingHeaderName), http::identity);
+  EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodedLengthHeaderName), std::to_string(kIdentityCodedBody.size()));
 
   // A sink leaves its decoded body in the decompression scratch.
   test::CollectingBodySink sink;
@@ -1910,6 +1972,10 @@ TEST(HttpClientHttp2E2ETest, SinkReceivesDecodedBody) {
   EXPECT_TRUE(result->headerValueOrEmpty(http::ContentEncoding).empty());
   EXPECT_EQ(sink.bodySize, ResponseBodyInfo::kUnknownSize);  // the content-length counts the coded bytes
   EXPECT_TRUE(sink.body == MakeLargeBody());
+  // The coding chosen by the server, and the size of the body it sent, given to the sink and returned.
+  EXPECT_FALSE(sink.originalEncoding.empty());
+  EXPECT_EQ(result->headerValueOrEmpty(http::OriginalEncodingHeaderName), sink.originalEncoding);
+  EXPECT_FALSE(result->headerValueOrEmpty(http::OriginalEncodedLengthHeaderName).empty());
 }
 
 TEST(HttpClientHttp2E2ETest, SinkOnlySeesTheFinalResponseOfRedirects) {

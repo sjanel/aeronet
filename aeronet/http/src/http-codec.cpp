@@ -969,4 +969,29 @@ RequestDecompressionResult HttpCodec::DecompressFullBody(DecompressionState& dec
   return res;
 }
 
+void HttpCodec::RecordOriginalEncoding(HttpMessage& msg, std::string_view contentEncoding, std::size_t encodedLength) {
+  // Without a body, the head ends the buffer, and no payload is embedded after it.
+  assert(!msg.hasBodyHeaders() && !msg._opts.hasEmbeddedPayload());
+  assert(!contentEncoding.empty());
+  static constexpr std::size_t kNameGrowth = http::OriginalEncodingHeaderName.size() - http::ContentEncoding.size();
+
+  // The Content-Encoding line is renamed in place, so that its value is not copied: its position survives the growth.
+  const std::size_t namePos = static_cast<std::size_t>(contentEncoding.data() - msg._data.data()) -
+                              http::HeaderSep.size() - http::ContentEncoding.size();
+  assert(std::string_view(msg._data.data() + namePos, http::ContentEncoding.size()) == http::ContentEncoding);
+
+  // A single growth for both lines: the calls below find the room they need.
+  const std::size_t encodedLengthLineSize =
+      encodedLength == 0 ? 0 : http::HeaderSize(http::OriginalEncodedLengthHeaderName.size(), ndigits(encodedLength));
+  msg._data.ensureAvailableCapacityExponential(kNameGrowth + encodedLengthLineSize);
+
+  const char* pName = msg._data.data() + namePos;
+  msg.overrideHeaderUnchecked(pName, pName + http::ContentEncoding.size(), http::OriginalEncodingHeaderName);
+  msg._opts.resetHasContentEncoding();
+  if (encodedLength != 0) {
+    msg.headerAddLineUnchecked(http::OriginalEncodedLengthHeaderName,
+                               HttpMessage::IntegralCharBuffer<std::size_t>(encodedLength));
+  }
+}
+
 }  // namespace aeronet

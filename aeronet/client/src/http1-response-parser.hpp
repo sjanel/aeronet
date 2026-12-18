@@ -52,9 +52,11 @@ class Http1ResponseParser {
   explicit Http1ResponseParser(RawChars& bodyBuf) noexcept : _bodyBuf(bodyBuf) {}
 
   // Optional automatic response-body decompression. When `state` is non-null and the response carries a
-  // (non-identity) Content-Encoding, the body is decoded at install time directly from the receive buffer
-  // into `out` (with `tmp` as ping-pong scratch for stacked encodings) and the Content-Encoding header is
-  // dropped. All pointers are borrowed and must outlive the parse() call(s).
+  // Content-Encoding, the body is decoded at install time directly from the receive buffer into `out` (with `tmp` as
+  // ping-pong scratch for stacked encodings, nothing to decode for identity codings or an empty body), and the
+  // Content-Encoding header is replaced by x-aeronet-original-encoding, plus x-aeronet-original-encoded-length for a
+  // non-empty body (see HttpCodec::RecordOriginalEncoding()). All pointers are borrowed and must outlive the parse()
+  // call(s).
   struct DecodeContext {
     DecompressionState* pState{nullptr};
     const DecompressionConfig* pConfig{nullptr};

@@ -166,6 +166,9 @@ TEST(ResponseParserTest, ContentEncodingValueIsLowerCased) {
       resp);
   EXPECT_EQ(st, Http1ResponseParser::Status::Complete);
   EXPECT_EQ(resp.headerValueOrEmpty(http::ContentEncoding), "gzip, identity, deflate, zstd, br");
+  // Without decompression, the head stays as received.
+  EXPECT_FALSE(resp.headerValue(http::OriginalEncodingHeaderName));
+  EXPECT_FALSE(resp.headerValue(http::OriginalEncodedLengthHeaderName));
   EXPECT_EQ(resp.headerValueOrEmpty("x-case"), "MiXeD");
   EXPECT_EQ(resp.bodyInMemory(), "hi");
 }
@@ -1324,6 +1327,8 @@ TEST(ResponseParserDecompress, DecodesEachSupportedEncodingLengthFramed) {
     EXPECT_EQ(decode.out.capacity(), decodeScratchCapacity) << GetEncodingStr(enc);
     EXPECT_NE(decode.out.data(), decodedAllocation) << GetEncodingStr(enc);
     EXPECT_TRUE(resp.headerValueOrEmpty(http::ContentEncoding).empty()) << GetEncodingStr(enc);
+    EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodingHeaderName), GetEncodingStr(enc));
+    EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodedLengthHeaderName), std::to_string(compressed.size()));
     EXPECT_EQ(resp.headerValueOrEmpty(http::ContentType), "text/plain") << GetEncodingStr(enc);
   }
 }
@@ -1336,15 +1341,19 @@ TEST(ResponseParserDecompress, DecodesChunkedCompressed) {
   const std::string payload = test::MakePatternedPayload(4096);
   const RawChars compressed = test::Compress(enc, payload);
 
-  // Wrap the compressed bytes in a single chunk.
+  // Wrap the compressed bytes in chunks of 100 bytes.
   std::string raw = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-encoding: ";
   raw.append(GetEncodingStr(enc));
   raw.append("\r\ntransfer-encoding: chunked\r\n\r\n");
-  char hex[32];
-  raw.append(hex, ToLowerHex(compressed.size(), hex));
-  raw.append(http::CRLF);
-  raw.append(std::string_view(compressed));
-  raw.append("\r\n0\r\n\r\n");
+  for (std::size_t off = 0; off < compressed.size(); off += 100) {
+    const std::string_view chunk = std::string_view(compressed).substr(off, 100);
+    char hex[32];
+    raw.append(hex, ToLowerHex(chunk.size(), hex));
+    raw.append(http::CRLF);
+    raw.append(chunk);
+    raw.append(http::CRLF);
+  }
+  raw.append("0\r\n\r\n");
 
   Decode decode;
   Http1ResponseParser parser(decode.bodyBuf);
@@ -1355,6 +1364,9 @@ TEST(ResponseParserDecompress, DecodesChunkedCompressed) {
   EXPECT_EQ(st, Http1ResponseParser::Status::Complete);
   EXPECT_EQ(resp.bodyInMemory(), payload);
   EXPECT_TRUE(resp.headerValueOrEmpty("content-encoding").empty());
+  // The bytes of the body before decoding, without the chunked framing.
+  EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodingHeaderName), GetEncodingStr(enc));
+  EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodedLengthHeaderName), std::to_string(compressed.size()));
 }
 
 TEST(ResponseParserDecompress, MixedCaseCodingsAreDecoded) {
@@ -1373,6 +1385,10 @@ TEST(ResponseParserDecompress, MixedCaseCodingsAreDecoded) {
     EXPECT_EQ(parser.parse(raw, false, resp, kMaxResponseBytes), Http1ResponseParser::Status::Complete) << coding;
     EXPECT_EQ(resp.bodyInMemory(), payload) << coding;
     EXPECT_TRUE(resp.headerValueOrEmpty(http::ContentEncoding).empty()) << coding;
+    // As stored by the parser: lower-cased.
+    EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodingHeaderName),
+              "identity, " + std::string(GetEncodingStr(enc)))
+        << coding;
   }
 }
 
@@ -1397,6 +1413,9 @@ TEST(ResponseParserDecompress, DecodesCodingsOfRepeatedContentEncodingLines) {
           << GetEncodingStr(first) << ' ' << GetEncodingStr(second);
       EXPECT_EQ(resp.bodyInMemory(), payload) << GetEncodingStr(first) << ' ' << GetEncodingStr(second);
       EXPECT_FALSE(resp.headerValue(http::ContentEncoding)) << GetEncodingStr(first) << ' ' << GetEncodingStr(second);
+      EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodingHeaderName),
+                std::string(GetEncodingStr(first)) + ", " + std::string(GetEncodingStr(second)));
+      EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodedLengthHeaderName), std::to_string(twice.size()));
     }
   }
 }
@@ -1411,6 +1430,8 @@ TEST(ResponseParserDecompress, NoContentEncodingPassesThrough) {
       ParseCopy(parser, "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello", false, resp, kMaxResponseBytes);
   EXPECT_EQ(st, Http1ResponseParser::Status::Complete);
   EXPECT_EQ(resp.bodyInMemory(), "hello");
+  EXPECT_FALSE(resp.headerValue(http::OriginalEncodingHeaderName));
+  EXPECT_FALSE(resp.headerValue(http::OriginalEncodedLengthHeaderName));
 }
 
 TEST(ResponseParserDecompress, IdentityEncodingPassesThroughAndDropsHeader) {
@@ -1431,6 +1452,8 @@ TEST(ResponseParserDecompress, IdentityEncodingPassesThroughAndDropsHeader) {
   EXPECT_EQ(resp.bodyInMemory().data(), bodyAllocation);
   EXPECT_TRUE(receiveBuffer.empty());
   EXPECT_TRUE(resp.headerValueOrEmpty("content-encoding").empty());
+  EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodingHeaderName), http::identity);
+  EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodedLengthHeaderName), "256");
 }
 
 TEST(ResponseParserDecompress, IdentityChunkedTransfersReassemblyAllocation) {
@@ -1452,6 +1475,8 @@ TEST(ResponseParserDecompress, IdentityChunkedTransfersReassemblyAllocation) {
   EXPECT_EQ(decode.bodyBuf.capacity(), 8);
   EXPECT_NE(decode.bodyBuf.data(), bodyAllocation);
   EXPECT_TRUE(resp.headerValueOrEmpty("content-encoding").empty());
+  EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodingHeaderName), http::identity);
+  EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodedLengthHeaderName), "5");
 }
 
 TEST(ResponseParserDecompress, UnsupportedEncodingIsError) {
@@ -1862,23 +1887,57 @@ TEST(ResponseParserDecompress, HeadResponseKeepsItsCodingAndLength) {
   EXPECT_EQ(resp.headerValueOrEmpty(http::ContentEncoding), "gzip");
   EXPECT_EQ(resp.headerValueOrEmpty(http::ContentLength), "20");
   EXPECT_EQ(resp.headerValueOrEmpty(http::ContentType), "text/plain");
+  EXPECT_FALSE(resp.headerValue(http::OriginalEncodingHeaderName));
+  EXPECT_FALSE(resp.headerValue(http::OriginalEncodedLengthHeaderName));
 }
 
-// A Content-Encoding'd empty body is installed empty (nothing to decode).
-TEST(ResponseParserTest, EmptyBodyWithContentEncodingIsNotDecoded) {
-  RawChars bodyBuf;
-  RawChars out;
-  RawChars tmp;
-  DecompressionState state;
-  const DecompressionConfig config;
-  Http1ResponseParser parser(bodyBuf);
-  parser.reset(false);
-  parser.setDecodeContext({.pState = &state, .pConfig = &config, .pOut = &out, .pTmp = &tmp});
+// A body received whole for a sink (stacked codings, decoded whole) stays decoded in the scratch buffers, the head
+// telling its codings and its size before decoding.
+TEST(ResponseParserDecompress, BodyKeptForASinkTellsItsOriginalEncoding) {
+  if (test::SupportedEncodings().empty()) {
+    GTEST_SKIP() << "no codec compiled in";
+  }
+  const Encoding enc = test::SupportedEncodings().front();
+  const std::string payload = test::MakePatternedPayload(4096);
+  const RawChars compressed = test::Compress(enc, payload);
+  Decode decode;
+  Http1ResponseParser parser(decode.bodyBuf);
+  parser.reset(false, /*streamHead=*/true);
+  parser.setDecodeContext(decode.ctx());
   HttpResponse resp;
-  EXPECT_EQ(
-      ParseCopy(parser, "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: 0\r\n\r\n", false, resp, kMax),
-      Http1ResponseParser::Status::Complete);
+  const std::string codings = "identity, " + std::string(GetEncodingStr(enc));
+  RawChars receive(LengthFramed(codings, std::string_view(compressed)));
+  EXPECT_EQ(parser.parse(receive, false, resp, kMaxResponseBytes), Http1ResponseParser::Status::HeadComplete);
+  EXPECT_EQ(parser.parse(receive, false, resp, kMaxResponseBytes), Http1ResponseParser::Status::Complete);
+  EXPECT_EQ(parser.bufferedBody(), payload);
   EXPECT_TRUE(resp.bodyInMemory().empty());
+  EXPECT_FALSE(resp.headerValue(http::ContentEncoding));
+  EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodingHeaderName), codings);
+  EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodedLengthHeaderName), std::to_string(compressed.size()));
+}
+
+// A Content-Encoding'd empty body is installed empty (nothing to decode), without its coding, which the head still
+// tells, but not its size, whatever the framing.
+TEST(ResponseParserTest, EmptyBodyWithContentEncodingIsNotDecoded) {
+  for (const std::string_view framing : {"content-length: 0\r\n\r\n", "transfer-encoding: chunked\r\n\r\n0\r\n\r\n"}) {
+    RawChars bodyBuf;
+    RawChars out;
+    RawChars tmp;
+    DecompressionState state;
+    const DecompressionConfig config;
+    Http1ResponseParser parser(bodyBuf);
+    parser.reset(false);
+    parser.setDecodeContext({.pState = &state, .pConfig = &config, .pOut = &out, .pTmp = &tmp});
+    HttpResponse resp;
+    EXPECT_EQ(
+        ParseCopy(parser, "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\n" + std::string(framing), false, resp, kMax),
+        Http1ResponseParser::Status::Complete)
+        << framing;
+    EXPECT_TRUE(resp.bodyInMemory().empty()) << framing;
+    EXPECT_FALSE(resp.headerValue(http::ContentEncoding)) << framing;
+    EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodingHeaderName), "gzip") << framing;
+    EXPECT_FALSE(resp.headerValue(http::OriginalEncodedLengthHeaderName)) << framing;
+  }
 }
 
 // Exceeding a decompression limit is told apart from a corrupt body: it is reported as too large.

@@ -105,7 +105,7 @@ The expectation (the `Expect` value `100-continue`, case-insensitive) is only me
 
 ## Responses
 
-The response is an `HttpResponse`, the same type the server builds. `status()`, `headers()`, `headerValueOrEmpty()`, and `bodyInMemory()` read it. Header names are lower-case. The body is complete when the request returns: chunked transfer coding is removed, a compressed body is decoded (and its `Content-Encoding` header dropped, also for an empty body), and `Content-Type` and `Content-Length` describe the decoded body. A response without content (to `HEAD`, a `204` or a `304`) keeps its `Content-Type` and `Content-Length` as received, with its `Content-Encoding`: they describe the content that a `GET` would receive (RFC 9110 §8.6, §9.3.2). Codings given on several `Content-Encoding` lines form a single list (RFC 9110 §5.3), decoded whole. Other headers keep their received values, except the codings of a `Content-Encoding` kept (decompression disabled), which are lower-cased as they are case-insensitive and gathered in a single line. A received value may contain the bytes `0x80` to `0xFF` (`obs-text`, RFC 9110 §5.5), such as a raw UTF-8 file name in `content-disposition`, kept as is, except in `Content-Type`: an invalid media type (with such bytes, or shorter than 3 characters) is ignored, as `HttpResponse` only holds the values aeronet could send, and the body is then `application/octet-stream` as without `Content-Type` (`InvalidContentTypeIsIgnored` in [http1-response-parser_test.cpp](../../aeronet/client/test/http1-response-parser_test.cpp)). Over HTTP/1.1, a value with a control character other than a tab fails the request with `malformedResponse`, and so does a malformed chunk-size line: unlike the server, the client accepts spaces and tabs around a chunk size, as some servers pad it.
+The response is an `HttpResponse`, the same type the server builds. `status()`, `headers()`, `headerValueOrEmpty()`, and `bodyInMemory()` read it. Header names are lower-case. The body is complete when the request returns: chunked transfer coding is removed, a compressed body is decoded (its `Content-Encoding` header replaced by headers telling how it was received, also for an empty body, see [Decoded bodies](#decoded-bodies)), and `Content-Type` and `Content-Length` describe the decoded body. A response without content (to `HEAD`, a `204` or a `304`) keeps its `Content-Type` and `Content-Length` as received, with its `Content-Encoding`: they describe the content that a `GET` would receive (RFC 9110 §8.6, §9.3.2). Codings given on several `Content-Encoding` lines form a single list (RFC 9110 §5.3), decoded whole. Other headers keep their received values, except the codings of a `Content-Encoding` kept (decompression disabled), which are lower-cased as they are case-insensitive and gathered in a single line. A received value may contain the bytes `0x80` to `0xFF` (`obs-text`, RFC 9110 §5.5), such as a raw UTF-8 file name in `content-disposition`, kept as is, except in `Content-Type`: an invalid media type (with such bytes, or shorter than 3 characters) is ignored, as `HttpResponse` only holds the values aeronet could send, and the body is then `application/octet-stream` as without `Content-Type` (`InvalidContentTypeIsIgnored` in [http1-response-parser_test.cpp](../../aeronet/client/test/http1-response-parser_test.cpp)). Over HTTP/1.1, a value with a control character other than a tab fails the request with `malformedResponse`, and so does a malformed chunk-size line: unlike the server, the client accepts spaces and tabs around a chunk size, as some servers pad it.
 
 Over HTTP/1.1, the interim `1xx` responses preceding the final one, such as `103 Early Hints`, are skipped with their headers: only those of the final response are returned. `reason()` is the reason phrase of the final response, without surrounding whitespace, empty when absent. Over HTTP/1.1, the status line must be `HTTP/1.x`, a space, a 3-digit status code from `100` to `599`, then a space and the reason phrase, both optional (RFC 9112 §4), or the request fails with `malformedResponse`. A reason phrase with a control character other than a tab fails it too, while one with bytes above `0x7F` is ignored (`reason()` is empty), as a client should ignore its content and `HttpResponse` only holds the characters aeronet sends. Over HTTP/2, responses have no reason phrase.
 
@@ -162,7 +162,7 @@ int main() {
 
 `request(request, sink)` does the same for any request. The sink sees one response per request, the final one:
 
-- `onHead()` is called once, before any body byte, with the status and headers, and a `ResponseBodyInfo` describing the body. A decoded body has no `Content-Encoding` header anymore.
+- `onHead()` is called once, before any body byte, with the status and headers, and a `ResponseBodyInfo` describing the body. A decoded body has no `Content-Encoding` header anymore, but the headers telling how it was received (see [Decoded bodies](#decoded-bodies)).
     - `contentType` is the media type of the body: its `Content-Type`, `application/octet-stream` when absent, empty when the head announces no body (`HEAD` request, `204`, `304`) or an empty one.
     - `size` is the exact number of bytes `onBody()` will deliver, when known in advance (`sizeKnown()`): the `Content-Length` of a body delivered as received, the size of a buffered body (see below), `0` for an empty body. It is `ResponseBodyInfo::kUnknownSize` for a chunked body, a body delimited by the closing of the connection, or one decoded as it arrives, whose `Content-Length` counts the coded bytes. A body shorter than announced fails (`connectionClosed` over HTTP/1.1, `malformedResponse` over HTTP/2), and a sink never receives more.
 - `onBody()` receives the consecutive pieces of the body, never empty. A piece is only valid during the call. A body without content coding is delivered from the client's receive buffer, without copy: what each read brought, or, for a chunked body, each chunk (or the part of it received) of at least 1 KiB, the smaller chunks received in a row being gathered and delivered together.
@@ -303,6 +303,37 @@ A connection failure, an HTTP/2 request refused by the server (see [Connections]
 ## Compression
 
 When a codec is compiled in (zlib, zstd, or brotli), the client advertises the codings it can decode in `Accept-Encoding` and decodes compressed responses transparently, `x-gzip` as `gzip` and ignoring the empty elements of a `Content-Encoding` list, as the server does for requests. `withDefaultAcceptEncoding("identity")` disables the advertisement, and `withDecompression(false)` the decoding.
+
+### Decoded bodies
+
+A decoded body tells how it was received, for instance to account for the bytes that went over the network. Its `Content-Encoding` header is replaced by two headers, whose names are `http::OriginalEncodingHeaderName` and `http::OriginalEncodedLengthHeaderName` (`<aeronet/http-constants.hpp>`):
+
+| Header | Value |
+| --- | --- |
+| `x-aeronet-original-encoding` | The removed `Content-Encoding` value: lower-cased, stacked codings as received (`gzip, br`), `identity` included. The line takes the place of the `Content-Encoding` line among the headers. |
+| `x-aeronet-original-encoded-length` | The number of body bytes received, before decoding and without the chunked framing. Absent for an empty body. |
+
+```cpp
+#include <aeronet/http-client.hpp>
+#include <aeronet/http-constants.hpp>
+
+#include <cstddef>
+#include <string_view>
+
+HttpClient client;
+const HttpClientResult result = client.get("https://example.com/report.json");
+if (result) {
+  // "gzip" for instance, empty when the body was sent as is
+  const std::string_view coding = result->headerValueOrEmpty(http::OriginalEncodingHeaderName);
+  // the size of the body sent by the server, in decimal
+  const std::string_view receivedBytes = result->headerValueOrEmpty(http::OriginalEncodedLengthHeaderName);
+  const std::size_t decodedBytes = result->bodyInMemory().size();
+}
+```
+
+For a body [streamed to a sink](#streaming-response-bodies), the head given to `onHead()` has `x-aeronet-original-encoding`, and `x-aeronet-original-encoded-length` when the size is known in advance: always for a body decoded whole (stacked codings), from the `Content-Length` for a body decoded as it arrives. Without `Content-Length` (a chunked body, or one delimited by the close of the connection), the size is only known at the end: the response returned by `request(request, sink)` has it. Only the final response has these headers: the followed redirects and the retried responses are discarded as usual. A response without content (to `HEAD`, a `204` or a `304`) keeps its `Content-Encoding`, and so do all the responses when decompression is disabled: no header is added then.
+
+Tests: `HttpCodecOriginalEncoding.ContentEncodingLineIsRenamedAndTheEncodedLengthAdded` in [http-codec_test.cpp](../../aeronet/http/test/http-codec_test.cpp), the `ResponseParserDecompress` tests of [http1-response-parser_test.cpp](../../aeronet/client/test/http1-response-parser_test.cpp), `HttpClientSinkE2ETest.DecodedBodyWithoutContentLengthTellsItsSizeAtTheEnd`, `HttpClientSinkE2ETest.OnlyTheFinalResponseTellsItsOriginalEncoding` and `HttpClientSinkE2ETest.Http2DecodedBodiesTellTheirOriginalEncoding` in [http-client-core_test.cpp](../../aeronet/client/test/http-client-core_test.cpp), and `HttpClientHttp2E2ETest.RedirectToACodedResponseTellsTheFinalCoding` in [http-client-http2-e2e_test.cpp](../../aeronet/client/test/http-client-http2-e2e_test.cpp).
 
 Request compression is opt-in: `withRequestCompression(Encoding::zstd)` compresses request bodies that are large enough and compress well enough, using the same rules as the server's response compression. A request that already has a `Content-Encoding` is sent unchanged. See [Compression](../guides/compression.md) for the codecs and thresholds.
 
