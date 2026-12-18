@@ -75,6 +75,7 @@ Found by the new fuzz tests, and by a review of their fixes.
 - **HTTP client: the framing of a chunked response is bounded**: received whole, its chunk-size lines (with their extensions) and trailers may take up to `maxResponseBytes` plus 5 bytes per byte of data, as on the server, then fail with `responseTooLarge`: endless trailer lines made the client buffer them without limit. See [Responses](modules/http-client.md#responses).
 - **WebSocket: a compressed message of at most `maxMessageSize` is always accepted** (server and client): an incompressible one, larger once compressed, failed the connection with `1009`. See [Configuration](protocols/websocket.md#configuration).
 - **`keepAliveTimeout` no longer counts the time spent by the handlers**: after a synchronous handler shorter than the timeout, the client only had the rest of it to send its next request, and a slow one pipelined behind an async handler closed the connection right after its response. See [Connections and keep-alive](guides/server-lifecycle.md#connections-and-keep-alive).
+- **`stop()` no longer reads out of bounds when a connection arrives while a handler blocks the event loop** (Linux): the event of the listening socket, closed by `stop()`, was taken for the one of a connection, which could crash the server. See [Stopping](guides/server-lifecycle.md#stopping).
 
 ### Performance
 

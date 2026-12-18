@@ -82,7 +82,7 @@ void SingleHttpServer::eventLoop() {
 
   // Poll for events. The connections deferred by ConnectionIo::deferInput() are served at the end of this iteration:
   // the poll then only collects the events already ready, without waiting.
-  const auto events = _ctx.eventLoop.poll(!_ctx.io.hasDeferredInputs());
+  const std::span<const EventLoop::EventFd> events = _ctx.eventLoop.poll(!_ctx.io.hasDeferredInputs());
 
   // Update cached now time. The Date header is not derived from it: each response reads its own second (see
   // internal::DateHeaderCache), the handlers run after this point and may block.
@@ -107,20 +107,19 @@ void SingleHttpServer::eventLoop() {
     // Read before the batch: the wakeup below may close the listener, whose event already polled in this batch must
     // then not be taken for the event of a connection.
     const NativeHandle listenFd = _listenSocket.fd();
-    for (auto event : events) {
-      const auto fd = event.fd;
+    for (const EventLoop::EventFd event : events) {
+      const NativeHandle fd = event.fd;
       if (fd == listenFd) {
         // Always attempt to accept new connections when the listener is signaled (unless closed since).
-        // The lifecycle controls higher-level acceptance semantics; accepting
-        // here is safe and allows probes to connect during drain.
+        // The lifecycle controls higher-level acceptance semantics; accepting here is safe and allows probes to
+        // connect during drain.
         if (_listenSocket) {
           acceptNewConnections();
         }
       } else if (fd == _ctx.lifecycle.wakeupFd.fd()) {
         _ctx.lifecycle.wakeupFd.read();
-        // When stop() is called from another thread it sets the state to Stopping
-        // and sends a wakeup.  Close the listener immediately so no new connections
-        // are accepted while we wait for the maintenance tick to clean up.
+        // When stop() is called from another thread it sets the state to Stopping and sends a wakeup. Close the
+        // listener immediately so no new connections are accepted while we wait for the maintenance tick to clean up.
         if (_ctx.lifecycle.isStopping()) {
           closeListener();
           maintenanceTick = true;
@@ -133,7 +132,7 @@ void SingleHttpServer::eventLoop() {
       }
     }
     // Request handlers run from the read path and may have blocked.
-    restartKeepAliveIdleWindows(events, now);
+    restartKeepAliveIdleWindows(events, listenFd, now);
     _ctx.telemetry.counterAdd("aeronet.events.processed", static_cast<uint64_t>(events.size()));
   } else {
     // timeout / error::kInterrupted (treated as timeout). Retry pending writes to handle edge-triggered epoll timing
@@ -164,8 +163,8 @@ void SingleHttpServer::eventLoop() {
 AERONET_ALWAYS_INLINE void SingleHttpServer::handleConnectionEvent(EventLoop::EventFd event,
                                                                    std::chrono::steady_clock::time_point now) {
   internal::ConnectionStorage& connections = _ctx.connections;
-  const auto fd = event.fd;
-  const auto bmp = event.eventBmp;
+  const NativeHandle fd = event.fd;
+  const EventBmp bmp = event.eventBmp;
   const auto cnxIt = connections.iterator(fd);
   if (!IsValid(connections, cnxIt)) [[unlikely]] {
     log::warn("fd # {} not found (stale epoll event or race)", fd);
@@ -213,8 +212,8 @@ AERONET_ALWAYS_INLINE void SingleHttpServer::handleConnectionEvent(EventLoop::Ev
   }
 #endif
   if (closeStatus == CloseStatus::Close) {
-    // A handler (e.g. the half-close of a tunnel peer) may have already recycled
-    // this connection via a nested closeConnection call. Guard against that.
+    // A handler (e.g. the half-close of a tunnel peer) may have already recycled this connection via a nested
+    // closeConnection call. Guard against that.
     const auto finalIt = connections.iterator(fd);
     if (IsValid(connections, finalIt)) {
       _ctx.io.closeConnection(finalIt);
@@ -355,11 +354,7 @@ void SingleHttpServer::closeListenerAndConnections() {
   _ctx.io.closeAllConnections();
 }
 
-bool SingleHttpServer::isServerInternalFd(NativeHandle fd) const noexcept {
-  return fd == _listenSocket.fd() || fd == _ctx.lifecycle.wakeupFd.fd() || fd == _maintenanceTimer.fd();
-}
-
-void SingleHttpServer::restartKeepAliveIdleWindows(std::span<const EventLoop::EventFd> events,
+void SingleHttpServer::restartKeepAliveIdleWindows(std::span<const EventLoop::EventFd> events, NativeHandle listenFd,
                                                    std::chrono::steady_clock::time_point batchStart) {
   // Keep-alive enabled or not: keepAliveTimeout also bounds the time a response waits for its client without progress.
   // Batches faster than this fraction of keepAliveTimeout (78 ms by default) do not update their connections a second
@@ -369,8 +364,9 @@ void SingleHttpServer::restartKeepAliveIdleWindows(std::span<const EventLoop::Ev
   if (workEnd - batchStart < _ctx.config.keepAliveTimeout / kIdleWindowPrecision) {
     return;
   }
-  for (const auto event : events) {
-    if (!isServerInternalFd(event.fd)) {
+  for (const EventLoop::EventFd event : events) {
+    // The listener as polled: the stop wakeup of this batch may have closed it since.
+    if (event.fd != listenFd && event.fd != _ctx.lifecycle.wakeupFd.fd() && event.fd != _maintenanceTimer.fd()) {
       _ctx.maintenance.restartKeepAliveIdleWindow(event.fd, workEnd);
     }
   }

@@ -479,7 +479,7 @@ EventBmp HttpClient::waitEvents(NativeHandle fd, EventBmp interest, SteadyClock:
     // kqueue (macOS) reports the read and write readiness of a fd as separate events: all of them are merged, so that a
     // writer waiting for both does not miss a readable response behind a writable event.
     EventBmp signaled = 0;
-    for (const auto& ev : events) {
+    for (EventLoop::EventFd ev : events) {
       if (ev.fd == fd) {
         signaled |= ev.eventBmp & (interest | EventErr | EventHup | EventRdHup);
       }
