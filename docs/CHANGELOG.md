@@ -63,6 +63,7 @@ All notable changes to aeronet are documented in this file.
 - **HTTP client: the dot segments of a redirect `Location` are removed** (RFC 3986 §5.2.4): `../b/./c` from `/a/x/y` requested `/a/x/../b/./c` instead of `/a/b/c`. See [Redirects](modules/http-client.md#redirects).
 - **HTTP client: a `Retry-After` longer than `maxDelay` waits `maxDelay`** (also for the WebSocket client): the cap was rounded down to whole seconds, so a `maxDelay` below one second retried at once. A value beyond 64 bits waits `maxDelay` too, instead of the computed backoff. See [Retries](modules/http-client.md#retries).
 - **HTTP client: a `2xx` response sent during the upload of the request body is read as it arrives** (HTTP/1.1): a server sending it while reading the body, such as an echo, waited for the client to read it, and the request failed with `timeout`. A sink receives its body during the upload. See [Early responses](modules/http-client.md#early-responses-and-expect-100-continue).
+- **HTTP client: an HTTP/2 response with `DATA` before its final head fails with `malformedResponse`** (RFC 9113 §8.1): `DATA` without any `HEADERS` was returned as a `200` response with that body, and `DATA` after an interim response, such as a `103`, was put in front of the body of the final response. See [Error model](modules/http-client.md#error-model).
 
 Found by the new fuzz tests, and by a review of their fixes.
 
