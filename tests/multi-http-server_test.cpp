@@ -352,8 +352,7 @@ TEST(MultiHttpServer, RapidStartStopCycles) {
 }
 
 TEST(MultiHttpServer, StartDetachedStopsWhenPredicateFires) {
-  HttpServerConfig cfg = MakeConfig(1U);
-  MultiHttpServer multi(cfg);
+  MultiHttpServer multi(MakeConfig(1U));
   multi.router().setDefault([](const HttpRequestView& req) { return req.makeResponse("Predicate"); });
 
   struct PredicateState {
@@ -379,10 +378,11 @@ TEST(MultiHttpServer, StartDetachedStopsWhenPredicateFires) {
   auto resp = test::simpleGet(port, "/predicate");
   EXPECT_TRUE(resp.contains("Predicate"));
 
-  const int nbAttempts = static_cast<int>((2 * cfg.pollInterval) / std::chrono::milliseconds(1)) + 1;
-
+  // The worker evaluates the predicate once per poll cycle (1 ms), but a loaded machine can keep it off the CPU for
+  // much longer: the wait does not scale with the poll interval, and ends as soon as the predicate fires.
   state->stop.store(true, std::memory_order_relaxed);
-  for (int attempt = 0; attempt < nbAttempts && !state->observed.load(std::memory_order_relaxed); ++attempt) {
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (!state->observed.load(std::memory_order_relaxed) && std::chrono::steady_clock::now() < deadline) {
     std::this_thread::sleep_for(1ms);
   }
 
