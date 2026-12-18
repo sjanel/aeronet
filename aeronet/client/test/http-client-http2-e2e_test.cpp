@@ -772,6 +772,81 @@ TEST(HttpClientHttp2TransportTest, ReadCloseAndWriteReadinessAreReported) {
   }
 }
 
+namespace {
+
+// Transport of a server that does not read the request: no write progresses. Its reads return the scripted frames in
+// order (an empty one: no bytes yet), then the end of the input.
+class StalledWriteTransport final : public TransportBackend<StalledWriteTransport> {
+ public:
+  void addRead(const RawBytes& frames) {
+    _reads.emplace_back(reinterpret_cast<const char*>(frames.data()), frames.size());
+  }
+
+  TransportResult read(char* buf, std::size_t len) {
+    if (_nextRead == _reads.size()) {
+      return {0, TransportHint::None};
+    }
+    const std::string& data = _reads[_nextRead++];
+    if (data.empty()) {
+      return {0, TransportHint::ReadReady};
+    }
+    if (data.size() > len) {
+      ADD_FAILURE() << "scripted HTTP/2 frames exceed the client read buffer";
+      return {0, TransportHint::Error};
+    }
+    std::ranges::copy(data, buf);
+    return {data.size(), TransportHint::None};
+  }
+
+  static TransportResult write(std::string_view) noexcept { return {0, TransportHint::WriteReady}; }
+
+  static bool hasPendingReadData() noexcept { return false; }
+
+ private:
+  vector<std::string> _reads;
+  uint32_t _nextRead{0};
+};
+
+}  // namespace
+
+// While the request waits for the transport, the input is read: its end, or a frame breaking the protocol, fails the
+// exchange instead of letting it wait until its timeout. The client waits for the socket of a raw server that sent a
+// byte, readable (the transport never reads it) and writable.
+TEST(HttpClientHttp2TransportTest, InputEndingOrBreakingTheProtocolStopsAStalledWrite) {
+  const test::RawServer server([](NativeHandle fd, int) {
+    static constexpr char kByte = 'x';
+    EXPECT_EQ(SafeSend(fd, &kByte, 1), 1);
+    test::WaitReadable(fd, 5000);  // until the client closes the connection
+  });
+  for (const bool breaksProtocol : {false, true}) {
+    SCOPED_TRACE(breaksProtocol ? "protocol error" : "end of input");
+    StalledWriteTransport transport;
+    if (breaksProtocol) {
+      RawBytes frames;
+      http2::WriteSettingsFrame(frames, std::span<const http2::SettingsEntry>{});
+      http2::WriteFrame(frames, http2::FrameType::Data, 0, /*streamId=*/0, 0);  // DATA on stream 0
+      transport.addRead(frames);
+    } else {
+      transport.addRead(RawBytes{});  // nothing to read yet, then the end of the input
+    }
+    const test::ClientConnection socket(server.port());
+    HttpClientConfig config;
+    config.withHttpVersion(HttpVersionMode::Http2);
+    HttpClient client(config);  // destroyed before the socket that its event loop watches
+    HttpRequest req = MakeFinalizedHttp2Request(client);
+    internal::ClientConnection connection(config);
+    bool requestSent = false;
+
+    auto result = connection.exchange(client, transport, socket.fd(), req, SteadyClock::now() + std::chrono::seconds{5},
+                                      requestSent);
+
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), breaksProtocol ? HttpClientErrc::malformedResponse : HttpClientErrc::connectionClosed);
+    EXPECT_FALSE(requestSent);
+    EXPECT_EQ(connection.closedUnanswered(), !breaksProtocol);
+  }
+}
+
 // A connection closed after the head of the response is not a request left unanswered.
 TEST(HttpClientHttp2TransportTest, CloseAfterTheHeadOfTheResponseIsNotUnanswered) {
   HttpClientConfig config;
@@ -2077,6 +2152,17 @@ enum class Http2Reply : uint8_t {
   GoAway,         // a GOAWAY naming the stream before it as the last one
 };
 
+// Sends all of 'bytes' on the blocking socket 'fd' of a raw server, unless it fails.
+void SendAll(NativeHandle fd, std::span<const std::byte> bytes) {
+  for (std::size_t offset = 0; offset < bytes.size();) {
+    const int64_t nbSent = SafeSend(fd, bytes.data() + offset, bytes.size() - offset);
+    if (nbSent <= 0) {
+      return;
+    }
+    offset += static_cast<std::size_t>(nbSent);
+  }
+}
+
 // Serves the h2c connection 'fd' of a raw server: replies to its requests in order with 'replies' (Echo after the last
 // one), counting the echoed ones in 'nbEchoed'. Reads until the client closes the connection, like the lingering close
 // of a server: closing it with unread input would reset it, the client then possibly losing the GOAWAY.
@@ -2096,19 +2182,10 @@ void ServeHttp2(NativeHandle fd, std::span<const Http2Reply> replies, std::atomi
       endedStreamId = streamId;
     }
   };
-  const auto sendAll = [fd](std::span<const std::byte> bytes) {
-    for (std::size_t offset = 0; offset < bytes.size();) {
-      const int64_t nbSent = SafeSend(fd, bytes.data() + offset, bytes.size() - offset);
-      if (nbSent <= 0) {
-        return;
-      }
-      offset += static_cast<std::size_t>(nbSent);
-    }
-  };
-  const auto sendPendingOutput = [&server, &sendAll] {
+  const auto sendPendingOutput = [&server, fd] {
     while (server.hasPendingOutput()) {
       const std::span<const std::byte> output = server.getPendingOutput();
-      sendAll(output);
+      SendAll(fd, output);
       server.onOutputWritten(output.size());
     }
   };
@@ -2154,7 +2231,7 @@ void ServeHttp2(NativeHandle fd, std::span<const Http2Reply> replies, std::atomi
           sendPendingOutput();
           RawBytes goAway;
           http2::WriteGoAwayFrame(goAway, endedStreamId - 2U, http2::ErrorCode::NoError, http2::ErrorMsg::NoError);
-          sendAll(goAway);
+          SendAll(fd, goAway);
           goAwaySent = true;
           break;
         }
@@ -2226,6 +2303,78 @@ TEST(HttpClientHttp2E2ETest, RequestRefusedOnNewConnectionUsesTheRetryBudget) {
       EXPECT_EQ(nbConnections.load(std::memory_order_relaxed), 2);
     }
     EXPECT_EQ(nbEchoed.load(std::memory_order_relaxed), maxAttempts == 1U ? 0 : 1);
+  }
+}
+
+namespace {
+
+constexpr uint32_t kEarlyDataFrameSize = 16384;  // the default SETTINGS_MAX_FRAME_SIZE
+constexpr std::size_t kNbEarlyDataFrames = 60;   // 960 KiB: within the 1 MiB receive windows of the client
+constexpr uint32_t kLargeUploadWindow = 16U << 20U;
+
+// Serves the h2c connection 'fd' of a raw server writing a 200 response larger than its send buffer before it reads the
+// request body: once the head of the request arrived, it writes the whole response, then reads until the client closes
+// the connection. Its windows let the client upload kLargeUploadWindow bytes without waiting for credit.
+void RespondBeforeReadingTheUpload(NativeHandle fd) {
+  // A send buffer far smaller than the response: the writes of the server wait for the client to read it.
+  static constexpr int kSmallSendBuffer = 64 * 1024;
+  EXPECT_TRUE(SetSendBufferSize(fd, kSmallSendBuffer));
+
+  RawBytes response;
+  const http2::SettingsEntry settings[]{{http2::SettingsParameter::InitialWindowSize, kLargeUploadWindow}};
+  http2::WriteSettingsFrame(response, settings);
+  http2::WriteSettingsAckFrame(response);
+  http2::WriteWindowUpdateFrame(response, 0, kLargeUploadWindow - http2::kDefaultInitialWindowSize);
+  RawBytes head;
+  http2::AppendLiteralField(head, http::PseudoHeaderStatus, "200");
+  http2::WriteFrame(response, http2::FrameType::Headers,
+                    http2::ComputeHeaderFrameFlags(/*endStream=*/false, /*endHeaders=*/true), 1,
+                    static_cast<uint32_t>(head.size()));
+  response.unchecked_append(head);
+  const std::string payload(kEarlyDataFrameSize, 'r');
+  for (std::size_t frameNb = 1; frameNb <= kNbEarlyDataFrames; ++frameNb) {
+    http2::WriteFrame(response, http2::FrameType::Data,
+                      frameNb == kNbEarlyDataFrames ? http2::FrameFlags::DataEndStream : 0, 1, kEarlyDataFrameSize);
+    response.unchecked_append(std::as_bytes(std::span<const char>(payload)));
+  }
+
+  char buf[16384];
+  // The client writes its connection preface and the head of its request before the body.
+  if (!test::WaitReadable(fd, 5000) || ::recv(fd, buf, static_cast<int>(sizeof(buf)), 0) <= 0) {
+    ADD_FAILURE() << "no request";
+    return;
+  }
+  SendAll(fd, response);
+  while (test::WaitReadable(fd, 5000) && ::recv(fd, buf, static_cast<int>(sizeof(buf)), 0) > 0) {
+  }
+}
+
+}  // namespace
+
+// A server may write its response before it reads the request body (full duplex, RFC 9113 §8.1): the client reads it
+// during the upload, buffered or streamed to a sink, instead of waiting for the server to read the upload, while the
+// server waits for the client to read the response.
+TEST(HttpClientHttp2E2ETest, ResponseWrittenBeforeReadingTheUploadIsReadDuringIt) {
+  const std::string body(kLargeUploadWindow, 'u');  // more than the socket buffers hold
+  const std::string expected(kEarlyDataFrameSize * kNbEarlyDataFrames, 'r');
+  for (const bool toSink : {false, true}) {
+    SCOPED_TRACE(toSink ? "sink" : "buffered");
+    const test::RawServer server([](NativeHandle fd, int) { RespondBeforeReadingTheUpload(fd); });
+    HttpClientConfig cfg;
+    cfg.withHttpVersion(HttpVersionMode::Http2);
+    cfg.requestTimeout = std::chrono::seconds{10};
+    HttpClient client(cfg);
+    auto req = client.makeRequest(http::Method::POST, "http://127.0.0.1:" + std::to_string(server.port()) + "/upload");
+    req.bodyStatic(body, "application/octet-stream");
+    test::CollectingBodySink sink;
+
+    const auto result = toSink ? client.request(std::move(req), sink) : client.request(std::move(req));
+
+    ASSERT_TRUE(result) << ErrcToStr(result.error());
+    EXPECT_EQ(result->status(), http::StatusCodeOK);
+    const std::string_view received = toSink ? std::string_view(sink.body) : result->bodyInMemory();
+    EXPECT_EQ(received.size(), expected.size());
+    EXPECT_TRUE(received == expected);
   }
 }
 
