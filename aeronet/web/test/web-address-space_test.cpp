@@ -79,9 +79,6 @@ std::string Url(std::string_view host, std::string_view path) {
   return test::ServerUrl(gServer, host) + std::string(path);
 }
 
-// The path of a redirect of the test server to 'target'.
-std::string RedirectPath(std::string_view target) { return "/redirect?to=" + test::PercentEncode(target); }
-
 // A JavaScript string literal of 'url'.
 std::string Quoted(std::string_view url) { return "'" + std::string(url) + "'"; }
 
@@ -169,6 +166,9 @@ std::string Out(WebClient& client, std::string_view host, std::string_view code)
   }
   return test::Eval(page, "out");
 }
+
+// The path of a redirect of the test server to 'target'.
+std::string RedirectPath(std::string_view target) { return "/redirect?to=" + test::PercentEncode(target); }
 
 // fetch() reaches the servers of the address space of the page and of the more public ones, the redirects those of the
 // address space of their server and of the more public ones.
