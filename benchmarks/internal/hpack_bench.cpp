@@ -825,7 +825,7 @@ const std::deque<std::string>& MixedLengthValues() {
     std::mt19937 rng(7541);  // NOLINT(cert-msc32-c,cert-msc51-cpp,bugprone-random-generator-seed)
     std::deque<std::string> values;
     for (std::size_t idx = 0; idx < kNbMixedLengthValues; ++idx) {
-      const uint32_t pick = rng() % 100U;
+      const auto pick = static_cast<uint32_t>(rng() % 100U);
       std::size_t size;
       if (pick < 33U) {
         size = 1U + (rng() % 10U);

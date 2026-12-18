@@ -953,10 +953,11 @@ inline void SetEpollCreateActions(std::initializer_list<EpollCreateAction> actio
 inline void SetEpollWaitActions(vector<EpollWaitAction> actions) {
   {
     std::scoped_lock lock(test::g_epoll_wait_default_action_mutex);
-    test::g_epoll_wait_default_action.reset();
-    if (!actions.empty()) {
+    if (actions.empty()) {
+      test::g_epoll_wait_default_action.reset();
+    } else {
       // Repeat the last action if the queue is exhausted.
-      test::g_epoll_wait_default_action = actions.back();
+      test::g_epoll_wait_default_action.emplace(actions.back());
     }
   }
   test::g_epoll_wait_actions.setActions(std::move(actions));

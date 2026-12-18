@@ -3163,7 +3163,7 @@ TEST(HpackEncoder, FieldsWithTheSameFingerprintAreToldApart) {
     std::size_t nbNameOnly = 0;
     for (int message = 0; message < 1500; ++message) {
       // One draw per statement: the order of the operands of % is unspecified, the draws would differ per compiler.
-      const std::string& name = names[rng() % names.size()];
+      const std::string& name = names[static_cast<uint32_t>(rng() % names.size())];
       // A few values more often than the others: some are found again while still in the table.
       const std::mt19937::result_type valueDraw = rng();
       const std::size_t nbCandidateValues = rng() % 2U == 0 ? 4U : values.size();
@@ -4274,7 +4274,7 @@ TEST(HpackAudit, EncoderBlocksAreDecodedByTheModelUnderTableSizeChanges) {
 
   for (int message = 0; message < 3000; ++message) {
     if (rng() % 6U == 0) {
-      for (uint32_t nbChanges = 1U + (rng() % 3U); nbChanges != 0; --nbChanges) {
+      for (auto nbChanges = static_cast<uint32_t>(1U + (rng() % 3U)); nbChanges != 0; --nbChanges) {
         tableSize = kTableSizes[rng() % std::size(kTableSizes)];
         encoder.setMaxDynamicTableSize(tableSize);
         model.setLimit(tableSize);
@@ -4485,7 +4485,7 @@ TEST(HpackHuffman, AlteredHuffmanStringsAreDecodedAsByTheModel) {
   for (int iter = 0; iter < 20000; ++iter) {
     std::string value(rng() % 48U, 'a');
     // Symbols with long codes in 1 string out of 3.
-    const uint32_t longCodePercent = iter % 3 == 0 ? rng() % 60U : 0U;
+    const uint32_t longCodePercent = iter % 3 == 0 ? static_cast<uint32_t>(rng() % 60U) : 0U;
     for (char& ch : value) {
       ch = rng() % 100U < longCodePercent ? static_cast<char>(rng()) : kShortCodeChars[rng() % kShortCodeChars.size()];
     }
@@ -4509,7 +4509,8 @@ TEST(HpackHuffman, AlteredHuffmanStringsAreDecodedAsByTheModel) {
         break;
       case 3:  // other symbols from some bit on
         if (!huffmanString.empty()) {
-          huffmanString[rng() % huffmanString.size()] ^= static_cast<uint8_t>(1U << (rng() % 8U));
+          const auto bit = static_cast<uint8_t>(1U << (rng() % 8U));
+          huffmanString[static_cast<uint32_t>(rng() % huffmanString.size())] ^= bit;
         }
         break;
       case 4:  // EOS

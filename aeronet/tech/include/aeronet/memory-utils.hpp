@@ -7,6 +7,17 @@
 
 namespace aeronet {
 
+// GCC false positives: inlined with a small source or destination (a char buf[11] filled by std::to_chars, say) and a
+// size only known at runtime, the copies of the branches below for larger sizes access that object out of its bounds.
+// These branches are never taken for it, but GCC warns about them (-Warray-bounds, -Wstringop-overflow,
+// -Wstringop-overread), where it does not for the std::memcpy(pDes, pSrc, sz) that Copy replaces.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Warray-bounds"
+#pragma GCC diagnostic ignored "-Wstringop-overflow"
+#pragma GCC diagnostic ignored "-Wstringop-overread"
+#endif
+
 // Copy sz bytes from pSrc into pDes, as of std::memcpy(pDest, pSrc, sz).
 //
 // For a compile-time-constant size (the common case: literal header fragments such as CRLF or "Host: ")
@@ -61,6 +72,10 @@ constexpr void Copy(const auto* AERONET_RESTRICT pSrc, std::size_t sz, auto* AER
     pDes[0] = pSrc[0];
   }
 }
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 // Append sz bytes from pSrc into pDes, returning a pointer to the first byte after the appended data.
 constexpr auto* Append(const auto* AERONET_RESTRICT pSrc, std::size_t sz, auto* AERONET_RESTRICT pDes) noexcept {

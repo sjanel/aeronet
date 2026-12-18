@@ -57,6 +57,7 @@ All notable changes to aeronet are documented in this file.
 - **HTTP client: a relative redirect `Location` holding `://` is followed** (`/login?next=https://...`): it failed with `invalidUrl`. A `Location` of another scheme (`mailto:`) fails with `invalidUrl` instead of being followed as a relative path. See [Redirects](modules/http-client.md#redirects).
 - **HTTP client: a redirect turning a request with trailers into a `GET` drops them with its body** (`303`, or `301` / `302` of a `POST`): `request()` threw `std::logic_error`. See [Redirects](modules/http-client.md#redirects).
 - **HTTP client: a response to `HEAD`, a `204` or a `304` keeps its `Content-Type` and `Content-Length`** (HTTP/1.1 and HTTP/2), which describe the content that a `GET` would receive: they were dropped. See [Responses](modules/http-client.md#responses).
+- **GCC no longer warns about `RawChars::append()` of a small buffer** whose size is only known at runtime, the result of `std::to_chars()` in a `char[11]` for instance: with optimizations, the copies for larger sizes of `aeronet/memory-utils.hpp`, never taken, gave false `-Warray-bounds`, `-Wstringop-overflow` or `-Wstringop-overread` warnings.
 
 Found by the new fuzz tests, and by a review of their fixes.
 

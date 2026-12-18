@@ -181,7 +181,7 @@ TEST(DateIso8601UTCTest, MinimumSupportedEpoch) {
 TEST(TimeStringRFC7231Test, RoundTrip) {
   using namespace std::chrono;
   SysTimePoint tp = sys_days{year{2025} / 8 / 14} + hours{12} + minutes{34} + seconds{56};
-  char buf[64];
+  char buf[64]{};
   char* end = TimeToStringRFC7231(tp, buf);
   std::string_view sv(buf, end);
   auto parsed = TryParseTimeRFC7231(sv);
@@ -192,7 +192,7 @@ TEST(TimeStringRFC7231Test, RoundTrip) {
 TEST(TimeStringRFC7231Test, RoundTripWithSpaces) {
   using namespace std::chrono;
   SysTimePoint tp = sys_days{year{2025} / 8 / 14} + hours{12} + minutes{34} + seconds{56};
-  char buf[64];
+  char buf[64]{};
   buf[0] = ' ';
   buf[1] = '\t';
   char* end = TimeToStringRFC7231(tp, buf + 2);  // introduce leading spaces
@@ -296,7 +296,7 @@ TEST(TimeStringRFC7231Test, RejectsExtraCharacters) {
 TEST(TimeStringRFC7231Test, AcceptsStringViewOverload) {
   using namespace std::chrono;
   SysTimePoint tp = sys_days{year{2025} / 12 / 25} + hours{0} + minutes{0} + seconds{0};
-  char buf[64];
+  char buf[64]{};
   char* end = TimeToStringRFC7231(tp, buf);
   std::string_view sv2(buf, end);
   auto parsed = TryParseTimeRFC7231(sv2);

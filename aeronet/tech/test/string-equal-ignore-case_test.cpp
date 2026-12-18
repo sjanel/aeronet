@@ -109,7 +109,7 @@ TEST(StringEqualIgnoreCase, NonAsciiBytesComparedRaw) {
   const std::string hiWide(20, static_cast<char>(0xE0));
   EXPECT_TRUE(CaseInsensitiveEqual(hiWide, std::string(20, static_cast<char>(0xE0))));
   std::string hiWide2 = hiWide;
-  hiWide2[19] = static_cast<char>(0xC0);
+  hiWide2.back() = static_cast<char>(0xC0);
   EXPECT_FALSE(CaseInsensitiveEqual(hiWide, hiWide2));
 }
 
