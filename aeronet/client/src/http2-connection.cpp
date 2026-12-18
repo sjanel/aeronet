@@ -99,7 +99,8 @@ class Http2ClientEngine : private EventSink {
   [[nodiscard]] Http2Connection& conn() noexcept { return _conn; }
 
   // Prepare the per-exchange state and allocate the next (odd) stream id. `streamer` is the client's when it is active
-  // (sink request), null otherwise.
+  // (sink request), null otherwise: a final response with a body to come is delivered to it as it arrives, never one
+  // without content (to a HEAD request, a 204, a 304), received whole.
   uint32_t beginExchange(HttpResponse& resp, RawChars& bodyBuf, std::size_t maxResponseBytes, bool headRequest,
                          aeronet::internal::ResponseStreamer* streamer) noexcept {
     _resp = &resp;
@@ -408,9 +409,13 @@ class Http2ClientEngine : private EventSink {
       _resp->status(statusCode);
       _finalHeadersSeen = true;
       finalHead = true;
-      // The content-length of a response that has no content (RFC 9110 §6.4.1) describes another one: it is not
-      // checked against the received DATA (RFC 9113 §8.1.1).
+      // A response that has no content (RFC 9110 §6.4.1) is counted against a length of zero: DATA holding content
+      // makes it malformed, as for nghttp2. Its content-length describes another response: it is not checked against
+      // the received DATA (RFC 9113 §8.1.1).
       _bodyless = _headRequest || statusCode == http::StatusCodeNoContent || statusCode == http::StatusCodeNotModified;
+      if (_bodyless) {
+        _contentLength = 0;
+      }
     } else if (!endStream || decodedHeaders.hasPseudoHeaders()) {
       // A HEADERS block after the final head holds the trailers: it ends the stream, without pseudo-header fields
       // (RFC 9113 §8.1).
@@ -476,8 +481,11 @@ class Http2ClientEngine : private EventSink {
     }
     if (endStream) {
       endResponse(streamId);  // response (or its trailers block) carried END_STREAM
-    } else if (finalHead && _streamer != nullptr) {
-      // Final response head of a sink request, with a body to come: deliver it as it arrives, unless it is buffered.
+    } else if (_streamer != nullptr && !_bodyless) {
+      // Final response head of a sink request (trailers end the stream), with a body to come: deliver it as it arrives,
+      // unless it is buffered. A response without content is received whole, even when its HEADERS frame does not end
+      // the stream.
+      assert(finalHead);
       if (_streamer->startResponse(*_resp, {.contentType = _contentType, .size = _contentLength}, _streamingBody) !=
           HttpClientErrc::noError) {
         setFailure(Failure::Sink);
@@ -535,7 +543,11 @@ class Http2ClientEngine : private EventSink {
   void receiveBody(uint32_t streamId, std::string_view data) {
     _bodyBytes += data.size();
     if (_bodyBytes > _contentLength) {
-      log::error("HTTP/2 client: response body on stream {} exceeds its content-length {}", streamId, _contentLength);
+      if (_bodyless) {
+        log::error("HTTP/2 client: response DATA on stream {} of a response without content", streamId);
+      } else {
+        log::error("HTTP/2 client: response body on stream {} exceeds its content-length {}", streamId, _contentLength);
+      }
       setFailure(Failure::Malformed);  // before delivering the excess to a sink
       return;
     }
@@ -665,9 +677,8 @@ HttpClientResult ClientConnection::exchangeForHttp2(HttpClient& client, Transpor
   HttpResponse resp;
   ResponseStreamer& streamer = client._streamer;
   const bool isHead = req.method() == http::Method::HEAD;
-  // A response to HEAD has no body, even when its HEADERS frame does not end the stream: it is never streamed.
-  const uint32_t streamId = engine.beginExchange(resp, bodyBuf, config.maxResponseBytes, isHead,
-                                                 streamer.active() && !isHead ? &streamer : nullptr);
+  const uint32_t streamId =
+      engine.beginExchange(resp, bodyBuf, config.maxResponseBytes, isHead, streamer.active() ? &streamer : nullptr);
 
   // The request body is either held in memory (inlined or captured) or a captured file payload streamed
   // from disk. Both expose their total length through bodyLength(); a file body is read into the client's
