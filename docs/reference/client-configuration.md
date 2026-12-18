@@ -93,7 +93,7 @@ The client is synchronous, so backoff sleeps block the calling thread. Keep post
 
 ## Forward proxies and TLS
 
-Use `withProxy("http://proxy.example:8080")` to send all traffic through a cleartext HTTP proxy. Plain HTTP uses absolute-form requests; HTTPS uses CONNECT first, then runs the origin TLS handshake through the tunnel. A bare `host[:port]` is accepted as an HTTP proxy with default port 80. HTTPS proxy URLs and malformed URLs are rejected. Pass a second argument to `withProxy()` for the CA file of an intercepting/debugging proxy.
+Use `withProxy("http://proxy.example:8080")` to send all traffic through a cleartext HTTP proxy. Plain HTTP uses absolute-form requests; HTTPS uses CONNECT first, then runs the origin TLS handshake through the tunnel. h2c (`Http2` over plain HTTP) uses CONNECT too. A bare `host[:port]` is accepted as an HTTP proxy with default port 80. HTTPS proxy URLs and malformed URLs are rejected. Pass a second argument to `withProxy()` for the CA file of an intercepting/debugging proxy.
 
 With OpenSSL, the client verifies peer certificate chains and hostnames by default. Empty CA file/path settings use OpenSSL's system-default trust paths, including `SSL_CERT_FILE` and `SSL_CERT_DIR` where applicable. When neither environment variable is set, the client also trusts the well-known system CA locations (such as `/etc/ssl/certs/ca-certificates.crt`) or, on Windows, the trusted root CAs of the system certificate store. The server name indication (SNI) is sent for host names only: RFC 6066 forbids IP addresses there, which are still verified against the IP address entries of the server certificate.
 

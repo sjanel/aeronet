@@ -387,7 +387,8 @@ class HttpClientConfig {
   // "host[:port]" is also accepted and assumed to be http, defaulting to port 80). For an https origin the
   // client opens a tunnel to the origin with an HTTP CONNECT request to the proxy, then performs the origin
   // TLS handshake through it; for a plain http origin the request is sent to the proxy in absolute-form
-  // ("GET http://origin/path HTTP/1.1"). Only cleartext (http) proxies are supported -- HttpClient
+  // ("GET http://origin/path HTTP/1.1"), unless it speaks h2c (HttpVersionMode::Http2), which goes through a CONNECT
+  // tunnel too. Only cleartext (http) proxies are supported -- HttpClient
   // construction throws HttpClientException for an https proxy URL or a malformed one. Empty disables it.
   [[nodiscard]] bool hasProxy() const { return !_strings[kProxyUrl].empty(); }
   [[nodiscard]] std::string_view proxyUrl() const { return _strings[kProxyUrl]; }

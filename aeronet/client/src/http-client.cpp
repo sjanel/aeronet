@@ -135,6 +135,17 @@ internal::UrlParseResult FinalizeProxyUrl(HttpClientConfig& config) {
   return res;
 }
 
+// Whether the plain http requests speak HTTP/2 with prior knowledge (h2c, RFC 9113 §3.4). A forward proxy relays
+// HTTP/1.1 requests, not the frames of an HTTP/2 connection: these reach their origin through a CONNECT tunnel, as the
+// https ones, in origin-form.
+bool CleartextSpeaksHttp2([[maybe_unused]] const HttpClientConfig& config) noexcept {
+#ifdef AERONET_ENABLE_HTTP2
+  return config.httpVersion == HttpVersionMode::Http2;
+#else
+  return false;
+#endif
+}
+
 // The state of the redirect chain of a request for the cookies: whether it reached another site, or another origin,
 // than that of the document of a subresource (see PageRequestContext), or than the first URL of a navigation.
 struct CookieChain {
@@ -555,11 +566,11 @@ std::expected<HttpClient::ActiveConnection, HttpClientErrc> HttpClient::connectN
   if (_config.tcpNoDelay != TcpNoDelayMode::Disabled) {
     SetTcpNoDelay(fd);
   }
-  // For an https origin reached through a proxy, open the CONNECT tunnel to the origin now -- before the
+  // For an https or h2c origin reached through a proxy, open the CONNECT tunnel to the origin now -- before the
   // (origin) TLS handshake driven later by finishConnect. The tunnel exchange runs on the raw socket via a
-  // throwaway plain transport (no origin bytes can arrive until we speak TLS, so nothing beyond the CONNECT
-  // response is consumed); the TLS transport then wraps the same fd and handshakes through the tunnel.
-  if (proxied && isTls) {
+  // throwaway plain transport; the TLS transport then wraps the same fd and handshakes through the tunnel.
+  const bool tunnelled = proxied && (isTls || CleartextSpeaksHttp2(_config));
+  if (tunnelled) {
     Transport tunnelTransport(fd);
     if (auto err = establishProxyTunnel(tunnelTransport, fd, req); err != HttpClientErrc::noError) {
       unregisterIfCurrent(fd);  // establishProxyTunnel may have armed the loop on this fd before failing
@@ -574,6 +585,14 @@ std::expected<HttpClient::ActiveConnection, HttpClientErrc> HttpClient::connectN
 #endif
   {
     conn.transport = Transport(fd);
+#ifdef AERONET_ENABLE_HTTP2
+    if (tunnelled) {
+      // An h2c server may send its SETTINGS as soon as the tunnel opens, before it receives the connection preface:
+      // the proxy relays them right behind its response, received in the same read. The engine starts with them.
+      conn.protocol = ClientProtocol::Http2;
+      conn.proto = internal::ClientConnection(_config, _responseBuffer);
+    }
+#endif
   }
   return conn;
 }
@@ -608,6 +627,8 @@ HttpClientErrc HttpClient::establishProxyTunnel(Transport& transport, NativeHand
   for (;;) {
     switch (internal::CheckProxyTunnelResponse(respBuffer)) {
       case internal::ProxyTunnelStatus::Open:
+        // Only the bytes received after the response stay: the origin speaking first (see connectNew()).
+        respBuffer.erase_front(std::string_view(respBuffer).find(http::DoubleCRLF) + http::DoubleCRLF.size());
         return HttpClientErrc::noError;
       case internal::ProxyTunnelStatus::Refused:
         return HttpClientErrc::proxyError;
@@ -745,7 +766,8 @@ HttpClientErrc HttpClient::finishConnect(ActiveConnection& conn, [[maybe_unused]
 
 HttpClientErrc HttpClient::ensureProtocolHandler(ActiveConnection& conn) const {
   if (!conn.proto.empty()) {
-    // reused from the pool: the protocol engine (and any per-connection state) travels with it
+    // reused from the pool: the protocol engine (and any per-connection state) travels with it; or created by
+    // connectNew() for an h2c tunnel
     return HttpClientErrc::noError;
   }
   switch (conn.protocol) {
@@ -799,7 +821,8 @@ HttpRequest::Options HttpClient::makeRequestOptions() noexcept {
   if (_config.addTrailerHeader) {
     opts.addTrailerHeader();
   }
-  if (_config.hasProxy()) {
+  // A plain http request is sent to a forward proxy in absolute-form, unless it is tunnelled (see connectNew()).
+  if (_config.hasProxy() && !CleartextSpeaksHttp2(_config)) {
     opts.setHasProxy();
   }
   opts.setHttpRequest();

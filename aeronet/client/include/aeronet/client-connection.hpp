@@ -6,6 +6,7 @@
 
 #ifdef AERONET_ENABLE_HTTP2
 #include <memory>
+#include <string_view>
 #include <type_traits>
 #endif
 
@@ -59,8 +60,9 @@ class ClientConnection {
   explicit ClientConnection(Type type = Type::Empty) noexcept;
 
   // Construct the HTTP/2 engine (Type::Http2) with the client's HTTP/2 SETTINGS. The engine allocation is
-  // the only per-connection setup cost.
-  explicit ClientConnection(const HttpClientConfig& config);
+  // the only per-connection setup cost. `received` holds the frames already received on the connection, processed
+  // before the first read: those that a proxy relayed with its response to the CONNECT request.
+  explicit ClientConnection(const HttpClientConfig& config, std::string_view received = {});
 
   ClientConnection(const ClientConnection&) = delete;
   ClientConnection& operator=(const ClientConnection&) = delete;

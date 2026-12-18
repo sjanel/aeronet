@@ -503,12 +503,13 @@ class HttpClient {
   std::expected<ActiveConnection, HttpClientErrc> connectNew(const HttpRequest& req, AddressSpace minAddressSpace);
 
   // Whether a forward proxy is configured (see HttpClientConfig::withProxy). When true, connectNew connects
-  // to the proxy and, for an https origin, opens a CONNECT tunnel before the TLS handshake.
+  // to the proxy and, for an https or h2c origin, opens a CONNECT tunnel (before the TLS handshake for https).
   [[nodiscard]] bool usesProxy() const noexcept { return !_proxyHost.empty(); }
 
   // Open an HTTP CONNECT tunnel to `url`'s origin through the configured proxy, on the already-connected raw
   // socket `fd` (wrapped by the throwaway plain `transport`). Drives the request/response on the event loop
-  // up to `deadline`; returns an empty result once the proxy answers 2xx, or an HttpClientErrc otherwise.
+  // up to `deadline`; returns an empty result once the proxy answers 2xx, or an HttpClientErrc otherwise. On success,
+  // _responseBuffer holds the bytes received after the response of the proxy.
   HttpClientErrc establishProxyTunnel(Transport& transport, NativeHandle fd, const HttpRequest& req);
 
   void releaseConnection(const HttpRequest& req, ActiveConnection&& conn);
@@ -525,7 +526,8 @@ class HttpClient {
   // Drive the TLS handshake of a fresh connection to completion (nothing for a plain transport).
   HttpClientErrc finishTlsHandshake(ActiveConnection& conn, SteadyClock::time_point deadline);
 
-  // Create conn.proto for conn.protocol if it is not already present (fresh connection). Returns
+  // Create conn.proto for conn.protocol if it is not already present (fresh connection, unless connectNew() created it
+  // for an h2c tunnel). Returns
   // HttpClientErrc::protocolUnsupported when the negotiated protocol has no engine in this build
   // (ClientProtocol::Http2 without AERONET_ENABLE_HTTP2).
   HttpClientErrc ensureProtocolHandler(ActiveConnection& conn) const;
