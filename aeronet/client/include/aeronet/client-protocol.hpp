@@ -27,7 +27,8 @@ enum class HttpVersionMode : uint8_t {
 
 #ifdef AERONET_ENABLE_HTTP2
   // HTTP/2 only: https advertises only "h2" via ALPN (an origin that does not select it fails the request
-  // with HttpClientErrc::protocolUnsupported); plain http speaks h2c with prior knowledge (RFC 9113 §3.4).
+  // with HttpClientErrc::protocolUnsupported); plain http speaks h2c with prior knowledge (RFC 9113 §3.4), through
+  // a CONNECT tunnel with a forward proxy.
   Http2,
 #endif  // NOLINT(readability-trailing-comma): reported here when the last enumerator is conditional
 };

@@ -89,9 +89,11 @@ class Http2ClientEngine : private EventSink {
     Sink,           // delivery to the ResponseBodySink failed (see ResponseStreamer::error())
   };
 
-  Http2ClientEngine(const Http2Config& config, uint32_t minReadChunkBytes)
+  // `received`: the frames already received on the connection (see ClientConnection).
+  Http2ClientEngine(const Http2Config& config, uint32_t minReadChunkBytes, std::string_view received)
       : _conn(config, /*isServer=*/false), _minReadChunkBytes(minReadChunkBytes) {
     _conn.setEventSink(this);
+    _inBuf.append(received);
   }
 
   [[nodiscard]] Http2Connection& conn() noexcept { return _conn; }
@@ -621,8 +623,8 @@ namespace aeronet::internal {
 
 ClientConnection::ClientConnection(Type type) noexcept : _type(type) {}
 
-ClientConnection::ClientConnection(const HttpClientConfig& config)
-    : _h2(std::make_unique<http2::internal::Http2ClientEngine>(config.http2, config.minReadChunkBytes)),
+ClientConnection::ClientConnection(const HttpClientConfig& config, std::string_view received)
+    : _h2(std::make_unique<http2::internal::Http2ClientEngine>(config.http2, config.minReadChunkBytes, received)),
       _type(Type::Http2) {}
 
 ClientConnection::ClientConnection(ClientConnection&&) noexcept = default;

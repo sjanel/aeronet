@@ -5656,6 +5656,67 @@ TEST(HttpClientSinkE2ETest, Http2ContentLengthOfTrailersIsIgnored) {
   EXPECT_EQ(sink.bodySize, 4U);
 }
 
+// A forward proxy relays HTTP/1.1 messages, not the frames of an HTTP/2 connection: h2c with prior knowledge reaches a
+// cleartext origin through a CONNECT tunnel, with requests in origin-form, and the tunnel is reused.
+TEST(HttpClientProxyE2ETest, H2cOriginViaConnectTunnel) {
+  test::TestServer origin = CreateTestServer();  // other tests replace the routes of the shared one
+  TinyProxy proxy;
+  HttpClientConfig cfg = Http2RawConfig();
+  cfg.withProxy(ProxyUrl(proxy.port()));
+  HttpClient client(cfg);
+
+  const auto hello = client.get(MakeUrl(origin.port(), "/hello"));
+  ASSERT_TRUE(hello) << ErrcToStr(hello.error());
+  EXPECT_EQ(hello->status(), http::StatusCodeOK);
+  EXPECT_EQ(hello->bodyInMemory(), "world");
+  const auto echo = client.post(MakeUrl(origin.port(), "/echo"), "tunnelled body");
+  ASSERT_TRUE(echo) << ErrcToStr(echo.error());
+  EXPECT_EQ(echo->bodyInMemory(), "tunnelled body");
+
+  EXPECT_EQ(proxy.connectCount(), 1);  // the second request reuses the tunnel
+  const std::string authority = "127.0.0.1:" + std::to_string(origin.port());
+  EXPECT_TRUE(proxy.capturedHead().starts_with("CONNECT " + authority + " HTTP/1.1\r\n")) << proxy.capturedHead();
+}
+
+// A proxy refusing the tunnel of an h2c request fails it with proxyError, its request staying in origin-form.
+TEST(HttpClientProxyE2ETest, H2cTunnelRefusedReturnsProxyError) {
+  TinyProxy proxy("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n",
+                  "HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n");
+  HttpClientConfig cfg = Http2RawConfig();
+  cfg.withProxy(ProxyUrl(proxy.port()));
+  HttpClient client(cfg);
+
+  EXPECT_EQ(client.makeRequest(http::Method::GET, "http://origin.invalid/path?q=1").target(), "/path?q=1");
+  const auto result = client.get("http://origin.invalid/path?q=1");
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error(), HttpClientErrc::proxyError);
+  EXPECT_EQ(proxy.connectCount(), 1);
+  EXPECT_TRUE(proxy.capturedHead().starts_with("CONNECT origin.invalid:80 HTTP/1.1\r\n")) << proxy.capturedHead();
+}
+
+// An h2c server may send its SETTINGS as soon as the tunnel opens, before it receives the connection preface of the
+// client: the proxy relays them right behind its response to the CONNECT request, both received in one read. They are
+// the first frames of the connection, not bytes of that response.
+TEST(HttpClientProxyE2ETest, H2cFramesReceivedWithTheTunnelResponseAreProcessed) {
+  const std::string tunnelResponse =
+      "HTTP/1.1 200 Connection established\r\n\r\n" + Http2Response(HpackStatusLiteral("200"), "through the tunnel");
+  RawServer proxy([&tunnelResponse](NativeHandle fd, int) {
+    const std::string head = test::RecvHead(fd);
+    EXPECT_TRUE(head.starts_with("CONNECT origin.invalid:8080 HTTP/1.1\r\n")) << head;
+    SendAll(fd, tunnelResponse);
+    DrainUntilClosed(fd, 5000);
+  });
+  HttpClientConfig cfg = Http2RawConfig();
+  cfg.requestTimeout = std::chrono::seconds{5};
+  cfg.withProxy(ProxyUrl(proxy.port()));
+  HttpClient client(cfg);
+
+  const auto result = client.get("http://origin.invalid:8080/path");
+  ASSERT_TRUE(result) << ErrcToStr(result.error());
+  EXPECT_EQ(result->status(), http::StatusCodeOK);
+  EXPECT_EQ(result->bodyInMemory(), "through the tunnel");
+}
+
 #endif  // AERONET_ENABLE_HTTP2
 
 TEST(HttpClientConfigTest, ConstructionValidatesCodecConfig) {
