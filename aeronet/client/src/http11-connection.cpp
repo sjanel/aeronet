@@ -76,18 +76,6 @@ std::size_t SpliceRequestHeadLines(std::string_view wire, std::size_t headEnd, s
 
 namespace {
 
-// Before a read of `readBytes` at the end of the receive buffer `buffer`, grows it when it lacks the room: doubles its
-// capacity, which RawChars does not do with AERONET_ENABLE_ADDITIONAL_MEMORY_CHECKS (it grows exactly: a 6 MiB body
-// read 16 KiB at a time would be copied 384 times), but not beyond the `remaining` bytes of the body and the room of a
-// read more, which sees the bytes following its end (`remaining` is ResponseBodyInfo::kUnknownSize when unknown).
-void GrowReceiveBuffer(RawChars& buffer, std::size_t readBytes, std::size_t remaining) {
-  if (buffer.capacity() - buffer.size() >= readBytes) {
-    return;
-  }
-  const std::size_t room = std::max<std::size_t>(readBytes, (2U * buffer.capacity()) - buffer.size());
-  buffer.ensureAvailableCapacity(remaining < room - readBytes ? remaining + readBytes : room);
-}
-
 // Whether a Connection line of `req` holds the close option (RFC 9110 §7.6.1). Visits every line: slower than
 // hasHeader(), which tells first whether there is one.
 bool HasCloseOption(const HttpRequest& req) noexcept {
@@ -123,7 +111,8 @@ class ClientConnection::Http11ResponseReader {
   TransportResult read() {
     RawChars& received = _client.responseBuffer();
     const std::size_t minReadChunkBytes = _client.config().minReadChunkBytes;
-    GrowReceiveBuffer(received, minReadChunkBytes, _parser.bufferedBodyRemaining());
+    // Not beyond the rest of the body and a read more, which sees the bytes following its end.
+    GrowForAppend(received, minReadChunkBytes, _parser.bufferedBodyRemaining());
     return ReadAppend(_transport, received, minReadChunkBytes);
   }
 

@@ -1035,7 +1035,8 @@ TEST(HttpClientTlsRawServerTest, SuccessSentDuringTheUploadIsReadAsItArrives) {
       test::CollectingBodySink sink;
       const auto result = toSink ? client.request(std::move(req), sink) : client.request(std::move(req));
       ASSERT_TRUE(result) << fileBody << ' ' << toSink << ' ' << ErrcToStr(result.error());
-      EXPECT_EQ(toSink ? sink.body : result->bodyInMemory(), body) << fileBody << ' ' << toSink;
+      const std::string_view received = toSink ? std::string_view(sink.body) : result->bodyInMemory();
+      EXPECT_TRUE(received == body) << fileBody << ' ' << toSink << ' ' << received.size();  // never print 8 MiB
     }
   }
 }
