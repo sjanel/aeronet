@@ -1279,11 +1279,19 @@ HpackDecoder::DecodeResult::Error HpackDecoder::storePlainField(std::string_view
 
 HpackDecoder::DecodeResult::Error HpackDecoder::mergeRepeatedField(SvToSvMap::iterator it,
                                                                    std::string_view storedValue) {
-  // Header already exists: same rules as for HTTP/1.1 (see http::MergeHeaderInPlace()), the cookie fields being joined
-  // with "; " (RFC 9113 §8.2.3), except for the Set-Cookie fields of a response, which the client splits back.
-  const char mergeSep = _messages == Messages::Responses && it->first == http::SetCookie
-                            ? DecodedHeaders::kSetCookieSeparator
-                            : http::ReqHeaderValueSeparator(it->first, _mergeAllowedForUnknownRequestHeaders);
+  // Header already exists. In a request, same rules as for HTTP/1.1 (see http::MergeHeaderInPlace()), the cookie fields
+  // being joined with "; " (RFC 9113 §8.2.3). In a response, its lines are kept apart for the client, which splits them
+  // back as the HTTP/1.1 response parser keeps them: the rules of the requests would reject a repeated singleton of a
+  // request, such as an authorization, or any repeated unknown field without mergeAllowedForUnknownRequestHeaders.
+  char mergeSep;
+  if (_messages == Messages::Requests) {
+    mergeSep = http::ReqHeaderValueSeparator(it->first, _mergeAllowedForUnknownRequestHeaders);
+  } else if (it->first == http::ContentLength) {
+    mergeSep = '\0';  // RFC 9110 §8.6, as for the HTTP/1.1 response parser and nghttp2
+  } else {
+    // The codings of a content-encoding form a single list, as for the HTTP/1.1 response parser (RFC 9110 §5.3).
+    mergeSep = it->first == http::ContentEncoding ? ',' : DecodedHeaders::kFieldLineSeparator;
+  }
   if (mergeSep == '\0') {
     return DecodeResult::Error::DuplicateHeaderForbiddenToMerge;
   }

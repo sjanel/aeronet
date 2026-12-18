@@ -213,9 +213,12 @@ Error StoreField(ExpectedHeaders& expected, bool& seenRegularField, std::string_
   }
   const auto [it, inserted] = expected.headers.try_emplace(std::string(name), stored);
   if (!inserted) {
-    const char separator = config.responses && name == "set-cookie"
-                               ? '\n'
-                               : http::ReqHeaderValueSeparator(name, config.mergeUnknownRequestHeaders);
+    // The lines of a field repeated in a response are kept apart, except those of a content-encoding (a single list)
+    // and of a content-length (which cannot be repeated).
+    const char separator = !config.responses ? http::ReqHeaderValueSeparator(name, config.mergeUnknownRequestHeaders)
+                           : name == "content-length"   ? '\0'
+                           : name == "content-encoding" ? ','
+                                                        : '\n';
     if (separator == '\0') {
       return Error::DuplicateHeaderForbiddenToMerge;
     }

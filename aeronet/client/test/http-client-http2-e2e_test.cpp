@@ -40,6 +40,7 @@
 #include "aeronet/http-message.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request.hpp"
+#include "aeronet/http-response.hpp"
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/http-version.hpp"
@@ -50,6 +51,7 @@
 #include "aeronet/http2-process-result-error-msg.hpp"
 #include "aeronet/http2-test-helpers.hpp"
 #include "aeronet/log-capture.hpp"
+#include "aeronet/lower-ascii-key.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/raw-chars.hpp"
@@ -71,7 +73,6 @@
 #include "raw-test-server.hpp"
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
-#include "aeronet/http-response.hpp"
 #include "aeronet/request-task.hpp"
 #endif
 
@@ -449,6 +450,7 @@ class LoopbackHttp2Transport final : public TransportBackend<LoopbackHttp2Transp
     InvalidStatus3,
     InvalidStatus4,
     InterimEndingTheStream,
+    SwitchingProtocolsThenOk,
     InterimThenOk,
     EmptyData,
     NoContentType,
@@ -556,6 +558,12 @@ class LoopbackHttp2Transport final : public TransportBackend<LoopbackHttp2Transp
         // No final response can follow (RFC 9113 §8.1).
         EXPECT_EQ(_server.sendHeaders(streamId, http::StatusCodeEarlyHints, HeadersView{}, true),
                   http2::ErrorCode::NoError);
+        break;
+      case ResponseMode::SwitchingProtocolsThenOk:
+        // HTTP/2 has no 101 (RFC 9113 §8.6): the valid final response after it does not make it an interim one.
+        EXPECT_EQ(_server.sendHeaders(streamId, http::StatusCodeSwitchingProtocols, HeadersView{}, false),
+                  http2::ErrorCode::NoError);
+        EXPECT_EQ(_server.sendHeaders(streamId, http::StatusCodeOK, HeadersView{}, true), http2::ErrorCode::NoError);
         break;
       case ResponseMode::InterimThenOk:
         EXPECT_EQ(_server.sendHeaders(streamId, http::StatusCodeContinue, HeadersView{}, false),
@@ -906,6 +914,7 @@ TEST(HttpClientHttp2TransportTest, MissingAndInvalidStatusAreMalformedResponses)
            LoopbackHttp2Transport::ResponseMode::InvalidStatus3,
            LoopbackHttp2Transport::ResponseMode::InvalidStatus4,
            LoopbackHttp2Transport::ResponseMode::InterimEndingTheStream,
+           LoopbackHttp2Transport::ResponseMode::SwitchingProtocolsThenOk,
        }) {
     LoopbackHttp2Transport transport(config.http2, mode);
     internal::ClientConnection connection(config);
@@ -2538,24 +2547,33 @@ TEST(HttpClientHttp2E2ETest, ResponseWrittenBeforeReadingTheUploadIsReadDuringIt
 namespace {
 
 // The frames of a raw h2c server answering stream 1: its SETTINGS and the acknowledgment of those of the client, a
-// head holding 'status' and 'fields' that does not end the stream, then a DATA frame holding 'data' that ends it.
-RawBytes HeadThenDataResponse(std::string_view status, std::span<const http::HeaderView> fields,
-                              std::string_view data) {
+// head holding 'status' and 'fields' that does not end the stream, then a DATA frame holding 'data' that ends it, or
+// else a trailers block holding 'trailers' that ends it.
+RawBytes HeadThenDataResponse(std::string_view status, std::span<const http::HeaderView> fields, std::string_view data,
+                              std::span<const http::HeaderView> trailers = {}) {
   RawBytes frames;
   http2::WriteSettingsFrame(frames, std::span<const http2::SettingsEntry>{});
   http2::WriteSettingsAckFrame(frames);
-  RawBytes head;
-  http2::AppendLiteralField(head, http::PseudoHeaderStatus, status);
-  for (const http::HeaderView& field : fields) {
-    http2::AppendLiteralField(head, field.name, field.value);
-  }
-  http2::WriteFrame(frames, http2::FrameType::Headers,
-                    http2::ComputeHeaderFrameFlags(/*endStream=*/false, /*endHeaders=*/true), 1,
-                    static_cast<uint32_t>(head.size()));
-  frames.unchecked_append(head);
-  http2::WriteFrame(frames, http2::FrameType::Data, http2::FrameFlags::DataEndStream, 1,
+  const auto appendFieldBlock = [&frames](std::span<const http::HeaderView> blockFields, std::string_view statusValue,
+                                          bool endStream) {
+    RawBytes block;
+    if (!statusValue.empty()) {
+      http2::AppendLiteralField(block, http::PseudoHeaderStatus, statusValue);
+    }
+    for (const http::HeaderView& field : blockFields) {
+      http2::AppendLiteralField(block, field.name, field.value);
+    }
+    http2::WriteFrame(frames, http2::FrameType::Headers, http2::ComputeHeaderFrameFlags(endStream, /*endHeaders=*/true),
+                      1, static_cast<uint32_t>(block.size()));
+    frames.unchecked_append(block);
+  };
+  appendFieldBlock(fields, status, /*endStream=*/false);
+  http2::WriteFrame(frames, http2::FrameType::Data, trailers.empty() ? http2::FrameFlags::DataEndStream : 0, 1,
                     static_cast<uint32_t>(data.size()));
   frames.unchecked_append(std::as_bytes(std::span<const char>(data)));
+  if (!trailers.empty()) {
+    appendFieldBlock(trailers, {}, /*endStream=*/true);
+  }
   return frames;
 }
 
@@ -2567,7 +2585,10 @@ RawBytes HeadThenDataResponse(std::string_view status, std::span<const http::Hea
 // response malformed before the sink sees anything (RFC 9113 §8.1.1): it was delivered as its body.
 TEST(HttpClientHttp2E2ETest, SinkGetsResponsesWithoutContentWhole) {
   static constexpr http::HeaderView kBodyFields[]{
-      {"content-type", "text/html"}, {"content-length", "42"}, {"content-encoding", "x-unknown"}};
+      {"content-type", "text/html"},
+      {"content-length", "42"},
+      {"content-encoding", "x-unknown"},
+  };
   struct Case {
     http::Method method;
     http::StatusCode status;
@@ -2602,6 +2623,116 @@ TEST(HttpClientHttp2E2ETest, SinkGetsResponsesWithoutContentWhole) {
       EXPECT_TRUE(sink.contentType.empty());
       EXPECT_EQ(sink.contentEncoding, "x-unknown");
       EXPECT_EQ(sink.bodyCalls, 0U);
+    }
+  }
+}
+
+// A recipient must not merge trailers into the head of the response (RFC 9110 §6.5.2): they were added to its headers,
+// where a content-type trailer replaced the one of the body, a content-encoding one made the plain body fail its
+// decoding, and set-cookie or location ones reached the cookie jar and the redirects (a 302 followed a location
+// received in its trailers only). They are discarded, as over HTTP/1.1, whether the body is buffered or streamed to a
+// sink.
+TEST(HttpClientHttp2E2ETest, ResponseTrailersAreDiscarded) {
+  static constexpr http::HeaderView kHeadFields[]{{"content-type", "text/plain"}};
+  static constexpr http::HeaderView kTrailers[]{
+      {"content-type", "application/evil"},
+      {"content-encoding", "gzip"},
+      {"content-length", "99"},
+      {"set-cookie", "session=stolen"},
+      {"cache-control", "max-age=60"},
+      {"location", "/elsewhere"},
+      {"x-checksum", "abc"},
+  };
+  struct Case {
+    http::StatusCode status;
+    bool toSink;
+  };
+  for (const Case& testCase : {
+           Case{http::StatusCodeOK, false},
+           Case{http::StatusCodeOK, true},
+           Case{http::StatusCodeFound, false},
+           Case{http::StatusCodeFound, true},
+       }) {
+    SCOPED_TRACE(testing::Message() << testCase.status << (testCase.toSink ? " to a sink" : " buffered"));
+    const RawBytes frames = HeadThenDataResponse(std::to_string(testCase.status), kHeadFields, "hello", kTrailers);
+    const test::RawServer server([&frames](NativeHandle fd, int) { RespondWith(fd, frames); });
+    HttpClientConfig cfg;
+    cfg.withHttpVersion(HttpVersionMode::Http2).withCookies();
+    HttpClient client(cfg);
+    auto req = client.makeRequest(http::Method::GET, "http://127.0.0.1:" + std::to_string(server.port()) + "/");
+    test::CollectingBodySink sink;
+
+    const auto result = testCase.toSink ? client.request(std::move(req), sink) : client.request(std::move(req));
+
+    ASSERT_TRUE(result) << ErrcToStr(result.error());
+    EXPECT_EQ(result->status(), testCase.status);
+    if (testCase.toSink) {
+      EXPECT_EQ(sink.body, "hello");
+      EXPECT_EQ(sink.contentType, "text/plain");
+    } else {
+      EXPECT_EQ(result->bodyInMemory(), "hello");
+      EXPECT_EQ(result->headerValueOrEmpty(http::ContentType), "text/plain");
+      EXPECT_EQ(result->headerValueOrEmpty(http::ContentLength), "5");
+    }
+    for (const http::HeaderView& trailer : kTrailers) {
+      if (trailer.name != http::ContentType && trailer.name != http::ContentLength) {
+        EXPECT_FALSE(result->hasHeader(LowerAsciiKey{trailer.name})) << trailer.name;
+      }
+    }
+    EXPECT_TRUE(result->trailersFlatView().empty());
+    EXPECT_EQ(client.cookieJar().size(), 0U);
+  }
+}
+
+// Each line of a field repeated in a response stays a line of its own, as over HTTP/1.1, whatever
+// http2.mergeUnknownRequestHeaders: the decoder merged them by the rules of the requests, which reject a repeated
+// singleton of a request, such as a content-type or a content-md5, and, without mergeUnknownRequestHeaders, any
+// repeated unknown field, such as a link: the whole response was malformed. Of repeated content-type lines, the last
+// valid one describes the body, and the valid ones of a response without content are kept as received.
+TEST(HttpClientHttp2E2ETest, RepeatedResponseFieldsKeepTheirLines) {
+  static constexpr http::HeaderView kFields[]{
+      {"link", "</a.css>; rel=preload"},
+      {"content-type", "text/html"},
+      {"content-md5", "Q2hlY2sgSW50ZWdyaXR5IQ=="},
+      {"link", "</b.js>; rel=preload"},
+      {"content-type", "text/plain"},
+      {"content-md5", "SW50ZWdyaXR5IGNoZWNrIQ=="},
+      {"content-type", "ab"},  // shorter than a media type: ignored
+  };
+  const auto lines = [](const HttpResponse& resp, std::string_view fieldName) {
+    vector<std::string_view> values;
+    for (const http::HeaderView header : resp.headers()) {
+      if (header.name == fieldName) {
+        values.push_back(header.value);
+      }
+    }
+    return values;
+  };
+  for (const bool mergeUnknownRequestHeaders : {true, false}) {
+    for (const http::StatusCode status : {http::StatusCodeOK, http::StatusCodeNoContent}) {
+      SCOPED_TRACE(testing::Message() << status << " mergeUnknownRequestHeaders=" << mergeUnknownRequestHeaders);
+      const bool withContent = status == http::StatusCodeOK;
+      const RawBytes frames = HeadThenDataResponse(std::to_string(status), kFields, withContent ? "hello" : "");
+      const test::RawServer server([&frames](NativeHandle fd, int) { RespondWith(fd, frames); });
+      HttpClientConfig cfg;
+      cfg.withHttpVersion(HttpVersionMode::Http2);
+      cfg.http2.mergeUnknownRequestHeaders = mergeUnknownRequestHeaders;
+      HttpClient client(cfg);
+
+      const auto result = client.request(
+          client.makeRequest(http::Method::GET, "http://127.0.0.1:" + std::to_string(server.port()) + "/"));
+
+      ASSERT_TRUE(result) << ErrcToStr(result.error());
+      EXPECT_EQ(result->status(), status);
+      EXPECT_EQ(lines(*result, "link"), (vector<std::string_view>{"</a.css>; rel=preload", "</b.js>; rel=preload"}));
+      EXPECT_EQ(lines(*result, "content-md5"),
+                (vector<std::string_view>{"Q2hlY2sgSW50ZWdyaXR5IQ==", "SW50ZWdyaXR5IGNoZWNrIQ=="}));
+      if (withContent) {
+        EXPECT_EQ(result->bodyInMemory(), "hello");
+        EXPECT_EQ(lines(*result, http::ContentType), (vector<std::string_view>{"text/plain"}));
+      } else {
+        EXPECT_EQ(lines(*result, http::ContentType), (vector<std::string_view>{"text/html", "text/plain"}));
+      }
     }
   }
 }
