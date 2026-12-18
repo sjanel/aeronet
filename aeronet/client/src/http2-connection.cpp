@@ -231,7 +231,9 @@ class Http2ClientEngine : private EventSink {
   }
 
   // Flush the connection's pending output to the transport, pumping the event loop on would-block. Sets
-  // `requestSent` as soon as any byte reaches the transport.
+  // `requestSent` as soon as any byte reaches the transport. While it waits for the transport, the frames the server
+  // sends are read and processed: a server writing its response before it reads the rest of the request (full duplex,
+  // RFC 9113 §8.1) waits for the client to read it, while the client waits for the server to read the request.
   [[nodiscard]] HttpClientErrc flushOutput(HttpClient& client, Transport& transport, NativeHandle fd,
                                            SteadyClock::time_point deadline, bool& requestSent) {
     StringViewBuffer& fragments = client._outputFragmentsScratch;
@@ -251,10 +253,58 @@ class Http2ClientEngine : private EventSink {
       if (!_conn.hasPendingOutput() || (res.bytesProcessed != 0 && res.want == TransportHint::None)) {
         continue;
       }
-      if (!client.waitExchangeIo(fd, aeronet::internal::InterestFor(res.want), deadline)) {
+      const EventBmp events =
+          client.waitExchangeEvents(fd, aeronet::internal::InterestFor(res.want) | EventIn, deadline);
+      if (events == 0U) {
         return HttpClientErrc::timeout;
       }
+      if ((events & ~EventOut) != 0U) {
+        // Readable, or an error / hang-up, that the read tells.
+        if (const HttpClientErrc err = readAvailableInput(transport); err != HttpClientErrc::noError) {
+          return err;
+        }
+      }
     }
+    return HttpClientErrc::noError;
+  }
+
+  // Read the bytes the server sent and process their complete frames, without waiting for more: a partial frame stays
+  // buffered. The frames they call for (WINDOW_UPDATE for DATA, SETTINGS and PING ACKs) are queued after the output.
+  [[nodiscard]] HttpClientErrc readAvailableInput(Transport& transport) {
+    do {
+      const TransportResult res = aeronet::internal::ReadAppend(transport, _inBuf, _minReadChunkBytes);
+      if (res.bytesProcessed == 0) {
+        // Nothing to read yet, or the end of the input (an error or a hang-up signaled by the wait).
+        return res.want == TransportHint::ReadReady || res.want == TransportHint::WriteReady
+                   ? HttpClientErrc::noError
+                   : HttpClientErrc::connectionClosed;
+      }
+      // All the complete frames, also those behind a GOAWAY, at which processInput() stops.
+      for (std::size_t bufferedBytes = 0; !_inBuf.empty() && _inBuf.size() != bufferedBytes;) {
+        bufferedBytes = _inBuf.size();
+        if (const HttpClientErrc err = processBufferedInput(); err != HttpClientErrc::noError) {
+          return err;
+        }
+      }
+      // TLS may hold more decrypted bytes than read, which the readiness of the socket does not signal.
+    } while (transport.hasPendingReadData());
+    return HttpClientErrc::noError;
+  }
+
+  // Process the frames of the input buffer up to the first GOAWAY, and erase them: a partial frame stays buffered.
+  // Frame effects surface through the callbacks.
+  [[nodiscard]] HttpClientErrc processBufferedInput() {
+    const auto processed = _conn.processInput(std::as_bytes(std::span<const char>(_inBuf.data(), _inBuf.size())));
+    using Action = Http2Connection::ProcessResult::Action;
+    if (processed.action == Action::Error) {
+      log::error("HTTP/2 client: protocol error: {} ({})", ErrorCodeName(processed.errorCode),
+                 ConvertProcessResultErrorMsgToSv(processed.errorMsg));
+      return HttpClientErrc::malformedResponse;
+    }
+    // The connection is only closed by a connection error, after which the client drops it.
+    assert(processed.action != Action::Closed);
+    // Continue / OutputReady / GoAway: frames were handled (GOAWAY effects arrive via the callback).
+    _inBuf.erase_front(processed.bytesConsumed);
     return HttpClientErrc::noError;
   }
 
@@ -270,20 +320,10 @@ class Http2ClientEngine : private EventSink {
                                               SteadyClock::time_point deadline, bool awaitInput) {
     for (;;) {
       if (!_inBuf.empty()) {
-        const auto processed = _conn.processInput(std::as_bytes(std::span<const char>(_inBuf.data(), _inBuf.size())));
-        using Action = Http2Connection::ProcessResult::Action;
-        if (processed.action == Action::Error) {
-          log::error("HTTP/2 client: protocol error: {} ({})", ErrorCodeName(processed.errorCode),
-                     ConvertProcessResultErrorMsgToSv(processed.errorMsg));
-          return HttpClientErrc::malformedResponse;
-        }
-        if (processed.action == Action::Closed) {
-          return HttpClientErrc::connectionClosed;
-        }
-        // Continue / OutputReady / GoAway: frames were handled (GOAWAY effects arrive via the callback).
-        if (processed.bytesConsumed != 0) {
-          _inBuf.erase_front(processed.bytesConsumed);
-          return HttpClientErrc::noError;
+        const std::size_t bufferedBytes = _inBuf.size();
+        const HttpClientErrc err = processBufferedInput();
+        if (err != HttpClientErrc::noError || _inBuf.size() != bufferedBytes) {
+          return err;
         }
         // Only a partial frame is buffered: fall through and read more.
       }
@@ -660,9 +700,10 @@ HttpClientResult ClientConnection::exchangeForHttp2(HttpClient& client, Transpor
 
   const bool hasTrailers = req.trailersSize() != 0;
 
-  // Ship the request head (plus preface / housekeeping frames), then the body under send flow control.
-  // An early response (RFC 9113 §8.1: the server answers before the whole request was uploaded) stops
-  // the upload; the leftover half-open stream is aborted below.
+  // Ship the request head (plus preface / housekeeping frames), then the body under send flow control. The response
+  // is read as it arrives whenever the transport makes the upload wait (see flushOutput()). Once complete, an early
+  // response (RFC 9113 §8.1: the server answers before the whole request was uploaded) stops the upload; the leftover
+  // half-open stream is aborted below.
   HttpClientErrc ioRes = engine.flushOutput(client, transport, fd, ioDeadline, requestSent);
   std::size_t bodyOff = 0;
   while (ioRes == HttpClientErrc::noError && bodyOff < bodyLen &&
