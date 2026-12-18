@@ -247,6 +247,10 @@ class ScriptedHttp2Transport final : public TransportBackend<ScriptedHttp2Transp
     WriteWriteReady,
     ReadWriteReady,
     RespondWithField,
+    DataWithoutHeaders,             // DATA ending the stream, no HEADERS at all
+    EmptyDataWithoutHeaders,        // an empty DATA ending the stream, no HEADERS at all
+    DataAfterInterimHead,           // a 103, DATA, then the final 200 and its body
+    DataAfterMalformedInterimHead,  // a 103 with a connection-specific field, and DATA in the same read
   };
 
   explicit ScriptedHttp2Transport(Action action) : _action(action) {
@@ -256,16 +260,36 @@ class ScriptedHttp2Transport final : public TransportBackend<ScriptedHttp2Transp
       case Action::HeadThenRefusedStream:
       case Action::GoAway:
         break;
+      case Action::DataWithoutHeaders:
+      case Action::EmptyDataWithoutHeaders:
+        addSettings();
+        addDataFrame(action == Action::DataWithoutHeaders ? "hello" : "", /*endStream=*/true);
+        return;
+      case Action::DataAfterInterimHead:
+        addSettings();
+        addStatusHeadersFrame("103", /*endStream=*/false);
+        addDataFrame("smuggled", /*endStream=*/false);
+        addStatusHeadersFrame("200", /*endStream=*/false);
+        addDataFrame("hello", /*endStream=*/true);
+        return;
+      case Action::DataAfterMalformedInterimHead: {
+        addSettings();
+        // Received together, both frames are processed at once: the DATA arrives once the response already failed.
+        RawBytes head = StatusBlock("103");
+        http2::AppendLiteralField(head, "connection", "close");
+        RawBytes frames;
+        AppendHeadersFrame(frames, head, /*endStream=*/false);
+        AppendDataFrame(frames, "smuggled", /*endStream=*/false);
+        addRead(frames);
+        return;
+      }
       default:
         return;
     }
     addSettings();
 
     if (action == Action::HeadThenRefusedStream) {
-      http2::HpackEncoder encoder(4096, 4096);
-      RawBytes head;
-      encoder.encode(head, http::PseudoHeaderStatus, "200", http2::HpackEncoder::IndexingMode::WithoutIndexing);
-      addHeadersFrame(head, /*endStream=*/false);
+      addStatusHeadersFrame("200", /*endStream=*/false);
     }
     RawBytes fault;
     if (action == Action::GoAway) {
@@ -285,9 +309,7 @@ class ScriptedHttp2Transport final : public TransportBackend<ScriptedHttp2Transp
       : _action(Action::RespondWithField) {
     addSettings();
 
-    http2::HpackEncoder encoder(4096, 4096);
-    RawBytes head;
-    encoder.encode(head, http::PseudoHeaderStatus, "200", http2::HpackEncoder::IndexingMode::WithoutIndexing);
+    RawBytes head = StatusBlock("200");
     RawBytes trailers;
     http2::AppendLiteralField(inTrailers ? trailers : head, fieldName, fieldValue);
     addHeadersFrame(head, !inTrailers && endStream);
@@ -346,11 +368,40 @@ class ScriptedHttp2Transport final : public TransportBackend<ScriptedHttp2Transp
     addRead(settings);
   }
 
+  // A field block starting with a :status, a literal without indexing (the HPACK dynamic table of the client is
+  // untouched).
+  static RawBytes StatusBlock(std::string_view status) {
+    http2::HpackEncoder encoder(4096, 4096);
+    RawBytes block;
+    encoder.encode(block, http::PseudoHeaderStatus, status, http2::HpackEncoder::IndexingMode::WithoutIndexing);
+    return block;
+  }
+
+  static void AppendHeadersFrame(RawBytes& frames, const RawBytes& block, bool endStream) {
+    http2::WriteFrame(frames, http2::FrameType::Headers, http2::ComputeHeaderFrameFlags(endStream, true), 1,
+                      static_cast<uint32_t>(block.size()));
+    frames.unchecked_append(block);
+  }
+
+  static void AppendDataFrame(RawBytes& frames, std::string_view data, bool endStream) {
+    http2::WriteFrame(frames, http2::FrameType::Data, endStream ? http2::FrameFlags::DataEndStream : 0, 1,
+                      static_cast<uint32_t>(data.size()));
+    frames.unchecked_append(std::as_bytes(std::span<const char>(data)));
+  }
+
   void addHeadersFrame(const RawBytes& block, bool endStream) {
     RawBytes frame;
-    http2::WriteFrame(frame, http2::FrameType::Headers, http2::ComputeHeaderFrameFlags(endStream, true), 1,
-                      static_cast<uint32_t>(block.size()));
-    frame.unchecked_append(block);
+    AppendHeadersFrame(frame, block, endStream);
+    addRead(frame);
+  }
+
+  void addStatusHeadersFrame(std::string_view status, bool endStream) {
+    addHeadersFrame(StatusBlock(status), endStream);
+  }
+
+  void addDataFrame(std::string_view data, bool endStream) {
+    RawBytes frame;
+    AppendDataFrame(frame, data, endStream);
     addRead(frame);
   }
 
@@ -842,6 +893,53 @@ TEST(HttpClientHttp2TransportTest, PseudoHeaderFieldsAndOpenTrailersAreMalformed
   }
 }
 
+// RFC 9113 §8.1: the content of a response follows its final head. DATA before it, without any HEADERS or after an
+// interim response only, makes the response malformed: it was taken as the body of a made-up 200 response, or put in
+// front of the body of the final response. A stream still open is reset with PROTOCOL_ERROR. When the response already
+// failed (a malformed interim head), the failure reported is that first one.
+TEST(HttpClientHttp2TransportTest, DataBeforeTheFinalHeadIsAMalformedResponse) {
+  HttpClientConfig config;
+  config.withHttpVersion(HttpVersionMode::Http2);
+  HttpClient client(config);
+  HttpRequest req = MakeFinalizedHttp2Request(client);
+
+  RawBytes protocolErrorReset;
+  http2::WriteRstStreamFrame(protocolErrorReset, 1, http2::ErrorCode::ProtocolError);
+  const std::string_view protocolErrorResetView(reinterpret_cast<const char*>(protocolErrorReset.data()),
+                                                protocolErrorReset.size());
+
+  using Action = ScriptedHttp2Transport::Action;
+  struct Case {
+    Action action;
+    bool streamOpen;   // the stream is still open when the response fails: it is reset
+    bool failsOnData;  // the DATA is the first failure of the response, not a malformed interim head before it
+  };
+  for (const Case& testCase : {
+           Case{Action::DataWithoutHeaders, false, true},
+           Case{Action::EmptyDataWithoutHeaders, false, true},
+           Case{Action::DataAfterInterimHead, true, true},
+           Case{Action::DataAfterMalformedInterimHead, true, false},
+       }) {
+    SCOPED_TRACE(testing::Message() << "action " << static_cast<int>(testCase.action));
+    ScriptedHttp2Transport transport(testCase.action);
+    internal::ClientConnection connection(config);
+    bool requestSent = false;
+
+    test::LogCapture capture;
+    auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+    const std::string logs = capture.take();
+
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), HttpClientErrc::malformedResponse);
+    if constexpr (test::LogCapture::kCapturesLogs) {
+      EXPECT_EQ(logs.contains("before its final HEADERS"), testCase.failsOnData) << logs;
+      EXPECT_EQ(logs.contains("connection-specific field"), !testCase.failsOnData) << logs;
+    }
+    EXPECT_TRUE(connection.keepAlive());  // the malformed response only concerns its stream
+    EXPECT_EQ(transport.written().ends_with(protocolErrorResetView), testCase.streamOpen);
+  }
+}
+
 // A response head or trailers that the HPACK decoder rejects fail the exchange as a malformed response (an upper-case
 // field name) or a too large one (a header list above maxHeaderListSize), not as a reset by the server. A stream still
 // open, its END_STREAM to come with a later frame, is reset (RST_STREAM with PROTOCOL_ERROR or ENHANCE_YOUR_CALM);
@@ -973,9 +1071,11 @@ TEST(HttpClientHttp2TransportTest, MissingOrInvalidContentTypeDefaultsToOctetStr
 // 9110 §8.6): they are kept as received, unless invalid.
 TEST(HttpClientHttp2TransportTest, BodylessResponseKeepsItsContentTypeAndLength) {
   using ResponseMode = LoopbackHttp2Transport::ResponseMode;
-  for (const ResponseMode responseMode :
-       {ResponseMode::NotModifiedWithBodyHeaders, ResponseMode::NotModifiedWithInvalidBodyHeaders,
-        ResponseMode::NotModifiedWithNegativeLength}) {
+  for (const ResponseMode responseMode : {
+           ResponseMode::NotModifiedWithBodyHeaders,
+           ResponseMode::NotModifiedWithInvalidBodyHeaders,
+           ResponseMode::NotModifiedWithNegativeLength,
+       }) {
     const bool valid = responseMode == ResponseMode::NotModifiedWithBodyHeaders;
     HttpClientConfig config;
     config.withHttpVersion(HttpVersionMode::Http2);

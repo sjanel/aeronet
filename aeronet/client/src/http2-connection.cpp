@@ -472,6 +472,16 @@ class Http2ClientEngine : private EventSink {
     if (streamId != _streamId || _bodyBuf == nullptr) {
       return;
     }
+    if (!_finalHeadersSeen) {
+      // The content of a response follows its final head (RFC 9113 §8.1): DATA before it, with no HEADERS at all or
+      // after interim ones only, makes the response malformed, even an empty one ending the stream. Otherwise it would
+      // be returned with the default 200 status of HttpResponse, or put in front of the body of the final response.
+      if (_failure == Failure::None) {
+        log::error("HTTP/2 client: response DATA on stream {} before its final HEADERS", streamId);
+        setFailure(Failure::Malformed);
+      }
+      return;
+    }
     if (!data.empty() && _failure == Failure::None) {
       receiveBody(streamId, std::string_view(reinterpret_cast<const char*>(data.data()), data.size()));
     }
