@@ -40,6 +40,7 @@
 #include "aeronet/http-message.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request.hpp"
+#include "aeronet/http-response.hpp"
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/http-version.hpp"
@@ -72,7 +73,6 @@
 #include "raw-test-server.hpp"
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
-#include "aeronet/http-response.hpp"
 #include "aeronet/request-task.hpp"
 #endif
 
@@ -2681,6 +2681,59 @@ TEST(HttpClientHttp2E2ETest, ResponseTrailersAreDiscarded) {
     }
     EXPECT_TRUE(result->trailersFlatView().empty());
     EXPECT_EQ(client.cookieJar().size(), 0U);
+  }
+}
+
+// Each line of a field repeated in a response stays a line of its own, as over HTTP/1.1, whatever
+// http2.mergeUnknownRequestHeaders: the decoder merged them by the rules of the requests, which reject a repeated
+// singleton of a request, such as a content-type or a content-md5, and, without mergeUnknownRequestHeaders, any
+// repeated unknown field, such as a link: the whole response was malformed. Of repeated content-type lines, the last
+// valid one describes the body, and the valid ones of a response without content are kept as received.
+TEST(HttpClientHttp2E2ETest, RepeatedResponseFieldsKeepTheirLines) {
+  static constexpr http::HeaderView kFields[]{
+      {"link", "</a.css>; rel=preload"},
+      {"content-type", "text/html"},
+      {"content-md5", "Q2hlY2sgSW50ZWdyaXR5IQ=="},
+      {"link", "</b.js>; rel=preload"},
+      {"content-type", "text/plain"},
+      {"content-md5", "SW50ZWdyaXR5IGNoZWNrIQ=="},
+      {"content-type", "ab"},  // shorter than a media type: ignored
+  };
+  const auto lines = [](const HttpResponse& resp, std::string_view fieldName) {
+    vector<std::string_view> values;
+    for (const http::HeaderView header : resp.headers()) {
+      if (header.name == fieldName) {
+        values.push_back(header.value);
+      }
+    }
+    return values;
+  };
+  for (const bool mergeUnknownRequestHeaders : {true, false}) {
+    for (const http::StatusCode status : {http::StatusCodeOK, http::StatusCodeNoContent}) {
+      SCOPED_TRACE(testing::Message() << status << " mergeUnknownRequestHeaders=" << mergeUnknownRequestHeaders);
+      const bool withContent = status == http::StatusCodeOK;
+      const RawBytes frames = HeadThenDataResponse(std::to_string(status), kFields, withContent ? "hello" : "");
+      const test::RawServer server([&frames](NativeHandle fd, int) { RespondWith(fd, frames); });
+      HttpClientConfig cfg;
+      cfg.withHttpVersion(HttpVersionMode::Http2);
+      cfg.http2.mergeUnknownRequestHeaders = mergeUnknownRequestHeaders;
+      HttpClient client(cfg);
+
+      const auto result = client.request(
+          client.makeRequest(http::Method::GET, "http://127.0.0.1:" + std::to_string(server.port()) + "/"));
+
+      ASSERT_TRUE(result) << ErrcToStr(result.error());
+      EXPECT_EQ(result->status(), status);
+      EXPECT_EQ(lines(*result, "link"), (vector<std::string_view>{"</a.css>; rel=preload", "</b.js>; rel=preload"}));
+      EXPECT_EQ(lines(*result, "content-md5"),
+                (vector<std::string_view>{"Q2hlY2sgSW50ZWdyaXR5IQ==", "SW50ZWdyaXR5IGNoZWNrIQ=="}));
+      if (withContent) {
+        EXPECT_EQ(result->bodyInMemory(), "hello");
+        EXPECT_EQ(lines(*result, http::ContentType), (vector<std::string_view>{"text/plain"}));
+      } else {
+        EXPECT_EQ(lines(*result, http::ContentType), (vector<std::string_view>{"text/html", "text/plain"}));
+      }
+    }
   }
 }
 

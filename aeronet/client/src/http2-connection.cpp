@@ -442,50 +442,20 @@ class Http2ClientEngine : private EventSink {
       return;
     }
 
-    // Regular header values are preserved, except Content-Type and Content-Length which HttpResponse reconstructs via
-    // body(), mirroring the HTTP/1.1 response parser: those of a response without content describe the content of
-    // another response (RFC 9110 §8.6, §9.3.2), and are kept as received. Names are normalized to lower-case. The
-    // decoded views only live for this callback, so values are copied.
+    // Each line of a repeated field stays a line of its own, as over HTTP/1.1 (see
+    // DecodedHeaders::kFieldLineSeparator). The decoded views only live for this callback, so values are copied.
     for (const auto& [name, value] : decodedHeaders.headers) {
       assert(!name.empty());
-
-      if (name == http::ContentType) {
-        // An invalid value is ignored, as by the HTTP/1.1 response parser: HttpResponse cannot hold it.
-        if (!IsValidContentType(value)) {
-          continue;
+      for (std::string_view lines = value;;) {
+        const std::size_t separatorPos = lines.find(DecodedHeaders::kFieldLineSeparator);
+        if (!addHeadField(streamId, name, lines.substr(0, separatorPos))) {
+          return;
         }
-        if (!_bodyless) {
-          _contentType.assign(value);
-          continue;
+        if (separatorPos == std::string_view::npos) {
+          break;
         }
-      } else if (name == http::ContentLength) {
-        if (!_bodyless) {
-          if (!parseContentLength(streamId, value)) {
-            return;
-          }
-          continue;
-        }
-        // Not checked against the received DATA (RFC 9113 §8.1.1), but an invalid one is ignored, like a Content-Type.
-        const char* const pBeg = value.data();
-        const char* const pEnd = pBeg + value.size();
-        std::size_t length = 0;
-        if (const auto [ptr, err] = std::from_chars(pBeg, pEnd, length); err != std::errc{} || ptr != pEnd) {
-          continue;
-        }
-      } else if (name == http::SetCookie) {
-        // Each Set-Cookie field stays a line of its own (see DecodedHeaders::kSetCookieSeparator).
-        for (std::string_view cookies = value;;) {
-          const std::size_t separatorPos = cookies.find(DecodedHeaders::kSetCookieSeparator);
-          ::aeronet::internal::HttpResponseAccess::HeaderAddLineUnchecked(*_resp, http::SetCookie,
-                                                                          cookies.substr(0, separatorPos));
-          if (separatorPos == std::string_view::npos) {
-            break;
-          }
-          cookies.remove_prefix(separatorPos + 1);
-        }
-        continue;
+        lines.remove_prefix(separatorPos + 1);
       }
-      ::aeronet::internal::HttpResponseAccess::HeaderAddLineUnchecked(*_resp, LowerAsciiKey{name}, value);
     }
     if (endStream) {
       endResponse(streamId);  // response head carrying END_STREAM
@@ -497,6 +467,37 @@ class Http2ClientEngine : private EventSink {
         setFailure(Failure::Sink);
       }
     }
+  }
+
+  // Add a field line of the head of the final response, failing the exchange when it is invalid. Regular header values
+  // are preserved, except Content-Type and Content-Length which HttpResponse reconstructs via body(), mirroring the
+  // HTTP/1.1 response parser: those of a response without content describe the content of another response (RFC 9110
+  // §8.6, §9.3.2), and are kept as received. Names are already lower-case.
+  bool addHeadField(uint32_t streamId, std::string_view name, std::string_view value) {
+    if (name == http::ContentType) {
+      // An invalid value is ignored, as by the HTTP/1.1 response parser: HttpResponse cannot hold it. Of repeated ones,
+      // the last valid one describes the body.
+      if (!IsValidContentType(value)) {
+        return true;
+      }
+      if (!_bodyless) {
+        _contentType.assign(value);
+        return true;
+      }
+    } else if (name == http::ContentLength) {
+      if (!_bodyless) {
+        return parseContentLength(streamId, value);
+      }
+      // Not checked against the received DATA (RFC 9113 §8.1.1), but an invalid one is ignored, like a Content-Type.
+      const char* const pBeg = value.data();
+      const char* const pEnd = pBeg + value.size();
+      std::size_t length = 0;
+      if (const auto [ptr, err] = std::from_chars(pBeg, pEnd, length); err != std::errc{} || ptr != pEnd) {
+        return true;
+      }
+    }
+    ::aeronet::internal::HttpResponseAccess::HeaderAddLineUnchecked(*_resp, LowerAsciiKey{name}, value);
+    return true;
   }
 
   // Record the content-length of the final response, failing the exchange when it is invalid.

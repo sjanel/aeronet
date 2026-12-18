@@ -788,6 +788,46 @@ TEST(HpackDecoder, DuplicateSetCookieOfResponsesMergesWithLineFeed) {
   EXPECT_EQ(it->second, "a=1, xy,b=2");
 }
 
+// The decoder of a client keeps the lines of any field repeated in a response, joined with a line feed for the client
+// to split them back, whatever mergeAllowedForUnknownRequestHeaders: the rules of the requests rejected a repeated
+// singleton of a request (content-type, authorization) and, without this flag, any repeated unknown field (link). The
+// codings of a content-encoding still form a single list, and a repeated content-length still fails (RFC 9110 §8.6).
+TEST(HpackDecoder, RepeatedFieldsOfResponsesKeepTheirLines) {
+  static constexpr http::HeaderView kFields[]{
+      {"content-type", "text/html"},  {"link", "</a.css>"},         {"cookie", "a=1"},
+      {"user-agent", "x/1"},          {"content-encoding", "gzip"}, {"authorization", "a"},
+      {"content-type", "text/plain"}, {"link", "</b.js>"},          {"cookie", "b=2"},
+      {"user-agent", "y/2"},          {"content-encoding", "BR"},   {"authorization", "b"},
+  };
+  for (const bool mergeAllowedForUnknownRequestHeaders : {true, false}) {
+    SCOPED_TRACE(mergeAllowedForUnknownRequestHeaders);
+    HpackDecoder decoder(4096, std::numeric_limits<uint32_t>::max(), mergeAllowedForUnknownRequestHeaders,
+                         HpackDecoder::Messages::Responses);
+    HpackEncoder encoder(4096, 4096);
+    RawBytes block;
+    for (const http::HeaderView& field : kFields) {
+      encoder.encode(block, field.name, field.value);
+    }
+
+    const auto result = decoder.decode(block);
+
+    ASSERT_TRUE(result.isSuccess());
+    const SvToSvMap& headers = result.decodedHeaders.headers;
+    EXPECT_EQ(headers.size(), 6U);
+    EXPECT_EQ(headers.at("content-type"), "text/html\ntext/plain");
+    EXPECT_EQ(headers.at("link"), "</a.css>\n</b.js>");
+    EXPECT_EQ(headers.at("cookie"), "a=1\nb=2");
+    EXPECT_EQ(headers.at("user-agent"), "x/1\ny/2");
+    EXPECT_EQ(headers.at("authorization"), "a\nb");
+    EXPECT_EQ(headers.at("content-encoding"), "gzip,br");
+
+    RawBytes lengths;
+    encoder.encode(lengths, http::ContentLength, "5");
+    encoder.encode(lengths, http::ContentLength, "5");
+    EXPECT_EQ(decoder.decode(lengths).error, HpackDecoder::DecodeResult::Error::DuplicateHeaderForbiddenToMerge);
+  }
+}
+
 TEST(HpackDecoder, ContentEncodingValueIsLowerCased) {
   auto decoder = CreateHpackDecoder();
 
