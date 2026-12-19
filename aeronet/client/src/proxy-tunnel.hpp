@@ -20,11 +20,16 @@ void BuildProxyConnectRequest(const HttpRequest& req, RawChars& out);
 enum class ProxyTunnelStatus : uint8_t {
   Incomplete,  // the head of the response is not complete yet: read more
   Open,        // a 2xx response: the tunnel is open
-  Refused,     // another response, bytes that are not a response, or a head larger than kMaxProxyTunnelResponse
+  Refused,     // another response, bytes that are not a response, or heads larger than kMaxProxyTunnelResponse
 };
 
-// The status of the tunnel after 'received', the bytes received from the proxy so far. Nothing beyond the head of the
-// response is expected: the server says nothing before the client speaks through the tunnel.
-[[nodiscard]] ProxyTunnelStatus CheckProxyTunnelResponse(std::string_view received) noexcept;
+struct ProxyTunnelResponse {
+  ProxyTunnelStatus status;
+  std::size_t headSize;  // when Open: the size of the heads of the responses, the bytes after them are the tunnel's
+};
+
+// The status of the tunnel after 'received', the bytes received from the proxy so far: the heads of its responses,
+// interim (1xx) ones skipped (RFC 9110 §15.2), within the first kMaxProxyTunnelResponse bytes, whatever the reads.
+[[nodiscard]] ProxyTunnelResponse CheckProxyTunnelResponse(std::string_view received) noexcept;
 
 }  // namespace aeronet::internal

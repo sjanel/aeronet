@@ -68,8 +68,6 @@ namespace {
 }  // namespace
 
 std::size_t B64UrlDecode(std::string_view in, char* pOut) noexcept {
-  // Trim optional padding so the remaining length drives the bit accounting.
-  in = in.substr(0, in.find_last_not_of('=') + 1);
   if (in.size() % 4U == 1) {
     return static_cast<std::size_t>(-1);  // a single leftover character carries only 6 bits - never valid
   }
@@ -87,6 +85,10 @@ std::size_t B64UrlDecode(std::string_view in, char* pOut) noexcept {
       bitsCollected = static_cast<uint8_t>(bitsCollected - 8U);
       *pOut++ = static_cast<char>((accumulator >> bitsCollected) & 0xFFU);
     }
+  }
+  // The unused bits of the last character are zero (RFC 4648 §3.5): a byte sequence has a single encoding.
+  if ((accumulator & ((1U << bitsCollected) - 1U)) != 0) {
+    return static_cast<std::size_t>(-1);
   }
   return static_cast<std::size_t>(pOut - outStart);
 }

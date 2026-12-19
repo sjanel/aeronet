@@ -2,6 +2,7 @@
 
 #include <openssl/bio.h>
 #include <openssl/core_names.h>
+#include <openssl/ec.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 
@@ -110,6 +111,40 @@ inline TestKey GenerateRsa(unsigned int bits = 2048) { return detail::Export(::E
 inline TestKey GenerateEc(const char* curve) { return detail::Export(::EVP_EC_gen(curve), detail::EcJwk); }
 inline TestKey GenerateEd25519() {
   return detail::Export(::EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519"), detail::OkpJwk);
+}
+
+// The JWS signature of 'data' by the EC key of 'privatePem' with the digest 'digestName' ("SHA256", "SHA384"...): r and
+// s on 'coordLen' bytes each (RFC 7518 §3.4), whatever the curve of the key, to forge tokens that the library refuses
+// to sign.
+inline std::string EcdsaSign(const std::string& privatePem, const char* digestName, std::size_t coordLen,
+                             std::string_view data) {
+  BIO* bio = ::BIO_new_mem_buf(privatePem.data(), static_cast<int>(privatePem.size()));
+  EVP_PKEY* key = ::PEM_read_bio_PrivateKey(bio, nullptr, nullptr, nullptr);
+  ::BIO_free(bio);
+  EVP_MD_CTX* ctx = ::EVP_MD_CTX_new();
+  std::size_t derLen = 0;
+  std::string der;
+  if (::EVP_DigestSignInit_ex(ctx, nullptr, digestName, nullptr, nullptr, key, nullptr) == 1 &&
+      ::EVP_DigestSign(ctx, nullptr, &derLen, reinterpret_cast<const unsigned char*>(data.data()), data.size()) == 1) {
+    der.resize(derLen);
+    ::EVP_DigestSign(ctx, reinterpret_cast<unsigned char*>(der.data()), &derLen,
+                     reinterpret_cast<const unsigned char*>(data.data()), data.size());
+    der.resize(derLen);
+  }
+  ::EVP_MD_CTX_free(ctx);
+  ::EVP_PKEY_free(key);
+  const auto* pDer = reinterpret_cast<const unsigned char*>(der.data());
+  ECDSA_SIG* sig = ::d2i_ECDSA_SIG(nullptr, &pDer, static_cast<long>(der.size()));
+  std::string raw(2 * coordLen, '\0');
+  if (sig != nullptr) {
+    const BIGNUM* bnR = nullptr;
+    const BIGNUM* bnS = nullptr;
+    ::ECDSA_SIG_get0(sig, &bnR, &bnS);
+    ::BN_bn2binpad(bnR, reinterpret_cast<unsigned char*>(raw.data()), static_cast<int>(coordLen));
+    ::BN_bn2binpad(bnS, reinterpret_cast<unsigned char*>(raw.data()) + coordLen, static_cast<int>(coordLen));
+    ::ECDSA_SIG_free(sig);
+  }
+  return raw;
 }
 
 }  // namespace aeronet::test

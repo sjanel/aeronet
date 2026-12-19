@@ -1180,7 +1180,7 @@ TEST(WebNetworkTest, SameSiteCookiesOfTheSubresources) {
   WebClient client(Config());
   CookieJar& jar = client.httpClient().cookieJar();
   for (const std::string_view cookie :
-       {"strict=1; SameSite=Strict", "lax=1; SameSite=Lax", "none=1; SameSite=None", "plain=1"}) {
+       {"strict=1; SameSite=Strict", "lax=1; SameSite=Lax", "none=1; SameSite=None; Secure", "plain=1"}) {
     ASSERT_TRUE(jar.setCookie(CrossSiteUrl("/"), cookie));
     ASSERT_TRUE(jar.setCookie(Url("/"), cookie));
   }
@@ -1212,7 +1212,7 @@ TEST(WebNetworkTest, SameSiteCookiesOfTheSubresources) {
                                          "{ credentials: 'include' }),"
                                          "fetch('" +
                                          crossSiteApi +
-                                         "&cookie=' + encodeURIComponent('xnone=1; SameSite=None'), "
+                                         "&cookie=' + encodeURIComponent('xnone=1; SameSite=None; Secure'), "
                                          "{ credentials: 'include' })])"
                                          ".then(results => { out = [own, ownReferer, same, anonymous, "
                                          "withCredentials, results[0], results[1]]; });</script>"));

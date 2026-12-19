@@ -45,16 +45,32 @@ void BuildProxyConnectRequest(const HttpRequest& req, RawChars& out) {
   out.setEnd(AppendFixed<http::DoubleCRLF>(pData));
 }
 
-ProxyTunnelStatus CheckProxyTunnelResponse(std::string_view received) noexcept {
-  const std::size_t endPos = received.find(http::DoubleCRLF);
-  if (endPos == std::string_view::npos) {
-    return received.size() < kMaxProxyTunnelResponse ? ProxyTunnelStatus::Incomplete : ProxyTunnelStatus::Refused;
+ProxyTunnelResponse CheckProxyTunnelResponse(std::string_view received) noexcept {
+  const std::string_view bounded = received.substr(0, kMaxProxyTunnelResponse);
+  std::size_t headStart = 0;
+  for (;;) {
+    const std::size_t endPos = bounded.find(http::DoubleCRLF, headStart);
+    if (endPos == std::string_view::npos) {
+      return {
+          received.size() < kMaxProxyTunnelResponse ? ProxyTunnelStatus::Incomplete : ProxyTunnelStatus::Refused,
+          0,
+      };
+    }
+    // The status line is everything up to the first CRLF of the head. Any 2xx response opens the tunnel (RFC 9110
+    // §9.3.6), after interim ones (101 has no meaning there); anything else, or a line that is not a status line, is a
+    // proxy failure.
+    const std::size_t lineEnd = bounded.find(http::CRLF, headStart);
+    const http::StatusCode code = http::ParseStatusLine(bounded.substr(headStart, lineEnd - headStart)).code;
+    const std::size_t headEnd = endPos + http::DoubleCRLF.size();
+    if (code >= http::StatusCodeContinue && code < http::StatusCodeOK && code != http::StatusCodeSwitchingProtocols) {
+      headStart = headEnd;
+      continue;
+    }
+    if (code >= http::StatusCodeOK && code < http::StatusCodeMultipleChoices) {
+      return {ProxyTunnelStatus::Open, headEnd};
+    }
+    return {ProxyTunnelStatus::Refused, 0};
   }
-  // The status line is everything up to the first CRLF (present within [0, endPos]). Any 2xx response opens the tunnel
-  // (RFC 9110 §9.3.6); anything else, or a line that is not a status line, is a proxy failure.
-  const http::StatusCode code = http::ParseStatusLine(received.substr(0, received.find(http::CRLF))).code;
-  return code >= http::StatusCodeOK && code < http::StatusCodeMultipleChoices ? ProxyTunnelStatus::Open
-                                                                              : ProxyTunnelStatus::Refused;
 }
 
 }  // namespace aeronet::internal

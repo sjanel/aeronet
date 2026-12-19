@@ -31,6 +31,7 @@
 #include "aeronet/search-crlf.hpp"
 #include "aeronet/static-string-view-helpers.hpp"
 #include "aeronet/string-equal-ignore-case.hpp"
+#include "aeronet/uri-host.hpp"
 #include "aeronet/url-char-class.hpp"
 #include "url-parse.hpp"
 
@@ -72,25 +73,11 @@ bool IsValidRequestTarget(std::string_view target) noexcept {
 }
 
 // Whether 'host', parsed by ParseAuthority(), can be written in the Host header and in a request-target: an IPv6
-// address (hex digits, ':' and the '.' of an embedded IPv4 address), or a reg-name or an IPv4 address made of
-// unreserved characters, sub-delims and percent-escapes (RFC 3986 §3.2.2). A space or a control character, which would
-// split the head of the request, never is.
+// address, or a reg-name (an IPv4 address included) made of unreserved characters, sub-delims and percent-escapes
+// (RFC 3986 §3.2.2), as the server requires. A space or a control character, which would split the head of the request,
+// never is.
 bool IsValidHost(std::string_view host) noexcept {
-  if (host.contains(':')) {
-    return std::ranges::all_of(host, [](char ch) { return IsHexDigit(ch) || ch == ':' || ch == '.'; });
-  }
-  for (const char *pData = host.data(), *pEnd = pData + host.size(); pData != pEnd;) {
-    const char ch = *pData++;
-    if (ch == '%') {
-      if (!StartsWithHexPair(pData, pEnd)) {
-        return false;
-      }
-      pData += 2;
-    } else if (!url::IsRegNameChar(ch)) {
-      return false;
-    }
-  }
-  return true;
+  return host.contains(':') ? http::IsValidIPv6Address(host) : http::IsValidRegName(host);
 }
 
 // Maximum length of the origin-form of a request-target, so that the head up to the headers fits in headerPosNbBits
@@ -129,7 +116,7 @@ constexpr void CheckTargetOrThrow(std::string_view target, uint8_t headerPosNbBi
 // Length of the origin key "scheme://host:port" of a parsed URL (see InitData()).
 constexpr uint32_t OriginKeyLen(const internal::UrlParseResult& res) noexcept {
   return static_cast<uint32_t>((res.isTls ? internal::kHttps : internal::kHttp).size() + kSchemeSep.size() +
-                               res.host.size() + 1U + ndigits(res.port));
+                               res.host.size() + (res.host.contains(':') ? 2U : 0U) + 1U + ndigits(res.port));
 }
 
 // The reason why the parsed URL 'res' cannot be requested, nullptr if it can: the checks of HttpRequest::IsValidUrl().
@@ -171,10 +158,17 @@ inline char* AppendScheme(bool isTls, char* pData) {
 
 constexpr char* InitData(http::Method method, bool hasNonTlsProxy, bool hostIsIpv6,
                          const internal::UrlParseResult& urlParseResult, char* pData) {
-  // Write origin key at beginning of buffer: "scheme://host:port" (RFC 9112 section 3.2.1, 3.2.2, 9.3.6).
+  // Write origin key at beginning of buffer: "scheme://host:port" (RFC 9112 section 3.2.1, 3.2.2, 9.3.6), an IPv6 host
+  // in brackets, as in the absolute-form request-target that it starts.
   char* const pOriginKeyBeg = pData;
   pData = AppendScheme(urlParseResult.isTls, pData);
+  if (hostIsIpv6) {
+    *pData++ = '[';
+  }
   pData = Append(urlParseResult.host, pData);
+  if (hostIsIpv6) {
+    *pData++ = ']';
+  }
   *pData++ = ':';  // port is always specified in origin key
 
   const auto portNbDigits = ndigits(urlParseResult.port);

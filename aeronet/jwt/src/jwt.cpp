@@ -1,5 +1,6 @@
 #include "aeronet/jwt.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -172,8 +173,11 @@ template <class ClaimStore>
   return true;
 }
 
-// Read an optional NumericDate (seconds since epoch; absent leaves `out` at 0). Present-but-not-a-
-// number is malformed.
+// The bound of a NumericDate: the integers that a double holds exactly (2^53 s, beyond 285 million years).
+constexpr double kMaxNumericDate = 9007199254740992.0;
+
+// Read an optional NumericDate (seconds since epoch, truncated; absent leaves `out` at 0), saturated at
+// +-kMaxNumericDate. Present-but-not-a-number is malformed.
 [[nodiscard]] bool ReadTime(const glz::generic& obj, std::string_view key, int64_t& out) {
   if (!obj.contains(key)) {
     return true;
@@ -182,7 +186,8 @@ template <class ClaimStore>
   if (!node.is_number()) {
     return false;
   }
-  out = static_cast<int64_t>(node.get<double>());
+  const double value = std::clamp(node.get<double>(), -kMaxNumericDate, kMaxNumericDate);
+  out = static_cast<int64_t>(value);
   return true;
 }
 
@@ -282,7 +287,9 @@ DecodedJwt Jwt::tryDecodeImpl(std::string_view token, KeyResolver resolveKey, co
   JwtJoseHeader headerDoc;
   // Our decoded buffers are not null-terminated, so tell glaze to honour the end pointer strictly
   // (the default assumes a '\0' sentinel and would over-read, e.g. on a trailing bare number).
-  if (!DecodeSegment(headerB64, headerJson) || glz::read<glz::opts{.null_terminated = false}>(headerDoc, headerJson)) {
+  // The header parameters not understood are ignored (RFC 7515 §4), unless named by "crit".
+  if (!DecodeSegment(headerB64, headerJson) ||
+      glz::read<glz::opts{.null_terminated = false, .error_on_unknown_keys = false}>(headerDoc, headerJson)) {
     err = JwtError::Malformed;
     return out;
   }

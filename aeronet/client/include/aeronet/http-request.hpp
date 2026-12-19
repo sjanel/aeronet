@@ -93,12 +93,13 @@ class HttpRequest final : public HttpMessage {
     return {_data.data(), 4U + static_cast<uint8_t>(isTlsRequest())};
   }
 
-  // Get the host of the request URL, without port.
+  // Get the host of the request URL, without port (an IPv6 address without its brackets).
   [[nodiscard]] std::string_view host() const noexcept {
-    return {_data.data() + 7U + static_cast<uint8_t>(isTlsRequest()), _hostLen};
+    const std::size_t hostPos = 7U + static_cast<uint8_t>(isTlsRequest());
+    return {_data.data() + hostPos + static_cast<uint8_t>(_data[hostPos] == '['), _hostLen};
   }
 
-  // Get the origin key of the request URL ("scheme://host:port").
+  // Get the origin key of the request URL ("scheme://host:port", an IPv6 host in brackets).
   [[nodiscard]] std::string_view originKey() const noexcept { return {_data.data(), _originKeyLen}; }
 
   // Tells whether this request is a TLS request (https) or not (http). This is determined by the scheme of the URL used
