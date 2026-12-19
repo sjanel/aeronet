@@ -34,14 +34,15 @@ jobs:
   fuzz:
     name: FuzzTest (clang-21, fuzzing mode)
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Install Clang/LLVM toolchain
-        run: ./scripts/ci-apt-install.sh --llvm 21
+      # OpenSSL for the JWT fuzz tests.
+      - name: Install Clang/LLVM toolchain and OpenSSL
+        run: ./scripts/ci-apt-install.sh --llvm 21 libssl-dev
 
       # Static libraries (FuzzTest collects the coverage of a single module), optimized with the assertions kept
       # (AERONET_BUILD_FUZZ_TESTS removes NDEBUG). Only the features with downloaded dependencies that the fuzz tests use.
@@ -58,10 +59,10 @@ jobs:
             -D AERONET_ENABLE_ADDITIONAL_MEMORY_CHECKS=ON \
             -D AERONET_BUILD_EXAMPLES=OFF \
             -D AERONET_BUILD_BENCHMARKS=OFF \
-            -D AERONET_ENABLE_OPENSSL=OFF \
+            -D AERONET_ENABLE_OPENSSL=ON \
             -D AERONET_ENABLE_OPENTELEMETRY=OFF \
             -D AERONET_ENABLE_PROTOBUF=OFF \
-            -D AERONET_ENABLE_GLAZE=OFF \
+            -D AERONET_ENABLE_GLAZE=ON \
             -D AERONET_ENABLE_HTML=OFF \
             -D AERONET_ENABLE_JS=OFF
 

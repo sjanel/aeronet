@@ -42,10 +42,10 @@ if (const DecodedJwt decoded = Jwt::tryDecode(token, key, options, err)) {
 | HMAC | `HS256`, `HS384`, `HS512` | `JwtKey::Hmac(secret)` |
 | RSA PKCS#1 v1.5 | `RS256`, `RS384`, `RS512` | `JwtKey::FromPem(pem)` with an RSA key |
 | RSA-PSS | `PS256`, `PS384`, `PS512` | `JwtKey::FromPem(pem)` with an RSA key |
-| ECDSA | `ES256`, `ES384`, `ES512` | `JwtKey::FromPem(pem)` with a P-256, P-384, or P-521 key |
+| ECDSA | `ES256`, `ES384`, `ES512` | `JwtKey::FromPem(pem)` with a P-256, P-384, or P-521 key, in this order: each algorithm has its curve (RFC 7518 §3.4) |
 | EdDSA | `EdDSA` | `JwtKey::FromPem(pem)` with an Ed25519 key |
 
-A private-key PEM both signs and verifies, a public-key PEM only verifies. `JwtKey::FromJwk(json)` loads a single JSON Web Key ([RFC 7517](https://www.rfc-editor.org/rfc/rfc7517)) of type `oct`, `RSA`, `EC`, or `OKP` (Ed25519). A key that fails to load is invalid (`valid()` is `false`) rather than throwing.
+A private-key PEM both signs and verifies, a public-key PEM only verifies. An EC key of another curve (`secp256k1`...) is invalid. `JwtKey::FromJwk(json)` loads a single JSON Web Key ([RFC 7517](https://www.rfc-editor.org/rfc/rfc7517)) of type `oct`, `RSA`, `EC`, or `OKP` (Ed25519). A key that fails to load is invalid (`valid()` is `false`) rather than throwing.
 
 ## Claim validation
 
@@ -54,7 +54,7 @@ A private-key PEM both signs and verifies, a public-key PEM only verifies. `JwtK
 | Option | Default | Check |
 | --- | --- | --- |
 | `allowedAlgorithms` | empty: any algorithm of the key's family | The token's `alg` must be in the set. |
-| `validateExpiration`, `validateNotBefore` | `true` | `exp` must be in the future and `nbf` in the past. |
+| `validateExpiration`, `validateNotBefore` | `true` | `exp` must be in the future and `nbf` in the past. A date beyond ±2^53 seconds counts as that bound. |
 | `requireExpiration` | `false` | Reject a token without `exp`. |
 | `leeway` | 0 s | Clock skew tolerated by the `exp` and `nbf` checks. |
 | `clock` | now | Reference time of the temporal checks. Set it to test with a fixed time. |
@@ -125,9 +125,10 @@ Verification runs on the event-loop thread. RSA and ECDSA signatures cost much m
 ## Security posture
 
 - The unsecured `alg: none` (RFC 7518 §3.6) is always rejected, so a token with a stripped signature never verifies.
-- A key is only used with algorithms of its own family: an HMAC key cannot verify an `RS256` token (`KeyMismatch`). This rules out the classic confusion where an RSA public key is used as an HMAC secret. `allowedAlgorithms` narrows the accepted set further.
+- A key is only used with algorithms of its own family: an HMAC key cannot verify an `RS256` token (`KeyMismatch`). This rules out the classic confusion where an RSA public key is used as an HMAC secret. An EC key only verifies the algorithm of its curve: a P-256 key refuses an `ES384` token. `allowedAlgorithms` narrows the accepted set further.
+- A token has a single encoding: its segments are base64url without padding, and the unused bits of their last character are zero. A `=` or another final character fails with `Malformed`, so that a signed token cannot be written in several ways.
 - The signature is verified before any claim is parsed or trusted.
-- A `crit` header that names an extension aeronet does not implement is rejected (RFC 7515 §4.1.11).
+- A `crit` header that names an extension aeronet does not implement is rejected (RFC 7515 §4.1.11). The other header parameters that aeronet does not use (`x5t`, `cty`...) are ignored (RFC 7515 §4).
 - HMAC signatures are compared in constant time (`CRYPTO_memcmp`).
 
 ## Error model
@@ -151,4 +152,4 @@ The module never throws. `JwtKey` factories return an invalid key, `Jwt::encode(
 
 ## Tests
 
-[aeronet/jwt/test/](../../aeronet/jwt/test/): [jwt-roundtrip_test.cpp](../../aeronet/jwt/test/jwt-roundtrip_test.cpp) covers every algorithm, [jwt-claims_test.cpp](../../aeronet/jwt/test/jwt-claims_test.cpp) the claim checks, [jwt-decode-errors_test.cpp](../../aeronet/jwt/test/jwt-decode-errors_test.cpp) the rejection paths (`alg: none`, `crit`, algorithm and key mismatch), and [jwt-jwk_test.cpp](../../aeronet/jwt/test/jwt-jwk_test.cpp) JWK and JWKS parsing.
+[aeronet/jwt/test/](../../aeronet/jwt/test/): [jwt-roundtrip_test.cpp](../../aeronet/jwt/test/jwt-roundtrip_test.cpp) covers every algorithm, [jwt-claims_test.cpp](../../aeronet/jwt/test/jwt-claims_test.cpp) the claim checks, [jwt-decode-errors_test.cpp](../../aeronet/jwt/test/jwt-decode-errors_test.cpp) the rejection paths (`alg: none`, `crit`, algorithm and key mismatch), and [jwt-jwk_test.cpp](../../aeronet/jwt/test/jwt-jwk_test.cpp) JWK and JWKS parsing. [jwt_fuzz.cpp](../../fuzz/jwt/jwt_fuzz.cpp) checks any token against a model of RFC 7515, 7518 and 7519, and that no edit of a signed token verifies.

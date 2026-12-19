@@ -40,7 +40,8 @@ class Jwks;
 class JwtKey {
  public:
   // Cryptographic family a key belongs to, derived once at construction.
-  enum class KeyFamily : std::uint8_t { Empty, Hmac, Rsa, Ec, Ed25519 };
+  // An EC key by curve: ES256, ES384 and ES512 each name theirs (RFC 7518 §3.4).
+  enum class KeyFamily : std::uint8_t { Empty, Hmac, Rsa, EcP256, EcP384, EcP521, Ed25519 };
 
   // An empty, invalid key (valid() == false). Useful as a not-found sentinel.
   JwtKey() noexcept = default;
@@ -75,7 +76,7 @@ class JwtKey {
   friend class Jwks;
 
   // True when the key's cryptographic family can be used with `alg` (HMAC↔HS*, RSA↔RS*/PS*,
-  // EC↔ES*, Ed25519↔EdDSA). A negative answer maps to JwtError::KeyMismatch.
+  // P-256↔ES256, P-384↔ES384, P-521↔ES512, Ed25519↔EdDSA). A negative answer maps to JwtError::KeyMismatch.
   [[nodiscard]] bool matchesFamily(JwtAlgorithm alg) const noexcept;
 
   // Sign `signingInput` (the "header.payload" ASCII) with `alg`, appending the raw signature bytes

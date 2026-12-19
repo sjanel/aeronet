@@ -122,16 +122,11 @@ None of these gains is proven: measure before changing code.
 
 ### High priority
 
-- **Fuzzing** with [FuzzTest](https://github.com/google/fuzztest) (libFuzzer gets bug fixes only), opt-in (`AERONET_BUILD_FUZZ_TESTS`, Linux + Clang), in `fuzz/`.
-  - **Infrastructure**: done ([Fuzzing](development/testing.md#fuzzing)): unit-test mode in CI, fuzzing nightly, first target the HTTP/2 frame header.
-  - **Properties** beyond crashes: same result for any split of the input into reads, round trips, bounded buffers. Each finding becomes a regression test.
-  - **HTTP/1.1**: done: `initTrySetHead`, the whole `Http1Pipeline` through the in-memory `Http1ProtocolLoopback`, client `Http1ResponseParser`. 8 bugs fixed.
-  - **HTTP/2**: done: frame parsers, HPACK against the RFC 7541 model of the unit tests, `Http2Connection` as server and client with structured frame sequences, the whole server through `Http2ProtocolHandler`. Next: h2c with prior knowledge, nghttp2 as a second HPACK oracle.
-  - **WebSocket**: done: frames, UTF-8, permessage-deflate, `WebSocketHandler` as server and client against a model of RFC 6455, handshakes. 1 bug fixed.
-  - **Later**: HTTP/1.1 vs HTTP/2 parity, multipart, Range, JWT, SIMD vs scalar kernels, OSS-Fuzz. On the client: cookie jar (`Set-Cookie`), URLs, proxy `CONNECT` responses.
+- **Fuzzing of h2c with prior knowledge**: its detection in `SingleHttpServer::processConnectionInput()`, which the in-memory loopbacks of the HTTP/1.1 and HTTP/2 fuzz tests do not reach ([Fuzzing](development/testing.md#fuzzing) covers the other parsers of untrusted input).
 
 ### Medium priority
 
+- **Fuzzing, further oracles**: HTTP/1.1 vs HTTP/2 parity, nghttp2 as a second HPACK oracle, SIMD vs scalar kernels, OSS-Fuzz.
 - **Proxy-based fault injection** (Toxiproxy or a small harness): latency, connection cuts, truncation and partial writes on full binaries, without privileges. Nightly, non-blocking for PRs.
 - **Web pages**: a list of allowed origins, fuzzing of the bindings, an out-of-process sandbox (seccomp, landlock).
 

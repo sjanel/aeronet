@@ -80,7 +80,8 @@ class CookieJar {
   CookieJar() noexcept = default;
 
   // A jar of at most 'maxCookies' cookies, and 'maxCookiesPerDomain' per registrable domain (both > 0). When a limit is
-  // exceeded, the expired cookies are removed, then the least recently sent ones, down to the limit minus a tenth.
+  // exceeded, the expired cookies are removed, then the least recently used ones, down to the limit minus a tenth: for
+  // the limit of a domain, its non-secure cookies before its Secure ones.
   CookieJar(uint32_t maxCookies, uint32_t maxCookiesPerDomain) noexcept;
 
   CookieJar(const CookieJar&) = default;
@@ -96,8 +97,8 @@ class CookieJar {
   // https URL), as a browser does for a navigation (RFC 6265bis §5.6, §5.7): a cookie of the same name, domain and path
   // is replaced, and an expired one (Max-Age <= 0, or Expires in the past) deletes it. Returns false when the cookie is
   // refused: malformed, too large (4096 bytes of name and value), Domain not matching the host of 'url' or being a
-  // public suffix, Secure (or a __Secure- / __Host- name) from an http URL, or shadowing a Secure cookie from an http
-  // URL. Throws std::invalid_argument for an invalid URL.
+  // public suffix, Secure (or a __Secure- / __Host- name) from an http URL, SameSite=None without Secure, or shadowing
+  // a Secure cookie from an http URL. Throws std::invalid_argument for a URL that HttpRequest::IsValidUrl() refuses.
   [[nodiscard]] bool setCookie(std::string_view url, std::string_view setCookieValue,
                                SysTimePoint now = SysClock::now());
 

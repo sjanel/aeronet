@@ -37,10 +37,10 @@ constexpr auto B64EncodedLen(auto binDataLen) noexcept { return static_cast<std:
 // Pads with '=' until 'pEndOut'.
 void B64Encode(std::string_view binData, char* pOut, const char* pEndOut);
 
-// Base64url (RFC 4648 §5) without padding — the encoding mandated by JOSE/JWT (RFC 7515 §2,
+// Base64url (RFC 4648 §5) without padding - the encoding mandated by JOSE/JWT (RFC 7515 §2,
 // RFC 7519). Differs from standard base64 in two ways: the alphabet uses '-' and '_' instead of
-// '+' and '/', and the trailing '=' padding is omitted. Decoding tolerates (but does not require)
-// padding to stay liberal with third-party tokens.
+// '+' and '/', and the trailing '=' padding is omitted. Decoding is strict: a byte sequence has a
+// single encoding, so that a token cannot be written in several ways.
 
 // Number of characters produced when base64url-encoding `binDataLen` bytes (no padding).
 [[nodiscard]] constexpr std::size_t B64UrlEncodedLen(std::size_t binDataLen) noexcept {
@@ -56,7 +56,8 @@ void B64UrlEncode(std::string_view binData, char* pOut) noexcept;
 }
 
 // Decode base64url `in` into `pOut` (sized via B64UrlMaxDecodedLen). Returns the number of bytes, or MAX if input is
-// invalid. Optional '=' padding is accepted and ignored.
+// invalid: a character out of the alphabet ('=' padding included), a length of 4n+1, or unused bits of the last
+// character that are not zero.
 std::size_t B64UrlDecode(std::string_view in, char* pOut) noexcept;
 
 }  // namespace aeronet

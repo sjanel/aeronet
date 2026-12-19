@@ -284,7 +284,7 @@ bool UpgradeHandshake::writeOut(HttpClient& client, std::size_t end, HttpClientE
 
 bool UpgradeHandshake::readProxyResponse() {
   for (;;) {
-    switch (CheckProxyTunnelResponse(_in)) {
+    switch (CheckProxyTunnelResponse(_in).status) {
       case ProxyTunnelStatus::Open:
         _in.clear();
         return true;

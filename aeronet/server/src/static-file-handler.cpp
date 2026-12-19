@@ -625,7 +625,8 @@ MultiRangeResult ParseRanges(std::string_view raw, std::size_t fileSize, std::ui
   std::uint8_t emptyRangeCount = 0;
   bool satisfiableByEmptyRepresentation = false;
   static constexpr std::uint8_t kMaxIgnoredEmptyRangeSpecs = 16;
-  do {
+  // The element after a trailing comma is an empty one too.
+  for (;;) {
     auto commaPos = raw.find(',');
     const auto spec = TrimOws((commaPos == std::string_view::npos) ? raw : raw.substr(0, commaPos));
 
@@ -660,7 +661,7 @@ MultiRangeResult ParseRanges(std::string_view raw, std::size_t fileSize, std::ui
       break;
     }
     raw.remove_prefix(commaPos + 1);
-  } while (!raw.empty());
+  }
 
   if (rangeCount == 0) {
     return result;

@@ -3,11 +3,12 @@
 #include <gtest/gtest.h>
 
 #include <initializer_list>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "aeronet/http-constants.hpp"
-#include "aeronet/vector.hpp"
 
 namespace aeronet {
 namespace {
@@ -113,8 +114,7 @@ TEST(MultipartFormDataTest, PartLookupGracefullyHandlesMissingNames) {
 }
 
 TEST(MultipartFormDataTest, DefaultPartExposesNoHeaders) {
-  vector<MultipartHeaderView> headers;
-  MultipartFormData::Part part(headers);
+  const MultipartFormData::Part part;
   EXPECT_TRUE(part.name.empty());
   EXPECT_TRUE(part.headers().empty());
   EXPECT_TRUE(part.headerValueOrEmpty("anything").empty());
@@ -268,17 +268,18 @@ TEST(MultipartFormDataTest, MissingContentDispositionRejected) {
   ExpectInvalid(form, "multipart part missing Content-Disposition header");
 }
 
-TEST(MultipartFormDataTest, EmptyLine) {
+// A part starting with an empty line has no headers (RFC 2046 §5.1.1): what follows is its content.
+TEST(MultipartFormDataTest, PartStartingWithEmptyLineHasNoHeaders) {
   const std::string body = BuildBody({
       "--TestBoundary\r\n\r\n",
-      " \r\n",
+      "Content-Disposition: form-data; name=\"a\"\r\n",
       "\r\n",
-      "no header\r\n",
+      "value\r\n",
       "--TestBoundary--\r\n",
   });
 
   MultipartFormData form("multipart/form-data; boundary=TestBoundary", body);
-  ExpectInvalid(form, "multipart part header missing colon");
+  ExpectInvalid(form, "multipart part missing Content-Disposition header");
 }
 
 TEST(MultipartFormDataTest, ContentDispositionMustContainValue) {
@@ -403,10 +404,13 @@ TEST(MultipartFormDataTest, BoundaryMustBeFollowedByCRLF) {
   ExpectInvalid(form, "multipart boundary not followed by CRLF");
 }
 
-TEST(MultipartFormDataTest, MissingHeaderTerminatorThrows) {
+// The headers of a part end with an empty line, not with the line break of the last one.
+TEST(MultipartFormDataTest, MissingHeaderTerminatorIsInvalid) {
   const std::string body = BuildBody({
       "--NoHeaderTerminator\r\n",
-      "Content-Disposition: form-data; name=\"field\"",
+      "Content-Disposition: form-data; name=\"field\"\r\n",
+      "value\r\n",
+      "--NoHeaderTerminator--",
   });
 
   MultipartFormData form("multipart/form-data; boundary=NoHeaderTerminator", body);
@@ -595,7 +599,7 @@ TEST(MultipartFormDataTest, InvalidHeadersEnd) {
   });
 
   MultipartFormData form("multipart/form-data; boundary=Tail", body);
-  ExpectInvalid(form, "multipart data after final boundary");
+  ExpectInvalid(form, "multipart part missing header terminator");
 }
 
 TEST(MultipartFormDataTest, InvalidHeadersEnd2) {
@@ -661,6 +665,83 @@ TEST(MultipartFormDataTest, DataAfterFinalBoundaryIsRejected) {
 
   MultipartFormData form("multipart/form-data; boundary=After", body);
   ExpectInvalid(form, "multipart data after final boundary");
+}
+
+// The empty line ending the headers of a part is searched in that part only: a boundary may contain ':', so its line
+// would read as a header of the previous part.
+TEST(MultipartFormDataTest, HeadersEndInTheirOwnPart) {
+  const std::string body = BuildBody({
+      "--b:c\r\n",
+      "Content-Disposition: form-data; name=\"a\"\r\n",
+      "X-A: 1\r\n",
+      "--b:c\r\n",
+      "Content-Disposition: form-data; name=\"b\"\r\n",
+      "\r\n",
+      "value\r\n",
+      "--b:c--",
+  });
+
+  MultipartFormData form("multipart/form-data; boundary=\"b:c\"", body);
+  ExpectInvalid(form, "multipart part missing header terminator");
+}
+
+TEST(MultipartFormDataTest, InvalidFormHasNoParts) {
+  const std::string body = BuildBody({
+      "--B\r\n",
+      "Content-Disposition: form-data; name=\"a\"\r\n",
+      "\r\n",
+      "1\r\n",
+      "--B\r\n",
+      "X-A: 1\r\n",
+      "\r\n",
+      "2\r\n",
+      "--B--",
+  });
+
+  MultipartFormData form("multipart/form-data; boundary=B", body);
+  ExpectInvalid(form, "multipart part missing Content-Disposition header");
+  EXPECT_TRUE(form.empty());
+  EXPECT_EQ(form.part("a"), nullptr);
+}
+
+// The headers of the parts of a copy or of a moved form stay valid once the source is destroyed.
+TEST(MultipartFormDataTest, CopiesAndMovesKeepTheHeadersOfTheParts) {
+  const std::string body = BuildBody({
+      "--B\r\n",
+      "Content-Disposition: form-data; name=\"a\"\r\n",
+      "\r\n",
+      "1\r\n",
+      "--B\r\n",
+      "Content-Disposition: form-data; name=\"b\"; filename=\"b.txt\"\r\n",
+      "Content-Type: text/plain\r\n",
+      "\r\n",
+      "2\r\n",
+      "--B--",
+  });
+  const auto expectParts = [](const MultipartFormData& form) {
+    ASSERT_TRUE(form.valid());
+    ASSERT_EQ(form.parts().size(), 2);
+    EXPECT_EQ(form.parts()[0].headerValueOrEmpty(http::ContentDisposition), "form-data; name=\"a\"");
+    ASSERT_EQ(form.parts()[1].headers().size(), 2);
+    EXPECT_EQ(form.parts()[1].headers()[1].value, "text/plain");
+    EXPECT_EQ(form.parts()[1].value, "2");
+  };
+
+  auto pForm = std::make_unique<MultipartFormData>("multipart/form-data; boundary=B", body);
+  MultipartFormData copied(*pForm);
+  MultipartFormData copyAssigned;
+  copyAssigned = *pForm;
+  MultipartFormData moved(std::move(*pForm));
+  pForm.reset();
+  MultipartFormData moveAssigned;
+  moveAssigned = std::move(moved);
+  expectParts(copied);
+  expectParts(copyAssigned);
+  expectParts(moveAssigned);
+  // A self-assignment keeps the parts.
+  const MultipartFormData& sameForm = copied;
+  copied = sameForm;
+  expectParts(copied);
 }
 
 }  // namespace aeronet

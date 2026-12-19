@@ -2,7 +2,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -10,7 +9,6 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <ostream>
 #include <span>
 #include <string>
 #include <string_view>
@@ -22,6 +20,7 @@
 #include "aeronet/http-request-view-test-access.hpp"
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/protocol-handler.hpp"
+#include "aeronet/raw-chars.hpp"
 #include "aeronet/sv-buffer.hpp"
 #include "aeronet/sv-to-sv-map.hpp"
 #include "aeronet/toupperlower.hpp"
@@ -32,7 +31,6 @@
 #include "aeronet/websocket-deflate.hpp"
 #include "aeronet/websocket-endpoint.hpp"
 #include "aeronet/websocket-handler.hpp"
-#include "aeronet/websocket-upgrade.hpp"
 #include "websocket-fuzz-content.hpp"
 #include "websocket-fuzz-reference.hpp"
 
@@ -63,8 +61,8 @@ std::string_view Trim(std::string_view str) {
 }
 
 // The trimmed elements of 'str' between the separators.
-std::vector<std::string> Split(std::string_view str, char separator) {
-  std::vector<std::string> elements;
+std::vector<std::string_view> Split(std::string_view str, char separator) {
+  std::vector<std::string_view> elements;
   for (;;) {
     const std::size_t pos = str.find(separator);
     elements.emplace_back(Trim(str.substr(0, pos)));
@@ -87,7 +85,7 @@ bool HasQuotes(std::string_view str) { return str.contains('"'); }
 using ExtensionParams = std::map<std::string, std::optional<std::string>>;
 
 std::optional<ExtensionParams> ReferenceDeflateParams(std::string_view extension, bool ignoreEmptyEnd) {
-  std::vector<std::string> parts = Split(extension, ';');
+  std::vector<std::string_view> parts = Split(extension, ';');
   if (ToLower(parts.front()) != kDeflateName) {
     return std::nullopt;
   }
@@ -95,13 +93,13 @@ std::optional<ExtensionParams> ReferenceDeflateParams(std::string_view extension
     parts.pop_back();
   }
   ExtensionParams params;
-  for (const std::string& part : std::span(parts).subspan(1)) {
+  for (std::string_view part : std::span(parts).subspan(1)) {
     const std::size_t equalPos = part.find('=');
     std::optional<std::string> value;
-    if (equalPos != std::string::npos) {
-      value = Trim(std::string_view(part).substr(equalPos + 1U));
+    if (equalPos != std::string_view::npos) {
+      value = Trim(part.substr(equalPos + 1U));
     }
-    if (!params.emplace(ToLower(Trim(std::string_view(part).substr(0, equalPos))), value).second) {
+    if (!params.emplace(ToLower(Trim(part.substr(0, equalPos))), value).second) {
       return std::nullopt;
     }
   }
@@ -129,14 +127,12 @@ struct Negotiated {
 };
 
 Negotiated ToNegotiated(const DeflateNegotiatedParams& params) {
-  return {params.serverMaxWindowBits, params.clientMaxWindowBits, params.serverNoContextTakeover,
-          params.clientNoContextTakeover};
-}
-
-void PrintTo(const Negotiated& params, std::ostream* os) {
-  *os << "server " << static_cast<int>(params.serverMaxWindowBits) << (params.serverNoContextTakeover ? " reset" : "")
-      << ", client " << static_cast<int>(params.clientMaxWindowBits)
-      << (params.clientNoContextTakeover ? " reset" : "");
+  return {
+      params.serverMaxWindowBits,
+      params.clientMaxWindowBits,
+      params.serverNoContextTakeover,
+      params.clientNoContextTakeover,
+  };
 }
 
 // Reads the parameters of an offer or of a response: nothing if one is unknown or has an invalid value.
@@ -165,15 +161,18 @@ std::optional<Negotiated> ReferenceReadParams(const ExtensionParams& params, Neg
 
 // The answer of a server to the offers of a client: the first acceptable one (RFC 7692 §5, §7.1).
 std::optional<Negotiated> ReferenceAcceptOffer(std::string_view extensions, const DeflateConfig& config) {
-  for (const std::string& offer : Split(extensions, ',')) {
+  for (std::string_view offer : Split(extensions, ',')) {
     const std::optional<ExtensionParams> params = ReferenceDeflateParams(offer, false);
     if (!params.has_value()) {
       continue;
     }
-    const Negotiated limits{config.serverMaxWindowBits,
-                            // Only for a client that accepts a limit on its window
-                            params->contains("client_max_window_bits") ? config.clientMaxWindowBits : uint8_t{15},
-                            config.serverNoContextTakeover, config.clientNoContextTakeover};
+    const Negotiated limits{
+        config.serverMaxWindowBits,
+        // Only for a client that accepts a limit on its window
+        params->contains("client_max_window_bits") ? config.clientMaxWindowBits : uint8_t{15},
+        config.serverNoContextTakeover,
+        config.clientNoContextTakeover,
+    };
     if (const std::optional<Negotiated> negotiated = ReferenceReadParams(*params, limits, true);
         negotiated.has_value()) {
       return negotiated;
@@ -285,6 +284,19 @@ bool IsValidKey(std::string_view key) {
          });
 }
 
+// A version other than 13 is reported before an invalid key: the client learns the version to retry with (RFC 6455
+// §4.4).
+AcceptStatus ReferenceAcceptStatus(std::string_view upgradeValue, std::string_view connectionValue,
+                                   const UpgradeRequest& request) {
+  if (!ListHas(upgradeValue, "websocket") || !ListHas(connectionValue, "upgrade")) {
+    return AcceptStatus::Invalid;
+  }
+  if (request.version != "13") {
+    return AcceptStatus::UnsupportedVersion;
+  }
+  return IsValidKey(request.key.value_or("")) ? AcceptStatus::Accepted : AcceptStatus::Invalid;
+}
+
 // A server accepts the upgrade requests that RFC 6455 §4.2.1 allows, and only them, with a response selecting the
 // subprotocol and the permessage-deflate parameters that its configuration allows, and the handler it makes uses them.
 void ServerFollowsTheRfc(UpgradeRequest request, const DeflateSetup& deflateSetup,
@@ -328,14 +340,7 @@ void ServerFollowsTheRfc(UpgradeRequest request, const DeflateSetup& deflateSetu
     return;
   }
   EXPECT_EQ(upgrade::DetectUpgradeTarget(upgradeValue) == ProtocolType::WebSocket, ListHas(upgradeValue, "websocket"));
-  AcceptStatus expectedStatus = AcceptStatus::Accepted;
-  if (!ListHas(upgradeValue, "websocket") || !ListHas(connectionValue, "upgrade")) {
-    expectedStatus = AcceptStatus::Invalid;
-  } else if (request.version != "13") {
-    expectedStatus = AcceptStatus::UnsupportedVersion;
-  } else if (!IsValidKey(request.key.value_or(""))) {
-    expectedStatus = AcceptStatus::Invalid;
-  }
+  const AcceptStatus expectedStatus = ReferenceAcceptStatus(upgradeValue, connectionValue, request);
   ASSERT_EQ(result.status, expectedStatus) << (result.pErrorMessage == nullptr ? "" : result.pErrorMessage);
   EXPECT_EQ(result.pErrorMessage == nullptr, expectedStatus == AcceptStatus::Accepted);
   EXPECT_EQ(factoryCalled, withFactory && expectedStatus == AcceptStatus::Accepted);
@@ -354,7 +359,7 @@ void ServerFollowsTheRfc(UpgradeRequest request, const DeflateSetup& deflateSetu
   const std::string protocolsValue = request.protocols.value_or("");
   const std::string_view selectedProtocol = FieldOrEmpty(fields, "sec-websocket-protocol");
   if (!HasQuotes(protocolsValue)) {
-    const std::vector<std::string> offered = Split(protocolsValue, ',');
+    const std::vector<std::string_view> offered = Split(protocolsValue, ',');
     const auto isOffered = [&offered](std::string_view protocol) {
       return std::ranges::any_of(
           offered, [protocol](std::string_view element) { return ToLower(element) == ToLower(protocol); });
@@ -460,12 +465,14 @@ FUZZ_TEST(WebSocketHandshakeFuzz, ServerFollowsTheRfc)
       return std::vector<std::tuple<UpgradeRequest, DeflateSetup, std::vector<std::string>, bool>>{
           {ValidRequest("chat", "permessage-deflate"), kDefaultDeflate, protocols, false},
           {lists, smallWindows, protocols, true},
-          {ValidRequest({},
-                        "permessage-deflate; server_max_window_bits=8; client_max_window_bits; "
-                        "server_no_context_takeover; client_no_context_takeover"),
-           kDefaultDeflate,
-           {},
-           true},
+          {
+              ValidRequest({},
+                           "permessage-deflate; server_max_window_bits=8; client_max_window_bits; "
+                           "server_no_context_takeover; client_no_context_takeover"),
+              kDefaultDeflate,
+              {},
+              true,
+          },
           {ValidRequest({}, "permessage-deflate; server_max_window_bits=\"10\""), smallWindows, {}, false},
           {ValidRequest({}, "permessage-deflate;"), smallWindows, {}, false},
           {oldVersion, kDefaultDeflate, {}, false},
@@ -496,8 +503,14 @@ void SameOriginFollowsTheRfc(const std::string& scheme, const Authority& origin,
 
 auto AuthorityDomain() {
   return fuzztest::StructOf<Authority>(
-      fuzztest::OneOf(fuzztest::ElementOf<std::string>({"example.com", "Example.COM", "example.com.evil.example",
-                                                        "evil.example", "[::1]", "[::443]"}),
+      fuzztest::OneOf(fuzztest::ElementOf<std::string>({
+                          "example.com",
+                          "Example.COM",
+                          "example.com.evil.example",
+                          "evil.example",
+                          "[::1]",
+                          "[::443]",
+                      }),
                       fuzztest::StringOf(fuzztest::OneOf(fuzztest::AlphaNumericChar(), fuzztest::ElementOf({'.', '-'})))
                           .WithMinSize(1)),
       fuzztest::OptionalOf(
@@ -544,7 +557,7 @@ void ClientFollowsTheRfc(UpgradeRequest response, const DeflateSetup& deflateSet
       ToLower(headers.upgrade) == "websocket" && ListHas(headers.connection, "upgrade") && headers.accept == kAccept &&
       (headers.protocol.empty() || std::ranges::contains(Split(offeredProtocols, ','), headers.protocol));
   std::optional<Negotiated> negotiated;
-  for (const std::string& extension : Split(headers.extensions, ',')) {
+  for (std::string_view extension : Split(headers.extensions, ',')) {
     if (extension.empty() || !expectedValid) {
       continue;
     }
@@ -579,18 +592,22 @@ FUZZ_TEST(WebSocketHandshakeFuzz, ClientFollowsTheRfc)
                  DeflateSetupDomain(), FieldValueDomain())
     .WithSeeds([] {
       const auto response = [](std::optional<std::string> protocol, std::optional<std::string> extensions) {
-        return UpgradeRequest{"websocket",          "Upgrade",           {},
-                              std::string(kAccept), std::move(protocol), std::move(extensions)};
+        return UpgradeRequest{
+            "websocket", "Upgrade", {}, std::string(kAccept), std::move(protocol), std::move(extensions),
+        };
       };
       const DeflateSetup smallWindows{true, 6, 9, 10, false, false, 16};
       return std::vector<std::tuple<UpgradeRequest, DeflateSetup, std::string>>{
           {response({}, {}), kDefaultDeflate, ""},
           {response("chat", "permessage-deflate"), kDefaultDeflate, "graphql-ws, chat"},
           {response("CHAT", {}), kDefaultDeflate, "chat"},
-          {response({},
-                    ", permessage-deflate; server_max_window_bits=9; client_max_window_bits=12; "
-                    "server_no_context_takeover; client_no_context_takeover"),
-           smallWindows, ""},
+          {
+              response({},
+                       ", permessage-deflate; server_max_window_bits=9; client_max_window_bits=12; "
+                       "server_no_context_takeover; client_no_context_takeover"),
+              smallWindows,
+              "",
+          },
           {response({}, "permessage-deflate; server_max_window_bits=10"), smallWindows, ""},
           {response({}, "permessage-deflate; client_max_window_bits"), smallWindows, ""},
           {response({}, "permessage-deflate, permessage-deflate"), kDefaultDeflate, ""},
@@ -653,10 +670,10 @@ struct Endpoint {
   }
 
   // At most 'maxBytes' of the pending output, written.
-  std::string write(std::size_t maxBytes) {
+  [[nodiscard]] RawChars write(std::size_t maxBytes) const {
     StringViewBuffer fragments;
     pHandler->getPendingOutputFragments(fragments);
-    std::string output;
+    RawChars output;
     for (const std::string_view fragment : fragments) {
       output.append(fragment.substr(0, maxBytes - output.size()));
     }
@@ -704,10 +721,10 @@ void EndpointsAgree(const std::vector<ExchangeStep>& steps, const ExchangeSetup&
   headers.emplace(http::Connection, http::Upgrade);
   headers.emplace(SecWebSocketVersion, kWebSocketVersion);
   headers.emplace(SecWebSocketKey, kKey);
-  std::array<char, kMaxDeflateOfferSize> offer;
+  char offer[kMaxDeflateOfferSize];
   if (setup.client.enabled) {
-    const char* const pEnd = BuildDeflateOffer(clientConfig.deflateConfig, offer.data());
-    headers.emplace(SecWebSocketExtensions, std::string_view(offer.data(), pEnd));
+    const char* const pEnd = BuildDeflateOffer(clientConfig.deflateConfig, offer);
+    headers.emplace(SecWebSocketExtensions, std::string_view(offer, pEnd));
   }
   SharedDeflateStreams sharedStreams;
   upgrade::WebSocketAcceptResult accepted =

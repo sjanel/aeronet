@@ -7,7 +7,6 @@
 #include <string_view>
 #include <type_traits>
 
-#include "aeronet/safe-cast.hpp"
 #include "aeronet/vector.hpp"
 
 namespace aeronet {
@@ -31,19 +30,16 @@ class MultipartFormData {
   // Parse multipart/form-data from the given content-type header and body without throwing on malformed input
   MultipartFormData(std::string_view contentTypeHeader, std::string_view body, MultipartFormDataOptions options = {});
 
+  // Copies have parts of their own, still views of the same body.
+  MultipartFormData(const MultipartFormData& other);
+  MultipartFormData(MultipartFormData&&) noexcept = default;
+  MultipartFormData& operator=(const MultipartFormData& other);
+  MultipartFormData& operator=(MultipartFormData&&) noexcept = default;
+  ~MultipartFormData() = default;
+
   struct Part {
-    explicit Part(const vector<MultipartHeaderView>& headerStoreRef)
-        : _headerStore(headerStoreRef), _headerOffset(SafeCast<uint32_t>(headerStoreRef.size())) {}
-
-    std::string_view name;
-    std::string_view filename;
-    std::string_view contentType;
-    std::string_view value;
-
     // Get all headers associated with this part
-    [[nodiscard]] std::span<const MultipartHeaderView> headers() const noexcept {
-      return {_headerStore.data() + _headerOffset, _headerCount};
-    }
+    [[nodiscard]] std::span<const MultipartHeaderView> headers() const noexcept { return {_pHeaders, _headerCount}; }
 
     // Get the value of the specified header, or an empty string_view if not present
     [[nodiscard]] std::string_view headerValueOrEmpty(std::string_view key) const noexcept;
@@ -52,12 +48,16 @@ class MultipartFormData {
     // empty.
     [[nodiscard]] bool hasFilename() const noexcept { return _hasFileName; }
 
+    std::string_view name;
+    std::string_view filename;
+    std::string_view contentType;
+    std::string_view value;
+
    private:
     friend class MultipartFormData;
 
-    const vector<MultipartHeaderView>& _headerStore;
-    std::size_t _headerCount{0};
-    uint32_t _headerOffset{0};
+    const MultipartHeaderView* _pHeaders{nullptr};  // in the headers of the form
+    uint32_t _headerCount{0};
     bool _hasFileName{false};
   };
 
@@ -82,6 +82,12 @@ class MultipartFormData {
   using trivially_relocatable = std::true_type;
 
  private:
+  std::string_view parse(std::string_view contentTypeHeader, std::string_view body,
+                         const MultipartFormDataOptions& options);
+
+  // Points each part to its headers, stored in order in _headers.
+  void pointPartsToHeaders() noexcept;
+
   vector<Part> _parts;
   vector<MultipartHeaderView> _headers;
   std::string_view _invalidReason;  // empty if valid

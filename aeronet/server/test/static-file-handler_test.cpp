@@ -1696,6 +1696,14 @@ TEST_F(StaticFileHandlerTest, MultiRangeRejectsExcessiveEmptyElements) {
   EXPECT_EQ(resp.status(), http::StatusCodeRangeNotSatisfiable);
   EXPECT_EQ(resp.headerValueOrEmpty(http::ContentRange), "bytes */10");
   EXPECT_EQ(resp.bodyInMemory(), "Range Not Satisfiable\n");
+
+  // The element after the last comma counts too: 16 commas separate 17 empty elements.
+  buildReqWithHeaders(tmpFile.filename(), "Range: bytes=" + std::string(16, ','));
+  ASSERT_EQ(setHead(), http::StatusCodeOK);
+  EXPECT_EQ(handler(req).status(), http::StatusCodeRangeNotSatisfiable);
+  buildReqWithHeaders(tmpFile.filename(), "Range: bytes=" + std::string(15, ','));
+  ASSERT_EQ(setHead(), http::StatusCodeOK);
+  EXPECT_EQ(handler(req).status(), http::StatusCodeOK);
 }
 
 TEST_F(StaticFileHandlerTest, MultiRangeSuffixSpec) {

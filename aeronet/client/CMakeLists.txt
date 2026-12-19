@@ -187,6 +187,13 @@ AeronetAddUnitTest(
 )
 
 AeronetAddUnitTest(
+    proxy-tunnel_test
+    test/proxy-tunnel_test.cpp
+    LIBRARIES
+    aeronet_client
+)
+
+AeronetAddUnitTest(
     retry-config_test
     test/retry-config_test.cpp
     LIBRARIES

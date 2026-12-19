@@ -98,7 +98,8 @@ constexpr std::string_view kCountryCodeSecondLevels[]{
 // The registrable domain of the lower-case 'host': example.com for www.example.com, example.co.uk for
 // www.example.co.uk, with the trailing dot of a fully qualified name (example.com. for www.example.com.). Empty when
 // 'host' is itself a public suffix: a single label ("com", "localhost", "com.") or a country-code second-level domain
-// ("co.uk"), or when it ends with an empty label. An IP address is its own registrable domain.
+// ("co.uk"), or when its last label, or the one before its public suffix ("a..com"), is empty. An IP address is its own
+// registrable domain.
 std::string_view RegistrableDomain(std::string_view host) noexcept {
   if (IsIpAddress(host)) {
     return host;
@@ -119,7 +120,8 @@ std::string_view RegistrableDomain(std::string_view host) noexcept {
     }
     dotBefore = name.rfind('.', dotBefore - 1);
   }
-  return dotBefore == std::string_view::npos ? host : host.substr(dotBefore + 1);
+  const std::size_t labelPos = dotBefore == std::string_view::npos ? 0 : dotBefore + 1;
+  return name[labelPos] == '.' ? std::string_view{} : host.substr(labelPos);
 }
 
 // The key of the cookies of the lower-case 'host' in the jar: its registrable domain, or itself when it is a public
@@ -300,7 +302,7 @@ SysTimePoint ExpiryOfDate(std::chrono::sys_seconds date, SysTimePoint now) noexc
   if (date <= nowSeconds) {
     return kExpired;
   }
-  return date - nowSeconds >= kMaxLifetime ? now + kMaxLifetime : SysTimePoint{date.time_since_epoch()};
+  return date - nowSeconds > kMaxLifetime ? now + kMaxLifetime : SysTimePoint{date.time_since_epoch()};
 }
 
 // Parses the value of a Max-Age attribute ("-"? DIGIT+) into an expiry. Returns false when it is not one.
@@ -399,11 +401,9 @@ bool ParseSetCookie(std::string_view setCookieValue, SysTimePoint now, ParsedSet
     } else if (name == "max-age") {
       hasMaxAge = ParseMaxAge(value, now, out.expiry) || hasMaxAge;
     } else if (name == "domain") {
-      // An empty value is ignored. A leading dot is legacy syntax, so "." alone is an empty domain, which makes the
-      // cookie host-only (RFC 6265bis §5.6.3, §5.7).
-      if (!value.empty()) {
-        out.domain = value.substr(value.starts_with('.') ? 1U : 0U);
-      }
+      // A leading dot is legacy syntax. The last Domain attribute wins: an empty one, or ".", makes the cookie
+      // host-only (RFC 6265bis §5.6.3, §5.7 step 7).
+      out.domain = value.substr(value.starts_with('.') ? 1U : 0U);
     } else if (name == "path") {
       // An invalid value gives the default path (RFC 6265bis §5.6.4): the cookie has a Path attribute all the same.
       out.path = value.starts_with('/') ? value : std::string_view{};
@@ -440,12 +440,13 @@ void AssignCookieData(RawChars32& data, std::string_view name, std::string_view 
   data.setEnd(pData);
 }
 
-// The URL of the public API, as the cookie rules see it. Throws std::invalid_argument for an invalid URL.
+// The URL of the public API, as the cookie rules see it. Throws std::invalid_argument for a URL that HttpClient
+// refuses.
 internal::CookieRequestUrl ParseRequestUrl(std::string_view url) {
-  const internal::UrlParseResult res = internal::ParseUrl(url);
-  if (res.host.empty()) {
+  if (!HttpRequest::IsValidUrl(url)) {
     throw std::invalid_argument("Invalid http or https URL for the cookie jar");
   }
+  const internal::UrlParseResult res = internal::ParseUrl(url);
   return {res.host, TargetPath(res.target), res.isTls};
 }
 
@@ -545,6 +546,10 @@ bool CookieJar::store(internal::CookieRequestUrl url, std::string_view setCookie
   if (parsed.secure && !secureUrl) {
     return false;
   }
+  // A SameSite=None cookie is Secure (RFC 6265bis §5.7 step 19).
+  if (parsed.sameSite == CookieSameSite::None && !parsed.secure) {
+    return false;
+  }
   const std::string_view prefixedName = parsed.name.empty() ? parsed.value : parsed.name;
   char prefixBuf[kSecureNamePrefix.size()];
   const std::string_view namePrefix = LowerCaseInto(prefixedName.substr(0, sizeof(prefixBuf)), prefixBuf);
@@ -568,9 +573,10 @@ bool CookieJar::store(internal::CookieRequestUrl url, std::string_view setCookie
   auto domainIt = _cookiesByDomain.find(domainKey);
   if (domainIt != _cookiesByDomain.end()) {
     Cookies& cookies = domainIt->second;
-    // An http URL cannot shadow a Secure cookie of the same name (RFC 6265bis §5.7 step 16).
+    // An http URL cannot shadow a Secure cookie of the same name (RFC 6265bis §5.7 step 16). An expired cookie, not
+    // removed yet, no longer exists.
     if (!parsed.secure && !secureUrl && std::ranges::any_of(cookies, [&](const StoredCookie& cookie) {
-          return cookie.secure && cookie.name() == parsed.name &&
+          return cookie.secure && cookie.expiry > now && cookie.name() == parsed.name &&
                  (DomainMatch(domain, cookie.domain()) || DomainMatch(cookie.domain(), domain)) &&
                  PathMatch(path, cookie.path());
         })) {
@@ -578,28 +584,32 @@ bool CookieJar::store(internal::CookieRequestUrl url, std::string_view setCookie
     }
     const auto sameCookieIt = FindSameCookie(cookies, hostOnly, parsed.name, domain, path);
     if (sameCookieIt != cookies.end()) {
-      // Nor replace or delete one (RFC 6265bis §5.7 step 23).
-      if (fromScript && sameCookieIt->httpOnly) {
+      const bool sameCookieExpired = sameCookieIt->expiry <= now;
+      // A script cannot replace or delete an HttpOnly cookie (RFC 6265bis §5.7 step 23).
+      if (fromScript && sameCookieIt->httpOnly && !sameCookieExpired) {
         return false;
       }
+      if (parsed.expiry > now && !sameCookieExpired) {
+        // Same path, same creation: the replacement keeps the position of the cookie in the sorted list.
+        StoredCookie& cookie = *sameCookieIt;
+        AssignCookieData(cookie.data, parsed.name, parsed.value, domain, path);
+        cookie.valueLen = static_cast<uint16_t>(parsed.value.size());
+        cookie.expiry = parsed.expiry;
+        cookie.lastAccess = ++_sequence;
+        cookie.secure = parsed.secure;
+        cookie.httpOnly = parsed.httpOnly;
+        cookie.sameSite = parsed.sameSite;
+        return true;
+      }
+      // Deleted, or replacing an expired cookie: a new one, created below.
+      cookies.erase(sameCookieIt);
+      --_nbCookies;
       if (parsed.expiry <= now) {
-        cookies.erase(sameCookieIt);
-        --_nbCookies;
         if (cookies.empty()) {
           _cookiesByDomain.erase(domainIt);
         }
         return true;
       }
-      // Same path, same creation: the replacement keeps the position of the cookie in the sorted list.
-      StoredCookie& cookie = *sameCookieIt;
-      AssignCookieData(cookie.data, parsed.name, parsed.value, domain, path);
-      cookie.valueLen = static_cast<uint16_t>(parsed.value.size());
-      cookie.expiry = parsed.expiry;
-      cookie.lastAccess = ++_sequence;
-      cookie.secure = parsed.secure;
-      cookie.httpOnly = parsed.httpOnly;
-      cookie.sameSite = parsed.sameSite;
-      return true;
     }
   }
   if (parsed.expiry <= now) {
@@ -742,19 +752,24 @@ void CookieJar::evict(Cookies* pCookies, std::size_t maxCount, SysTimePoint now)
     return;
   }
 
-  // The least recently used cookies are those whose last access is below the one of rank 'nbToEvict'.
+  // The cookies of the lowest rank go first: the least recently used, the Secure ones of a site after the others
+  // (RFC 6265bis §5.7), so that an http URL cannot evict them by setting many cookies. The last accesses never reach
+  // the top bit.
+  const auto rankOf = [secureLast = pCookies != nullptr](const StoredCookie& cookie) {
+    return cookie.lastAccess | (secureLast && cookie.secure ? uint64_t{1} << 63U : uint64_t{0});
+  };
   const std::size_t nbToEvict = count - (maxCount - (maxCount / 10U));
 
   // Allocated per call: evicting a tenth below the limit leaves 'maxCount / 10' insertions before the next call, and a
   // member buffer would keep the memory of the largest eviction.
-  std::unique_ptr<uint64_t[]> lastAccesses = std::make_unique_for_overwrite<uint64_t[]>(count);
-  uint64_t* pLastAccesses = lastAccesses.get();
-  uint32_t nbLastAccesses = 0;
+  std::unique_ptr<uint64_t[]> ranks = std::make_unique_for_overwrite<uint64_t[]>(count);
+  uint64_t* pRanks = ranks.get();
+  uint32_t nbRanks = 0;
 
-  const auto collect = [pLastAccesses, &nbLastAccesses](const Cookies& cookies) {
+  const auto collect = [pRanks, &nbRanks, rankOf](const Cookies& cookies) {
     for (const StoredCookie& cookie : cookies) {
-      pLastAccesses[nbLastAccesses] = cookie.lastAccess;
-      ++nbLastAccesses;
+      pRanks[nbRanks] = rankOf(cookie);
+      ++nbRanks;
     }
   };
 
@@ -766,22 +781,23 @@ void CookieJar::evict(Cookies* pCookies, std::size_t maxCount, SysTimePoint now)
     }
   }
 
-  const auto thresholdIt = pLastAccesses + static_cast<std::ptrdiff_t>(nbToEvict - 1U);
+  const auto thresholdIt = pRanks + static_cast<std::ptrdiff_t>(nbToEvict - 1U);
 
-  std::nth_element(pLastAccesses, thresholdIt, pLastAccesses + nbLastAccesses);
+  std::nth_element(pRanks, thresholdIt, pRanks + nbRanks);
 
   const uint64_t threshold = *thresholdIt;
 
   // Cookies sent by the same request share their last access: those at the threshold go in their order until enough.
   std::size_t nbAtThreshold =
-      nbToEvict - static_cast<std::size_t>(std::count_if(pLastAccesses, pLastAccesses + nbLastAccesses,
-                                                         [threshold](uint64_t access) { return access < threshold; }));
-  const auto evictFrom = [this, threshold, &nbAtThreshold](Cookies& cookies) {
-    _nbCookies -= EraseCookiesIf(cookies, [threshold, &nbAtThreshold](const StoredCookie& cookie) {
-      if (cookie.lastAccess < threshold) {
+      nbToEvict - static_cast<std::size_t>(
+                      std::count_if(pRanks, pRanks + nbRanks, [threshold](uint64_t rank) { return rank < threshold; }));
+  const auto evictFrom = [this, threshold, &nbAtThreshold, rankOf](Cookies& cookies) {
+    _nbCookies -= EraseCookiesIf(cookies, [threshold, &nbAtThreshold, rankOf](const StoredCookie& cookie) {
+      const uint64_t rank = rankOf(cookie);
+      if (rank < threshold) {
         return true;
       }
-      if (cookie.lastAccess == threshold && nbAtThreshold != 0) {
+      if (rank == threshold && nbAtThreshold != 0) {
         --nbAtThreshold;
         return true;
       }

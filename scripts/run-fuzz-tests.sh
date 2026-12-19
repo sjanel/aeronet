@@ -22,7 +22,9 @@ trap 'rm -rf "$logs_dir"' EXIT
 
 # Fuzzes the test of a '<executable><tab><Suite.Test>' line, its output in a log file. A crash, an input running for more
 # than 10 s or a process above 2 GiB fails it. With the default quarantine of AddressSanitizer (256 MiB of freed blocks),
-# the zlib states of the WebSocket tests alone reach this limit, and the tests run about half as fast.
+# the zlib states of the WebSocket tests alone reach this limit, and the tests run about half as fast. The stack limit is
+# 256 KiB instead of 128: glaze bounds the nesting of a JSON document at 256 levels, which takes about 130 KiB with
+# AddressSanitizer and the coverage instrumentation.
 # shellcheck disable=SC2317 # called by xargs
 fuzz_one() {
   local exe test name corpus log
@@ -35,6 +37,7 @@ fuzz_one() {
     ASAN_OPTIONS="quarantine_size_mb=32${ASAN_OPTIONS:+:$ASAN_OPTIONS}" \
     UBSAN_OPTIONS='halt_on_error=1 abort_on_error=1 print_stacktrace=1' \
     "$exe" --corpus_database= --fuzz="$test" --fuzz_for="$duration" --time_limit_per_input=10s --rss_limit_mb=2048 \
+    --stack_limit_kb=256 \
     >"$log" 2>&1; then
     echo "PASSED $name $test ($(find "$corpus" -type f | wc -l) corpus inputs)"
   else
