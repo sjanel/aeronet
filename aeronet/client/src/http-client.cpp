@@ -625,10 +625,11 @@ HttpClientErrc HttpClient::establishProxyTunnel(Transport& transport, NativeHand
   RawChars& respBuffer = _responseBuffer;
   respBuffer.clear();
   for (;;) {
-    switch (internal::CheckProxyTunnelResponse(respBuffer)) {
+    const internal::ProxyTunnelResponse response = internal::CheckProxyTunnelResponse(respBuffer);
+    switch (response.status) {
       case internal::ProxyTunnelStatus::Open:
-        // Only the bytes received after the response stay: the origin speaking first (see connectNew()).
-        respBuffer.erase_front(std::string_view(respBuffer).find(http::DoubleCRLF) + http::DoubleCRLF.size());
+        // Only the bytes received after the responses stay: the origin speaking first (see connectNew()).
+        respBuffer.erase_front(response.headSize);
         return HttpClientErrc::noError;
       case internal::ProxyTunnelStatus::Refused:
         return HttpClientErrc::proxyError;

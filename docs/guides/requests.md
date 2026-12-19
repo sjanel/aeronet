@@ -204,23 +204,23 @@ router.setPath(http::Method::POST, "/upload", [](const HttpRequestView& req) {
     return HttpResponse(400, std::string("invalid form: ") + std::string(form.invalidReason()));
   }
   if (const MultipartFormData::Part* file = form.part("file"); file != nullptr && file->hasFilename()) {
-    // *file->filename is the client-side name, file->value the content, file->contentType its type if sent
+    // file->filename is the client-side name, file->value the content, file->contentType its type if sent
   }
   return HttpResponse(204);
 });
 ```
 
-Each part exposes its `name`, an optional `filename` and `contentType`, its `value`, and its own headers (`headers()`, `headerValueOrEmpty()`). `part(name)` returns the first part with that name, `parts(name)` all of them, and `parts()` every part. Never use `filename` as a path on disk without sanitizing it: it is chosen by the client.
+Each part exposes its `name`, an optional `filename` and `contentType`, its `value`, and its own headers (`headers()`, `headerValueOrEmpty()`). `part(name)` returns the first part with that name, `parts(name)` all of them, and `parts()` every part. Never use `filename` as a path on disk without sanitizing it: it is chosen by the client. A form can be copied and moved: the parts of a copy are views of the same body, which must outlive it.
 
 `MultipartFormDataOptions`, passed as a third argument, bounds the parsing:
 
 | Option | Default | Effect |
 | --- | --- | --- |
 | `maxParts` | 128 | Maximum number of parts; 0 disables the check. |
-| `maxHeadersPerPart` | 32 | Maximum number of header lines in a part. |
+| `maxHeadersPerPart` | 32 | Maximum number of header lines in a part; 0 disables the check. |
 | `maxPartSizeBytes` | 32 MiB | Maximum size of a part's content; 0 disables the check. |
 
-A malformed body (missing boundary, part without `Content-Disposition`, exceeded limit) leaves the form invalid, with a reason and no parts: the parser never throws. Quoted boundaries and parameter values, which may contain `;` (`filename="report; v2.txt"`), and the simple RFC 5987 form of `filename*=` are supported. The whole body is buffered first, so `maxBodyBytes` bounds the size of an upload.
+A malformed body (missing boundary, part without `Content-Disposition` or without the empty line ending its headers before the next boundary, exceeded limit) leaves the form invalid, with a reason and no parts: the parser never throws. Quoted boundaries and parameter values, which may contain `;` (`filename="report; v2.txt"`), and the simple RFC 5987 form of `filename*=` are supported. The whole body is buffered first, so `maxBodyBytes` bounds the size of an upload.
 
 ## Expectations
 
@@ -245,5 +245,5 @@ An HTTP/1.0 client cannot receive a `1xx` response: its `100-continue` expectati
 - Chunked bodies and trailers end to end: [tests/http-core_test.cpp](../../tests/http-core_test.cpp).
 - Timeouts of a request received with the previous one (pipelined), counted from its own start: `HttpHeaderTimeout.PartialHeadPipelinedBehindAResponseTimesOut`, `HttpBodyReadTimeout.AppliesToPipelinedRequest`, `HttpReadTimeouts.DoNotCountTheHandlerOfTheRequestPipelinedBefore` and the `HttpRouteTimeout` tests (the latter also for the largest per-route timeout) in [tests/http-core_test.cpp](../../tests/http-core_test.cpp).
 - Chunked bodies received in several reads (byte by byte, large, compressed, async handler), and the limits of their lines: [http-parser_test.cpp](../../aeronet/server/test/http-parser_test.cpp), [http-request-decompression_test.cpp](../../tests/http-request-decompression_test.cpp) and [http-async_test.cpp](../../tests/http-async_test.cpp). The upload throughput is measured by `ChunkedUpload` in [http1-pipeline_bench.cpp](../../benchmarks/internal/http1-pipeline_bench.cpp).
-- Multipart parsing: [multipart-form-data_test.cpp](../../aeronet/server/test/multipart-form-data_test.cpp).
+- Multipart parsing: [multipart-form-data_test.cpp](../../aeronet/server/test/multipart-form-data_test.cpp), and against an RFC 2046 reference in [multipart-form-data_fuzz.cpp](../../fuzz/server/multipart-form-data_fuzz.cpp).
 - `100 Continue` sent only when the body is needed: `HttpExpectContinue` tests in [tests/http-additional_test.cpp](../../tests/http-additional_test.cpp), over HTTP/2 `Http2ProtocolHandler.ExpectContinueIsAnsweredBeforeTheBody` and `Http2ProtocolHandler.FinalStatusKnownFromHeadIsSentWithout100Continue` in [http2-protocol-handler-request_test.cpp](../../aeronet/server/test/http2-protocol-handler-request_test.cpp), `HttpAsyncHandlers.ExpectContinueIsSentWhenTheHandlerWaitsForTheBody` in [tests/http-async_test.cpp](../../tests/http-async_test.cpp), and `WebSocketTest.UpgradeWaitingFor100ContinueIsUpgradedAfterTheBody` in [tests/websocket-integration_test.cpp](../../tests/websocket-integration_test.cpp). Each request of a keep-alive connection gets its own, whatever the previous one: `HttpExpectContinue.EachRequestOfAKeepAliveConnectionIsServedFromItsStart` and `HttpAsyncHandlers.ExpectContinueIsSentForEachRequestOfAKeepAliveConnection`. A response sent before the body is no longer cut by the body read timeout: `HttpExpectContinue.AnswerBeforeBodyIsNotCutByTheBodyReadTimeout`.

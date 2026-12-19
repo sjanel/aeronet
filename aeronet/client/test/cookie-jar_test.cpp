@@ -130,7 +130,7 @@ TEST_F(CookieJarTest, AttributesAreCaseInsensitiveAndTheLastOneWins) {
 }
 
 TEST_F(CookieJarTest, SameSiteValues) {
-  const std::string_view url = "http://example.com/";
+  const std::string_view url = "https://example.com/";
   const auto sameSiteOf = [this, url](std::string_view setCookieValue) {
     jar.clear();
     EXPECT_TRUE(set(url, setCookieValue));
@@ -138,11 +138,22 @@ TEST_F(CookieJarTest, SameSiteValues) {
   };
   EXPECT_EQ(sameSiteOf("a=1; SameSite=Strict"), CookieSameSite::Strict);
   EXPECT_EQ(sameSiteOf("a=1; samesite=LAX"), CookieSameSite::Lax);
-  EXPECT_EQ(sameSiteOf("a=1; SameSite=None"), CookieSameSite::None);
+  EXPECT_EQ(sameSiteOf("a=1; SameSite=None; Secure"), CookieSameSite::None);
   EXPECT_EQ(sameSiteOf("a=1; SameSite=Strict; SameSite=bogus"), CookieSameSite::Default);
   EXPECT_EQ(sameSiteOf("a=1; SameSite=Strict; SameSite=strictly"), CookieSameSite::Default);
   EXPECT_EQ(sameSiteOf("a=1; SameSite=Lax; SameSite="), CookieSameSite::Default);
   EXPECT_EQ(sameSiteOf("a=1"), CookieSameSite::Default);
+}
+
+// A SameSite=None cookie is Secure (RFC 6265bis §5.7 step 19), unlike the cookies without the attribute.
+TEST_F(CookieJarTest, SameSiteNoneRequiresSecure) {
+  EXPECT_FALSE(set("https://example.com/", "a=1; SameSite=None"));
+  EXPECT_FALSE(set("https://example.com/", "a=1; SameSite=Lax; SameSite=none"));
+  EXPECT_TRUE(jar.empty());
+  EXPECT_TRUE(set("https://example.com/", "b=1; SameSite=None; Secure"));
+  EXPECT_TRUE(set("http://example.com/", "c=1; SameSite=None; SameSite=Lax"));
+  EXPECT_TRUE(set("http://example.com/", "d=1; SameSite=bogus"));
+  EXPECT_EQ(header("https://example.com/"), "b=1; c=1; d=1");
 }
 
 TEST_F(CookieJarTest, UnknownAttributesAreIgnored) {
@@ -200,17 +211,17 @@ TEST_F(CookieJarTest, DomainAttribute) {
   EXPECT_EQ(header("http://co.com/"), "g=7");
 }
 
-TEST_F(CookieJarTest, DotDomainMakesAHostOnlyCookie) {
+TEST_F(CookieJarTest, EmptyDomainMakesAHostOnlyCookie) {
   // "Domain=." is an empty domain once its leading dot is removed: the cookie is host-only, as without the attribute.
   EXPECT_TRUE(set("http://example.com/", "a=1; Domain=."));
   EXPECT_TRUE(single().hostOnly);
   EXPECT_EQ(single().domain, "example.com");
-  // As the last Domain attribute, it also cancels a previous one, unlike an empty one, which is ignored.
+  // As the last Domain attribute, it cancels a previous one, and so does an empty one (RFC 6265bis §5.7 step 7).
   EXPECT_TRUE(set("http://www.example.com/", "b=2; Domain=example.com; Domain=."));
   EXPECT_TRUE(set("http://www.example.com/", "c=3; Domain=example.com; Domain="));
-  EXPECT_EQ(header("http://example.com/"), "a=1; c=3");
+  EXPECT_EQ(header("http://example.com/"), "a=1");
   EXPECT_EQ(header("http://www.example.com/"), "b=2; c=3");
-  EXPECT_EQ(header("http://sub.www.example.com/"), "c=3");
+  EXPECT_EQ(header("http://sub.www.example.com/"), "");
 }
 
 TEST_F(CookieJarTest, PublicSuffixHostsOnlyHaveHostOnlyCookies) {
@@ -232,6 +243,14 @@ TEST_F(CookieJarTest, PublicSuffixHostsOnlyHaveHostOnlyCookies) {
     EXPECT_EQ(header(url), "f=6") << url;
     EXPECT_EQ(header("http://example.com/"), "") << url;
   }
+  // An empty label before the public suffix is not registrable: the cookies of such a host are its own, with its own
+  // limit.
+  CookieJar smallJar(100, 1);
+  EXPECT_TRUE(smallJar.setCookie("http://a..com/", "a=1; Domain=a..com", kNow));
+  EXPECT_TRUE(smallJar.setCookie("http://b..com/", "b=1", kNow));
+  EXPECT_TRUE(smallJar.setCookie("http://x..co.uk/", "c=1", kNow));
+  EXPECT_EQ(Names(smallJar), (vector<std::string>{"a", "b", "c"}));
+  smallJar.forEach([](const Cookie& cookie) { EXPECT_TRUE(cookie.hostOnly) << cookie.name; });
 }
 
 // A fully qualified name ends with a dot: its labels are those before it, so that a top-level or a country-code domain
@@ -497,6 +516,11 @@ TEST_F(CookieJarTest, ExpiresYearsAndLimits) {
   EXPECT_EQ(expiryOf("31 Dec 9999 23:59:59"), kNow + std::chrono::days{400});
   // In the past, even far: the cookie is deleted.
   EXPECT_EQ(expiryOf("01 Jan 1601 00:00:00"), SysTimePoint::min());
+  // Not capped at 400 days from the current second, which is less than 400 days from a later time in that second.
+  const SysTimePoint midSecond = kNow + std::chrono::milliseconds{500};
+  jar.clear();
+  EXPECT_TRUE(set(url, "a=1; Expires=12 Dec 2027 12:00:00", midSecond));  // kNow + 400 days
+  EXPECT_EQ(single().expiry, kNow + std::chrono::days{400});
   EXPECT_TRUE(set(url, "a=1"));
   EXPECT_TRUE(set(url, "a=1; Expires=Thu, 01 Jan 1970 00:00:00 GMT"));
   EXPECT_TRUE(jar.empty());
@@ -543,6 +567,12 @@ TEST_F(CookieJarTest, HttpUrlsCannotShadowSecureCookies) {
   EXPECT_TRUE(set("http://www.example.com/", "other=1"));
   EXPECT_TRUE(set("https://www.example.com/", "session=fine"));
   EXPECT_EQ(jar.size(), 6U);
+
+  // An expired Secure cookie, not removed yet, no longer exists.
+  jar.clear();
+  EXPECT_TRUE(set("https://example.com/", "expired=secure; Secure; Max-Age=1"));
+  EXPECT_TRUE(set("http://example.com/", "expired=fine", kNow + std::chrono::seconds{1}));
+  EXPECT_EQ(header("http://example.com/", kNow + std::chrono::seconds{1}), "expired=fine");
 
   jar.clear();
   EXPECT_TRUE(set("https://example.com/admin/x", "session=secure; Secure; Path=/admin"));
@@ -600,6 +630,29 @@ TEST_F(CookieJarTest, EvictsLeastRecentlyUsedCookiesOfADomain) {
   // Another domain is not concerned.
   EXPECT_TRUE(smallJar.setCookie("http://other.com/", "o=1", kNow));
   EXPECT_EQ(smallJar.size(), 10U);
+}
+
+// An http URL cannot evict the Secure cookies of a site by setting many cookies (RFC 6265bis §5.7).
+TEST_F(CookieJarTest, EvictsSecureCookiesOfADomainLast) {
+  CookieJar smallJar(100, 4);
+  EXPECT_TRUE(smallJar.setCookie("https://example.com/", "s1=1; Secure", kNow));
+  EXPECT_TRUE(smallJar.setCookie("https://example.com/", "s2=1; Secure", kNow));
+  for (int idx = 0; idx < 4; ++idx) {
+    EXPECT_TRUE(smallJar.setCookie("http://example.com/", "n" + std::to_string(idx) + "=1", kNow));
+  }
+  EXPECT_EQ(smallJar.cookieHeader("https://example.com/", kNow), "s1=1; s2=1; n2=1; n3=1");
+  // Then the least recently used Secure ones, when no other remains.
+  for (int idx = 3; idx < 6; ++idx) {
+    EXPECT_TRUE(smallJar.setCookie("https://example.com/", "s" + std::to_string(idx) + "=1; Secure", kNow));
+  }
+  EXPECT_EQ(smallJar.cookieHeader("https://example.com/", kNow), "s2=1; s3=1; s4=1; s5=1");
+  // The jar limit evicts the least recently used cookies, Secure or not.
+  CookieJar tinyJar(2, 2);
+  EXPECT_TRUE(tinyJar.setCookie("https://example.com/", "s=1; Secure", kNow));
+  EXPECT_TRUE(tinyJar.setCookie("http://other.com/", "a=1", kNow));
+  EXPECT_TRUE(tinyJar.setCookie("http://third.com/", "b=1", kNow));
+  EXPECT_EQ(tinyJar.size(), 2U);
+  EXPECT_EQ(tinyJar.cookieHeader("https://example.com/", kNow), "");
 }
 
 TEST_F(CookieJarTest, EvictsExpiredCookiesFirst) {
@@ -713,6 +766,10 @@ TEST_F(CookieJarTest, InvalidUrlsThrow) {
   EXPECT_THROW(set("ftp://example.com/", "a=1"), std::invalid_argument);
   EXPECT_THROW(set("example.com", "a=1"), std::invalid_argument);
   EXPECT_THROW(static_cast<void>(header("http:///path")), std::invalid_argument);
+  // The URLs that HttpClient refuses.
+  EXPECT_THROW(set("http://a b/", "a=1"), std::invalid_argument);
+  EXPECT_THROW(set("http://example.com/a b", "a=1"), std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(header("http://example.com:0/")), std::invalid_argument);
   EXPECT_TRUE(jar.empty());
 }
 
@@ -769,6 +826,29 @@ TEST_F(CookieJarTest, ScriptsCannotCreateReplaceOrDeleteHttpOnlyCookies) {
   // An HTTP response can still replace it.
   EXPECT_TRUE(set("https://example.com/", "session=new; Path=/; HttpOnly"));
   EXPECT_EQ(header("https://example.com/"), "session=new");
+  // Once it expired, it no longer exists, even not removed yet.
+  EXPECT_TRUE(set("https://example.com/", "session=new; Path=/; HttpOnly; Max-Age=1"));
+  const SysTimePoint later = kNow + std::chrono::seconds{1};
+  EXPECT_TRUE(jar.setDocumentCookie("https://example.com/", "session=mine; Path=/", later));
+  EXPECT_EQ(header("https://example.com/", later), "session=mine");
+}
+
+// A cookie set again once expired, not removed yet, is a new one: after the cookies of its path in the Cookie header.
+TEST_F(CookieJarTest, ExpiredCookieSetAgainIsANewOne) {
+  EXPECT_TRUE(set("http://example.com/", "a=1; Max-Age=1"));
+  EXPECT_TRUE(set("http://example.com/", "b=1"));
+  const SysTimePoint later = kNow + std::chrono::seconds{1};
+  EXPECT_TRUE(set("http://example.com/", "a=2", later));
+  EXPECT_EQ(header("http://example.com/", later), "b=1; a=2");
+  EXPECT_EQ(jar.size(), 2U);
+  // Deleting it removes it too.
+  EXPECT_TRUE(set("http://example.com/", "b=1; Max-Age=1", later));
+  EXPECT_TRUE(set("http://example.com/", "b=; Max-Age=0", later + std::chrono::seconds{1}));
+  EXPECT_EQ(Names(jar), (vector<std::string>{"a"}));
+  // The last cookie of a domain, deleted once expired, takes its domain away.
+  EXPECT_TRUE(set("http://other.com/", "o=1; Max-Age=1"));
+  EXPECT_TRUE(set("http://other.com/", "o=; Max-Age=0", later));
+  EXPECT_EQ(Names(jar), (vector<std::string>{"a"}));
 }
 
 }  // namespace

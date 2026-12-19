@@ -8,6 +8,8 @@
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <openssl/obj_mac.h>
+#include <openssl/objects.h>
 #include <openssl/param_build.h>
 #include <openssl/params.h>
 #include <openssl/pem.h>
@@ -127,8 +129,14 @@ using EcdsaSigPtr = std::unique_ptr<ECDSA_SIG, EcdsaSigDeleter>;
   }
 }
 
+// A value of a JWK without its '=' padding, tolerated there (a token segment has none: B64UrlDecode() rejects it).
+[[nodiscard]] std::string_view WithoutPadding(std::string_view in) {
+  return in.substr(0, in.find_last_not_of('=') + 1U);
+}
+
 [[nodiscard]] bool DecodeB64Url(std::string_view in, RawChars& out) {
   assert(out.empty());
+  in = WithoutPadding(in);
   out.reserve(B64UrlMaxDecodedLen(in.size()));
   std::size_t outLen = B64UrlDecode(in, out.data());
   if (outLen + 1UL == 0) {
@@ -147,6 +155,8 @@ struct DecodeUrlsResult {
 [[nodiscard]] DecodeUrlsResult DecodeB64Urls(std::string_view in1, std::string_view in2, RawChars& out) {
   assert(out.empty());
   DecodeUrlsResult result;
+  in1 = WithoutPadding(in1);
+  in2 = WithoutPadding(in2);
   out.reserve(B64UrlMaxDecodedLen(in1.size()) + B64UrlMaxDecodedLen(in2.size()));
   std::size_t outLen = B64UrlDecode(in1, out.data());
   if (outLen + 1UL == 0) {
@@ -318,9 +328,28 @@ namespace {
     case EVP_PKEY_RSA_PSS:
       out = JwtKey::KeyFamily::Rsa;
       return true;
-    case EVP_PKEY_EC:
-      out = JwtKey::KeyFamily::Ec;
-      return true;
+    case EVP_PKEY_EC: {
+      // The curve of the key: only those of ES256, ES384 and ES512. A curve of explicit parameters has no name.
+      char groupName[32];
+      std::size_t groupNameLen = 0;
+      const int curve = ::EVP_PKEY_get_utf8_string_param(pkey, OSSL_PKEY_PARAM_GROUP_NAME, groupName, sizeof(groupName),
+                                                         &groupNameLen) == 1
+                            ? ::OBJ_sn2nid(groupName)
+                            : NID_undef;
+      switch (curve) {
+        case NID_X9_62_prime256v1:
+          out = JwtKey::KeyFamily::EcP256;
+          return true;
+        case NID_secp384r1:
+          out = JwtKey::KeyFamily::EcP384;
+          return true;
+        case NID_secp521r1:
+          out = JwtKey::KeyFamily::EcP521;
+          return true;
+        default:
+          return false;
+      }
+    }
     case EVP_PKEY_ED25519:
       out = JwtKey::KeyFamily::Ed25519;
       return true;
@@ -399,7 +428,7 @@ JwtKey JwtKey::FromPem(std::string_view pem) {
   }
   ret.pKey = static_cast<void*>(pKey);
   if (!FamilyOf(pKey, ret.family)) {
-    log::warn("JWT: unsupported PEM key type (only RSA, EC and Ed25519 are supported)");
+    log::warn("JWT: unsupported PEM key type (only RSA, EC P-256, P-384, P-521 and Ed25519 are supported)");
     return ret;
   }
   return ret;
@@ -446,15 +475,19 @@ JwtKey JwtKey::FromJwkDoc(const jwt_detail::JwkDocView& doc) {
     }
     std::size_t coord;
     GroupName groupName;
+    KeyFamily family;
     if (doc.crv == "P-256") {
       std::memcpy(groupName.data, "P-256", sizeof(groupName.data));
       coord = 32;
+      family = KeyFamily::EcP256;
     } else if (doc.crv == "P-384") {
       std::memcpy(groupName.data, "P-384", sizeof(groupName.data));
       coord = 48;
+      family = KeyFamily::EcP384;
     } else if (doc.crv == "P-521") {
       std::memcpy(groupName.data, "P-521", sizeof(groupName.data));
       coord = 66;
+      family = KeyFamily::EcP521;
     } else {
       log::warn("JWT: unsupported EC curve in JWK");
       return ret;
@@ -464,7 +497,7 @@ JwtKey JwtKey::FromJwkDoc(const jwt_detail::JwkDocView& doc) {
       log::warn("JWT: failed to build EC public key from JWK");
       return ret;
     }
-    ret.family = KeyFamily::Ec;
+    ret.family = family;
   } else if (doc.kty == "OKP") {
     RawChars pub;
     if (doc.crv != "Ed25519" || !DecodeB64Url(doc.x, pub)) {
@@ -493,8 +526,12 @@ bool JwtKey::matchesFamily(JwtAlgorithm alg) const noexcept {
       return IsHmac(alg);
     case KeyFamily::Rsa:
       return IsRsaPkcs1(alg) || IsPss(alg);
-    case KeyFamily::Ec:
-      return IsEcdsa(alg);
+    case KeyFamily::EcP256:
+      return alg == JwtAlgorithm::ES256;
+    case KeyFamily::EcP384:
+      return alg == JwtAlgorithm::ES384;
+    case KeyFamily::EcP521:
+      return alg == JwtAlgorithm::ES512;
     default:
       assert(family == KeyFamily::Ed25519);
       return alg == JwtAlgorithm::EdDSA;
@@ -550,7 +587,7 @@ bool JwtKey::sign(JwtAlgorithm alg, std::string_view signingInput, RawChars& out
     return {};
   }
   sig.setSize(static_cast<RawChars::size_type>(sigLen));
-  if (family == KeyFamily::Ec) {
+  if (IsEcdsa(alg)) {
     return EcdsaDerToRaw(alg, sig, out);
   }
   out.append(sig);
@@ -588,7 +625,7 @@ bool JwtKey::verify(JwtAlgorithm alg, std::string_view signingInput, std::string
   }
 
   RawChars der;
-  if (family == KeyFamily::Ec) {
+  if (IsEcdsa(alg)) {
     if (!EcdsaRawToDer(alg, signature, der)) {
       return {};
     }

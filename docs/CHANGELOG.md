@@ -14,6 +14,7 @@ All notable changes to aeronet are documented in this file.
 - **`HttpServerConfig::withGlobalHeaders()` no longer throws for more than 256 headers**: `validate()` does, when the server is constructed. It now takes any range (or iterator pair) of `http::Header` or `http::HeaderView` instead of a `std::span<const http::Header>`, as `HttpClientConfig::withGlobalHeaders()` and `addGlobalHeader()` do (the client one never threw). See [Global headers](guides/responses.md#global-headers) and the [client configuration](reference/client-configuration.md).
 - **`aeronet::flat_hash_map` is replaced by `aeronet::HashMap`** (`aeronet/hash-map.hpp`, the `HashMap` of amc), also in `TelemetryConfig::HistogramBoundariesMap`: its elements are `std::pair<const K, V>`, iterated in insertion order until an erasure.
 - **Web pages: `Element.attributes` is a live list of `Attr` objects**, as in browsers, instead of an array: scripts given to `WebPage::evaluate()` need `Array.from(element.attributes)` before `map()`. See [What the scripts can use](modules/web.md#what-the-scripts-can-use).
+- **`B64UrlDecode()` is strict**: it refuses `=` padding, a length of 4n+1 and unused bits that are not zero, so that a byte sequence has a single encoding. See [Security posture](modules/jwt.md#security-posture).
 - **Web pages: the `value` and `checked` that the scripts set no longer change the attributes of the controls**, as in browsers: `outerHTML`, `[value=...]`, `[checked]` and `attribute("value")` in C++ keep the initial ones. Read them with `WebPage::evaluate()`, or `:checked` in the selectors of the scripts and in `untilSelector`. See [What the scripts can use](modules/web.md#what-the-scripts-can-use).
 
 ### New features
@@ -84,6 +85,17 @@ Found by the new fuzz tests, and by a review of their fixes.
 - **WebSocket: a compressed message of at most `maxMessageSize` is always accepted** (server and client): an incompressible one, larger once compressed, failed the connection with `1009`. See [Configuration](protocols/websocket.md#configuration).
 - **`keepAliveTimeout` no longer counts the time spent by the handlers**: after a synchronous handler shorter than the timeout, the client only had the rest of it to send its next request, and a slow one pipelined behind an async handler closed the connection right after its response. See [Connections and keep-alive](guides/server-lifecycle.md#connections-and-keep-alive).
 - **`stop()` no longer reads out of bounds when a connection arrives while a handler blocks the event loop** (Linux): the event of the listening socket, closed by `stop()`, was taken for the one of a connection, which could crash the server. See [Stopping](guides/server-lifecycle.md#stopping).
+- **`MultipartFormData` can be copied and moved**: the parts of a moved form read their headers from the destroyed one, and a copy assignment did not compile. See [Forms and file uploads](guides/requests.md#forms-and-file-uploads).
+- **`MultipartFormData`: the headers of a part end at its first empty line, before the next boundary**: the parser looked for it in the next parts, so a boundary holding `:` could make a part swallow the next one. An invalid form no longer keeps the parts parsed before its error. See [Forms and file uploads](guides/requests.md#forms-and-file-uploads).
+- **JWT: a token has a single encoding**: `=` padding, or a last character of a segment with unused bits set, fails with `Malformed`, so that a signed token cannot be written in several ways. See [Security posture](modules/jwt.md#security-posture).
+- **JWT: an EC key only verifies the algorithm of its curve** (`ES256` for P-256, `ES384` for P-384, `ES512` for P-521, RFC 7518 §3.4), and a key of another curve (`secp256k1`) is invalid: any `ES*` algorithm was accepted with any curve. See [Keys and algorithms](modules/jwt.md#keys-and-algorithms).
+- **JWT: the header parameters that aeronet does not use (`x5t`, `cty`...) are ignored** (RFC 7515 §4): such a token failed with `Malformed`. See [Security posture](modules/jwt.md#security-posture).
+- **JWT: a NumericDate beyond 64 bits (`1e300`) counts as ±2^53 seconds**: its conversion was undefined behavior, which could take a token valid forever for an expired one. See [Claim validation](modules/jwt.md#claim-validation).
+- **HTTP client: a forward proxy may send interim `1xx` responses before the `2xx` opening a `CONNECT` tunnel** (RFC 9110 §15.2), which failed with `proxyError`. Its response heads are limited to 8 KiB whatever the reads. See [Forward proxy](modules/http-client.md#forward-proxy).
+- **HTTP client: a URL whose brackets do not hold an IPv6 address (`http://[:]/`, `http://[1:::2]/`) is invalid**: it was requested with a `Host` that servers refuse with `400`. See [Requests](modules/http-client.md#requests).
+- **HTTP client: an IPv6 URL through a cleartext forward proxy is sent as `http://[::1]:8080/path`**: the brackets were missing, and the request was refused. `originKey()` has them too. See [Forward proxy](modules/http-client.md#forward-proxy).
+- **HTTP client: an `http` URL can no longer evict the `Secure` cookies of a domain by setting many cookies**: the non-secure cookies of a full domain are evicted first (RFC 6265bis §5.7). See [Cookies](modules/http-client.md#cookies).
+- **HTTP client: the cookie jar follows RFC 6265bis**: a `SameSite=None` cookie without `Secure` is refused, an empty last `Domain` attribute makes the cookie host-only, and an expired cookie not removed yet no longer prevents an `http` URL or a script from setting one of its name. `CookieJar` throws `std::invalid_argument` for the URLs that `HttpClient` refuses. See [Cookies](modules/http-client.md#cookies).
 
 ### Performance
 
@@ -93,7 +105,7 @@ Found by the new fuzz tests, and by a review of their fixes.
 ### Others
 
 - **Dependencies**: amc 2.8.1 to 2.9.0, whose hash maps replace the vendored `flat_hash_map` (no license).
-- **Fuzz tests** with [FuzzTest](https://github.com/google/fuzztest): new `AERONET_BUILD_FUZZ_TESTS` option (Clang on Linux), run briefly by CI and for longer every night: HTTP/2 frame header, HTTP/1.1 request heads, the whole HTTP/1.1 pipeline served in memory, the client response parser, WebSocket frames, connections, compression and handshakes. See [Fuzzing](development/testing.md#fuzzing).
+- **Fuzz tests** with [FuzzTest](https://github.com/google/fuzztest): new `AERONET_BUILD_FUZZ_TESTS` option (Clang on Linux), run briefly by CI and for longer every night: HTTP/2 frame header, HTTP/1.1 request heads, the whole HTTP/1.1 pipeline served in memory, the client response parser, WebSocket frames, connections, compression and handshakes, multipart forms, static file ranges and preconditions, JWT, the client URLs, proxy tunnels and cookie jar. See [Fuzzing](development/testing.md#fuzzing).
 
 ## [1.8.0] - 2026-12-04
 

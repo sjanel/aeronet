@@ -4,6 +4,7 @@
 #include <string_view>
 #include <utility>
 
+#include "aeronet/base64.hpp"
 #include "aeronet/jwt-algorithm.hpp"
 #include "aeronet/jwt-error.hpp"
 #include "aeronet/jwt-key.hpp"
@@ -21,6 +22,12 @@ JwtVerifyOptions NoTemporal() {
   opts.validateExpiration = false;
   opts.validateNotBefore = false;
   return opts;
+}
+
+std::string B64Url(std::string_view in) {
+  std::string out(B64UrlEncodedLen(in.size()), '\0');
+  B64UrlEncode(in, out.data());
+  return out;
 }
 
 DecodedJwt Decode(std::string_view token, const JwtKey& key) {
@@ -105,6 +112,27 @@ TEST(JwtRoundTrip, Ecdsa) {
     std::string token2 = Jwt::encode(kClaims, JwtKey::FromPem(ec.privatePem), tc.alg);
     EXPECT_TRUE(Jwt::tryDecode(token2, JwtKey::FromPem(ec.publicPem), NoTemporal(), err).valid());
   }
+}
+
+// ES256, ES384 and ES512 each name a curve (RFC 7518 §3.4): a key of another curve neither signs nor verifies their
+// tokens.
+TEST(JwtRoundTrip, EcdsaAlgorithmOfAnotherCurve) {
+  const test::TestKey p256 = test::GenerateEc("P-256");
+  EXPECT_TRUE(Jwt::encode(kClaims, JwtKey::FromPem(p256.privatePem), JwtAlgorithm::ES384).empty());
+
+  // An ES384 token signed by the P-256 key, with SHA-384.
+  const std::string signingInput = B64Url(R"({"alg":"ES384"})") + "." + B64Url(kClaims);
+  const std::string token = signingInput + "." + B64Url(test::EcdsaSign(p256.privatePem, "SHA384", 48, signingInput));
+  JwtError err = JwtError::None;
+  EXPECT_FALSE(Jwt::tryDecode(token, JwtKey::FromPem(p256.publicPem), NoTemporal(), err).valid());
+  EXPECT_EQ(err, JwtError::KeyMismatch);
+  EXPECT_FALSE(Jwt::tryDecode(token, JwtKey::FromJwk(p256.jwk), NoTemporal(), err).valid());
+  EXPECT_EQ(err, JwtError::KeyMismatch);
+}
+
+// Only the curves of ES256, ES384 and ES512.
+TEST(JwtRoundTrip, EcdsaKeyOfAnotherCurveInvalid) {
+  EXPECT_FALSE(JwtKey::FromPem(test::GenerateEc("secp256k1").publicPem).valid());
 }
 
 TEST(JwtRoundTrip, EdDsa) {

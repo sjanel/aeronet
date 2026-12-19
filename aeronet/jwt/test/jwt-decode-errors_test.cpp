@@ -75,6 +75,33 @@ TEST(JwtDecodeErrors, CritHeaderRejected) {
   EXPECT_EQ(DecodeErr(token, JwtKey::Hmac("secret")), JwtError::Malformed);
 }
 
+// The header parameters not understood are ignored (RFC 7515 §4): Microsoft Entra ID tokens carry "x5t".
+TEST(JwtDecodeErrors, UnknownHeaderParametersIgnored) {
+  const std::string signingInput =
+      B64Url(R"({"typ":"JWT","alg":"HS256","x5t":"nOo3ZDrODXEK1jKWhXslHR_KXEg","cty":"JWT","x":[1,{}]})") + "." +
+      B64Url(R"({"sub":"s"})");
+  JwtError err = JwtError::None;
+  const DecodedJwt decoded =
+      Jwt::tryDecode(signingInput + "." + HmacSig("secret", signingInput), JwtKey::Hmac("secret"), NoTemporal(), err);
+  ASSERT_TRUE(decoded.valid()) << ToString(err);
+  EXPECT_EQ(decoded.subject(), "s");
+}
+
+// A token has a single encoding (RFC 7515 §2): its signature padded, or with other unused bits in its last character,
+// does not verify.
+TEST(JwtDecodeErrors, OtherEncodingsOfTheSignatureRejected) {
+  const JwtKey key = JwtKey::Hmac("secret");
+  const std::string token = Jwt::encode(R"({"sub":"s"})", key, JwtAlgorithm::HS256);
+  JwtError err = JwtError::None;
+  ASSERT_TRUE(Jwt::tryDecode(token, key, NoTemporal(), err).valid());
+  // 32 bytes: 43 characters, the last one with 2 unused bits.
+  std::string otherBits = token;
+  static constexpr std::string_view kAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  otherBits.back() = kAlphabet[kAlphabet.find(otherBits.back()) ^ 1U];
+  EXPECT_EQ(DecodeErr(otherBits, key, NoTemporal()), JwtError::Malformed);
+  EXPECT_EQ(DecodeErr(token + "=", key, NoTemporal()), JwtError::Malformed);
+}
+
 TEST(JwtDecodeErrors, HeaderNotBase64OrNotObject) {
   JwtKey key = JwtKey::Hmac("secret");
   EXPECT_EQ(DecodeErr("@@@.{}.x", key), JwtError::Malformed);  // invalid base64url header

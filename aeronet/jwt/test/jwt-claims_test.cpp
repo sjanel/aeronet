@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -145,6 +146,21 @@ TEST(JwtClaims, TimeAccessors) {
   EXPECT_EQ(decoded.expiresAt(), 9999);  // NumericDate (seconds since epoch), 0 == absent
   EXPECT_EQ(decoded.notBefore(), 1500);
   EXPECT_EQ(decoded.issuedAt(), 1000);
+}
+
+// A NumericDate beyond +-2^53 s saturates: a far exp does not expire, a far nbf is not reached.
+TEST(JwtClaims, NumericDatesBeyondTheRangeSaturate) {
+  JwtVerifyOptions opts;
+  opts.clock = FixedNow();
+  JwtError err = JwtError::None;
+  auto decoded = Jwt::tryDecode(Sign(R"({"exp":1e300,"nbf":-1e300,"iat":9.3e18})"), Key(), opts, err);
+  ASSERT_TRUE(decoded.valid()) << ToString(err);
+  EXPECT_EQ(decoded.expiresAt(), int64_t{1} << 53);
+  EXPECT_EQ(decoded.notBefore(), -(int64_t{1} << 53));
+  EXPECT_EQ(decoded.issuedAt(), int64_t{1} << 53);
+  decoded = Jwt::tryDecode(Sign(R"({"nbf":1e19})"), Key(), opts, err);
+  EXPECT_FALSE(decoded.valid());
+  EXPECT_EQ(err, JwtError::NotYetValid);
 }
 
 TEST(JwtClaims, CustomClaimsAvailableViaPayloadJson) {

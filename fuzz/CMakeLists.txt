@@ -33,17 +33,35 @@ endif()
 aeronet_add_fuzz_test(http1-request-head_fuzz http1/http1-request-head_fuzz.cpp
                       LIBRARIES aeronet_http aeronet_basic_test_support)
 
+if(AERONET_ENABLE_HTTP_SERVER)
+  aeronet_add_fuzz_test(multipart-form-data_fuzz server/multipart-form-data_fuzz.cpp LIBRARIES aeronet_server)
+  aeronet_add_fuzz_test(static-file-range_fuzz server/static-file-range_fuzz.cpp
+                        LIBRARIES aeronet_server aeronet_basic_test_support)
+endif()
+
+if(AERONET_ENABLE_JWT)
+  find_package(OpenSSL REQUIRED)
+  aeronet_add_fuzz_test(jwt_fuzz jwt/jwt_fuzz.cpp LIBRARIES aeronet_jwt OpenSSL::Crypto)
+  # The key generation of the unit tests (jwt-test-keys.hpp).
+  target_include_directories(jwt_fuzz PRIVATE ${PROJECT_SOURCE_DIR}/aeronet/jwt/test)
+endif()
+
 if(AERONET_ENABLE_HTTP_CLIENT)
   aeronet_add_fuzz_test(http1-response-parser_fuzz http1/http1-response-parser_fuzz.cpp
                         LIBRARIES aeronet_client aeronet_test_support)
-  set(_http1_response_parser_fuzz_tests http1-response-parser_fuzz)
+  aeronet_add_fuzz_test(proxy-tunnel_fuzz client/proxy-tunnel_fuzz.cpp LIBRARIES aeronet_client)
+  aeronet_add_fuzz_test(cookie-jar_fuzz client/cookie-jar_fuzz.cpp LIBRARIES aeronet_client)
+  # The requests of the client, parsed by the server.
+  aeronet_add_fuzz_test(request-url_fuzz client/request-url_fuzz.cpp
+                        LIBRARIES aeronet_client aeronet_http aeronet_basic_test_support)
+  set(_http1_response_parser_fuzz_tests http1-response-parser_fuzz proxy-tunnel_fuzz)
   if(AERONET_ENABLE_HTTP_SERVER)
     # The server answers in memory (Http1ProtocolLoopback), its responses parsed by the client.
     aeronet_add_fuzz_test(http1-pipeline_fuzz http1/http1-pipeline_fuzz.cpp
                           LIBRARIES aeronet_protocol_loopback aeronet_client)
     list(APPEND _http1_response_parser_fuzz_tests http1-pipeline_fuzz)
   endif()
-  # Http1ResponseParser is internal to the client library.
+  # Http1ResponseParser and the proxy tunnel are internal to the client library.
   foreach(_target IN LISTS _http1_response_parser_fuzz_tests)
     target_include_directories(${_target} PRIVATE ${PROJECT_SOURCE_DIR}/aeronet/client/src)
   endforeach()

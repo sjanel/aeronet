@@ -124,9 +124,14 @@ TEST(Base64Url, DecodeRfcVectors) {
   EXPECT_EQ(Decode("Zm9vYmFy"), "foobar");
 }
 
-TEST(Base64Url, DecodeToleratesPadding) {
-  EXPECT_EQ(Decode("Zg=="), "f");
-  EXPECT_EQ(Decode("Zm8="), "fo");
+// A byte sequence has a single encoding: no padding, the unused bits of the last character zero (RFC 4648 §3.5).
+TEST(Base64Url, DecodeRejectsPaddingAndOtherEncodings) {
+  EXPECT_THROW(Decode("Zg=="), std::invalid_argument);
+  EXPECT_THROW(Decode("Zm8="), std::invalid_argument);
+  EXPECT_THROW(Decode("===="), std::invalid_argument);
+  EXPECT_THROW(Decode("Zh"), std::invalid_argument);   // "Zg" with an unused bit set
+  EXPECT_THROW(Decode("Zm9"), std::invalid_argument);  // "Zm8" likewise
+  EXPECT_EQ(Decode("Zm8"), "fo");
 }
 
 TEST(Base64Url, DecodeRejectsInvalidAlphabet) {
@@ -147,7 +152,8 @@ TEST(Base64Url, DecodeAcceptsEveryAlphabetSymbol) {
   EXPECT_EQ(Decode("TQ"), "M");     // 'T','Q' upper-case
   EXPECT_EQ(Decode("bQ"), "m");     // lower-case
   EXPECT_EQ(Decode("MDk"), "09");   // digits
-  EXPECT_EQ(Decode("-_"), "\xFB");  // '-' and '_'
+  EXPECT_EQ(Decode("-w"), "\xFB");  // '-'
+  EXPECT_EQ(Decode("_w"), "\xFF");  // '_'
 }
 
 }  // namespace aeronet

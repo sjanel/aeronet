@@ -261,6 +261,12 @@ TEST_F(HttpRequestTest, IsValidUrlMatchesMakeRequest) {
            std::string("http://[example.com]/"),
            std::string("http://[::1%25eth0]/"),
            std::string("http://[::g]/"),
+           // Not an IPv6 address (RFC 3986 §3.2.2), as the server would answer 400 for its Host.
+           std::string("http://[:]/"),
+           std::string("http://[1:::2]/"),
+           std::string("http://[1:2:3:4:5:6:7:8:9]/"),
+           std::string("http://[::12345]/"),
+           std::string("http://[::256.0.0.1]/"),
        }) {
     EXPECT_FALSE(HttpRequest::IsValidUrl(url)) << url.substr(0, 64);
     EXPECT_THROW(static_cast<void>(makeRequest(http::Method::GET, url)), std::invalid_argument) << url.substr(0, 64);
@@ -322,6 +328,17 @@ TEST_F(HttpRequestTest, ConstructorWithProxy) {
     EXPECT_EQ(req.headerValueOrEmpty(http::ContentType), "text/plain");
     EXPECT_EQ(req.bodyInMemory(), "payload");
   }
+}
+
+TEST_F(HttpRequestTest, ConstructorWithProxyBracketsIpv6Host) {
+  config.withProxy("http://proxy.example.com:8080");
+
+  auto req = makeRequest(http::Method::GET, "http://[::1]:8080/p");
+  EXPECT_EQ(req.host(), "::1");
+  EXPECT_EQ(req.port(), 8080);
+  EXPECT_EQ(req.target(), "http://[::1]:8080/p");
+  EXPECT_EQ(req.originKey(), "http://[::1]:8080");
+  EXPECT_EQ(req.headerValueOrEmpty(http::Host), "[::1]:8080");
 }
 
 TEST_F(HttpRequestTest, ConstructorRejectsEmptyTarget) {
