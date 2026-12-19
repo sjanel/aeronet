@@ -991,9 +991,10 @@ TEST(HttpContentLength, PerRouteTimeoutClosesStaleRequest) {
   test::ClientConnection cc(ts.port());
   std::string req = "POST /slow-route HTTP/1.1\r\nhost: x\r\ncontent-length: 100\r\nconnection: close\r\n\r\n";
   test::sendAll(cc.fd(), req);
-  // Wait for the per-route deadline to expire and the sweep to close the connection
-  std::string resp = test::recvWithTimeout(cc.fd(), std::chrono::milliseconds{500});
-  EXPECT_TRUE(resp.contains("408")) << resp;
+  // Wait for the per-route deadline to expire and the sweep to answer 408 and close the connection. The wait ends with
+  // the close: its bound only matters on a loaded runner, where the event loop may not run for hundreds of ms.
+  std::string resp = test::recvUntilClosed(cc.fd(), std::chrono::seconds{5});
+  EXPECT_TRUE(resp.starts_with("HTTP/1.1 408")) << resp;
 }
 
 // The per-route deadline counts from the reception of the head: the body bytes received meanwhile do not push it back.
