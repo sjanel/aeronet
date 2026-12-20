@@ -139,7 +139,11 @@ class OtlpHttpSpanSink final : public SpanBatchSink {
   static google::protobuf::UnknownField* AddResourceSpansField(ExportTraceServiceRequest& request) {
     google::protobuf::UnknownFieldSet& unknownFields =
         *ExportTraceServiceRequest::GetReflection()->MutableUnknownFields(&request);
-    unknownFields.AddLengthDelimited(kExportTraceServiceRequestResourceSpans, std::string{});
+    // A string literal, not std::string{}: recent protobuf versions take a std::string rvalue in a template
+    // (template <int&...>) that clang >= 19 and GCC mangle differently, so a clang build would not link with a
+    // libprotobuf built by GCC (Fedora). The literal selects the non-template string_view overload there, and the
+    // const std::string& one in protobuf 3.21.
+    unknownFields.AddLengthDelimited(kExportTraceServiceRequestResourceSpans, "");
     return unknownFields.mutable_field(0);
   }
 

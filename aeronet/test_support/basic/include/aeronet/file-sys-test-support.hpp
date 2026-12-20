@@ -151,8 +151,10 @@ extern "C" ssize_t read(int __fd, void* __buf, size_t __nbytes) {
   return real_read(__fd, __buf, __nbytes);
 }
 
+// Not noexcept, as the other overrides: glibc declares lseek noexcept, musl does not, and Clang refuses a definition
+// adding noexcept (it accepts one without it after the noexcept declaration of a C function in a system header).
 // NOLINTNEXTLINE(bugprone-reserved-identifier,clang-diagnostic-reserved-identifier)
-extern "C" off_t lseek(int __fd, off_t __offset, int __whence) noexcept {
+extern "C" off_t lseek(int __fd, off_t __offset, int __whence) {
   using LseekFn = off_t (*)(int, off_t, int);
   static LseekFn real_lseek = reinterpret_cast<LseekFn>(dlsym(RTLD_NEXT, "lseek"));
   if (real_lseek == nullptr) {

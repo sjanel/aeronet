@@ -154,7 +154,9 @@ DEBUGINFOD_URLS="" llvm-cov-"$VERSION" show --format=html \
 
 if [[ "$AERONET_COVERAGE_MODE" == ram ]]; then
     # The tmpfs disappears with this script: keep the report (only written file on the SSD)
+    # build-coverage/ of the checkout only exists after a run in "ssd" mode
     rm -rf "$REPORT_DIR"
+    mkdir -p "$(dirname "$REPORT_DIR")"
     cp -r coverage-report "$REPORT_DIR"
 fi
 echo ""
