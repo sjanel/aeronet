@@ -20,7 +20,7 @@ jobs:
     # Compiler, build type, then the names of the enabled options (a name referencing the matrix replaces the
     # positional value list GitHub appends by default).
     name: >-
-      ubuntu x86_64 (${{ matrix.compiler }} ${{ matrix.build }}${{ matrix.features == 'ON' && ', features' || '' }}${{ matrix.client == 'ON' && ', client' || '' }}${{ matrix.server == 'ON' && ', server' || '' }}${{ matrix.asan == 'ON' && ', asan' || '' }}${{ matrix.tsan == 'ON' && ', tsan' || '' }}${{ matrix.shared == 'ON' && ', shared' || '' }}${{ matrix.unity == 'ON' && ', unity' || '' }}${{ matrix.fuzz == 'ON' && ', fuzz' || '' }}${{ matrix.protobuf && format(', protobuf-{0}', matrix.protobuf) || '' }})
+      ubuntu x86_64 (${{ matrix.compiler }} ${{ matrix.build }}${{ matrix.features == 'ON' && ', features' || '' }}${{ matrix.client == 'ON' && ', client' || '' }}${{ matrix.server == 'ON' && ', server' || '' }}${{ matrix.asan == 'ON' && ', asan' || '' }}${{ matrix.tsan == 'ON' && ', tsan' || '' }}${{ matrix.shared == 'ON' && ', shared' || '' }}${{ matrix.unity == 'ON' && ', unity' || '' }}${{ matrix.fuzz == 'ON' && ', fuzz' || '' }}${{ matrix.lan == 'ON' && ', lan' || '' }}${{ matrix.protobuf && format(', protobuf-{0}', matrix.protobuf) || '' }})
     strategy:
       fail-fast: false
       matrix:
@@ -35,8 +35,10 @@ jobs:
           - { compiler: clang-21, features: OFF, client: OFF, server: ON, build: Debug, asan: ON, tsan: OFF }
           # Also the unity build leg: a static helper or constant defined twice in the sources of a library
           # breaks AERONET_UNITY_BUILD, which is only built here. And the fuzz tests (FuzzTest, Clang on Linux), whose
-          # seeds and a second of random inputs per FUZZ_TEST run with the other tests (fuzzing: fuzzing.yml).
-          - { compiler: clang-21, features: ON, client: ON, server: ON, build: Debug, asan: ON, tsan: OFF, unity: ON, fuzz: ON }
+          # seeds and a second of random inputs per FUZZ_TEST run with the other tests (fuzzing: fuzzing.yml). And the
+          # LAN tests (AERONET_BUILD_LAN_TESTS), compiled with the warnings as errors of Clang and run on loopback
+          # under ASAN, their server in process (between two hosts: scripts/lan-tests.sh).
+          - { compiler: clang-21, features: ON, client: ON, server: ON, build: Debug, asan: ON, tsan: OFF, unity: ON, fuzz: ON, lan: ON }
           - { compiler: clang-21, features: ON, client: ON, server: ON, build: Debug, asan: OFF, tsan: ON }
           - { compiler: clang-21, features: ON, client: ON, server: OFF, build: Debug, asan: ON, tsan: OFF }
           # Release gets a single smoke leg here: Debug+ASAN is where bugs actually get
@@ -44,7 +46,8 @@ jobs:
           # already exercised independently by the arm/macos/windows/packaging jobs.
           # It builds shared libraries: being the only leg without sanitizer, it is the one where
           # the shared libraries are linked with -z defs, which checks their link dependencies.
-          - { compiler: gcc-13, features: ON, client: ON, server: ON, build: Release, asan: OFF, tsan: OFF, shared: ON }
+          # The LAN tests too: their server runs in Release on the server host, built by GCC on Fedora by default.
+          - { compiler: gcc-13, features: ON, client: ON, server: ON, build: Release, asan: OFF, tsan: OFF, shared: ON, lan: ON }
     # GCC 13 does not link with the system libraries of Ubuntu 26.04, built by later GCC versions (libprotobuf).
     runs-on: ${{ matrix.compiler == 'gcc-13' && 'ubuntu-24.04' || 'ubuntu-latest' }}
     timeout-minutes: 60
@@ -108,6 +111,7 @@ jobs:
             -D AERONET_BUILD_SHARED=${{ matrix.shared || 'OFF' }} \
             -D AERONET_UNITY_BUILD=${{ matrix.unity || 'OFF' }} \
             -D AERONET_BUILD_FUZZ_TESTS=${{ matrix.fuzz || 'OFF' }} \
+            -D AERONET_BUILD_LAN_TESTS=${{ matrix.lan || 'OFF' }} \
             -D AERONET_ENABLE_ADDITIONAL_MEMORY_CHECKS=ON \
             -D AERONET_ENABLE_ASYNC_HANDLERS=${{ matrix.features }} \
             -D AERONET_ENABLE_GLAZE=${{ matrix.features }} \
@@ -652,11 +656,18 @@ jobs:
           ctest --test-dir build -N | sed 's/^/  /' >> $GITHUB_STEP_SUMMARY
 
   windows:
-    name: Windows
+    # The job names are required checks: keep them without the generator.
+    name: Windows (${{ matrix.build }})
     strategy:
       fail-fast: false
       matrix:
-        build: [Debug, Release]
+        include:
+          # The default Visual Studio generator: the documented Windows recipe, and the only multi-config build of the
+          # CI ($<CONFIG>, CMAKE_BUILD_TYPE read at configure time, per-configuration output directories).
+          - { build: Debug, generator: Visual Studio }
+          # Ninja compiles any ready source of any target, where MSBuild builds whole projects, their sources one after
+          # another: Release also builds the benchmarks.
+          - { build: Release, generator: Ninja }
     runs-on: windows-latest
     timeout-minutes: 60
 
@@ -674,9 +685,34 @@ jobs:
           "CMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT\scripts\buildsystems\vcpkg.cmake" >> $env:GITHUB_ENV
         shell: pwsh
 
+      # Ninja needs the environment of a VS Developer Command Prompt (cl.exe, INCLUDE, LIB...): export what vcvars64
+      # changes, after vcpkg install (it may set VCPKG_ROOT to the vcpkg of Visual Studio). Without the CMake and Ninja
+      # of Visual Studio, which it puts first in PATH: those of the runner image stay.
+      - name: Set up MSVC environment
+        if: matrix.generator == 'Ninja'
+        run: |
+          $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "No Visual Studio with the x64 C++ tools" }
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          $vcvars = cmd /c "call `"$vsPath\VC\Auxiliary\Build\vcvars64.bat`" >nul && set"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($line in $vcvars) {
+            if ($line -notmatch '^([^=]+)=(.*)$') { continue }
+            $name = $Matches[1]
+            $value = $Matches[2]
+            if ($name -eq 'Path') {
+              $value = ($value -split ';' | Where-Object { $_ -notmatch 'CommonExtensions\\Microsoft\\CMake' }) -join ';'
+            }
+            if ($before[$name] -ne $value) { "$name=$value" >> $env:GITHUB_ENV }
+          }
+        shell: pwsh
+
       - name: Configure (CMake)
         run: |
-          cmake -S . -B build -A x64 `
+          Get-Command cmake, ninja, cl -ErrorAction SilentlyContinue | Format-Table -AutoSize Name, Version, Source
+          cmake -S . -B build ${{ matrix.generator == 'Ninja' && '-G Ninja' || '-A x64' }} `
             -D CMAKE_BUILD_TYPE=${{ matrix.build }} `
             -D AERONET_BUILD_TESTS=ON `
             -D AERONET_ENABLE_TEST_HOOKS=ON `
@@ -714,6 +750,7 @@ jobs:
       - name: Summary
         run: |
           echo "Compiler: MSVC" >> $env:GITHUB_STEP_SUMMARY
+          echo "Generator: ${{ matrix.generator }}" >> $env:GITHUB_STEP_SUMMARY
           echo "Build type: ${{ matrix.build }}" >> $env:GITHUB_STEP_SUMMARY
           echo "Commit: $env:GITHUB_SHA" >> $env:GITHUB_STEP_SUMMARY
           echo "Tests executed:" >> $env:GITHUB_STEP_SUMMARY

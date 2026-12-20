@@ -23,6 +23,7 @@ All notable changes to aeronet are documented in this file.
 - **Web pages: other documents and ranges**: `DOMParser`, `document.implementation.createHTMLDocument()`, `document.createRange()` with `createContextualFragment()`, `createNodeIterator()`, `importNode()`, `adoptNode()`, `isEqualNode()`, `getAttributeNode()` and `removeAttributeNode()`. See [What the scripts can use](modules/web.md#what-the-scripts-can-use).
 - **Web pages: prefetches are not sent** (`Purpose` or `Sec-Purpose: prefetch`): they fail at once, and no longer fill the memory of the scripts. `WebClientConfig::maxRequests` only counts the requests sent. See [Requests of the scripts](modules/web.md#requests-of-the-scripts).
 - **HTTP client: a decoded response tells how it was received**: its `Content-Encoding` header, which was dropped, is replaced by `x-aeronet-original-encoding` (the codings) and `x-aeronet-original-encoded-length` (the bytes received before decoding), over HTTP/1.1 and HTTP/2, also in the head given to a `ResponseBodySink`. Nothing changes when decompression is disabled. See [Decoded bodies](modules/http-client.md#decoded-bodies).
+- **`ServerStats::zerocopyCompletedSends`**: the `MSG_ZEROCOPY` sends whose completion the kernel reported, copied or not. Once it equals `zerocopySends`, the server retains no response buffer, and `zerocopyCopiedSends` then tells whether the kernel copied them all. See [Measuring](operations/performance.md#measuring).
 
 ### Bug fixes
 
@@ -106,6 +107,7 @@ Found by the new fuzz tests, and by a review of their fixes.
 
 - **Dependencies**: amc 2.8.1 to 2.9.0, whose hash maps replace the vendored `flat_hash_map` (no license).
 - **Fuzz tests** with [FuzzTest](https://github.com/google/fuzztest): new `AERONET_BUILD_FUZZ_TESTS` option (Clang on Linux), run briefly by CI and for longer every night: HTTP/2 frame header, HTTP/1.1 request heads, the whole HTTP/1.1 pipeline served in memory, the client response parser, WebSocket frames, connections, compression and handshakes, multipart forms, static file ranges and preconditions, JWT, the client URLs, proxy tunnels and cookie jar. See [Fuzzing](development/testing.md#fuzzing).
+- **LAN tests**: new `AERONET_BUILD_LAN_TESTS` option (Linux) building `aeronet-lan-server`, run on another host of the network than its client `lan_test`, and `scripts/lan-tests.sh` running both over ssh: `MSG_ZEROCOPY` sends that the kernel does not copy, the bytes of pipelined zerocopy responses, Nagle's algorithm with real TCP segments, kTLS, HTTP/2 and WebSocket over a real network. See [LAN tests](development/testing.md#lan-tests).
 
 ## [1.8.0] - 2026-12-04
 

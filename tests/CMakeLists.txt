@@ -80,3 +80,8 @@ if(AERONET_ENABLE_OPENTELEMETRY)
 	# the OPENTELEMETRY_PROTO_API macro used by their headers.
 	target_link_libraries(opentelemetry-e2e_test PRIVATE ${AERONET_OPENTELEMETRY_PROTO_TARGET})
 endif()
+
+# Tests between two hosts of a local network.
+if(AERONET_BUILD_LAN_TESTS)
+	add_subdirectory(lan)
+endif()

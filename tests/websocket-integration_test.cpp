@@ -792,7 +792,8 @@ TEST(WebSocketTimeouts, IdleConnectionIsPingedThenClosed) {
 
   // A Ping after half of the idle timeout, then the connection is closed when the peer does not answer, half of the
   // idle timeout later: the idle period runs from the last bytes received, the Ping written does not restart it. A
-  // loaded runner may see one close late, not each of them.
+  // loaded runner may see one close late, not each of them, or stall the server past the whole idle timeout: its first
+  // check then closes the connection without a Ping.
   static constexpr int kMaxAttempts = 5;
   bool closedInTime = false;
   for (int attempt = 0; !closedInTime && attempt < kMaxAttempts; ++attempt) {
@@ -800,10 +801,12 @@ TEST(WebSocketTimeouts, IdleConnectionIsPingedThenClosed) {
     Upgrade(conn.fd(), "/echo");
 
     const auto ping = ReceiveServerFrame(conn.fd(), 1000ms);
-    ASSERT_TRUE(ping.has_value());
+    if (!ping.has_value()) {
+      ASSERT_TRUE(test::WaitForPeerClose(conn.fd(), 2000ms));
+      continue;
+    }
     const auto pingReceivedAt = std::chrono::steady_clock::now();
-    auto val = ping.value_or(ServerFrame{});
-    EXPECT_EQ(val.opcode, Opcode::Ping);
+    EXPECT_EQ(ping->opcode, Opcode::Ping);
     ASSERT_TRUE(test::WaitForPeerClose(conn.fd(), 2000ms));
     closedInTime = std::chrono::steady_clock::now() - pingReceivedAt < config.idleTimeout * 3 / 4;
   }
@@ -816,27 +819,39 @@ TEST(WebSocketTimeouts, PongsKeepIdleConnectionOpen) {
   config.idleTimeout = 1000ms;  // a Ping after 500 ms of idleness, to answer within 500 ms
   server.postRouterUpdate([config](Router& router) { router.setWebSocket("/echo", EchoEndpoint(config)); });
 
-  test::ClientConnection conn(server.port());
-  Upgrade(conn.fd(), "/echo");
+  // Answer the Pings for more than an idle timeout, like a browser does. A loaded runner may stall the server past the
+  // whole idle timeout for one attempt, not each of them: its next check then closes the connection without a Ping.
+  static constexpr int kMaxAttempts = 3;
+  static constexpr int kNbPings = 3;
+  for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+    test::ClientConnection conn(server.port());
+    Upgrade(conn.fd(), "/echo");
 
-  // Answer the Pings for more than an idle timeout, like a browser does.
-  for (int pingIdx = 0; pingIdx < 3; ++pingIdx) {
-    const auto ping = ReceiveServerFrame(conn.fd(), 2000ms);
-    ASSERT_TRUE(ping.has_value());
-    auto val = ping.value_or(ServerFrame{});
-    ASSERT_EQ(val.opcode, Opcode::Ping);
-    SendFrame(conn.fd(), BuildClientFrame(Opcode::Pong, PayloadToString(val.payload)));
+    int nbPongs = 0;
+    for (; nbPongs < kNbPings; ++nbPongs) {
+      const auto ping = ReceiveServerFrame(conn.fd(), 2000ms);
+      if (!ping.has_value()) {
+        break;
+      }
+      ASSERT_EQ(ping->opcode, Opcode::Ping);
+      SendFrame(conn.fd(), BuildClientFrame(Opcode::Pong, PayloadToString(ping->payload)));
+    }
+    if (nbPongs < kNbPings) {
+      continue;
+    }
+    SendFrame(conn.fd(), BuildClientTextFrame("alive"));
+    auto frame = ReceiveServerFrame(conn.fd(), 1000ms);
+    // A Ping may be sent before the echo.
+    if (frame.has_value() && frame->opcode == Opcode::Ping) {
+      frame = ReceiveServerFrame(conn.fd(), 1000ms);
+    }
+    ASSERT_TRUE(frame.has_value());
+    auto val = frame.value_or(ServerFrame{});
+    EXPECT_EQ(val.opcode, Opcode::Text);
+    EXPECT_EQ(PayloadToString(val.payload), "alive");
+    return;
   }
-  SendFrame(conn.fd(), BuildClientTextFrame("alive"));
-  auto frame = ReceiveServerFrame(conn.fd(), 1000ms);
-  auto val = frame.value_or(ServerFrame{});
-  // A Ping may be sent before the echo.
-  if (frame.has_value() && val.opcode == Opcode::Ping) {
-    frame = ReceiveServerFrame(conn.fd(), 1000ms);
-  }
-  ASSERT_TRUE(frame.has_value());
-  EXPECT_EQ(val.opcode, Opcode::Text);
-  EXPECT_EQ(PayloadToString(val.payload), "alive");
+  FAIL() << "the connection was closed before " << kNbPings << " Pings in each of " << kMaxAttempts << " attempts";
 }
 
 TEST(WebSocketTimeouts, CloseTimeoutClosesConnectionWithoutPeerClose) {

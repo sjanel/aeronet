@@ -385,6 +385,7 @@ ServerStats SingleHttpServer::stats() const {
   statsOut.totalRequestsServed = stats.totalRequestsServed.load();
   statsOut.zerocopySends = stats.zerocopySends.load();
   statsOut.zerocopyBytes = stats.zerocopyBytes.load();
+  statsOut.zerocopyCompletedSends = stats.zerocopyCompletedSends.load();
   statsOut.zerocopyCopiedSends = stats.zerocopyCopiedSends.load();
   statsOut.zerocopyNoBufferSpaceFallbacks = stats.zerocopyNoBufferSpaceFallbacks.load();
   statsOut.zerocopyRetainLimitFallbacks = stats.zerocopyRetainLimitFallbacks.load();

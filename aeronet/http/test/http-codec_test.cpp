@@ -1962,8 +1962,10 @@ TEST(HttpCodecOriginalEncoding, ContentEncodingLineIsRenamedAndTheEncodedLengthA
            Case{0, ""},
            Case{1, "x-aeronet-original-encoded-length: 1\n"},
            Case{123456, "x-aeronet-original-encoded-length: 123456\n"},
-           Case{std::numeric_limits<std::size_t>::max(),
-                "x-aeronet-original-encoded-length: " + std::to_string(std::numeric_limits<std::size_t>::max()) + "\n"},
+           Case{
+               std::numeric_limits<std::size_t>::max(),
+               "x-aeronet-original-encoded-length: " + std::to_string(std::numeric_limits<std::size_t>::max()) + "\n",
+           },
        }) {
     // The Content-Encoding line first, in the middle, or last.
     for (std::size_t codingPos = 0; codingPos < 3; ++codingPos) {

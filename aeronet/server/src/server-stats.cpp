@@ -38,6 +38,7 @@ constexpr std::string_view kMaxConnectionOutboundBuffer = R"(,"maxConnectionOutb
 constexpr std::string_view kTotalRequestsServed = R"(,"totalRequestsServed":)";
 constexpr std::string_view kZerocopySends = R"(,"zerocopySends":)";
 constexpr std::string_view kZerocopyBytes = R"(,"zerocopyBytes":)";
+constexpr std::string_view kZerocopyCompletedSends = R"(,"zerocopyCompletedSends":)";
 constexpr std::string_view kZerocopyCopiedSends = R"(,"zerocopyCopiedSends":)";
 constexpr std::string_view kZerocopyNoBufferSpaceFallbacks = R"(,"zerocopyNoBufferSpaceFallbacks":)";
 constexpr std::string_view kZerocopyRetainLimitFallbacks = R"(,"zerocopyRetainLimitFallbacks":)";
@@ -132,6 +133,7 @@ std::string ServerStats::json_str() const {
   size += kTotalRequestsServed.size() + nchars(totalRequestsServed);
   size += kZerocopySends.size() + nchars(zerocopySends);
   size += kZerocopyBytes.size() + nchars(zerocopyBytes);
+  size += kZerocopyCompletedSends.size() + nchars(zerocopyCompletedSends);
   size += kZerocopyCopiedSends.size() + nchars(zerocopyCopiedSends);
   size += kZerocopyNoBufferSpaceFallbacks.size() + nchars(zerocopyNoBufferSpaceFallbacks);
   size += kZerocopyRetainLimitFallbacks.size() + nchars(zerocopyRetainLimitFallbacks);
@@ -187,6 +189,8 @@ std::string ServerStats::json_str() const {
   AppendInt(out, zerocopySends);
   out.append(kZerocopyBytes);
   AppendInt(out, zerocopyBytes);
+  out.append(kZerocopyCompletedSends);
+  AppendInt(out, zerocopyCompletedSends);
   out.append(kZerocopyCopiedSends);
   AppendInt(out, zerocopyCopiedSends);
   out.append(kZerocopyNoBufferSpaceFallbacks);

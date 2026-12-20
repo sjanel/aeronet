@@ -391,7 +391,7 @@ TEST(Http2Core, H2cUpgradeRequestIsAnsweredOverHttp1) {
         const auto parsed = test::parseResponseOrThrow(response);
         EXPECT_EQ(parsed.statusCode, http::StatusCodeOK) << response;
         EXPECT_EQ(parsed.body, "http/1.1") << response;
-        EXPECT_TRUE(parsed.headers.find("upgrade") == parsed.headers.end()) << response;
+        EXPECT_FALSE(parsed.headers.contains("upgrade")) << response;
 
         // A follow-up request on the same connection is still plain HTTP/1.1.
         test::sendAll(client.fd(), "GET /h2c-upgrade HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n");

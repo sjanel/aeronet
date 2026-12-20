@@ -17,6 +17,7 @@ TEST(ServerStatsTest, JsonAndFieldsIncludeZerocopyCounters) {
   stats.zerocopyNoBufferSpaceFallbacks = 24;
   stats.zerocopyRetainLimitFallbacks = 25;
   stats.zerocopyResetConnections = 26;
+  stats.zerocopyCompletedSends = 27;
 
   const std::string json = stats.json_str();
   EXPECT_TRUE(json.contains("\"zerocopySends\":21"));
@@ -25,6 +26,7 @@ TEST(ServerStatsTest, JsonAndFieldsIncludeZerocopyCounters) {
   EXPECT_TRUE(json.contains("\"zerocopyNoBufferSpaceFallbacks\":24"));
   EXPECT_TRUE(json.contains("\"zerocopyRetainLimitFallbacks\":25"));
   EXPECT_TRUE(json.contains("\"zerocopyResetConnections\":26"));
+  EXPECT_TRUE(json.contains("\"zerocopyCompletedSends\":27"));
   EXPECT_TRUE(json.starts_with('{'));
   EXPECT_TRUE(json.ends_with('}'));
 
@@ -34,7 +36,7 @@ TEST(ServerStatsTest, JsonAndFieldsIncludeZerocopyCounters) {
       zerocopySum += value;
     }
   });
-  EXPECT_EQ(zerocopySum, 21U + 22U + 23U + 24U + 25U + 26U);
+  EXPECT_EQ(zerocopySum, 21U + 22U + 23U + 24U + 25U + 26U + 27U);
 }
 
 #ifdef AERONET_ENABLE_OPENSSL

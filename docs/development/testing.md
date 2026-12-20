@@ -43,6 +43,7 @@ Summary of the automated test coverage; the files named are in [tests/](../../te
 | Compression | Negotiation, outbound insertion, inbound decompression | ✅ | `http-compression_test.cpp`, `http-request-decompression_test.cpp` |
 | OpenTelemetry | Integration and end-to-end export | ✅ | `opentelemetry-e2e_test.cpp`, `aeronet/objects/test/opentelemetry-integration_test.cpp` |
 | Probes and statistics | Built-in probes, server statistics | ✅ | `http-server-lifecycle_test.cpp`, `http-core_test.cpp` |
+| Network | `MSG_ZEROCOPY` sends to another host, Nagle's algorithm with real segments, kTLS on a network device | ⚠ | `lan/lan_test.cpp`, run by hand between two hosts ([LAN tests](#lan-tests)) |
 
 ## Code coverage
 
@@ -69,6 +70,57 @@ The hooks are compiled when `AERONET_ENABLE_TEST_HOOKS` is `ON`, which is the de
 Unit tests of the components are in [test-transport_test.cpp](../../aeronet/sys/test/test-transport_test.cpp). Integration tests in [tests/network-fault-injection_test.cpp](../../tests/network-fault-injection_test.cpp) exercise partial reads and writes, simulated `EAGAIN`, connection resets, combined faults, TLS read-ahead, and pipelining under faults, against the full server.
 
 Simulated `EAGAIN` on reads does not combine with edge-triggered `epoll` in integration tests: when the transport reports no data although the socket still holds some, no new edge arrives to wake the server. Use it in unit tests without event loop, or simulate `EAGAIN` on writes, which works in both.
+
+## LAN tests
+
+Some behaviors need a client on another host, which neither loopback nor fault injection reproduce:
+
+- The kernel copies the data of every `MSG_ZEROCOPY` send to a local peer, the own LAN address of the host included, and reports it in the completions. Only a send to another host, through a network device doing scatter-gather, uses the pages of the response: a buffer released or reused before the completion of its send then corrupts the bytes on the wire, which no loopback test sees.
+- The completions arrive with the acknowledgments of the client, after a real round trip, which decides how many buffers a connection retains (`maxZerocopyPendingBytes`).
+- TCP segments of about 1.4 KiB instead of 64 KiB: Nagle's algorithm and delayed acknowledgments act on other writes, and the requests, frames and WebSocket messages arrive in many reads.
+- kTLS encrypting what `sendfile()` sends to a network device.
+
+The tests of [tests/lan/](../../tests/lan/) run between two Linux hosts: `aeronet-lan-server` on one, `lan_test` (GoogleTest) on the other. They are built with [`AERONET_BUILD_LAN_TESTS`](../reference/configuration.md#build-products-and-developer-tools), which requires `AERONET_BUILD_TESTS`. Without `AERONET_LAN_HOST`, `lan_test` starts the server in its own process and runs the same scenarios on loopback, with the expectations of a local peer (the kernel copies the zerocopy sends): `ctest` runs it this way, which checks the scenarios themselves, and so does CI on a Clang AddressSanitizer leg and on the GCC Release one (`lan` in the matrix of [ci.yml](../../.github/workflows/ci.yml)). Skipped tests then tell what loopback cannot check (an exhausted locked memory, kTLS missing on the runner...).
+
+[scripts/lan-tests.sh](../../scripts/lan-tests.sh) runs them from the client host, whose `build/` tree of the `debug` preset of [CMakePresets.json](../../CMakePresets.json) builds `lan_test`. It copies the source tree to the server host with `rsync` over `ssh` (tracked and untracked files, not the ignored ones), builds `aeronet-lan-server` there with the `lan-server` preset (Release, in `build-lan/`), starts it, runs `lan_test` here against it, then stops it and prints the end of its log:
+
+```bash
+cmake --preset debug                                # once, on the client host (or -D AERONET_BUILD_LAN_TESTS=ON)
+scripts/lan-tests.sh fedora-laptop                  # an ssh host, by key
+scripts/lan-tests.sh --require-zerocopy fedora-laptop -- --gtest_filter='LanTest.Zerocopy*'
+scripts/lan-tests.sh --netem "delay 20ms 5ms" fedora-laptop
+```
+
+`--target` gives the address of the server for the client, when the `HostName` of the ssh host is not it. `--build-type Debug` builds the server with its assertions, instead of the Release of the preset, which also leaves out the features that the LAN tests do not use (OpenTelemetry, protobuf, glaze, HTML, JavaScript): only OpenSSL comes from the system. `--netem` delays (or drops) the output of the server towards the client with `tc netem` while the tests run, which needs `sudo -n tc` on the server (Fedora package `iproute-tc`), for instance with `<user> ALL=(root) NOPASSWD: /usr/sbin/tc` in `/etc/sudoers.d/`. Without the script, start `aeronet-lan-server` (`--port`, `--tls-port`, `--no-tls`, `--file-dir`) on the server host, then run `AERONET_LAN_HOST=<address> lan_test` on the client host.
+
+| Variable of `lan_test` | Default | Meaning |
+| --- | --- | --- |
+| `AERONET_LAN_HOST` | unset | Address of the server. Unset or empty: a server in process, on loopback. |
+| `AERONET_LAN_PORT`, `AERONET_LAN_TLS_PORT` | 18080, 18443 | Its cleartext and TLS ports, 0 for the TLS one without TLS listener. |
+| `AERONET_LAN_REQUIRE_ZEROCOPY` | unset | `1`: the tests needing sends that the kernel does not copy fail instead of being skipped when it copies them. |
+
+The server host needs:
+
+- **A network device doing scatter-gather towards the client**: `ethtool -k <interface> | grep scatter-gather`. Most Wi-Fi devices do not (`scatter-gather: off [fixed]`): the kernel then copies the zerocopy sends, the test that needs sends without copy is skipped, and `OpportunisticZerocopyStopsOnlyOnceTheKernelCopies` checks that the server stops using `MSG_ZEROCOPY` on the connection. The other tests run as well over Wi-Fi.
+- **Its listening ports open to the client**. The default zone of Fedora Workstation (`FedoraWorkstation`) accepts the ports above 1024. Otherwise: `sudo firewall-cmd --add-port=18080/tcp --add-port=18443/tcp` (until the next reload). The client only opens connections.
+- **A locked memory limit of at least 64 MiB** (`ulimit -l`, often 8 MiB): the pages of the zerocopy sends count against it, and beyond it the sends fail with `ENOBUFS`. The server prints it at startup, and warns when it is lower. Raise it in `/etc/security/limits.d/` (`<user> - memlock 1048576`), then open a new session.
+- For the script, `sshd`, `rsync`, CMake, Ninja, a C++23 compiler and the development packages of OpenSSL and of the other dependencies (Fedora: `sudo dnf install gcc-c++ cmake ninja-build rsync openssl-devel`).
+- For kTLS, the `tls` kernel module and an OpenSSL built with kTLS: otherwise `KtlsSendsTheFiles` is skipped.
+
+The routes of the server are listed in [lan-server.hpp](../../tests/lan/lan-server.hpp): payloads generated from a seed (in memory, files, streamed), whose every byte the client checks ([lan-payload.hpp](../../tests/lan/lan-payload.hpp)), the `ServerStats` of each listener, and a configuration route that replaces the configuration of a listener by its initial one with given fields (zerocopy mode and limits, `tcpNoDelay`, `socketSendBufferBytes`, `keepAliveTimeout`, kTLS mode...) for the connections opened next. A test compares the statistics before and after its exchanges.
+
+| Test | Checks | On loopback |
+| --- | --- | --- |
+| `LanTest.ZerocopySendsAreNotCopiedByTheKernel` | Every zerocopy send completes, none copied by the kernel. | All copied. |
+| `LanTest.OpportunisticZerocopyStopsOnlyOnceTheKernelCopies` | `Opportunistic` keeps `MSG_ZEROCOPY` for a remote client, or stops after the first response that the kernel copied. | Not used. |
+| `SendBuffer/LanPipelinedZerocopyTest.ResponsesKeepTheirBytes` | 4 connections of 24 pipelined responses (in memory, files, streamed, 16 KiB to 3 MiB), each byte checked, with the send buffer tuned by the kernel or of 64 KiB (partial writes). No buffer left retained. | Same. |
+| `LanTest.ZerocopyRetainLimitCopiesUntilCompletionsReleaseBuffers` | Writes copied beyond `maxZerocopyPendingBytes`, then sent with `MSG_ZEROCOPY` again once completions released buffers. | Same. |
+| `LanTest.ZerocopyReaderThatStopsReadingIsReset` | A client that stops reading is reset once its zerocopy sends made no progress during `keepAliveTimeout`, the server serving on. | Same. |
+| `LanTest.NagleNeverDelaysAResponse` | Without `TCP_NODELAY` (`tcpNoDelay` `Auto` on cleartext connections), bodies and files (around `inlineFileThresholdBytes`) take less than 20 ms more than with it: no response waits for a delayed acknowledgment. | Same, with 64 KiB segments. |
+| `LanTest.TlsBodiesAndFilesKeepTheirBytes`, `LanTest.KtlsSendsTheFiles` | Bodies and files over TLS, the files encrypted by kTLS. | Same. |
+| `Transport/LanUploadTest.BodiesKeepTheirBytes` | Request bodies up to 8 MiB, cleartext and TLS. | Same. |
+| `Transport/LanHttp2Test.ResponsesAndUploadsKeepTheirBytes` | h2c and h2: responses (in memory, file, streamed) and an upload larger than the flow control windows. | Same. |
+| `LanTest.WebSocketMessagesAreEchoedWhole` | Echoed messages of every frame length encoding, up to 8 MiB. | Same. |
 
 ## In-memory protocol loopbacks
 

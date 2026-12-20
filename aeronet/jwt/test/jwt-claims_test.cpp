@@ -155,9 +155,9 @@ TEST(JwtClaims, NumericDatesBeyondTheRangeSaturate) {
   JwtError err = JwtError::None;
   auto decoded = Jwt::tryDecode(Sign(R"({"exp":1e300,"nbf":-1e300,"iat":9.3e18})"), Key(), opts, err);
   ASSERT_TRUE(decoded.valid()) << ToString(err);
-  EXPECT_EQ(decoded.expiresAt(), int64_t{1} << 53);
-  EXPECT_EQ(decoded.notBefore(), -(int64_t{1} << 53));
-  EXPECT_EQ(decoded.issuedAt(), int64_t{1} << 53);
+  EXPECT_EQ(decoded.expiresAt(), static_cast<int64_t>(uint64_t{1} << 53U));
+  EXPECT_EQ(decoded.notBefore(), -static_cast<int64_t>(uint64_t{1} << 53U));
+  EXPECT_EQ(decoded.issuedAt(), static_cast<int64_t>(uint64_t{1} << 53U));
   decoded = Jwt::tryDecode(Sign(R"({"nbf":1e19})"), Key(), opts, err);
   EXPECT_FALSE(decoded.valid());
   EXPECT_EQ(err, JwtError::NotYetValid);
