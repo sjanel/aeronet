@@ -93,8 +93,11 @@ template <class T>
 concept HttpProtobufIncluded = detail::kHttpProtobufIncluded<T>;
 #endif
 
+template <class Derived>
+class HttpMessageMutators;
+
 // Internal base class for HttpResponse and HttpRequest, providing common functionality for both request and response
-// messages.
+// messages. Their common setters are in HttpMessageMutators, between this class and them.
 class HttpMessage {
  private:
   enum class Check : std::uint8_t { Yes, No };
@@ -769,6 +772,8 @@ class HttpMessage {
 #endif
 
  private:
+  template <class Derived>
+  friend class HttpMessageMutators;
   friend class internal::HttpResponseAccess;
   friend class Http1WriterTransport;
   friend class HttpRequestView;
@@ -985,6 +990,8 @@ class HttpMessage {
 
     constexpr void setPrepared() noexcept { _optionsBitmap |= Prepared; }
 
+    constexpr void setDirectCompressionMode(DirectCompressionMode mode) noexcept { _directCompressionMode = mode; }
+
     [[nodiscard]] constexpr bool directCompressionPossible() const noexcept {
 #if defined(AERONET_ENABLE_BROTLI) || defined(AERONET_ENABLE_ZLIB) || defined(AERONET_ENABLE_ZSTD)
       return _pickedEncoding != Encoding::none && _directCompressionMode != DirectCompressionMode::Off;
@@ -1018,7 +1025,6 @@ class HttpMessage {
 #ifdef AERONET_ENABLE_HTTP_CLIENT
     friend class HttpRequest;
 #endif
-    friend class HttpResponse;
     friend class HttpCodec;
 
 #if defined(AERONET_ENABLE_BROTLI) || defined(AERONET_ENABLE_ZLIB) || defined(AERONET_ENABLE_ZSTD)

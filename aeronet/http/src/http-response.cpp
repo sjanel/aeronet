@@ -15,6 +15,7 @@
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-header-is-valid.hpp"
 #include "aeronet/http-message-data.hpp"
+#include "aeronet/http-message-mutators.hpp"
 #include "aeronet/http-message.hpp"
 #include "aeronet/http-payload.hpp"
 #include "aeronet/http-status-code.hpp"
@@ -152,15 +153,15 @@ void HttpResponse::initHead(http::StatusCode code, std::string_view concatenated
 }
 
 HttpResponse::HttpResponse(std::size_t additionalCapacity, http::StatusCode code)
-    : HttpMessage(kInitialSize + additionalCapacity, Options()) {
+    : HttpMessageMutators(kInitialSize + additionalCapacity, Options()) {
   initHeadInline(code, {}, 0, {});
 }
 
 HttpResponse::HttpResponse(std::size_t additionalCapacity, http::StatusCode code, std::string_view concatenatedHeaders,
                            HttpPayload body, std::string_view contentType, Options opts)
-    : HttpMessage(HeadCapacity(concatenatedHeaders, body.size(), contentType, opts) + EmbeddedPayload::kMaxFootprint +
-                      additionalCapacity,
-                  opts) {
+    : HttpMessageMutators(HeadCapacity(concatenatedHeaders, body.size(), contentType, opts) +
+                              EmbeddedPayload::kMaxFootprint + additionalCapacity,
+                          opts) {
   const std::size_t bodySize = body.size();
   initHead(code, concatenatedHeaders, bodySize, contentType);
   if (bodySize != 0) {
