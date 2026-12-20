@@ -146,7 +146,8 @@ TEST(TlsTicketKeyStoreTest, ProcessTicketIssuesAndDecrypts) {
 
 TEST(TlsTicketKeyStoreTest, RotateExceedsMaxKeysPopsBack) {
   // Use a short lifetime and maxKeys=1 to force rotation and pop_back behavior.
-  TlsTicketKeyStore ticketStore(std::chrono::seconds(1), 1);
+  static constexpr std::chrono::milliseconds kLifetime{50};
+  TlsTicketKeyStore ticketStore(kLifetime, 1);
 
   // Ensure auto-rotate mode (no static keys loaded)
   ticketStore.loadStaticKeys(std::span<const TLSConfig::SessionTicketKey>{});
@@ -167,8 +168,9 @@ TEST(TlsTicketKeyStoreTest, RotateExceedsMaxKeysPopsBack) {
       ticketStore.processTicket(firstKeyName, iv, static_cast<int>(std::size(iv)), cipherCtx.get(), macCtx.get(), 1);
   EXPECT_EQ(rc1, 1);
 
-  // Wait for lifetime to expire so the next issuance rotates and pushes a new key.
-  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  // Wait for lifetime to expire so the next issuance rotates and pushes a new key (with a margin for sleeps returning
+  // slightly early on Windows).
+  std::this_thread::sleep_for(2 * kLifetime);
 
   // Issue second ticket (rotation should occur and, because maxKeys==1, pop_back should remove the first key)
   unsigned char secondKeyName[16]{};

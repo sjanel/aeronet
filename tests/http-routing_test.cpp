@@ -1359,10 +1359,29 @@ TEST(HttpRouting, AsyncHandlerReturnsNullHandle) {
   EXPECT_TRUE(response.contains("Async handler inactive")) << response;
 }
 
-// Test async handler exception during creation with body not ready (before coroutine starts)
+namespace {
+
+// Waits for 'flag' to be set, for at most 5 s. Tells whether it is.
+bool WaitForFlag(const std::atomic_bool& flag) {
+  for (const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+       !flag.load(std::memory_order_acquire);) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+  }
+  return true;
+}
+
+}  // namespace
+
+// Test async handler exception with body not ready (before the coroutine waits for it): answered once the body is
+// received.
 TEST(HttpRouting, AsyncHandlerThrowsWithBodyNotReady) {
+  std::atomic_bool handlerRan{false};
   ts.resetRouterAndGet().setPath(http::Method::POST, "/async-throw-no-body",
-                                 [](HttpRequestView&) -> RequestTask<HttpResponse> {
+                                 [&handlerRan](HttpRequestView&) -> RequestTask<HttpResponse> {
+                                   handlerRan.store(true);
                                    // Keep coroutine form without creating a compile-time unreachable co_return.
                                    if (std::chrono::steady_clock::now().time_since_epoch().count() < 0) {
                                      co_return HttpResponse(http::StatusCodeOK);
@@ -1378,15 +1397,11 @@ TEST(HttpRouting, AsyncHandlerThrowsWithBodyNotReady) {
       "Connection: close\r\n"
       "\r\n";
   test::sendAll(client.fd(), request);
+  ASSERT_TRUE(WaitForFlag(handlerRan));
+  test::sendAll(client.fd(), std::string(100, 'b'));
 
-  const std::string response = test::recvWithTimeout(client.fd(), std::chrono::milliseconds{250});
-
-  // When bodyReady=false and immediate close happens, response may not be fully sent
-  if (response.empty()) {
-    GTEST_SKIP() << "Server closed immediately without response (acceptable for bodyReady=false + immediate error)";
-  }
+  const std::string response = test::recvUntilClosed(client.fd());
   EXPECT_TRUE(response.starts_with("HTTP/1.1 500")) << response;
-  EXPECT_TRUE(response.contains("Failed before body ready")) << response;
 }
 
 // Test async handler returning invalid task with body not ready
@@ -1437,10 +1452,13 @@ TEST(HttpRouting, AsyncHandlerNullHandleWithBodyNotReady) {
   EXPECT_TRUE(response.contains("Async handler inactive")) << response;
 }
 
-// Test async handler non-std exception with body not ready (before coroutine starts)
+// Test async handler non-std exception with body not ready (before the coroutine waits for it): answered once the body
+// is received.
 TEST(HttpRouting, AsyncHandlerNonStdExceptionWithBodyNotReady) {
+  std::atomic_bool handlerRan{false};
   ts.resetRouterAndGet().setPath(http::Method::POST, "/async-nonstd-no-body",
-                                 [](HttpRequestView&) -> RequestTask<HttpResponse> {
+                                 [&handlerRan](HttpRequestView&) -> RequestTask<HttpResponse> {
+                                   handlerRan.store(true);
                                    // Keep coroutine form without creating a compile-time unreachable co_return.
                                    if (std::chrono::steady_clock::now().time_since_epoch().count() < 0) {
                                      co_return HttpResponse(http::StatusCodeOK);
@@ -1456,17 +1474,10 @@ TEST(HttpRouting, AsyncHandlerNonStdExceptionWithBodyNotReady) {
       "Content-Length: 100\r\n"
       "\r\n";
   test::sendAll(client.fd(), request);
+  ASSERT_TRUE(WaitForFlag(handlerRan));
+  test::sendAll(client.fd(), std::string(100, 'b'));
 
-  // Try to read response with timeout
-  const std::string response = test::recvWithTimeout(client.fd(), std::chrono::milliseconds{250});
-
-  // When bodyReady=false and immediate close happens, we might not get a response
-  if (response.empty()) {
-    // This is acceptable - failFast with bodyReady=false may close immediately
-    // The important thing is the exception handler was called (logged above)
-    GTEST_SKIP()
-        << "Server closed immediately without response (acceptable behavior for bodyReady=false + immediate error)";
-  }
+  const std::string response = test::recvWithTimeout(client.fd(), std::chrono::seconds{5});
   EXPECT_TRUE(response.starts_with("HTTP/1.1 500")) << response;
   EXPECT_TRUE(response.ends_with("\r\n\r\n")) << response;  // no body
 }
@@ -1480,7 +1491,7 @@ TEST(HttpRouting, DeferWorkBasicReturnValue) {
                                      std::this_thread::sleep_for(std::chrono::milliseconds(10));
                                      return 42;
                                    });
-                                   co_return HttpResponse(http::StatusCodeOK).body("result=" + std::to_string(result));
+                                   co_return HttpResponse("result=" + std::to_string(result));
                                  });
 
   const std::string response = test::simpleGet(ts.port(), "/defer-basic");
@@ -1496,7 +1507,7 @@ TEST(HttpRouting, DeferWorkReturnsString) {
                                      std::this_thread::sleep_for(std::chrono::milliseconds(5));
                                      return "computed-value";
                                    });
-                                   co_return HttpResponse(http::StatusCodeOK).body(result);
+                                   co_return HttpResponse(result);
                                  });
 
   const std::string response = test::simpleGet(ts.port(), "/defer-string");

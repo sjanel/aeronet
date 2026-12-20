@@ -144,19 +144,16 @@ Goals: every test binary well under 10 s in Debug, each behaviour tested once at
 
 #### Slow tests
 
-`http2-connect_test` is the next binary to speed up (10 s).
+The slowest binaries, run alone in Debug, are `http2-core_test`, `http-connect_test`, `http-async_test`, `http-core_test` and `http-backpressure_test` (7 to 8 s each): mostly timeout tests (keep-alive, body read, ping) and connections in progress, which take real time. `http2-connect_test` went from 11 s to 3.4 s.
 
 - **Dead waits**:
-  - `recvWithTimeout` with its default 500 ms and no expected size (81 calls);
-  - `recvWithTimeout(fd, 1000ms)` before `WaitForPeerClose` (`HttpResponseDispatchErrors.*`, `Http1WriterTransport.*`, `HttpTlsNegative.PlainHttpToTlsPortRejected`): use `RecvUntilEnd`;
-  - private servers keeping the 500 ms `pollInterval` (`http-server-lifecycle_test`, `HttpServerMove.*`, probably `HttpTlsMoveAlpn.*`);
-  - `HttpKeepAlive.StalledReaderIsClosedAfterKeepAliveTimeout`: use `test::WaitForPeerToLeaveEstablished`;
-  - `HostResolverTest.CancelDropsQueuedResolutions` and `DestructionDoesNotWaitForResolutionsInProgress`;
-  - unexplained 0.25 s and 0.5 s plateaus (`HttpRouting.AsyncHandler*WithBodyNotReady`, `HttpClientTls*`, `HttpClientMtlsTest`, `Http2ConnectTest`).
-- **Real time**, needing an injectable clock or sub-second intervals: `HttpTlsHandshakeCallback.RefillsRateLimitAfterInterval`, `TlsTicketKeyStoreTest.RotateExceedsMaxKeysPopsBack`, `HttpTlsSessionTickets.AutoRotation*`, `HttpDate.ChangesAcrossSecondBoundary`.
-- **Too much work**: `TlsContextTest.EveryAllocationFailureDuringConstructionThrowsCleanly` (4 s), `HttpCodecCompression.TryCompressResponseStressWithDifferentScenarios` (pairwise combinations), `WebSocketUtf8.*` (smaller sample in Debug), large payloads of `ProtocolParity`, `HttpClientSinkE2ETest` and `HttpClientCompressionE2E`.
-- **Leave alone** without deterministic hooks: `ZerocopyMode.*`, `HttpBackpressure.*`, `HttpKeepAlive.*`, `WebSocketTimeouts.*`, the inactivity and ping timeout tests.
-- **What worked before**: waiting on `/proc/net/tcp` states instead of sleeping, `GetAddrInfoHold` instead of delays, `TCP_NODELAY` on test clients (look for tests all at 40-45 ms), faster readers where the pace is not asserted.
+  - `recvWithTimeout` reaching its timeout: about 1 s in the whole suite, mostly negative checks of `http2-core_test` (`IdleConnectionClosesWithAGracefulGoAway`, `PingKeepAliveClosesTheConnectionOfADeadPeer`). The gtest logs list them: `timeout reached in recvWithTimeout`.
+  - `HttpConnectDefaultConfig.ClientClosingDuringResolutionCancelsTheTunnel` and `ClientClosingWithItsRequestIsClosedRightAway` (sleeps around a 300 ms `getaddrinfo` delay), `Http2ConnectTest.InitialWindowSizeIncreaseResumesTheTunnel` (200 ms without credit).
+- **Real time**, needing an injectable clock or sub-second intervals: `HttpTlsHandshakeCallback.RefillsRateLimitAfterInterval` (whole-second refill of the handshake rate limit), `HttpDate.*` and `ProtocolParity.DateIsTheSecondOfTheGenerationOfTheResponse` (wall-clock seconds, 0.4 to 2 s each).
+- **SYN retransmission** (1 s): the tests whose connection to a `StalledListener` completes (`ConnectResponseWaitsForTheConnectionToTheTarget` over HTTP/1.1 and HTTP/2, `TargetReadableBeforeItsConnectionCompletesIsNotReadUntilThen`, `FailureToStopWatchingTheConnectedTargetClosesTheTunnel`).
+- **Too much work**: `TlsContextTest.EveryAllocationFailureDuringConstructionThrowsCleanly` (4 s, a construction per allocation), `HttpParserAudit.ChunkedBodyDecodingDoesNotDependOnReads` (2.5 s of 1 to 3 ms pauses between parts), `WebSocketUtf8.*` (3.7 s of SIMD kernels at `-O0`: a smaller sample in Debug would cut the coverage of the Debug CI legs too), large payloads of `ProtocolParity` (0.7 s each) and `HttpClientCompressionE2E`, `HttpCodecCompression.TryCompressResponseStressWithDifferentScenarios` (pairwise combinations).
+- **Leave alone** without deterministic hooks: `ZerocopyMode.*`, `HttpBackpressure.*`, `HttpKeepAlive.*`, `WebSocketTimeouts.*`, the tunnel backpressure tests of `Http2ConnectTest` (300 ms without credit or progress), the inactivity and ping timeout tests.
+- **What worked before**: one certificate per process (`test::SharedEphemeralCertKey()`: an RSA key takes 50 to 200 ms to generate), waiting on `/proc/net/tcp` states instead of sleeping (`WaitForConnectionInProgress`, `WaitForPeerToLeaveEstablished`), `GetAddrInfoHold` instead of delays, the `use_count()` of a `shared_ptr` to tell that a component dropped it, a short `pollInterval` for the private servers stopped by a predicate, a half-close ending a check that nothing is answered, `TCP_NODELAY` on test clients (look for tests all at 40-45 ms), faster readers where the pace is not asserted.
 
 #### Test infrastructure
 

@@ -19,6 +19,7 @@
 #include "aeronet/features.hpp"
 #include "aeronet/memory-utils-sv.hpp"
 #include "aeronet/metric-label.hpp"
+#include "aeronet/native-handle.hpp"
 #include "aeronet/sys-test-support.hpp"
 #include "aeronet/telemetry-config.hpp"
 #include "aeronet/temp-file.hpp"
@@ -48,6 +49,17 @@ BaseFd BindDogStatsDSocket(std::string_view socketPath) {
   // Use test helper to set a receive timeout on the socket.
   test::setRecvTimeout(serverFd.fd(), std::chrono::seconds{1});
   return serverFd;
+}
+
+// The datagrams queued on 'fd', concatenated (empty if there is none), without waiting: the metrics are sent
+// synchronously, by flush() or by the destruction of their context, and a Unix datagram is queued by its send().
+std::string QueuedDatagrams(NativeHandle fd) {
+  std::string datagrams;
+  char buf[1UL << 16U];
+  for (auto nb = ::recv(fd, buf, sizeof(buf), MSG_DONTWAIT); nb > 0; nb = ::recv(fd, buf, sizeof(buf), MSG_DONTWAIT)) {
+    datagrams.append(buf, static_cast<std::size_t>(nb));
+  }
+  return datagrams;
 }
 #endif
 }  // namespace
@@ -318,8 +330,7 @@ TEST(OpenTelemetryIntegration, DogStatsDMetricsEmission) {
   telemetry.timing("test.timing", std::chrono::milliseconds(15));
   telemetry.flush();
 
-  // Use test util's recvWithTimeout which handles non-blocking reads and timeouts.
-  auto payload = test::recvWithTimeout(serverFd.fd(), std::chrono::milliseconds{100});
+  auto payload = QueuedDatagrams(serverFd.fd());
   EXPECT_TRUE(payload.contains("aeronet.test.metric:7|c"));
   EXPECT_EQ(payload.contains("service:test-service"), kDefaultEnabled);
   EXPECT_TRUE(payload.contains("aeronet.test.histogram:4.25|h"));
@@ -358,7 +369,7 @@ TEST(OpenTelemetryIntegration, DogStatsDTagsDoNotReferToTheConfig) {
   telemetry.flush();
 
   // One line per metric, all of them with the tags of the original configuration.
-  auto payload = test::recvWithTimeout(serverFd.fd(), std::chrono::milliseconds{100});
+  auto payload = QueuedDatagrams(serverFd.fd());
   EXPECT_TRUE(payload.contains("aeronet.test.metric:7|c")) << payload;
   EXPECT_TRUE(payload.contains("aeronet.test.timing:15|ms")) << payload;
   std::size_t nbTaggedMetrics = 0;
@@ -393,10 +404,10 @@ TEST(OpenTelemetryIntegration, DogStatsDCountersSummedUntilFlush) {
     telemetry.counterAdd("frames", 2, sent);
   }
   telemetry.histogram("ratio", 0.5, sent);
-  EXPECT_TRUE(test::recvWithTimeout(serverFd.fd(), std::chrono::milliseconds{50}).empty());
+  EXPECT_TRUE(QueuedDatagrams(serverFd.fd()).empty());
 
   telemetry.flush();
-  const std::string payload = test::recvWithTimeout(serverFd.fd(), std::chrono::milliseconds{100});
+  const std::string payload = QueuedDatagrams(serverFd.fd());
   EXPECT_EQ(test::countOccurrences(payload, "\n"), 3) << payload;
   EXPECT_TRUE(payload.starts_with("svc.ratio:0.5|h|#")) << payload;
   EXPECT_TRUE(payload.contains("\nsvc.bytes.read:1000|c")) << payload;
@@ -407,13 +418,13 @@ TEST(OpenTelemetryIntegration, DogStatsDCountersSummedUntilFlush) {
   // Only the counters incremented since the last flush are sent.
   telemetry.counterAdd("frames", 3, sent);
   telemetry.flush();
-  const std::string secondPayload = test::recvWithTimeout(serverFd.fd(), std::chrono::milliseconds{100});
+  const std::string secondPayload = QueuedDatagrams(serverFd.fd());
   EXPECT_TRUE(secondPayload.starts_with("svc.frames:3|c|#")) << secondPayload;
   EXPECT_TRUE(secondPayload.ends_with("direction:sent")) << secondPayload;
   EXPECT_FALSE(secondPayload.contains('\n')) << secondPayload;
 
   telemetry.flush();
-  EXPECT_TRUE(test::recvWithTimeout(serverFd.fd(), std::chrono::milliseconds{50}).empty());
+  EXPECT_TRUE(QueuedDatagrams(serverFd.fd()).empty());
 }
 
 TEST(OpenTelemetryIntegration, DogStatsDCountersFlushedAtDestruction) {
@@ -432,11 +443,11 @@ TEST(OpenTelemetryIntegration, DogStatsDCountersFlushedAtDestruction) {
   telemetry.counterAdd("first", 2);
   // The assignment destroys the previous context
   telemetry = tracing::TelemetryContext(cfg);
-  EXPECT_EQ(test::recvWithTimeout(serverFd.fd(), std::chrono::milliseconds{100}), "svc.first:2|c");
+  EXPECT_EQ(QueuedDatagrams(serverFd.fd()), "svc.first:2|c");
 
   telemetry.counterAdd("second", 3);
   telemetry = tracing::TelemetryContext{};
-  EXPECT_EQ(test::recvWithTimeout(serverFd.fd(), std::chrono::milliseconds{100}), "svc.second:3|c");
+  EXPECT_EQ(QueuedDatagrams(serverFd.fd()), "svc.second:3|c");
 }
 #endif  // AERONET_POSIX
 

@@ -18,7 +18,8 @@ namespace aeronet {
 // and supports injecting deterministic key material from configuration.
 class TlsTicketKeyStore {
  public:
-  TlsTicketKeyStore(std::chrono::seconds lifetime, std::uint32_t maxKeys);
+  // A randomly generated key is replaced by a new one after 'lifetime' (sub-second in tests).
+  TlsTicketKeyStore(std::chrono::milliseconds lifetime, std::uint32_t maxKeys);
 
   // Replace internal key material with the provided static keys (first entry is primary).
   // Supplying at least one key automatically enables session tickets even if auto-rotation
@@ -76,7 +77,7 @@ class TlsTicketKeyStore {
   void rotateIfNeededUnlocked();
   const KeyMaterial* findKeyUnlocked(const unsigned char keyName[16]) const;
 
-  std::chrono::seconds _lifetime;
+  std::chrono::milliseconds _lifetime;
   std::uint32_t _maxKeys;
   bool _autoRotate{true};
   mutable std::mutex _mutex;

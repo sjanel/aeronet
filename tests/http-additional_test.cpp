@@ -1532,21 +1532,12 @@ TEST(HttpExpect, ContinueFlow) {
   });
   ts.resetRouterAndGet().setDefault([](const HttpRequestView& req) { return HttpResponse(req.body()); });
   test::ClientConnection cnx(ts.port());
-  auto fd = cnx.fd();
-  std::string headers =
+  const std::string headers =
       "POST /e HTTP/1.1\r\nhost: x\r\ncontent-length: 5\r\nexpect: 100-continue\r\nconnection: close\r\n\r\n";
-  test::sendAll(fd, headers);
-  // Read the interim 100 Continue response using the helper with a short timeout.
-  std::string interim = test::recvWithTimeout(fd, 200ms);  // NOLINT(misc-include-cleaner)
-  ASSERT_TRUE(interim.contains("100 Continue"));
-  std::string body = "hello";
-  // Use sendAll for robust writes
-  test::sendAll(cnx.fd(), body);
-
-  // Ensure any remaining bytes are collected until the peer closes
-  std::string full = interim + test::recvUntilClosed(cnx.fd());
-
-  ASSERT_TRUE(full.contains("hello"));
+  // The body is sent once the interim 100 Continue response is received.
+  const std::string full = test::SendExpectingContinue(cnx.fd(), headers, "hello");
+  ASSERT_TRUE(full.starts_with(http::HTTP11_100_CONTINUE)) << full;
+  ASSERT_TRUE(full.contains("hello")) << full;
 }
 
 namespace {
@@ -2672,11 +2663,17 @@ TEST(HttpKeepAlive, StalledReaderIsClosedAfterKeepAliveTimeout) {
       test::sendAll(clients.back().cnx.fd(), Format("GET {} HTTP/1.1\r\nHost: x\r\n\r\n", target));
     }
   }
+#ifndef AERONET_LINUX
   // They all read nothing for 10 keepAliveTimeouts.
   std::this_thread::sleep_for(10 * kStallKeepAliveTimeout);
+#endif
 
   for (StalledClient& client : clients) {
     SCOPED_TRACE(client.name);
+#ifdef AERONET_LINUX
+    // Reading nothing meanwhile: the server closes the connection once keepAliveTimeout elapsed, long before the bound.
+    EXPECT_TRUE(test::WaitForPeerToLeaveEstablished(client.cnx.fd(), 10 * kStallKeepAliveTimeout));
+#endif
     test::SetReceiveBufferSize(client.cnx.fd(), kLargeReceiveBufferSize);
     // Closed during the stall: the rest of the response was dropped. Kept open: the whole response comes once the
     // client reads again.

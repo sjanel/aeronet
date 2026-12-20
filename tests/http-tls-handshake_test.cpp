@@ -69,7 +69,7 @@ struct CertKeyCache {
  private:
   CertKeyCache() {
     // Pre-generate all certificate pairs on first access
-    localhost = test::MakeEphemeralCertKey("localhost");
+    localhost = test::SharedEphemeralCertKey();
     server = test::MakeEphemeralCertKey("server");
     client = test::MakeEphemeralCertKey("client");
   }

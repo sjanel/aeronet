@@ -372,7 +372,8 @@ TEST(HttpTlsSessionTickets, StaticKeyStoreEncryptsAndDecrypts) {
 }
 
 TEST(HttpTlsSessionTickets, AutoRotationRefreshesPrimaryKeyAndRejectsUnknown) {
-  TlsTicketKeyStore store(std::chrono::seconds(1), 2);
+  static constexpr std::chrono::milliseconds kLifetime{50};
+  TlsTicketKeyStore store(kLifetime, 2);
 
   auto issue = [&](unsigned char (&out)[16]) {
     unsigned char iv[EVP_MAX_IV_LENGTH]{};
@@ -386,7 +387,8 @@ TEST(HttpTlsSessionTickets, AutoRotationRefreshesPrimaryKeyAndRejectsUnknown) {
 
   unsigned char first[16]{};
   issue(first);
-  std::this_thread::sleep_for(std::chrono::seconds(1));
+  // Past the lifetime of the first key (with a margin for sleeps returning slightly early on Windows).
+  std::this_thread::sleep_for(2 * kLifetime);
   unsigned char second[16]{};
   issue(second);
   EXPECT_NE(std::memcmp(first, second, sizeof(first)), 0);

@@ -20,6 +20,10 @@ std::pair<std::string, std::string> MakeEphemeralCertKey(const char* commonName 
                                                          KeyAlgorithm alg = KeyAlgorithm::Rsa2048,
                                                          const char* pSubjectAltNames = nullptr);
 
+// The {certPem, keyPem} of MakeEphemeralCertKey() with its default arguments, generated once per process: the
+// generation of an RSA key takes 50 to 200 ms. For the tests that do not need a certificate of their own.
+const std::pair<std::string, std::string>& SharedEphemeralCertKey();
+
 // A three-level PKI (ECDSA P-256, 1h validity): a self-signed root CA, an intermediate CA signed by the root, and a
 // leaf certificate signed by the intermediate one (with a "DNS:<leafCommonName>" subject alternative name).
 struct CertificateChain {

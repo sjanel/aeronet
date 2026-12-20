@@ -293,7 +293,9 @@ TEST(HttpParserErrors, ChunkSizeOverflowIsRejected) {
 
     test::ClientConnection conn(unboundedServer.port());
     test::sendAll(conn.fd(), req);
-    const std::string resp = test::recvWithTimeout(conn.fd(), 300ms);
+    // The end of the input of the client: the server closes the connection once it served the bytes received before.
+    ASSERT_EQ(::shutdown(conn.fd(), SHUT_WR), 0);
+    const std::string resp = test::recvUntilClosed(conn.fd());
     EXPECT_FALSE(resp.contains("/smuggled")) << resp;
     EXPECT_FALSE(resp.starts_with("HTTP/1.1 200")) << resp;
   }
@@ -309,8 +311,10 @@ TEST(HttpParserErrors, ContentLengthNearSizeMaxDoesNotWrap) {
 
   test::ClientConnection conn(unboundedServer.port());
   test::sendAll(conn.fd(), "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 18446744073709551615\r\n\r\nabc");
-  // The body can never be complete: the server must keep waiting instead of exposing an out-of-bounds body.
-  const std::string resp = test::recvWithTimeout(conn.fd(), 200ms);
+  // The body can never be complete: the server must keep waiting instead of exposing an out-of-bounds body, until the
+  // end of the input of the client, which closes the connection.
+  ASSERT_EQ(::shutdown(conn.fd(), SHUT_WR), 0);
+  const std::string resp = test::recvUntilClosed(conn.fd());
   EXPECT_TRUE(resp.empty()) << resp;
 }
 

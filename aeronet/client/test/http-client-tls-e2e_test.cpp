@@ -95,6 +95,13 @@ struct TempPemWriter {
   std::filesystem::path path;
 };
 
+// A certificate and key named "test-client", unrelated to test::SharedEphemeralCertKey(), generated once: the
+// generation of an RSA key takes 50 to 200 ms.
+const std::pair<std::string, std::string>& ClientCertKey() {
+  static const auto kCertKey = test::MakeEphemeralCertKey("test-client");
+  return kCertKey;
+}
+
 // Returns the response of a successful request. A failed one throws an exception naming the HttpClientErrc, which
 // gtest reports as the test failure: a bare std::expected::value() would only say "Bad expected access".
 HttpResponse Unwrap(HttpClientResult result) {
@@ -108,7 +115,7 @@ HttpResponse Unwrap(HttpClientResult result) {
 class HttpClientTlsE2ETest : public ::testing::Test {
  protected:
   void SetUp() override {
-    auto [certPem, keyPem] = test::MakeEphemeralCertKey("localhost");
+    const auto& [certPem, keyPem] = test::SharedEphemeralCertKey();
     _certPem = certPem;
 
     TLSConfig tls;
@@ -391,7 +398,7 @@ TEST(HttpClientTlsErrorTest, SSLCtxAllocationFailureThrows) {
 #endif
 
 TEST(HttpClientTlsErrorTest, ValidCertificateWithGarbageInMemoryKeyThrows) {
-  auto [cert, key] = test::MakeEphemeralCertKey("client");
+  const auto& [cert, key] = ClientCertKey();
   HttpClientConfig cfg;
   cfg.tlsVerifyPeer = false;
   cfg.withTlsClientCertKeyMemory(cert, "not-a-pem-key");
@@ -402,8 +409,8 @@ TEST(HttpClientTlsErrorTest, ValidCertificateWithGarbageInMemoryKeyThrows) {
 TEST(HttpClientTlsErrorTest, MismatchedClientCertKeyThrows) {
   // A valid certificate paired with a valid but unrelated private key: parse + install succeed, then
   // SSL_CTX_check_private_key rejects the pair.
-  auto [certA, keyA] = test::MakeEphemeralCertKey("client-a");
-  auto [certB, keyB] = test::MakeEphemeralCertKey("client-b");
+  const auto& [certA, keyA] = ClientCertKey();
+  const auto& [certB, keyB] = test::SharedEphemeralCertKey();
   HttpClientConfig cfg;
   cfg.tlsVerifyPeer = false;
   cfg.withTlsClientCertKeyMemory(certA, keyB);  // cert of A, key of B
@@ -421,7 +428,7 @@ TEST(HttpClientTlsErrorTest, MissingClientCertFileThrows) {
 
 TEST(HttpClientTlsErrorTest, ValidCertFileWithBadKeyFileThrows) {
   // A real certificate file but a missing key file: the certificate loads, then the key load fails.
-  auto [cert, key] = test::MakeEphemeralCertKey("localhost");
+  const auto& [cert, key] = test::SharedEphemeralCertKey();
   const TempPemWriter certPath(cert, "okcert");
   HttpClientConfig cfg;
   cfg.tlsVerifyPeer = false;
@@ -431,8 +438,8 @@ TEST(HttpClientTlsErrorTest, ValidCertFileWithBadKeyFileThrows) {
 }
 
 TEST(HttpClientTlsErrorTest, MismatchedClientCertKeyFilesThrow) {
-  auto [certA, keyA] = test::MakeEphemeralCertKey("localhost");
-  auto [certB, keyB] = test::MakeEphemeralCertKey("localhost");
+  const auto& [certA, keyA] = test::SharedEphemeralCertKey();
+  const auto& [certB, keyB] = ClientCertKey();
   const TempPemWriter certPath(certA, "mismatched-cert");
   const TempPemWriter keyPath(keyB, "mismatched-key");
   HttpClientConfig cfg;
@@ -443,7 +450,7 @@ TEST(HttpClientTlsErrorTest, MismatchedClientCertKeyFilesThrow) {
 }
 
 TEST(HttpClientTlsErrorTest, PartialClientCertificateFileConfigurationIsIgnored) {
-  auto [cert, key] = test::MakeEphemeralCertKey("localhost");
+  const auto& [cert, key] = test::SharedEphemeralCertKey();
   const TempPemWriter certPath(cert, "cert-only");
   HttpClientConfig cfg;
   cfg.tlsVerifyPeer = false;
@@ -480,7 +487,7 @@ TEST(HttpClientTlsErrorTest, MissingCaDirectoryThrows) {
 }
 
 TEST(HttpClientTlsErrorTest, CaPathMustBeDirectory) {
-  auto [cert, key] = test::MakeEphemeralCertKey("localhost");
+  const auto& [cert, key] = test::SharedEphemeralCertKey();
   const TempPemWriter certPath(cert, "ca-path-file");
   HttpClientConfig cfg;
   cfg.tlsVerifyPeer = true;
@@ -490,7 +497,7 @@ TEST(HttpClientTlsErrorTest, CaPathMustBeDirectory) {
 }
 
 TEST(HttpClientTlsErrorTest, MismatchedKeyAlgorithmCaughtByExplicitCheck) {
-  auto [cert, unusedKey] = test::MakeEphemeralCertKey("client");
+  const auto& [cert, unusedKey] = ClientCertKey();
   const std::string mismatchedKey = MakeMismatchedAlgorithmKeyPem(cert);
 
   HttpClientConfig cfg;
@@ -529,7 +536,7 @@ TEST(HttpClientTlsErrorTest, DefaultTrustStoreAugmentedWhenEnvNotConfigured) {
 TEST(HttpClientTlsTrustStoreTest, LoadExistingCaBundlesLoadsExistingLocationsAndSkipsMissing) {
   // Injected-path unit test of the well-known-CA loader used to augment the default trust store: an
   // existing bundle file and an existing directory each load, while non-existent paths are skipped.
-  auto [cert, key] = test::MakeEphemeralCertKey("localhost");
+  const auto& [cert, key] = test::SharedEphemeralCertKey();
   const TempPemWriter caPath(cert, "wellknown-ca");
   const std::string caPathStr = caPath.string();
   test::ScopedTempDir caDir("castore");
@@ -617,8 +624,8 @@ std::unique_ptr<SingleHttpServer> MakeMtlsServer(std::string_view serverCert, st
 }  // namespace
 
 TEST(HttpClientMtlsTest, MutualTlsRoundTrip) {
-  auto [serverCert, serverKey] = test::MakeEphemeralCertKey("localhost");
-  auto [clientCert, clientKey] = test::MakeEphemeralCertKey("test-client");
+  const auto& [serverCert, serverKey] = test::SharedEphemeralCertKey();
+  const auto& [clientCert, clientKey] = ClientCertKey();
   uint16_t port{0};
   auto server = MakeMtlsServer(serverCert, serverKey, clientCert, port);
   const std::string url = "https://localhost:" + std::to_string(port) + "/secure";
@@ -752,8 +759,8 @@ TEST(HttpClientTlsContextTest, EveryAllocationFailureOfMakeTransportThrows) {
 #endif
 
 TEST(HttpClientMtlsTest, MutualTlsRoundTripFromFiles) {
-  auto [serverCert, serverKey] = test::MakeEphemeralCertKey("localhost");
-  auto [clientCert, clientKey] = test::MakeEphemeralCertKey("test-client");
+  const auto& [serverCert, serverKey] = test::SharedEphemeralCertKey();
+  const auto& [clientCert, clientKey] = ClientCertKey();
   uint16_t port{0};
   auto server = MakeMtlsServer(serverCert, serverKey, clientCert, port);
   const std::string url = "https://localhost:" + std::to_string(port) + "/secure";
@@ -775,8 +782,8 @@ TEST(HttpClientMtlsTest, MutualTlsRoundTripFromFiles) {
 // none. This is the server-side mTLS enforcement guarantee (regression test for the case where the
 // server requested but did not actually require, letting certificate-less clients through).
 TEST(HttpClientMtlsTest, RejectsClientWithoutCert) {
-  auto [serverCert, serverKey] = test::MakeEphemeralCertKey("localhost");
-  auto [clientCert, clientKey] = test::MakeEphemeralCertKey("test-client");
+  const auto& [serverCert, serverKey] = test::SharedEphemeralCertKey();
+  const auto& [clientCert, clientKey] = ClientCertKey();
   uint16_t port{0};
   auto server = MakeMtlsServer(serverCert, serverKey, clientCert, port);
   const std::string url = "https://localhost:" + std::to_string(port) + "/secure";
@@ -805,7 +812,7 @@ class RawTlsServer {
   explicit RawTlsServer(Handler handler, int maxProtoVersion = 0,
                         std::chrono::milliseconds handshakeDelay = std::chrono::milliseconds{0})
       : _handler(std::move(handler)), _handshakeDelay(handshakeDelay) {
-    auto [certPem, keyPem] = test::MakeEphemeralCertKey("localhost");
+    const auto& [certPem, keyPem] = test::SharedEphemeralCertKey();
     auto certBio = MakeMemBio(certPem.data(), static_cast<int>(certPem.size()));
     auto keyBio = MakeMemBio(keyPem.data(), static_cast<int>(keyPem.size()));
     auto cert = MakeX509(::PEM_read_bio_X509(certBio.get(), nullptr, nullptr, nullptr));
