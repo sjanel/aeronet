@@ -47,6 +47,8 @@
 
 #include "aeronet/base-fd.hpp"
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/log-capture.hpp"
+#include "aeronet/log.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/socket-ops.hpp"
 #include "aeronet/sys-test-support.hpp"
@@ -1499,6 +1501,34 @@ TEST(TlsTransportTest, FatalReadErrorDrainsSharedErrorQueue) {
   auto res = transport.read(buf, sizeof(buf));
   EXPECT_EQ(res.want, TransportHint::Error);
   EXPECT_EQ(ERR_peek_error(), 0UL) << "fatal read error must not leak onto the shared error queue";
+}
+
+// A peer closing without close_notify, after the handshake or during it (a TCP probe of a TLS port), fails the read
+// but is logged at the debug level only: many peers do it.
+TEST(TlsTransportTest, CloseWithoutCloseNotifyIsLoggedAtDebugLevel) {
+  for (const bool handshakeDone : {false, true}) {
+    for (const log::level::level_enum lvl : {log::level::info, log::level::debug}) {
+      SCOPED_TRACE(testing::Message() << "handshake done " << handshakeDone << ", level " << static_cast<int>(lvl));
+      SslTestPair pair({"http/1.1"}, {"http/1.1"});
+      if (handshakeDone) {
+        ASSERT_TRUE(PerformHandshake(pair));
+      }
+      TlsTransport transport(std::move(pair.serverSsl));
+      // The peer stays open for the alert that the server may write.
+      ASSERT_EQ(::shutdown(pair.clientFd.fd(), SHUT_WR), 0);
+      SetNonBlocking(pair.serverFd.fd());
+
+      const test::ScopedLogLevel scopedLevel(lvl);
+      test::LogCapture capture;
+      char buf[16];
+      EXPECT_EQ(transport.read(buf, sizeof(buf)).want, TransportHint::Error);
+      const std::string logs = capture.take();
+      EXPECT_EQ(ERR_peek_error(), 0UL);
+      if constexpr (test::LogCapture::kCapturesLogs) {
+        EXPECT_EQ(logs.contains("unexpected eof while reading"), lvl == log::level::debug) << logs;
+      }
+    }
+  }
 }
 
 TEST(TlsTransportTest, SyscallDuringWriteFatalSetsErrorHint) {

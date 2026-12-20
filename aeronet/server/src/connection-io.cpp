@@ -136,6 +136,7 @@ TransportResult ConnectionIo::writeMessages(ConnectionIt cnxIt, std::span<const 
 #ifdef AERONET_LINUX
 ZerocopyCompletions ConnectionIo::pollZerocopyCompletions(ConnectionState& state) {
   const ZerocopyCompletions completions = state.pollZerocopyCompletions();
+  _pCtx->stats.zerocopyCompletedSends += completions.nbSends;
   _pCtx->stats.zerocopyCopiedSends += completions.nbCopiedSends;
   return completions;
 }

@@ -21,22 +21,6 @@ namespace aeronet {
 
 namespace {
 
-// Sets the level of the logger, restored on destruction.
-class ScopedLogLevel {
- public:
-  explicit ScopedLogLevel(log::level::level_enum lvl) : _previous(log::get_level()) { log::set_level(lvl); }
-
-  ScopedLogLevel(const ScopedLogLevel&) = delete;
-  ScopedLogLevel(ScopedLogLevel&&) = delete;
-  ScopedLogLevel& operator=(const ScopedLogLevel&) = delete;
-  ScopedLogLevel& operator=(ScopedLogLevel&&) = delete;
-
-  ~ScopedLogLevel() { log::set_level(_previous); }
-
- private:
-  log::level::level_enum _previous;
-};
-
 // The lines of 'text', without their new line.
 std::vector<std::string_view> Lines(std::string_view text) {
   std::vector<std::string_view> lines;
@@ -57,7 +41,7 @@ TEST(LogTest, LevelFiltersTheMessages) {
   if (!test::LogCapture::kCapturesLogs) {
     GTEST_SKIP() << "the logs are not captured on this platform";
   }
-  ScopedLogLevel level(log::level::warn);
+  test::ScopedLogLevel level(log::level::warn);
   test::LogCapture capture;
   log::info("info message {}", 1);
   log::warn("warn message {}", 2);
@@ -76,7 +60,7 @@ TEST(LogTest, EveryCallWritesAtOrAboveTheCurrentLevel) {
   if (!test::LogCapture::kCapturesLogs) {
     GTEST_SKIP() << "the logs are not captured on this platform";
   }
-  ScopedLogLevel level(log::level::trace);
+  test::ScopedLogLevel level(log::level::trace);
   EXPECT_EQ(log::get_level(), log::level::trace);
   test::LogCapture capture;
   log::trace("trace formatted {}", 0);
@@ -127,7 +111,7 @@ TEST(LogTest, FormatSpecifications) {
   if (!test::LogCapture::kCapturesLogs) {
     GTEST_SKIP() << "the logs are not captured on this platform";
   }
-  ScopedLogLevel level(log::level::info);
+  test::ScopedLogLevel level(log::level::info);
   test::LogCapture capture;
   log::info("{:#06x} [{:>5}] {:.2f} {{escaped}} {}", 255, "ab", 1.5, true);
 
@@ -137,7 +121,7 @@ TEST(LogTest, FormatSpecifications) {
 
 // A message that cannot be formatted is dropped with a line on stderr: the call does not throw.
 TEST(LogTest, MessageThatCannotBeFormattedIsDropped) {
-  ScopedLogLevel level(log::level::info);
+  test::ScopedLogLevel level(log::level::info);
   std::string logs;
   testing::internal::CaptureStderr();
   {
@@ -157,7 +141,7 @@ TEST(LogTest, MessageThatCannotBeFormattedIsDropped) {
 #ifdef AERONET_ENABLE_SPDLOG
 
 TEST(LogTest, SetLevelAlsoSetsTheLevelOfSpdlog) {
-  ScopedLogLevel level(log::level::err);
+  test::ScopedLogLevel level(log::level::err);
   EXPECT_EQ(spdlog::get_level(), spdlog::level::err);
   log::set_level(log::level::debug);
   EXPECT_EQ(spdlog::get_level(), spdlog::level::debug);
@@ -181,7 +165,7 @@ TEST(LogTest, LinesOfConcurrentThreadsDoNotInterleave) {
     }
   }
 
-  ScopedLogLevel level(log::level::info);
+  test::ScopedLogLevel level(log::level::info);
   std::string logs;
   {
     test::LogCapture capture;
@@ -214,7 +198,7 @@ TEST(LogTest, LinesOfConcurrentThreadsDoNotInterleave) {
 
 // The line of the fallback logger: '[YYYY-MM-DDThh:mm:ss.sssZ] [level] message'.
 TEST(LogTest, FallbackLineFormat) {
-  ScopedLogLevel level(log::level::trace);
+  test::ScopedLogLevel level(log::level::trace);
   test::LogCapture capture;
   log::trace("{} and {}", 42, "text");
   log::critical("no argument");

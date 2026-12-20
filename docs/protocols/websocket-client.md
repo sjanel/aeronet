@@ -226,7 +226,7 @@ A connection reads at most 4 times per `poll()`, so that a fast feed does not st
 | Connection lost without Close frame: closed or reset by the server, idle timeout, no answer to our Close frame within `closeTimeout` | `AbnormalClosure` | a description |
 | Handshake failed: transport failure (`handshakeError()` tells which), refusal or invalid `101` response (`handshakeResponse()` points to it) | `AbnormalClosure` | a description |
 
-After a closing handshake, the client waits for the server to close the TCP connection (RFC 6455 §7.1.1), for `closeTimeout` at most, then closes it, and reconnects afterwards if it does. After a failure, it closes the connection once its Close frame is written. Destroying the client closes its connections at once, without closing handshake nor callback.
+After a closing handshake, the client waits for the server to close the TCP connection (RFC 6455 §7.1.1), for `closeTimeout` at most, then closes it, and reconnects afterwards if it does. After a failure, it closes the connection once its Close frame is written. Destroying the client closes its connections at once, without closing handshake nor callback. Over TLS, a connection is closed after a `close_notify` alert.
 
 ## Reconnection
 

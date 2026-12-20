@@ -241,12 +241,20 @@ TEST(ResponseParserTest, BodylessResponseKeepsItsContentTypeAndLength) {
   static constexpr Case kCases[]{
       {"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 0100\r\n\r\n", true, "text/html", "0100"},
       {"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", true, "-", "0"},
-      {"HTTP/1.1 304 Not Modified\r\ncontent-length: 7\r\ncontent-type: application/json\r\n\r\n", false,
-       "application/json", "7"},
+      {
+          "HTTP/1.1 304 Not Modified\r\ncontent-length: 7\r\ncontent-type: application/json\r\n\r\n",
+          false,
+          "application/json",
+          "7",
+      },
       {"HTTP/1.1 204 No Content\r\ncontent-type: text/plain\r\ncontent-length: 0\r\n\r\n", false, "text/plain", "0"},
-      {"HTTP/1.1 103 Early Hints\r\ncontent-type: text/x\r\ncontent-length: 1\r\n\r\n"
-       "HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n",
-       true, "-", "3"},
+      {
+          "HTTP/1.1 103 Early Hints\r\ncontent-type: text/x\r\ncontent-length: 1\r\n\r\n"
+          "HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n",
+          true,
+          "-",
+          "3",
+      },
       {"HTTP/1.1 200 OK\r\ncontent-type: a\r\ncontent-length: 3\r\n\r\n", true, "-", "3"},
   };
   for (const Case& testCase : kCases) {

@@ -51,6 +51,8 @@ option(AERONET_BUILD_TESTS "Build tests" ${PROJECT_IS_TOP_LEVEL})
 option(AERONET_BUILD_BENCHMARKS "Build benchmark executables" ${AERONET_BUILD_BENCHMARKS_DEFAULT})
 # FuzzTest supports Clang on Linux only, and downloads abseil and re2: opt-in (docs/development/testing.md#fuzzing).
 option(AERONET_BUILD_FUZZ_TESTS "Build the fuzz tests of fuzz/ (FuzzTest, Clang on Linux)" OFF)
+# Their server and client run on two hosts of a local network: opt-in (docs/development/testing.md#lan-tests).
+option(AERONET_BUILD_LAN_TESTS "Build the LAN tests of tests/lan/, run between two hosts (Linux)" OFF)
 
 set(AERONET_ENABLE_TEST_HOOKS_DEFAULT OFF)
 if(AERONET_BUILD_TESTS AND NOT CMAKE_BUILD_TYPE STREQUAL "Release")
@@ -137,6 +139,16 @@ if(AERONET_BUILD_FUZZ_TESTS)
   if(FUZZTEST_FUZZING_MODE AND AERONET_BUILD_SHARED)
     message(FATAL_ERROR "[aeronet] FUZZTEST_FUZZING_MODE requires static libraries (AERONET_BUILD_SHARED=OFF): FuzzTest "
                         "only collects the coverage of one module")
+  endif()
+endif()
+if(AERONET_BUILD_LAN_TESTS)
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "[aeronet] AERONET_BUILD_LAN_TESTS requires Linux")
+  endif()
+  # The client is a GoogleTest program, using the test helpers.
+  if(NOT AERONET_BUILD_TESTS OR NOT AERONET_ENABLE_HTTP_SERVER OR NOT AERONET_ENABLE_HTTP_CLIENT)
+    message(FATAL_ERROR "[aeronet] AERONET_BUILD_LAN_TESTS requires AERONET_BUILD_TESTS, AERONET_ENABLE_HTTP_SERVER "
+                        "and AERONET_ENABLE_HTTP_CLIENT")
   endif()
 endif()
 if(AERONET_ENABLE_PROTOBUF)

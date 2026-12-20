@@ -121,6 +121,7 @@ constexpr std::string_view kSamples[]{
     // JSON-like ASCII
     R"({"type":"chat","room":"general","user":"alice","text":"see you at the meeting tomorrow","ts":1714380000},)",
     // French: mostly ASCII, an accented letter every ~12 bytes
+    // NOLINTNEXTLINE(bugprone-suspicious-missing-comma)
     "Le c\xC5\x93ur d\xC3\xA9\xC3\xA7u mais l'\xC3\xA2me plut\xC3\xB4t na\xC3\xAFve, Lou\xC3\xBFs r\xC3\xAAva de "
     "crapa\xC3\xBCter en cano\xC3\xAB au del\xC3\xA0 des \xC3\xAEles, pr\xC3\xA8s du m\xC3\xA4lstr\xC3\xB6m. ",
     // Chinese: 3-byte characters

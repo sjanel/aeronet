@@ -433,8 +433,17 @@ class HttpClient {
  private:
   friend class HttpClientTest;
 
-  // A live transport (plain or TLS) plus the socket it owns.
+  // A live transport (plain or TLS) plus the socket it owns. A TLS connection is closed after a close_notify alert.
   struct ActiveConnection {
+    ActiveConnection() = default;
+
+    ActiveConnection(const ActiveConnection&) = delete;
+    ActiveConnection(ActiveConnection&&) noexcept = default;
+    ActiveConnection& operator=(const ActiveConnection&) = delete;
+    ActiveConnection& operator=(ActiveConnection&&) = delete;
+
+    ~ActiveConnection();
+
     void reset() noexcept;
 
     using trivially_relocatable = std::bool_constant<amc::is_trivially_relocatable_v<internal::ClientConnection> &&

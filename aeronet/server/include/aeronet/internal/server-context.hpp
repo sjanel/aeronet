@@ -64,6 +64,7 @@ struct ServerStatsInternal {
   SingleWriterCounter<uint64_t> totalRequestsServed;
   SingleWriterCounter<uint64_t> zerocopySends;
   SingleWriterCounter<uint64_t> zerocopyBytes;
+  SingleWriterCounter<uint64_t> zerocopyCompletedSends;
   SingleWriterCounter<uint64_t> zerocopyCopiedSends;
   SingleWriterCounter<uint64_t> zerocopyNoBufferSpaceFallbacks;
   SingleWriterCounter<uint64_t> zerocopyRetainLimitFallbacks;

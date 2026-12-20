@@ -981,10 +981,16 @@ TEST(WebClientTest, BaseElementsInsertedByScripts) {
           "document.head.innerHTML = '<base/href=/b/>'",
       }) {
     // Resolved by the scripts of the document: evaluate() always looks for the element again.
-    const std::string resolve = "resolved.push(" + std::string(kResolvedPath) + ");";
-    WebPage page =
-        test::Navigate(client, Page("<template><base href=/b/></template><script>const resolved = [];" + resolve +
-                                    std::string(insertion) + "</script><script>" + resolve + "</script>"));
+    std::string resolve("resolved.push(");
+    resolve += kResolvedPath;
+    resolve += ");";
+
+    std::string url = "<template><base href=/b/></template><script>const resolved = [];";
+    url += resolve;
+    url += insertion;
+    url += "</script><script>" + resolve + "</script>";
+
+    WebPage page = test::Navigate(client, Page(url));
     EXPECT_EQ(test::Eval(page, "resolved"), R"(["/x","/b/x"])") << insertion;
     EXPECT_TRUE(page.uncaughtErrors().empty()) << insertion;
   }

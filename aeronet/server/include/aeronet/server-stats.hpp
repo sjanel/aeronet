@@ -28,6 +28,7 @@ struct ServerStats {
     fun("totalRequestsServed", totalRequestsServed);
     fun("zerocopySends", zerocopySends);
     fun("zerocopyBytes", zerocopyBytes);
+    fun("zerocopyCompletedSends", zerocopyCompletedSends);
     fun("zerocopyCopiedSends", zerocopyCopiedSends);
     fun("zerocopyNoBufferSpaceFallbacks", zerocopyNoBufferSpaceFallbacks);
     fun("zerocopyRetainLimitFallbacks", zerocopyRetainLimitFallbacks);
@@ -63,6 +64,8 @@ struct ServerStats {
   // Linux MSG_ZEROCOPY: sends and their bytes,
   uint64_t zerocopySends{};
   uint64_t zerocopyBytes{};
+  // zerocopy sends whose completion the kernel reported (the peer acknowledged their data), copied or not,
+  uint64_t zerocopyCompletedSends{};
   // zerocopy sends whose data the kernel copied anyway (local peer, device without scatter-gather),
   uint64_t zerocopyCopiedSends{};
   // writes copied because the locked or socket option memory was exhausted (ENOBUFS),

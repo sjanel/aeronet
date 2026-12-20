@@ -143,6 +143,18 @@ TEST(ZerocopyMode, LargeResponseWithZerocopyEnabled) {
   }
   EXPECT_GT(after.zerocopySends, before.zerocopySends);
   EXPECT_GE(after.zerocopyBytes - before.zerocopyBytes, kLargePayloadSize);
+  // The client received the whole response: the kernel reports the completion of each send, copied for this local peer.
+  ServerStats completed = after;
+  for (int attempt = 0; attempt < 500 && completed.zerocopyCompletedSends - before.zerocopyCompletedSends <
+                                             completed.zerocopySends - before.zerocopySends;
+       ++attempt) {
+    std::this_thread::sleep_for(2ms);
+    completed = ts.server.stats();
+  }
+  EXPECT_EQ(completed.zerocopyCompletedSends - before.zerocopyCompletedSends,
+            completed.zerocopySends - before.zerocopySends);
+  EXPECT_EQ(completed.zerocopyCopiedSends - before.zerocopyCopiedSends,
+            completed.zerocopyCompletedSends - before.zerocopyCompletedSends);
 #endif
 }
 

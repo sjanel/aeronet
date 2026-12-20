@@ -177,7 +177,7 @@ void BM_ReceiveTextMessages(benchmark::State& state) {
   state.SetBytesProcessed(nbMessages * static_cast<int64_t>(payloadSize));
 }
 
-BENCHMARK(BM_ReceiveTextMessages)->Arg(16)->Arg(128)->Arg(1024)->Arg(1 << 20);
+BENCHMARK(BM_ReceiveTextMessages)->Arg(16)->Arg(128)->Arg(1024)->Arg(1U << 20U);
 
 void BM_ReceiveWithReceive(benchmark::State& state) {
   const auto payloadSize = static_cast<std::size_t>(state.range(0));
@@ -202,7 +202,7 @@ void BM_ReceiveWithReceive(benchmark::State& state) {
   state.SetBytesProcessed(state.iterations() * static_cast<int64_t>(payloadSize));
 }
 
-BENCHMARK(BM_ReceiveWithReceive)->Arg(16)->Arg(128)->Arg(1024)->Arg(1 << 20);
+BENCHMARK(BM_ReceiveWithReceive)->Arg(16)->Arg(128)->Arg(1024)->Arg(1U << 20U);
 
 void BM_SendTextMessages(benchmark::State& state) {
   const FrameServer server({});

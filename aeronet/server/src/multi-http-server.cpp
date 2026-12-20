@@ -760,6 +760,7 @@ MultiHttpServer::AggregatedStats MultiHttpServer::stats() const {
     agg.total.totalRequestsServed += st.totalRequestsServed;
     agg.total.zerocopySends += st.zerocopySends;
     agg.total.zerocopyBytes += st.zerocopyBytes;
+    agg.total.zerocopyCompletedSends += st.zerocopyCompletedSends;
     agg.total.zerocopyCopiedSends += st.zerocopyCopiedSends;
     agg.total.zerocopyNoBufferSpaceFallbacks += st.zerocopyNoBufferSpaceFallbacks;
     agg.total.zerocopyRetainLimitFallbacks += st.zerocopyRetainLimitFallbacks;

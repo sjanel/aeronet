@@ -131,6 +131,28 @@
         "AERONET_BUILD_SHARED": "ON",
         "AERONET_BUILD_BENCHMARKS": "ON"
       }
+    },
+    {
+      "name": "lan-server",
+      "displayName": "Release - LAN test server",
+      "description": "aeronet-lan-server, for the server host of the LAN tests (scripts/lan-tests.sh): only OpenSSL is needed from the system",
+      "inherits": "release",
+      "binaryDir": "${sourceDir}/build-lan",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "cacheVariables": {
+        "AERONET_BUILD_TESTS": "ON",
+        "AERONET_BUILD_LAN_TESTS": "ON",
+        "AERONET_BUILD_BENCHMARKS": "OFF",
+        "AERONET_ENABLE_OPENTELEMETRY": "OFF",
+        "AERONET_ENABLE_PROTOBUF": "OFF",
+        "AERONET_ENABLE_GLAZE": "OFF",
+        "AERONET_ENABLE_HTML": "OFF",
+        "AERONET_ENABLE_JS": "OFF"
+      }
     }
   ],
   "buildPresets": [
@@ -161,6 +183,18 @@
     {
       "name": "profiling",
       "configurePreset": "profiling"
+    },
+    {
+      "name": "lan-server",
+      "configurePreset": "lan-server",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "targets": [
+        "aeronet-lan-server"
+      ]
     }
   ],
   "testPresets": [

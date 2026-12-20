@@ -1087,9 +1087,11 @@ TEST_F(UpgradeHandlerHarness, AcceptWebSocketUpgrade_FactoryGetsTheSelectedSubpr
     std::string_view protocolHeader;
     std::string_view expectedSubprotocol;
   };
-  for (const auto& [protocolHeader, expectedSubprotocol] :
-       {Case{"Sec-WebSocket-Protocol: xml, GraphQL-WS, chat\r\n", "graphql-ws"},
-        Case{"Sec-WebSocket-Protocol: xml\r\n", ""}, Case{"", ""}}) {
+  for (const auto& [protocolHeader, expectedSubprotocol] : {
+           Case{"Sec-WebSocket-Protocol: xml, GraphQL-WS, chat\r\n", "graphql-ws"},
+           Case{"Sec-WebSocket-Protocol: xml\r\n", ""},
+           Case{"", ""},
+       }) {
     ASSERT_EQ(parse(BuildRawHttp11("GET", "/ws", std::string(kUpgradeHeaders) + std::string(protocolHeader))),
               http::StatusCodeOK);
     std::string seenSubprotocol = "not called";
