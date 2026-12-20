@@ -31,9 +31,11 @@ struct LanServerOptions {
 //  - GET  /lan/info                          JSON object: the address of the client as the server sees it, the kernel
 //                                            release and the limits of the locked and socket option memory.
 //  - GET  /lan/stats                         ServerStats of the listener, as JSON.
+//  - GET  /lan/config                        Config generation last applied by the event loop, in decimal.
 //  - PUT  /lan/config[?name=value&...]       Replaces the configuration of the listener by its initial one with these
-//                                            values (see ApplyConfigParams() in lan-server.cpp): it applies to the
-//                                            connections accepted after the response.
+//                                            values (see ApplyConfigParams() in lan-server.cpp) and returns its
+//                                            generation, in decimal. Wait until GET /lan/config reaches it before
+//                                            opening the connections that must see it.
 //  - GET  /lan/bytes?size=N[&seed=S]         The payload of S (lan-payload.hpp), in memory.
 //  - GET  /lan/file?size=N[&seed=S]          The payload of S, as a file (sendfile(), kTLS).
 //  - GET  /lan/stream?chunks=C&chunkSize=N[&seed=S][&chunked=1]
@@ -93,6 +95,8 @@ class LanServer {
 
   struct Listener {
     HttpServerConfig initialConfig;
+    uint64_t postedConfigGeneration{0};
+    uint64_t appliedConfigGeneration{0};
     std::unique_ptr<SingleHttpServer> server;
     bool isTls{false};
   };

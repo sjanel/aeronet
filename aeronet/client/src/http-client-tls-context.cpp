@@ -37,9 +37,14 @@
 #include "aeronet/tls-raii.hpp"
 #include "aeronet/tls-transport.hpp"
 #include "aeronet/transport.hpp"
+#include "transport-io.hpp"
 
 #ifdef AERONET_WINDOWS
 #include "aeronet/log.hpp"
+#endif
+
+#ifdef AERONET_LINUX
+#include "aeronet/sigpipe-blocker.hpp"
 #endif
 
 namespace aeronet::internal {
@@ -301,11 +306,22 @@ HttpClientTlsContext::HttpClientTlsContext(const HttpClientConfig& cfg) {
   return Transport(std::move(backend));
 }
 
+void SendCloseNotify(Transport& transport) noexcept {
+  TlsTransport* pTlsTransport = transport.get<TlsTransport>();
+  if (pTlsTransport != nullptr && pTlsTransport->handshakeDone()) {
+#ifdef AERONET_LINUX
+    // OpenSSL writes the alert on the socket itself, which raises SIGPIPE once the server reset the connection.
+    const SigpipeBlocker sigpipeBlocker;
+#endif
+    pTlsTransport->shutdown();
+  }
+}
+
 HttpClientTlsContext::HttpClientTlsContext(HttpClientTlsContext&& rhs) noexcept
     : pCtx(std::exchange(rhs.pCtx, nullptr)) {}
 
 HttpClientTlsContext& HttpClientTlsContext::operator=(HttpClientTlsContext&& rhs) noexcept {
-  if (this != &rhs) {
+  if (this != &rhs) [[likely]] {
     ::SSL_CTX_free(static_cast<SSL_CTX*>(pCtx));
     pCtx = std::exchange(rhs.pCtx, nullptr);
   }

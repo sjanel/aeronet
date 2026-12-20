@@ -82,10 +82,10 @@ Some behaviors need a client on another host, which neither loopback nor fault i
 
 The tests of [tests/lan/](../../tests/lan/) run between two Linux hosts: `aeronet-lan-server` on one, `lan_test` (GoogleTest) on the other. They are built with [`AERONET_BUILD_LAN_TESTS`](../reference/configuration.md#build-products-and-developer-tools), which requires `AERONET_BUILD_TESTS`. Without `AERONET_LAN_HOST`, `lan_test` starts the server in its own process and runs the same scenarios on loopback, with the expectations of a local peer (the kernel copies the zerocopy sends): `ctest` runs it this way, which checks the scenarios themselves, and so does CI on a Clang AddressSanitizer leg and on the GCC Release one (`lan` in the matrix of [ci.yml](../../.github/workflows/ci.yml)). Skipped tests then tell what loopback cannot check (an exhausted locked memory, kTLS missing on the runner...).
 
-[scripts/lan-tests.sh](../../scripts/lan-tests.sh) runs them from the client host, whose `build/` tree of the `debug` preset of [CMakePresets.json](../../CMakePresets.json) builds `lan_test`. It copies the source tree to the server host with `rsync` over `ssh` (tracked and untracked files, not the ignored ones), builds `aeronet-lan-server` there with the `lan-server` preset (Release, in `build-lan/`), starts it, runs `lan_test` here against it, then stops it and prints the end of its log:
+[scripts/lan-tests.sh](../../scripts/lan-tests.sh) runs them from the client host, whose `build/` tree (configured with `AERONET_BUILD_LAN_TESTS=ON`) builds `lan_test`. It copies the source tree to the server host with `rsync` over `ssh` (tracked and untracked files, not the ignored ones), builds `aeronet-lan-server` there with the `lan-server` preset (Release, in `build-lan/`), starts it, runs `lan_test` here against it, then stops it and prints the end of its log:
 
 ```bash
-cmake --preset debug                                # once, on the client host (or -D AERONET_BUILD_LAN_TESTS=ON)
+cmake --preset debug -D AERONET_BUILD_LAN_TESTS=ON  # once, on the client host
 scripts/lan-tests.sh fedora-laptop                  # an ssh host, by key
 scripts/lan-tests.sh --require-zerocopy fedora-laptop -- --gtest_filter='LanTest.Zerocopy*'
 scripts/lan-tests.sh --netem "delay 20ms 5ms" fedora-laptop

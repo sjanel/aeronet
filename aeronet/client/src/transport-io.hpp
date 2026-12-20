@@ -26,6 +26,14 @@ constexpr EventBmp InterestFor(TransportHint want) noexcept {
   return want == TransportHint::ReadReady ? EventIn : EventOut;
 }
 
+// Ends the TLS stream of a connection about to be closed with a close_notify alert (RFC 8446 §6.1), best effort: an
+// alert that the socket does not take at once is dropped. Nothing for a plain transport, or before the handshake ends.
+#ifdef AERONET_ENABLE_OPENSSL
+void SendCloseNotify(Transport& transport) noexcept;
+#else
+inline void SendCloseNotify([[maybe_unused]] Transport& transport) noexcept {}
+#endif
+
 // Read at most `maxBytes` from `transport` at the end of `buf`, which grows (exponentially) to hold them.
 inline TransportResult ReadAppend(Transport& transport, RawChars& buf, std::size_t maxBytes) {
   buf.ensureAvailableCapacityExponential(maxBytes);

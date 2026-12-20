@@ -50,6 +50,7 @@
 #include "aeronet/websocket-config.hpp"
 #include "aeronet/websocket-constants.hpp"
 #include "aeronet/websocket-handler.hpp"
+#include "transport-io.hpp"
 #include "upgrade-handshake.hpp"
 
 #ifdef AERONET_LINUX
@@ -266,7 +267,7 @@ WebSocketConnection::WebSocketConnection(PrivateTag /*tag*/, WebSocketClient& cl
   setHandlerCallbacks();
 }
 
-WebSocketConnection::~WebSocketConnection() = default;
+WebSocketConnection::~WebSocketConnection() { internal::SendCloseNotify(_transport); }
 
 void WebSocketConnection::setHandlerCallbacks() {
   // The handler only knows its own callbacks: they forward to the ones of the connection, given with it. It processes
@@ -970,6 +971,7 @@ void WebSocketClient::sessionEnded(WebSocketConnection& cnx) {
   if (cnx._cnx) {
     // The socket of the session closes.
     unwatch(cnx);
+    internal::SendCloseNotify(cnx._transport);
     cnx._transport = Transport();
     cnx._cnx = Connection();
     cnx._in = RawChars();

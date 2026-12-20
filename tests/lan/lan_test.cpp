@@ -196,11 +196,34 @@ std::string Control(http::Method method, std::string_view target, bool tls = fal
   return std::string(result->bodyInMemory());
 }
 
-// Replaces the configuration of a listener by its initial one with the values of 'params' (see lan-server.cpp), for
-// the connections opened next.
+bool ParseUint64(std::string_view text, uint64_t& value) noexcept {
+  const char* pBeg = text.data();
+  const char* pEnd = pBeg + text.size();
+  const auto [ptr, errc] = std::from_chars(pBeg, pEnd, value);
+  return !text.empty() && errc == std::errc{} && ptr == pEnd;
+}
+
+// Replaces the configuration of a listener by its initial one with the values of 'params' (see lan-server.cpp), and
+// waits until the event loop of the listener has applied it (including listening-socket options such as TCP_NODELAY)
+// before the caller opens its next connection.
 void Configure(std::string_view params, bool tls = false) {
   const std::string target = params.empty() ? std::string("/lan/config") : "/lan/config?" + std::string(params);
-  ASSERT_EQ(Control(http::Method::PUT, target, tls), "ok");
+  const std::string posted = Control(http::Method::PUT, target, tls);
+  uint64_t expectedGeneration = 0;
+  ASSERT_TRUE(ParseUint64(posted, expectedGeneration)) << "unexpected PUT /lan/config response: " << posted;
+  ASSERT_GT(expectedGeneration, 0U);
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  for (;;) {
+    const std::string applied = Control(http::Method::GET, "/lan/config", tls);
+    uint64_t appliedGeneration = 0;
+    ASSERT_TRUE(ParseUint64(applied, appliedGeneration)) << "unexpected GET /lan/config response: " << applied;
+    if (appliedGeneration >= expectedGeneration) {
+      return;
+    }
+    ASSERT_LT(std::chrono::steady_clock::now(), deadline)
+        << "timed out waiting for config generation " << expectedGeneration << " (last applied: " << applied << ")";
+    std::this_thread::sleep_for(1ms);
+  }
 }
 
 // A snapshot of the ServerStats of a listener.

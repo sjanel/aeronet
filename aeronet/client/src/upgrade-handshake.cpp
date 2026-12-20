@@ -436,6 +436,8 @@ void UpgradeHandshake::run(HttpClient& client, std::string_view extraLines) {
   }
 }
 
+UpgradeHandshake::~UpgradeHandshake() { SendCloseNotify(_transport); }
+
 void UpgradeHandshake::reset() noexcept {
   if (_phase == Phase::Idle) {
     return;
@@ -449,6 +451,7 @@ void UpgradeHandshake::reset() noexcept {
   _bodyBuffer = RawChars();
   _addresses.reset();
   _pAddress = nullptr;
+  SendCloseNotify(_transport);
   _transport = Transport();
   _proxyRequestSize = 0;
   _written = 0;

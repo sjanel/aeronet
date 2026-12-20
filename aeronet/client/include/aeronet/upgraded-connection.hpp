@@ -12,6 +12,16 @@ namespace aeronet {
 
 // A connection switched to another protocol by a 101 (Switching Protocols) response, see HttpClient::upgrade().
 struct UpgradedConnection {
+  UpgradedConnection() noexcept = default;
+
+  UpgradedConnection(const UpgradedConnection&) = delete;
+  UpgradedConnection(UpgradedConnection&&) noexcept = default;
+  UpgradedConnection& operator=(const UpgradedConnection&) = delete;
+  UpgradedConnection& operator=(UpgradedConnection&& rhs) noexcept;
+
+  // Closes the connection, a TLS one after a close_notify alert.
+  ~UpgradedConnection();
+
   // Whether the server switched protocols: the connection is then open, and owned by this object.
   [[nodiscard]] bool valid() const noexcept { return static_cast<bool>(cnx); }
 

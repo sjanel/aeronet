@@ -10,7 +10,7 @@
 #   --remote-dir DIR     source tree on the server, relative to its home directory (default: aeronet-lan)
 #   --build-type TYPE    CMAKE_BUILD_TYPE of the server instead of the Release of the lan-server preset (Debug keeps the
 #                        assertions)
-#   --client-build DIR   build tree of lan_test here, with AERONET_BUILD_LAN_TESTS (default: build, of the debug preset)
+#   --client-build DIR   build tree of lan_test here, with AERONET_BUILD_LAN_TESTS (default: build)
 #   --port N             cleartext port of the server (default: 18080)
 #   --tls-port N         TLS port of the server (default: 18443)
 #   --netem "PARAMS"     tc netem parameters for the output of the server towards this host while the tests run, such
@@ -57,7 +57,7 @@ source_dir=$(cd "$(dirname "$0")/.." && pwd)
 cd "$source_dir"
 client_bin="$client_build/tests/lan/lan_test"
 if [[ ! -f "$client_build/CMakeCache.txt" ]] || ! grep -q '^AERONET_BUILD_LAN_TESTS:BOOL=ON' "$client_build/CMakeCache.txt"; then
-  echo "Configure $client_build with AERONET_BUILD_LAN_TESTS first: cmake --preset debug for build/, or" \
+  echo "Configure $client_build with AERONET_BUILD_LAN_TESTS first: cmake --preset debug -D AERONET_BUILD_LAN_TESTS=ON for build/, or" \
     "cmake -S . -B $client_build -D AERONET_BUILD_LAN_TESTS=ON" >&2
   exit 2
 fi
@@ -75,11 +75,11 @@ if ((sync)); then
   ssh "$ssh_host" "mkdir -p $remote_dir_q"
   git ls-files -z --cached --others --exclude-standard | rsync -a --from0 --files-from=- ./ "$ssh_host:$remote_dir/"
   echo "== Building aeronet-lan-server on $ssh_host (preset lan-server${build_type:+, $build_type})"
-  # Configured once by the lan-server preset (Release, build-lan/), again for another build type.
+  # Configured once by the lan-server preset (Release, build-lan/), and again whenever the build type changes.
+  desired_build_type=${build_type:-Release}
+  configure="[ -f build-lan/build.ninja ] && grep -qxF $(printf '%q' "CMAKE_BUILD_TYPE:STRING=$desired_build_type") build-lan/CMakeCache.txt 2>/dev/null || cmake --preset lan-server"
   if [[ -n $build_type ]]; then
-    configure="cmake --preset lan-server -D CMAKE_BUILD_TYPE=$(printf '%q' "$build_type")"
-  else
-    configure="[ -f build-lan/CMakeCache.txt ] || cmake --preset lan-server"
+    configure+=" -D CMAKE_BUILD_TYPE=$(printf '%q' "$build_type")"
   fi
   ssh "$ssh_host" "cd $remote_dir_q && { $configure; } && cmake --build --preset lan-server"
 fi
@@ -90,7 +90,7 @@ cleanup() {
   local status=$?
   if [[ -n $netem_dev ]]; then
     # shellcheck disable=SC2029
-    ssh "$ssh_host" "sudo -n tc qdisc del dev $netem_dev root" || echo "Warning: could not remove the netem qdisc of $netem_dev on $ssh_host" >&2
+    ssh "$ssh_host" "sudo -n tc qdisc del dev $(printf '%q' "$netem_dev") root" || echo "Warning: could not remove the netem qdisc of $netem_dev on $ssh_host" >&2
   fi
   if [[ -n ${server_pid:-} ]]; then
     echo "== Stopping the server (its log: $ssh_host:$remote_dir/lan-server.log)"
@@ -122,10 +122,15 @@ fi
 if [[ -n $netem ]]; then
   # The device of the server towards this host, as it sees it.
   client_ip=$(ssh "$ssh_host" 'echo "${SSH_CLIENT%% *}"')
-  netem_dev=$(ssh "$ssh_host" "ip -o route get $(printf '%q' "$client_ip")" | awk '{ for (i = 1; i < NF; ++i) if ($i == "dev") print $(i + 1) }')
-  echo "== netem on $ssh_host ($netem_dev): $netem"
+  dev=$(ssh "$ssh_host" "ip -o route get $(printf '%q' "$client_ip")" | awk '{ for (i = 1; i < NF; ++i) if ($i == "dev") print $(i + 1) }')
+  if [[ -z $dev ]]; then
+    echo "Could not determine the network interface of $ssh_host towards $client_ip" >&2
+    exit 1
+  fi
+  echo "== netem on $ssh_host ($dev): $netem"
   # shellcheck disable=SC2029
-  ssh "$ssh_host" "sudo -n tc qdisc replace dev $netem_dev root netem $netem"
+  ssh "$ssh_host" "sudo -n tc qdisc replace dev $(printf '%q' "$dev") root netem $netem"
+  netem_dev=$dev
 fi
 
 echo "== Running lan_test against $target"

@@ -325,10 +325,15 @@ HttpResponse LanServer::Configure(Listener& listener, const HttpRequestView& req
   if (!error.empty()) {
     return req.makeResponse(http::StatusCodeBadRequest, std::move(error));
   }
-  // Applied before the next poll of the event loop: before the next connection of the client, which waits for this
-  // response.
-  listener.server->postConfigUpdate([config = std::move(config)](HttpServerConfig& current) { current = config; });
-  return req.makeResponse("ok");
+  const uint64_t generation = ++listener.postedConfigGeneration;
+  // Applied by applyPendingUpdates() at the start of the next event-loop iteration (after this response is written).
+  // Updating 'appliedConfigGeneration' in the updater lets the client wait on GET /lan/config until
+  // applyPendingUpdates() - including syncListenerTcpNoDelay() on the listening socket - has finished.
+  listener.server->postConfigUpdate([&listener, generation, config = std::move(config)](HttpServerConfig& current) {
+    current = config;
+    listener.appliedConfigGeneration = generation;
+  });
+  return req.makeResponse(Format("{}", generation));
 }
 
 std::filesystem::path LanServer::payloadFile(std::size_t size, uint64_t seed) {
@@ -361,6 +366,9 @@ Router LanServer::makeRouter(Listener& listener) {
   });
   router.setPath(http::Method::GET, "/lan/stats", [&listener](const HttpRequestView& req) {
     return req.makeResponse(listener.server->stats().json_str(), http::ContentTypeApplicationJson);
+  });
+  router.setPath(http::Method::GET, "/lan/config", [&listener](const HttpRequestView& req) {
+    return req.makeResponse(Format("{}", listener.appliedConfigGeneration));
   });
   router.setPath(http::Method::PUT, "/lan/config",
                  [&listener](const HttpRequestView& req) { return Configure(listener, req); });

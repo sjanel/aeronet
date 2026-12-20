@@ -465,7 +465,10 @@ void HttpClient::releaseUnusedMemory() {
 #endif
 }
 
+HttpClient::ActiveConnection::~ActiveConnection() { internal::SendCloseNotify(transport); }
+
 void HttpClient::ActiveConnection::reset() noexcept {
+  internal::SendCloseNotify(transport);
   transport.reset();
   idleSince = {};
   proto.reset();
@@ -1033,6 +1036,18 @@ HttpRequest HttpClient::makeUpgradeRequest(std::string_view url, std::string_vie
   req.headerAddLineUnchecked(http::Upgrade, protocol);
   return req;
 }
+
+UpgradedConnection& UpgradedConnection::operator=(UpgradedConnection&& rhs) noexcept {
+  if (this != &rhs) [[likely]] {
+    internal::SendCloseNotify(transport);
+    transport = std::move(rhs.transport);
+    received = std::move(rhs.received);
+    cnx = std::move(rhs.cnx);
+  }
+  return *this;
+}
+
+UpgradedConnection::~UpgradedConnection() { internal::SendCloseNotify(transport); }
 
 HttpUpgradeResult HttpClient::upgrade(HttpRequest&& req) {
   internal::UpgradeHandshake::CheckRequest(req);

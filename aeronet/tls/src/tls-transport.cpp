@@ -3,6 +3,7 @@
 #include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <openssl/sslerr.h>
 
 #include <algorithm>
 #include <cassert>
@@ -325,7 +326,14 @@ void TlsTransport::logErrorIfAny() const {
   for (auto errVal = ::ERR_get_error(); errVal != 0; errVal = ::ERR_get_error()) {
     char errBuf[256];
     ::ERR_error_string_n(errVal, errBuf, sizeof(errBuf));
-    log::error("TLS transport OpenSSL error: {} (handshake done={})", std::string_view(errBuf), _handshakeDone);
+    log::level::level_enum lvl = log::level::err;
+#ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
+    // A peer closing without close_notify, or a TCP probe on a TLS port: common, and caused by the peer only.
+    if (ERR_GET_LIB(errVal) == ERR_LIB_SSL && ERR_GET_REASON(errVal) == SSL_R_UNEXPECTED_EOF_WHILE_READING) {
+      lvl = log::level::debug;
+    }
+#endif
+    log::log(lvl, "TLS transport OpenSSL error: {} (handshake done={})", std::string_view(errBuf), _handshakeDone);
   }
 }
 

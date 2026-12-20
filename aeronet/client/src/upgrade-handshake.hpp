@@ -74,7 +74,8 @@ class UpgradeHandshake {
   UpgradeHandshake& operator=(const UpgradeHandshake&) = delete;
   UpgradeHandshake& operator=(UpgradeHandshake&&) = delete;
 
-  ~UpgradeHandshake() = default;
+  // A TLS connection is closed after a close_notify alert.
+  ~UpgradeHandshake();
 
   // Start a new attempt (the socket of a previous one is closed: it must not be watched anymore), in the Resolve phase.
   // The request is sent with the cookies of the jar of 'client' at this time, and with 'extraLines' (complete header

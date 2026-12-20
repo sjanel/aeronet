@@ -28,6 +28,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <memory>
 #include <stdexcept>
 #include <stop_token>
@@ -69,6 +70,12 @@
 
 #ifdef AERONET_LINUX
 #include "aeronet/sigpipe-blocker.hpp"
+#endif
+
+#ifdef AERONET_ENABLE_WEBSOCKET
+#include "aeronet/websocket-client.hpp"
+#include "aeronet/websocket-config.hpp"
+#include "aeronet/websocket-upgrade.hpp"
 #endif
 
 namespace aeronet {
@@ -869,14 +876,18 @@ class RawTlsServer {
   std::jthread _thread;  // last: stopped and joined before the other members are destroyed
 };
 
-// Reads the head of the request sent on `ssl`.
-void RecvTlsHead(SSL* ssl) {
+// Reads the head of the request sent on `ssl`, returned.
+std::string RecvTlsHead(SSL* ssl) {
   std::string request;
   char buf[1024];
   for (std::size_t nbRead = 0; !request.contains(http::DoubleCRLF);) {
-    ASSERT_EQ(::SSL_read_ex(ssl, buf, sizeof(buf), &nbRead), 1);
+    if (::SSL_read_ex(ssl, buf, sizeof(buf), &nbRead) != 1) {
+      ADD_FAILURE() << "the connection ended before the end of the request head";
+      break;
+    }
     request.append(buf, nbRead);
   }
+  return request;
 }
 
 // Writes `data` on `ssl`, returning whether it was written whole.
@@ -1094,6 +1105,143 @@ TEST(HttpClientTlsRawServerTest, CloseWithoutCloseNotifyEndsNoBodyDelimitedByThe
     }
   }
 }
+
+// A RawTlsServer answering the head of the request of each connection with what `answer` returns from it, then
+// reporting whether the client ends the connection with a close_notify alert (RFC 8446 §6.1): its read then fails with
+// SSL_ERROR_ZERO_RETURN instead of an unexpected EOF. For a single connection.
+class CloseNotifyServer {
+ public:
+  using Answer = std::function<std::string(std::string_view head)>;
+
+  explicit CloseNotifyServer(Answer answer)
+      : _server([closeNotify = _closeNotify, answer = std::move(answer)](SSL* ssl) {
+          EXPECT_TRUE(TlsWrite(ssl, answer(RecvTlsHead(ssl))));
+          char buf[1024];
+          std::size_t nbRead = 0;
+          while (::SSL_read_ex(ssl, buf, sizeof(buf), &nbRead) == 1) {
+          }
+          closeNotify->set_value(::SSL_get_error(ssl, 0) == SSL_ERROR_ZERO_RETURN);
+          ::ERR_clear_error();
+        }) {}
+
+  explicit CloseNotifyServer(std::string_view response)
+      : CloseNotifyServer([response = std::string(response)](std::string_view) { return response; }) {}
+
+  [[nodiscard]] std::string url(std::string_view scheme = "https") const {
+    return std::string(scheme) + "://127.0.0.1:" + std::to_string(_server.port()) + "/";
+  }
+
+  // Whether the client closed the connection.
+  [[nodiscard]] bool closed() const { return _future.wait_for(std::chrono::seconds{0}) == std::future_status::ready; }
+
+  // Whether the client closed the connection after a close_notify alert, waiting for its close.
+  [[nodiscard]] bool closedWithCloseNotify() {
+    if (_future.wait_for(std::chrono::seconds{10}) != std::future_status::ready) {
+      ADD_FAILURE() << "the client did not close the connection";
+      return false;
+    }
+    return _future.get();
+  }
+
+ private:
+  std::shared_ptr<std::promise<bool>> _closeNotify{std::make_shared<std::promise<bool>>()};
+  std::future<bool> _future{_closeNotify->get_future()};
+  RawTlsServer _server;  // last: stopped before the promise is destroyed
+};
+
+// The client ends its TLS connections with a close_notify alert, closed after their response (connection: close) or
+// dropped from the pool.
+TEST(HttpClientTlsRawServerTest, ClosedConnectionsEndWithCloseNotify) {
+  for (const bool keepAlive : {true, false}) {
+    SCOPED_TRACE(keepAlive);
+    CloseNotifyServer server(keepAlive ? "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"
+                                       : "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 2\r\n\r\nok");
+    HttpClientConfig cfg;
+    cfg.tlsVerifyPeer = false;  // self-signed server cert
+    HttpClient client(cfg);
+    const auto result = client.get(server.url());
+    ASSERT_TRUE(result) << ErrcToStr(result.error());
+    EXPECT_EQ(result->bodyInMemory(), "ok");
+    if (keepAlive) {
+      EXPECT_FALSE(server.closed());  // pooled
+    }
+    client.clearIdleConnections();
+    EXPECT_TRUE(server.closedWithCloseNotify());
+  }
+}
+
+// The connection of an upgrade too: refused, closed by the handshake, or switched to the new protocol, closed by its
+// UpgradedConnection, destroyed or given another connection.
+TEST(HttpClientTlsRawServerTest, UpgradeConnectionsEndWithCloseNotify) {
+  static constexpr std::string_view kSwitching =
+      "HTTP/1.1 101 Switching Protocols\r\nUpgrade: tcp\r\nConnection: Upgrade\r\n\r\n";
+  HttpClientConfig cfg;
+  cfg.tlsVerifyPeer = false;  // self-signed server cert
+  HttpClient client(cfg);
+  {
+    CloseNotifyServer server("HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n");
+    const auto result = client.upgrade(client.makeUpgradeRequest(server.url(), "tcp"));
+    ASSERT_TRUE(result) << ErrcToStr(result.error());
+    EXPECT_EQ(result->response.status(), http::StatusCodeForbidden);
+    EXPECT_FALSE(result->connection.valid());
+    EXPECT_TRUE(server.closedWithCloseNotify());
+  }
+  CloseNotifyServer first(kSwitching);
+  CloseNotifyServer second(kSwitching);
+  {
+    auto firstResult = client.upgrade(client.makeUpgradeRequest(first.url(), "tcp"));
+    auto secondResult = client.upgrade(client.makeUpgradeRequest(second.url(), "tcp"));
+    ASSERT_TRUE(firstResult) << ErrcToStr(firstResult.error());
+    ASSERT_TRUE(secondResult) << ErrcToStr(secondResult.error());
+    UpgradedConnection connection = std::move(firstResult->connection);
+    ASSERT_TRUE(connection.valid());
+    connection = std::move(secondResult->connection);
+    ASSERT_TRUE(connection.valid());
+    EXPECT_TRUE(first.closedWithCloseNotify());
+    EXPECT_FALSE(second.closed());
+  }
+  EXPECT_TRUE(second.closedWithCloseNotify());
+}
+
+#ifdef AERONET_ENABLE_WEBSOCKET
+// The 101 response accepting the WebSocket upgrade request 'head'.
+std::string WebSocketAccept(std::string_view head) {
+  static constexpr std::string_view kKeyLine = "sec-websocket-key: ";
+  const std::size_t keyPos = head.find(kKeyLine);
+  EXPECT_NE(keyPos, std::string_view::npos) << head;
+  const B64EncodedSha1 accept = ComputeWebSocketAccept(head.substr(keyPos + kKeyLine.size(), 24));
+  return "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
+         std::string(accept.view()) + "\r\n\r\n";
+}
+
+// And the connection of a WebSocket session, ended by a closing handshake or by the destruction of its client.
+TEST(HttpClientTlsRawServerTest, WebSocketConnectionsEndWithCloseNotify) {
+  websocket::WebSocketConfig config;
+  config.closeTimeout = std::chrono::milliseconds{20};  // the server does not answer the Close frame
+  HttpClientConfig httpConfig;
+  httpConfig.tlsVerifyPeer = false;  // self-signed server cert
+  for (const bool closingHandshake : {true, false}) {
+    SCOPED_TRACE(closingHandshake);
+    CloseNotifyServer server(WebSocketAccept);
+    {
+      WebSocketClient client(config, httpConfig);
+      const WebSocketConnectResult result = client.connect(server.url("wss"), {});
+      ASSERT_TRUE(result) << result.pErrorMessage;
+      if (closingHandshake) {
+        EXPECT_TRUE(result.pConnection->close());
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+        while (client.nbConnections() != 0 && std::chrono::steady_clock::now() < deadline) {
+          client.poll(std::chrono::milliseconds{10});
+        }
+        EXPECT_EQ(client.nbConnections(), 0U);
+      } else {
+        EXPECT_FALSE(server.closed());
+      }
+    }
+    EXPECT_TRUE(server.closedWithCloseNotify());
+  }
+}
+#endif
 
 // The TLS handshake of an upgrade is bounded by connectTimeout, then requestTimeout bounds the exchange from its end: a
 // handshake slower than requestTimeout leaves the exchange its whole time.
