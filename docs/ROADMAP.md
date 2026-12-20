@@ -141,7 +141,6 @@ Goals: reduce duplicated code, split oversized multi-responsibility functions, a
 
 | Module | Target | Debt and performance-safe fix |
 | --- | --- | --- |
-| Cross-module (`client` / `tls`) | `http-client-tls-context.cpp`, `tls-context.cpp` | `ToOpenSslTlsVersion` and min/max protocol-bound setup duplicated verbatim: export `ConfigureTlsProtocolBounds(ssl_ctx_st*, ...)` from `aeronet_tls`. |
 | Cross-module (`websocket` / `objects`) | `upgrade-handler.cpp`, `uri-host.cpp` | `IsSameOriginRequest` duplicates `http::IsSameHostAndPort` default-port stripping and CI comparison: reuse `objects`. |
 | `server` | `static-file-handler.cpp` (`StaticFileHandler::operator()`) | 227 LOC mixing method check, directory index, LRU cache, `304`/`412`, `Range`/multipart (depth 5), and inline/`sendfile`: outline `serveDirectory()`, `tryServeRangeRequest()`, `applyConditionalHeaders()` (`AERONET_NOINLINE`). |
 | `server` | `http2-protocol-handler.cpp` (`onHeadersDecoded()`) | 230 LOC mixing admission, RFC 9113 checks, `:path`/`:authority`, `Content-Length`, redirect/encoding, `100-continue`: keep `endStream` fast path flat; extract `validateRequestTargetAndHost()` and `AERONET_NOINLINE prepareForRequestBody()`. |

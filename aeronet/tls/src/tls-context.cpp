@@ -78,7 +78,7 @@ int KeyLogWriterIndex() noexcept {
 
 void ApplyCipherPolicy(SSL_CTX* ctx, const TLSConfig& cfg);
 
-int ParseTlsVersion(TLSConfig::Version ver) {
+constexpr int ToOpenSslTlsVersion(TLSConfig::Version ver) noexcept {
   if (ver == TLSConfig::TLS_1_2) {
     return TLS1_2_VERSION;
   }
@@ -198,19 +198,6 @@ void ConfigureContextOptions(SSL_CTX* ctx, const TLSConfig& cfg) {
     ApplyCipherPolicy(ctx, cfg);
   } else if (!cfg.cipherList().empty() && ::SSL_CTX_set_cipher_list(ctx, cfg.cipherListCstr()) != 1) {
     throw std::runtime_error("Failed to set cipher list");
-  }
-}
-
-void ConfigureProtocolBounds(SSL_CTX* ctx, const TLSConfig& cfg) {
-  const int minVersion = cfg.minVersion == TLSConfig::Version{} ? TLS1_2_VERSION : ParseTlsVersion(cfg.minVersion);
-  if (minVersion == 0 || ::SSL_CTX_set_min_proto_version(ctx, minVersion) != 1) {
-    throw std::runtime_error("Failed to set minimum TLS version");
-  }
-  if (cfg.maxVersion != TLSConfig::Version{}) {
-    const int Mv = ParseTlsVersion(cfg.maxVersion);
-    if (Mv == 0 || ::SSL_CTX_set_max_proto_version(ctx, Mv) != 1) {
-      throw std::runtime_error("Failed to set maximum TLS version");
-    }
   }
 }
 
@@ -398,6 +385,20 @@ void ApplyCipherPolicy(SSL_CTX* ctx, const TLSConfig& cfg) {
 
 }  // namespace
 
+void ConfigureTlsProtocolBounds(SSL_CTX* ctx, TLSConfig::Version minVersion, TLSConfig::Version maxVersion) {
+  assert(ctx != nullptr);
+  const int minProto = minVersion == TLSConfig::Version{} ? TLS1_2_VERSION : ToOpenSslTlsVersion(minVersion);
+  if (minProto == 0 || ::SSL_CTX_set_min_proto_version(ctx, minProto) != 1) {
+    throw std::runtime_error("Failed to set minimum TLS version");
+  }
+  if (maxVersion != TLSConfig::Version{}) {
+    const int maxProto = ToOpenSslTlsVersion(maxVersion);
+    if (maxProto == 0 || ::SSL_CTX_set_max_proto_version(ctx, maxProto) != 1) {
+      throw std::runtime_error("Failed to set maximum TLS version");
+    }
+  }
+}
+
 class TlsContext::KeyLogWriter {
  public:
   explicit KeyLogWriter(std::string_view path) {
@@ -468,7 +469,7 @@ TlsContext::TlsContext(const TLSConfig& cfg, std::shared_ptr<TlsTicketKeyStore> 
 
   auto* ctx = reinterpret_cast<SSL_CTX*>(_ctx.get());
   ConfigureContextOptions(ctx, cfg);
-  ConfigureProtocolBounds(ctx, cfg);
+  ConfigureTlsProtocolBounds(ctx, cfg.minVersion, cfg.maxVersion);
   LoadCertificateAndKey(ctx, cfg.certPem(), cfg.keyPem(), cfg.certFileCstr(), cfg.keyFileCstr());
   ConfigureClientVerification(ctx, cfg, &_revocationData, &TlsContext::VerifyPeerCertificate);
 
@@ -542,7 +543,7 @@ TlsContext::TlsContext(const TLSConfig& cfg, std::shared_ptr<TlsTicketKeyStore> 
       }
       auto* routeRaw = reinterpret_cast<SSL_CTX*>(routeCtx.get());
       ConfigureContextOptions(routeRaw, cfg);
-      ConfigureProtocolBounds(routeRaw, cfg);
+      ConfigureTlsProtocolBounds(routeRaw, cfg.minVersion, cfg.maxVersion);
       if (entry.certPem().empty()) {
         LoadCertificateAndKey(routeRaw, std::string_view{}, std::string_view{}, entry.certFileCstr(),
                               entry.keyFileCstr());

@@ -713,6 +713,29 @@ TEST(TlsContextTest, InvalidMaxVersionThrows) {
   EXPECT_THROW(TlsContext{cfg}, std::runtime_error);
 }
 
+TEST(TlsContextTest, ConfigureTlsProtocolBoundsAppliesAndValidatesBounds) {
+  SslCtxPtr ctx(::SSL_CTX_new(::TLS_method()), &::SSL_CTX_free);
+  ASSERT_NE(ctx, nullptr);
+
+  ConfigureTlsProtocolBounds(ctx.get(), TLSConfig::Version{}, TLSConfig::Version{});
+  EXPECT_EQ(::SSL_CTX_get_min_proto_version(ctx.get()), TLS1_2_VERSION);
+  EXPECT_EQ(::SSL_CTX_get_max_proto_version(ctx.get()), 0);
+
+  ConfigureTlsProtocolBounds(ctx.get(), TLSConfig::TLS_1_2, TLSConfig::TLS_1_2);
+  EXPECT_EQ(::SSL_CTX_get_min_proto_version(ctx.get()), TLS1_2_VERSION);
+  EXPECT_EQ(::SSL_CTX_get_max_proto_version(ctx.get()), TLS1_2_VERSION);
+
+#ifdef TLS1_3_VERSION
+  ConfigureTlsProtocolBounds(ctx.get(), TLSConfig::TLS_1_3, TLSConfig::TLS_1_3);
+  EXPECT_EQ(::SSL_CTX_get_min_proto_version(ctx.get()), TLS1_3_VERSION);
+  EXPECT_EQ(::SSL_CTX_get_max_proto_version(ctx.get()), TLS1_3_VERSION);
+#endif
+
+  EXPECT_THROW(ConfigureTlsProtocolBounds(ctx.get(), TLSConfig::Version{1, 1}, TLSConfig::Version{}),
+               std::runtime_error);
+  EXPECT_THROW(ConfigureTlsProtocolBounds(ctx.get(), TLSConfig::TLS_1_2, TLSConfig::Version{1, 1}), std::runtime_error);
+}
+
 TEST(TlsContextTest, CipherPolicyAppliesPredefinedSuites) {
   auto certKey = CertKeyCache::Get().localhost;
 

@@ -366,9 +366,17 @@ TEST_F(HttpClientTlsE2ETest, UnsetMinVersionUsesLibraryDefault) {
 
 // --- TLS context build failures (all surface as HttpClientException at first-request time) ---
 
+TEST(HttpClientTlsErrorTest, InvalidMinVersionThrows) {
+  HttpClientConfig cfg;
+  cfg.tlsVerifyPeer = false;
+  cfg.withTlsMinVersion(TLSConfig::Version{1, 1});
+  HttpClient client(cfg);
+  EXPECT_THROW({ [[maybe_unused]] auto res = client.get("https://localhost:9/"); }, HttpClientException);
+}
+
 TEST(HttpClientTlsErrorTest, InvalidMaxVersionThrows) {
-  // TLS 1.1 is neither of the two supported constants, so ToOpenSslTlsVersion returns 0 for a non-unset
-  // max version -> the context build rejects it.
+  // TLS 1.1 is unsupported, so ConfigureTlsProtocolBounds rejects it and the context build wraps it in
+  // HttpClientException.
   HttpClientConfig cfg;
   cfg.tlsVerifyPeer = false;
   cfg.withTlsMaxVersion(TLSConfig::Version{1, 1});
@@ -1106,6 +1114,7 @@ TEST(HttpClientTlsRawServerTest, CloseWithoutCloseNotifyEndsNoBodyDelimitedByThe
   }
 }
 
+namespace {
 // A RawTlsServer answering the head of the request of each connection with what `answer` returns from it, then
 // reporting whether the client ends the connection with a close_notify alert (RFC 8446 §6.1): its read then fails with
 // SSL_ERROR_ZERO_RETURN instead of an unexpected EOF. For a single connection.
@@ -1148,6 +1157,7 @@ class CloseNotifyServer {
   std::future<bool> _future{_closeNotify->get_future()};
   RawTlsServer _server;  // last: stopped before the promise is destroyed
 };
+}  // namespace
 
 // The client ends its TLS connections with a close_notify alert, closed after their response (connection: close) or
 // dropped from the pool.
@@ -1204,6 +1214,9 @@ TEST(HttpClientTlsRawServerTest, UpgradeConnectionsEndWithCloseNotify) {
 }
 
 #ifdef AERONET_ENABLE_WEBSOCKET
+
+namespace {
+
 // The 101 response accepting the WebSocket upgrade request 'head'.
 std::string WebSocketAccept(std::string_view head) {
   static constexpr std::string_view kKeyLine = "sec-websocket-key: ";
@@ -1213,6 +1226,8 @@ std::string WebSocketAccept(std::string_view head) {
   return "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
          std::string(accept.view()) + "\r\n\r\n";
 }
+
+}  // namespace
 
 // And the connection of a WebSocket session, ended by a closing handshake or by the destruction of its client.
 TEST(HttpClientTlsRawServerTest, WebSocketConnectionsEndWithCloseNotify) {
