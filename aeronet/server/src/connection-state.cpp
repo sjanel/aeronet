@@ -315,6 +315,9 @@ void ConnectionState::reset() {
   inputDeferred = false;
   inputBlockedByOutput = false;
   relayPausedByBacklog = false;
+#ifdef AERONET_ENABLE_HTTP2
+  h2cRuledOut = false;
+#endif
   connectPending = false;
   tunnelPending = false;
   shutdownWritePending = false;

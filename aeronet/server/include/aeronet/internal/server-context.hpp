@@ -19,6 +19,7 @@
 #include "aeronet/internal/http1-pipeline.hpp"
 #include "aeronet/internal/lifecycle.hpp"
 #include "aeronet/internal/pending-updates.hpp"
+#include "aeronet/internal/protocol-dispatch.hpp"
 #include "aeronet/internal/shared-buffers.hpp"
 #include "aeronet/middleware.hpp"
 #include "aeronet/router.hpp"
@@ -172,6 +173,7 @@ struct ServerContext {
   ConnectionIo io{*this};
   ConnectionMaintenance maintenance{*this};
   Http1Pipeline http1{*this};
+  ProtocolDispatch dispatch{*this};
 #ifdef AERONET_ENABLE_OPENSSL
   TlsAcceptor tls{*this};
 #endif

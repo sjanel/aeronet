@@ -82,7 +82,8 @@ ServerContext::ServerContext(ServerContext&& other) noexcept
       sharedBuffers(std::move(other.sharedBuffers)),
       io(std::move(other.io)),
       maintenance(std::move(other.maintenance)),
-      http1(std::move(other.http1))
+      http1(std::move(other.http1)),
+      dispatch(std::move(other.dispatch))
 #ifdef AERONET_ENABLE_OPENSSL
       ,
       tls(std::move(other.tls))
@@ -120,6 +121,7 @@ ServerContext& ServerContext::operator=(ServerContext&& other) noexcept {
     io = std::move(other.io);
     maintenance = std::move(other.maintenance);
     http1 = std::move(other.http1);
+    dispatch = std::move(other.dispatch);
 #ifdef AERONET_ENABLE_OPENSSL
     tls = std::move(other.tls);
 #endif
@@ -134,6 +136,7 @@ void ServerContext::bindComponents() noexcept {
   io.bind(*this);
   maintenance.bind(*this);
   http1.bind(*this);
+  dispatch.bind(*this);
 #ifdef AERONET_ENABLE_OPENSSL
   tls.bind(*this);
 #endif

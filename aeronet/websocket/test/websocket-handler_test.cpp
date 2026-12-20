@@ -3707,9 +3707,9 @@ TEST_F(WebSocketHandlerTest, TransportClosingAfterClosingHandshakeReportsNothing
 // A callback throwing while the input is processed
 // ============================================================================
 
-// What the server does when processInput() throws (SingleHttpServer::closeAfterInputProcessingException()): the frames
-// already queued, a large echo sent from the input included, are followed by a Close frame with InternalError, the rest
-// of the input is ignored, and the end of the connection is reported once its transport closes.
+// What the server does when processInput() throws (internal::ProtocolDispatch::closeAfterInputProcessingException()):
+// the frames already queued, a large echo sent from the input included, are followed by a Close frame with
+// InternalError, the rest of the input is ignored, and the end of the connection is reported once its transport closes.
 TEST(WebSocketInputProcessingExceptionTest, FailsTheConnectionWithInternalError) {
   auto server = std::make_unique<WebSocketHandler>(WebSocketConfig());
   int nbMessages = 0;

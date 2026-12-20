@@ -120,10 +120,6 @@ None of these gains is proven: measure before changing code.
 
 ## Security and robustness
 
-### High priority
-
-- **Fuzzing of h2c with prior knowledge**: its detection in `SingleHttpServer::processConnectionInput()`, which the in-memory loopbacks of the HTTP/1.1 and HTTP/2 fuzz tests do not reach ([Fuzzing](development/testing.md#fuzzing) covers the other parsers of untrusted input).
-
 ### Medium priority
 
 - **Fuzzing, further oracles**: HTTP/1.1 vs HTTP/2 parity, nghttp2 as a second HPACK oracle, SIMD vs scalar kernels, OSS-Fuzz.

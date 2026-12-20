@@ -25,9 +25,9 @@
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/request-metrics.hpp"
 #include "aeronet/toupperlower.hpp"
+#include "connection-loopback.hpp"
 #include "fuzz-router.hpp"
 #include "http1-fuzz-dictionary.hpp"
-#include "http1-protocol-loopback.hpp"
 #include "http1-response-parser.hpp"
 
 namespace aeronet {
@@ -65,6 +65,10 @@ HttpServerConfig MakeConfig(const ServerSetup& setup) {
   config.decompression.enable = setup.decompressBodies;
   config.decompression.maxDecompressedBytes = kMaxDecompressedBytes;
   config.decompression.streamingDecompressionThresholdBytes = kStreamingDecompressionThreshold;
+#ifdef AERONET_ENABLE_HTTP2
+  // HTTP/1.1 only: the connections starting with the preface of h2c have their own fuzz test.
+  config.http2.enableH2c = false;
+#endif
   config.validate();
   return config;
 }
@@ -163,7 +167,7 @@ std::vector<ParsedResponse> ParseOutput(std::string_view output, const std::vect
 // connection.
 ServedConnection Serve(std::string_view input, const std::vector<uint16_t>& readSizes, const ServerSetup& setup) {
   ServedConnection served;
-  test::Http1ProtocolLoopback loop(MakeConfig(setup), fuzz::FuzzRouter());
+  test::ConnectionLoopback loop(MakeConfig(setup), fuzz::FuzzRouter());
   loop.ctx.callbacks.metrics = [&served](const RequestMetrics& metrics) {
     served.events.push_back({.status = metrics.status, .headRequest = metrics.method == http::Method::HEAD});
   };

@@ -363,7 +363,7 @@ struct ServedConnection {
 };
 
 // The server of a connection, its input read as on readable events of its socket, its output written whole after
-// each processing, as the event loop does (SingleHttpServer::processSpecialProtocolHandler()).
+// each processing, as the event loop does (internal::ProtocolDispatch::processSpecialProtocolHandler()).
 class Server {
  public:
   explicit Server(const ServerSetup& setup)

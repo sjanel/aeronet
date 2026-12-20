@@ -5,7 +5,6 @@ if(NOT AERONET_ENABLE_ASYNC_HANDLERS)
 endif()
 
 if(NOT AERONET_ENABLE_HTTP2)
-    list(REMOVE_ITEM AERONET_SERVER_SRC_LIST src/http2-connections.cpp)
     list(REMOVE_ITEM AERONET_SERVER_SRC_LIST src/http2-protocol-handler.cpp)
 endif()
 
@@ -118,10 +117,10 @@ AeronetAddUnitTest(
 )
 
 if(AERONET_BUILD_TESTS)
-    # The loopbacks serving a connection of a server context in memory (test/http1-protocol-loopback.hpp,
+    # The loopbacks serving a connection of a server context in memory (test/connection-loopback.hpp,
     # test/http2-protocol-loopback.hpp), shared by the protocol tests and the fuzz tests, compiled once: an object
     # library, as their gtest assertions must report to the gtest of each executable.
-    add_library(aeronet_protocol_loopback OBJECT test/test-server-context.cpp test/http1-protocol-loopback.cpp)
+    add_library(aeronet_protocol_loopback OBJECT test/test-server-context.cpp test/connection-loopback.cpp)
     if(AERONET_ENABLE_HTTP2)
         target_sources(aeronet_protocol_loopback PRIVATE test/http2-protocol-loopback.cpp)
     endif()
@@ -129,7 +128,7 @@ if(AERONET_BUILD_TESTS)
     target_include_directories(aeronet_protocol_loopback PUBLIC test)
     target_link_libraries(aeronet_protocol_loopback PUBLIC aeronet_server aeronet_test_support GTest::gtest)
 
-    foreach(_test http1-pipeline_test http1-protocol-loopback_test)
+    foreach(_test http1-pipeline_test connection-loopback_test)
         AeronetAddUnitTest(${_test} test/${_test}.cpp LIBRARIES aeronet_protocol_loopback)
     endforeach()
 endif()
@@ -151,6 +150,9 @@ if(AERONET_ENABLE_HTTP2 AND AERONET_BUILD_TESTS)
     foreach(_test IN LISTS _http2_protocol_handler_tests)
         AeronetAddUnitTest(${_test} test/${_test}.cpp LIBRARIES aeronet_protocol_loopback)
     endforeach()
+
+    # The h2c prior knowledge of the connections served in memory (test/connection-loopback.hpp).
+    AeronetAddUnitTest(protocol-dispatch_test test/protocol-dispatch_test.cpp LIBRARIES aeronet_protocol_loopback)
 endif()
 
 AeronetAddUnitTest(

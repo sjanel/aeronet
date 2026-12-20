@@ -1,4 +1,4 @@
-#include "http1-protocol-loopback.hpp"
+#include "connection-loopback.hpp"
 
 #include <gtest/gtest.h>
 
@@ -31,7 +31,7 @@ Router EchoRouter() {
 // The output of a loopback serving 'input' fed in pieces of 'pieceSize' bytes (all of it at once with 0), the client
 // closing its connection after it.
 std::string Serve(std::string_view input, std::size_t pieceSize, HttpServerConfig config = HttpServerConfig()) {
-  Http1ProtocolLoopback loop(std::move(config), EchoRouter());
+  ConnectionLoopback loop(std::move(config), EchoRouter());
   if (pieceSize == 0) {
     pieceSize = input.size();
   }
@@ -53,8 +53,8 @@ std::string_view::size_type Count(std::string_view str, std::string_view pattern
 
 }  // namespace
 
-TEST(Http1ProtocolLoopbackTest, ServesARequestAndKeepsTheConnection) {
-  Http1ProtocolLoopback loop(HttpServerConfig(), EchoRouter());
+TEST(ConnectionLoopbackTest, ServesARequestAndKeepsTheConnection) {
+  ConnectionLoopback loop(HttpServerConfig(), EchoRouter());
   loop.feed("GET /echo HTTP/1.1\r\nHost: h\r\n\r\n");
   const std::string output = loop.takeOutput();
   EXPECT_TRUE(output.starts_with("HTTP/1.1 200 \r\n")) << output;
@@ -73,7 +73,7 @@ TEST(Http1ProtocolLoopbackTest, ServesARequestAndKeepsTheConnection) {
   EXPECT_TRUE(loop.takeOutput().empty());
 }
 
-TEST(Http1ProtocolLoopbackTest, ReadsDoNotChangeTheResponses) {
+TEST(ConnectionLoopbackTest, ReadsDoNotChangeTheResponses) {
   // Pipelined requests, a chunked body with trailers, Connection: close ending the connection before the last request.
   static constexpr std::string_view kInput =
       "GET /echo?a=1 HTTP/1.1\r\nHost: h\r\n\r\n"
@@ -92,10 +92,10 @@ TEST(Http1ProtocolLoopbackTest, ReadsDoNotChangeTheResponses) {
   }
 }
 
-TEST(Http1ProtocolLoopbackTest, ContinueIsSentOnlyToAClientWaitingForIt) {
+TEST(ConnectionLoopbackTest, ContinueIsSentOnlyToAClientWaitingForIt) {
   static constexpr std::string_view kHead =
       "POST /echo HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n";
-  Http1ProtocolLoopback loop(HttpServerConfig(), EchoRouter());
+  ConnectionLoopback loop(HttpServerConfig(), EchoRouter());
   loop.feed(kHead);
   EXPECT_EQ(loop.takeOutput(), "HTTP/1.1 100 Continue\r\n\r\n");
   loop.feed("ok");
@@ -108,7 +108,7 @@ TEST(Http1ProtocolLoopbackTest, ContinueIsSentOnlyToAClientWaitingForIt) {
   EXPECT_TRUE(output.starts_with("HTTP/1.1 200 \r\n")) << output;
 }
 
-TEST(Http1ProtocolLoopbackTest, HeadTooLargeIsAnsweredThenClosed) {
+TEST(ConnectionLoopbackTest, HeadTooLargeIsAnsweredThenClosed) {
   HttpServerConfig config;
   config.maxHeaderBytes = 128;
   for (const std::size_t pieceSize : {0U, 1U, 50U}) {
@@ -118,7 +118,7 @@ TEST(Http1ProtocolLoopbackTest, HeadTooLargeIsAnsweredThenClosed) {
   }
 }
 
-TEST(Http1ProtocolLoopbackTest, RoutesHaveTheConfiguredBodyLimit) {
+TEST(ConnectionLoopbackTest, RoutesHaveTheConfiguredBodyLimit) {
   HttpServerConfig config;
   config.maxBodyBytes = 2;
   const std::string output = Serve("POST /echo HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\nabc", 0, config);
@@ -127,7 +127,7 @@ TEST(Http1ProtocolLoopbackTest, RoutesHaveTheConfiguredBodyLimit) {
       Serve("POST /echo HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\nab", 0, config).ends_with("POST /echo ab"));
 }
 
-TEST(Http1ProtocolLoopbackTest, InputDeferredByTheFairnessBudgetIsServed) {
+TEST(ConnectionLoopbackTest, InputDeferredByTheFairnessBudgetIsServed) {
   HttpServerConfig config;
   config.maxPerEventReadBytes = 1024;
   config.minReadChunkBytes = 512;
@@ -143,7 +143,7 @@ TEST(Http1ProtocolLoopbackTest, InputDeferredByTheFairnessBudgetIsServed) {
   }
 }
 
-TEST(Http1ProtocolLoopbackTest, IncompleteRequestAtCloseIsNotAnswered) {
+TEST(ConnectionLoopbackTest, IncompleteRequestAtCloseIsNotAnswered) {
   EXPECT_TRUE(Serve("POST /echo HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\nabc", 0).empty());
   EXPECT_TRUE(Serve("GET /echo HTTP/1.1\r\nHost:", 0).empty());
 }

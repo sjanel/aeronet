@@ -14,22 +14,24 @@
 
 namespace aeronet::test {
 
-// An HTTP/1.1 connection of a server context served in memory: the bytes fed by the test are read by the server as from
-// its socket, and served as by the event loop of a SingleHttpServer (Http1Pipeline::processRequests()). The output is
-// what the server writes. No byte goes through a socket: the connection only owns one end of a local socket pair, for
-// the system calls of the server on its connections (event registration, shutdown, close).
-// HTTP/1.1 only: a request switching protocols (WebSocket, CONNECT tunnel) is a test failure. The time does not move
-// (no timeout expires), and the server writes all of its output at once: no file response (sent to the socket).
-class Http1ProtocolLoopback {
+// A plaintext connection of a server context served in memory: the bytes fed by the test are read by the server as from
+// its socket, and served as by the event loop of a SingleHttpServer, which gives them to the protocol of the connection
+// (internal::ProtocolDispatch): HTTP/1.1, or HTTP/2 when the connection starts with the connection preface of a client
+// with prior knowledge (h2c). The output is what the server writes. No byte goes through a socket: the connection only
+// owns one end of a local socket pair, for the system calls of the server on its connections (event registration,
+// shutdown, close).
+// A WebSocket upgrade or a CONNECT tunnel is a test failure. The time does not move (no timeout expires), and the
+// server writes all of its output at once: no HTTP/1.1 file response (sent to the socket).
+class ConnectionLoopback {
  public:
-  explicit Http1ProtocolLoopback(HttpServerConfig config = HttpServerConfig(), Router router = Router());
+  explicit ConnectionLoopback(HttpServerConfig config = HttpServerConfig(), Router router = Router());
 
-  Http1ProtocolLoopback(const Http1ProtocolLoopback&) = delete;
-  Http1ProtocolLoopback(Http1ProtocolLoopback&&) = delete;
-  Http1ProtocolLoopback& operator=(const Http1ProtocolLoopback&) = delete;
-  Http1ProtocolLoopback& operator=(Http1ProtocolLoopback&&) = delete;
+  ConnectionLoopback(const ConnectionLoopback&) = delete;
+  ConnectionLoopback(ConnectionLoopback&&) = delete;
+  ConnectionLoopback& operator=(const ConnectionLoopback&) = delete;
+  ConnectionLoopback& operator=(ConnectionLoopback&&) = delete;
 
-  ~Http1ProtocolLoopback();
+  ~ConnectionLoopback();
 
   // Delivers 'data' to the server, which reads and serves it as on a readable event of its socket. Once the server
   // closed the connection, the data is dropped.
@@ -38,6 +40,12 @@ class Http1ProtocolLoopback {
   // The client closes its connection after the data fed: the server reads the end of the input, then closes it once
   // its responses are written.
   void closeClient();
+
+#ifdef AERONET_ENABLE_HTTP2
+  // Serves the connection with HTTP/2 from its first byte on, as after a TLS handshake negotiating "h2", but waiting
+  // for the client preface before sending its own, as for h2c. Before the first feed only.
+  void startHttp2();
+#endif
 
   // The bytes written by the server since the last call.
   [[nodiscard]] std::string takeOutput() { return _pipe.pullFromServer(); }
@@ -52,7 +60,7 @@ class Http1ProtocolLoopback {
   // Closes the connection if 'closeStatus' says so, as the event loop after an event of the connection.
   void complete(internal::CloseStatus closeStatus);
 
-  // Serves a readable event of the connection, as SingleHttpServer::handleReadableClient() for HTTP/1.1.
+  // Serves a readable event of the connection, as SingleHttpServer::handleReadableClient() for a plaintext connection.
   [[nodiscard]] internal::CloseStatus readAndServe();
 
   // Serves the deferred input of the connection, as SingleHttpServer::resumeDeferredInput().
