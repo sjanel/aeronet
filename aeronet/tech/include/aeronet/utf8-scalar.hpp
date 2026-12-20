@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string_view>
 
 namespace aeronet {
 
@@ -57,7 +58,7 @@ constexpr bool ValidateUtf8MultibyteSequence(const uint8_t*& ptr, const uint8_t*
 /// Tells whether [ptr, end) is well-formed UTF-8 (RFC 3629, see ValidateUtf8MultibyteSequence()), with a scalar loop
 /// skipping 8 ASCII bytes at a time. Fast enough for short strings; aeronet::websocket::IsValidUtf8() runs SIMD
 /// kernels for long ones.
-inline bool IsValidUtf8Scalar(const uint8_t* ptr, const uint8_t* end) noexcept {
+[[nodiscard]] inline bool IsValidUtf8Scalar(const uint8_t* ptr, const uint8_t* end) noexcept {
   static constexpr uint64_t kHighBits = 0x8080808080808080ULL;
 
   while (ptr != end) {
@@ -75,6 +76,12 @@ inline bool IsValidUtf8Scalar(const uint8_t* ptr, const uint8_t* end) noexcept {
     }
   }
   return true;
+}
+
+/// Tells whether 'text' is well-formed UTF-8 (see IsValidUtf8Scalar(const uint8_t*, const uint8_t*)).
+[[nodiscard]] inline bool IsValidUtf8Scalar(std::string_view text) noexcept {
+  const auto* pData = reinterpret_cast<const uint8_t*>(text.data());
+  return IsValidUtf8Scalar(pData, pData + text.size());
 }
 
 }  // namespace aeronet

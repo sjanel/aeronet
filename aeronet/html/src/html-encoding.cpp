@@ -10,14 +10,13 @@
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
-#include <cstdint>
-#include <cstring>
 #include <span>
 #include <string_view>
 
 #include "aeronet/header-value-parameters.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/string-equal-ignore-case.hpp"
+#include "aeronet/utf8-scalar.hpp"
 #include "lexbor-utils.hpp"
 
 namespace aeronet::internal {
@@ -32,10 +31,6 @@ constexpr std::size_t kPrescanSize = 1024;
 // of a chunk, plus a few for a sequence started in the previous chunk.
 constexpr std::size_t kDecodeInputChunkSize = 1024;
 constexpr std::size_t kDecodeBufferSize = kDecodeInputChunkSize + 8;
-
-struct DecodeBuffer {
-  lxb_codepoint_t buf[kDecodeBufferSize];
-};
 
 std::string_view CharsetParameter(std::string_view contentType) noexcept {
   http::HeaderParametersIterator parameters(contentType);
@@ -69,59 +64,6 @@ const lxb_encoding_data_t* PrescanEncoding(std::string_view html) {
   return pName == nullptr ? nullptr : lxb_encoding_data_prescan_validate(pName, nameSize);
 }
 
-// Decodes 'text' with the decoder of 'decode' (see kDecodeInputChunkSize), calling sink(codepoints) after each chunk.
-// Stops at the first LXB_STATUS_ERROR, which a decoder only returns without replacement code point.
-template <class Sink>
-lxb_status_t Decode(lxb_encoding_decode_t& decode, std::string_view text, Sink sink) {
-  const lxb_char_t* pData = Chars(text);
-  const lxb_char_t* const pEnd = pData + text.size();
-
-  lxb_status_t status = LXB_STATUS_OK;
-  while (pData != pEnd && status != LXB_STATUS_ERROR) {
-    const lxb_char_t* pChunkEnd = pData + std::min(static_cast<std::size_t>(pEnd - pData), kDecodeInputChunkSize);
-    status = decode.encoding_data->decode(&decode, &pData, pChunkEnd);
-    assert(status != LXB_STATUS_SMALL_BUFFER);
-    sink(std::span<const lxb_codepoint_t>(decode.buffer_out, decode.buffer_used));
-    decode.buffer_used = 0;
-  }
-
-  return status;
-}
-
-// The size of the ASCII start of 'text', read 8 bytes at a time.
-std::size_t AsciiPrefixSize(std::string_view text) noexcept {
-  static constexpr uint64_t kHighBits = 0x8080808080808080ULL;
-
-  std::size_t pos = 0;
-  for (; pos + sizeof(uint64_t) <= text.size(); pos += sizeof(uint64_t)) {
-    uint64_t word;
-    std::memcpy(&word, text.data() + pos, sizeof(word));
-    if ((word & kHighBits) != 0) {
-      break;
-    }
-  }
-  while (pos < text.size() && static_cast<unsigned char>(text[pos]) < 0x80U) {
-    ++pos;
-  }
-  return pos;
-}
-
-// Without a replacement code point, the lexbor decoders stop at the first invalid sequence with LXB_STATUS_ERROR. Texts
-// are mostly ASCII: only the rest is validated by the decoder.
-bool IsValidUtf8(std::string_view text) {
-  DecodeBuffer codepoints;
-
-  lxb_encoding_decode_t decode{};
-
-  static_cast<void>(lxb_encoding_decode_init(&decode, lxb_encoding_data(LXB_ENCODING_UTF_8), codepoints.buf,
-                                             std::size(codepoints.buf)));
-
-  const lxb_status_t status =
-      Decode(decode, text.substr(AsciiPrefixSize(text)), [](std::span<const lxb_codepoint_t>) {});
-  // finish() reports a sequence truncated by the end of the text.
-  return status != LXB_STATUS_ERROR && lxb_encoding_decode_finish(&decode) == LXB_STATUS_OK;
-}
-
 // Writes the UTF-8 encoding of codepoints (Unicode scalar values) at the end of out.
 void AppendUtf8(std::span<const lxb_codepoint_t> codepoints, RawChars& out) {
   static constexpr std::size_t kMaxUtf8Size = 4;
@@ -151,21 +93,31 @@ void AppendUtf8(std::span<const lxb_codepoint_t> codepoints, RawChars& out) {
 // replaced by U+FFFD.
 void DecodeToUtf8(std::string_view html, const lxb_encoding_data_t* pEncoding, RawChars& out) {
   static constexpr lxb_codepoint_t kReplacement = LXB_ENCODING_REPLACEMENT_CODEPOINT;
-  DecodeBuffer codepoints;
+  lxb_codepoint_t codepoints[kDecodeBufferSize];
   lxb_encoding_decode_t decode{};
 
-  static_cast<void>(lxb_encoding_decode_init(&decode, pEncoding, codepoints.buf, std::size(codepoints.buf)));
+  static_cast<void>(lxb_encoding_decode_init(&decode, pEncoding, codepoints, std::size(codepoints)));
   static_cast<void>(lxb_encoding_decode_replace_set(&decode, &kReplacement, 1));
 
   out.clear();
 
   // Documents in a legacy encoding are mostly ASCII: about one UTF-8 byte per input byte.
   out.reserve(html.size());
-  static_cast<void>(Decode(decode, html, [&out](std::span<const lxb_codepoint_t> chunk) { AppendUtf8(chunk, out); }));
+
+  const lxb_char_t* pData = Chars(html);
+  const lxb_char_t* const pEnd = pData + html.size();
+  while (pData != pEnd) {
+    const lxb_char_t* pChunkEnd = pData + std::min(static_cast<std::size_t>(pEnd - pData), kDecodeInputChunkSize);
+    [[maybe_unused]] const lxb_status_t status = decode.encoding_data->decode(&decode, &pData, pChunkEnd);
+    assert(status != LXB_STATUS_SMALL_BUFFER);
+    AppendUtf8({decode.buffer_out, decode.buffer_used}, out);
+    decode.buffer_used = 0;
+  }
+
   // A sequence truncated by the end of the input becomes one more replacement character.
   static_cast<void>(lxb_encoding_decode_finish(&decode));
 
-  AppendUtf8({codepoints.buf, lxb_encoding_decode_buf_used(&decode)}, out);
+  AppendUtf8({codepoints, lxb_encoding_decode_buf_used(&decode)}, out);
 }
 
 // The encoding of the label 'label' (WHATWG Encoding "get an encoding"), or nullptr.
@@ -205,7 +157,7 @@ std::string_view DecodeScript(std::string_view bytes, std::string_view contentTy
 }
 
 std::string_view DecodeUtf8(std::string_view bytes, RawChars& buffer) {
-  if (IsValidUtf8(bytes)) {
+  if (IsValidUtf8Scalar(bytes)) {
     return bytes;
   }
   DecodeToUtf8(bytes, lxb_encoding_data(LXB_ENCODING_UTF_8), buffer);
@@ -221,7 +173,7 @@ Utf8Html DecodeHtml(std::string_view html, std::string_view contentType, RawChar
     pEncoding = PrescanEncoding(html);
   }
   if (pEncoding == nullptr) {
-    pEncoding = lxb_encoding_data(IsValidUtf8(html) ? LXB_ENCODING_UTF_8 : LXB_ENCODING_WINDOWS_1252);
+    pEncoding = lxb_encoding_data(IsValidUtf8Scalar(html) ? LXB_ENCODING_UTF_8 : LXB_ENCODING_WINDOWS_1252);
   }
   if (pEncoding->encoding == LXB_ENCODING_UTF_8) {
     return {html, pEncoding};

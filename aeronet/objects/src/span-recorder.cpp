@@ -158,9 +158,7 @@ void SpanRecord::setAttribute(std::string_view key, std::string_view val) noexce
   if (key.empty() || _ended) {
     return;
   }
-  const auto* pFirst = reinterpret_cast<const uint8_t*>(val.data());
-  const uint32_t valueTag =
-      IsValidUtf8Scalar(pFirst, pFirst + val.size()) ? otlp::kAnyValueStringValue : otlp::kAnyValueBytesValue;
+  const uint32_t valueTag = IsValidUtf8Scalar(val) ? otlp::kAnyValueStringValue : otlp::kAnyValueBytesValue;
   appendAttribute(key, LengthDelimitedSize(valueTag, val.size()),
                   [valueTag, val](char* pos) { return AppendLengthDelimited(valueTag, val, pos); });
 }
