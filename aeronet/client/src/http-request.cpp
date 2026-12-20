@@ -19,6 +19,7 @@
 #include "aeronet/http-codec.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-message-common.hpp"
+#include "aeronet/http-message-mutators.hpp"
 #include "aeronet/http-message.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-payload.hpp"
@@ -308,7 +309,7 @@ bool HttpRequest::IsValidUrl(std::string_view url) noexcept {
 HttpRequest::HttpRequest(std::size_t additionalCapacity, http::Method method, std::string_view url,
                          std::string_view concatenatedHeaders, Options opts, HttpPayload body,
                          std::string_view contentType)
-    : HttpMessage(opts) {
+    : HttpMessageMutators(opts) {
   const std::size_t bodySize = body.size();
   initHead(EmbeddedPayload::kMaxFootprint + additionalCapacity, method, url, concatenatedHeaders, bodySize,
            contentType);

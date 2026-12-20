@@ -44,6 +44,7 @@
 #include "aeronet/http-header.hpp"
 #include "aeronet/http-helpers.hpp"
 #include "aeronet/http-message-data.hpp"
+#include "aeronet/http-message-mutators.hpp"
 #include "aeronet/http-message.hpp"
 #include "aeronet/http-payload.hpp"
 #include "aeronet/http-request-view.hpp"
@@ -106,6 +107,24 @@ static_assert(!kHttpResponseBodyProtoJsonCallable<NotSerialized>);
 #endif
 }  // namespace
 #endif
+
+// The setters of HttpMessageMutators return the HttpResponse with the value category of the object they are called on
+// (a chain of calls on a temporary moves it), HttpResponse keeps the layout of HttpMessage, and the base cannot be
+// constructed, assigned, or destroyed directly outside HttpResponse.
+static_assert(std::is_same_v<decltype(std::declval<HttpResponse&>().header("x-key", "value")), HttpResponse&>);
+static_assert(
+    std::is_same_v<decltype(std::declval<HttpResponse>().body("text").trailerAddLine("x-key", 1)), HttpResponse&&>);
+static_assert(sizeof(HttpResponse) == sizeof(HttpMessage));
+static_assert(!std::is_copy_constructible_v<HttpMessageMutators<HttpResponse>>);
+static_assert(!std::is_move_constructible_v<HttpMessageMutators<HttpResponse>>);
+static_assert(!std::is_copy_assignable_v<HttpMessageMutators<HttpResponse>>);
+static_assert(!std::is_move_assignable_v<HttpMessageMutators<HttpResponse>>);
+static_assert(!std::is_destructible_v<HttpMessageMutators<HttpResponse>>);
+static_assert(!std::is_constructible_v<HttpMessageMutators<HttpResponse>, const HttpResponse&>);
+static_assert(std::is_copy_constructible_v<HttpResponse>);
+static_assert(std::is_nothrow_move_constructible_v<HttpResponse>);
+static_assert(std::is_copy_assignable_v<HttpResponse>);
+static_assert(std::is_nothrow_move_assignable_v<HttpResponse>);
 
 class HttpResponseTest : public ::testing::Test {
  protected:
