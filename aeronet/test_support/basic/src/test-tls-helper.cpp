@@ -245,6 +245,11 @@ std::pair<std::string, std::string> MakeEphemeralCertKey(const char* pCommonName
   return {certPem, keyPem};
 }
 
+const std::pair<std::string, std::string>& SharedEphemeralCertKey() {
+  static const std::pair<std::string, std::string> kCertKey = MakeEphemeralCertKey();
+  return kCertKey;
+}
+
 void SetSelfIssuedName(X509* cert, const char* pCommonName) { SetNames(cert, {{"CN", pCommonName}}, nullptr); }
 
 std::string SubjectCommonName(const X509* pCert) {

@@ -4352,15 +4352,13 @@ TEST(StreamingKeepAlive, HeadRequestReuse) {
 
   std::string hreq = "HEAD / HTTP/1.1\r\nhost: x\r\nconnection: keep-alive\r\n\r\n";
   test::sendAll(fd, hreq);
-  auto hr = test::recvWithTimeout(fd, std::chrono::milliseconds{200});
-  // Ensure no body appears after header terminator.
-  auto pos = hr.find(http::DoubleCRLF);
-  ASSERT_NE(pos, std::string::npos);
-  ASSERT_TRUE(hr.substr(pos + http::DoubleCRLF.size()).empty());
-  // second GET
+  const std::string hr = test::RecvHead(fd);
+  ASSERT_TRUE(hr.ends_with(http::DoubleCRLF)) << hr;
+  // second GET: a body sent after the head of the HEAD response would precede its response.
   std::string g2 = "GET / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n";
   test::sendAll(fd, g2);
-  auto gr2 = test::recvWithTimeout(fd);
+  const std::string gr2 = test::recvUntilClosed(fd);
+  ASSERT_TRUE(gr2.starts_with("HTTP/1.1 200")) << gr2;
   ASSERT_TRUE(gr2.contains("ignored-body"));  // ensure body from second request present
 }
 

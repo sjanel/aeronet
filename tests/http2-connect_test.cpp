@@ -695,10 +695,10 @@ TEST(Http2ConnectTest, UnresolvedTargetIsAnswered504AfterKeepAliveTimeout) {
   ASSERT_TRUE(client.isConnected());
   const uint32_t openStreamId = client.openRequestStream("POST", "/");
   ASSERT_GT(openStreamId, 0U);
-  ts.server.postConfigUpdate([](HttpServerConfig& cfg) { cfg.withKeepAliveTimeout(300ms); });
+  ts.server.postConfigUpdate([](HttpServerConfig& cfg) { cfg.withKeepAliveTimeout(100ms); });
 
-  test::GetAddrInfoDelayGuard getAddrInfoDelayGuard(3000);
-  const auto start = std::chrono::steady_clock::now();
+  // The resolutions never complete: only the keep-alive timeout can answer the CONNECT stream.
+  const test::GetAddrInfoHold getAddrInfoHold;
   // A stream reset while its target is resolved is not answered (its RST_STREAM is sent with the next request).
   const uint32_t resetStreamId = client.sendConnect("localhost:9");
   ASSERT_GT(resetStreamId, 0U);
@@ -707,7 +707,6 @@ TEST(Http2ConnectTest, UnresolvedTargetIsAnswered504AfterKeepAliveTimeout) {
   ASSERT_GT(streamId, 0U);
   const auto response = client.waitAndGetResponse(streamId, 5s).value_or(test::TlsHttp2Client::Response{});
   EXPECT_EQ(response.statusCode, 504);
-  EXPECT_LT(std::chrono::steady_clock::now() - start, 2500ms);
 
   // The connection still serves the other streams.
   EXPECT_EQ(client.get("/").statusCode, 404);
@@ -748,7 +747,7 @@ TEST(Http2ConnectTest, StreamsResetWhileTheirTargetIsResolvedFreeTheirPlace) {
   test::TlsHttp2Client client(ts.port());
   ASSERT_TRUE(client.isConnected());
 
-  test::GetAddrInfoDelayGuard getAddrInfoDelayGuard(300);
+  const test::GetAddrInfoHold getAddrInfoHold;
   for (uint32_t idx = 0; idx <= kMaxPendingTunnels; ++idx) {
     const uint32_t resetStreamId = client.sendConnect("localhost:9");
     ASSERT_GT(resetStreamId, 0U);
@@ -756,6 +755,10 @@ TEST(Http2ConnectTest, StreamsResetWhileTheirTargetIsResolvedFreeTheirPlace) {
   }
   const uint32_t streamId = client.sendConnect("localhost:9");
   ASSERT_GT(streamId, 0U);
+  // Answered once the server processed the frames sent before: the CONNECT stream waits for its resolution, or got its
+  // 503 right away.
+  EXPECT_EQ(client.get("/").statusCode, 404);
+  test::ReleaseGetAddrInfoCalls();
   // Resolved after the resolutions in progress (not interrupted), then refused: nothing listens on the discard port.
   const auto response = client.waitAndGetResponse(streamId, 5s).value_or(test::TlsHttp2Client::Response{});
   EXPECT_EQ(response.statusCode, 502);
@@ -790,7 +793,8 @@ TEST(Http2ConnectTest, ConnectResponseWaitsForTheConnectionToTheTarget) {
 }
 
 // A stream reset while the connection to its target is in progress closes it, and so does the close of its client
-// connection: it never comes, even once its SYN would be retransmitted.
+// connection: it never comes, even once its SYN would be retransmitted (the kernel retransmits the SYN of a socket in
+// progress only).
 TEST(Http2ConnectTest, ConnectionInProgressClosesWithItsStreamOrItsClient) {
   test::TlsHttp2TestServer ts;
   AllowConnectHost(ts, "127.0.0.1");
@@ -802,15 +806,15 @@ TEST(Http2ConnectTest, ConnectionInProgressClosesWithItsStreamOrItsClient) {
       ASSERT_TRUE(client.isConnected());
       const uint32_t streamId = client.sendConnect("127.0.0.1:" + std::to_string(target.port()));
       ASSERT_GT(streamId, 0U);
-      EXPECT_FALSE(client.waitForResponseHeaders(streamId, 100ms).has_value());  // the connection is in progress
+      ASSERT_TRUE(test::WaitForConnectionInProgress(target.port(), true, 5s));
       if (!closeClient) {
         ASSERT_TRUE(client.resetStream(streamId));
         // The connection survives its stream.
         EXPECT_EQ(client.get("/").statusCode, 404);
       }
     }
-    std::this_thread::sleep_for(100ms);
-    EXPECT_THROW((void)target.release(1500ms), std::system_error);
+    EXPECT_TRUE(test::WaitForConnectionInProgress(target.port(), false, 5s));
+    EXPECT_THROW((void)target.release(10ms), std::system_error);
   }
 }
 #endif

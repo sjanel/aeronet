@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <string_view>
 #include <thread>
@@ -157,11 +158,15 @@ TEST(HostResolverTest, CancelDropsQueuedResolutions) {
   ASSERT_TRUE(test::WaitForHeldGetAddrInfoCalls(HostResolver::kMaxThreads));
   resolver.cancel(*pendings[HostResolver::kMaxThreads]);
   resolver.cancel(*pendings[HostResolver::kMaxThreads + 1U]);
-  // A resolution in progress is not interrupted.
+  // Dropped from the queue: the resolver keeps no reference to them, so that they can never be resolved.
+  EXPECT_EQ(pendings[HostResolver::kMaxThreads].use_count(), 1);
+  EXPECT_EQ(pendings[HostResolver::kMaxThreads + 1U].use_count(), 1);
+  // A resolution in progress is not interrupted: its thread holds it.
   resolver.cancel(*pendings.front());
+  EXPECT_EQ(pendings.front().use_count(), 2);
   test::ReleaseGetAddrInfoCalls();
 
-  const auto resolved = WaitForResolved(resolver, pendings.size(), 1500ms);
+  const auto resolved = WaitForResolved(resolver, HostResolver::kMaxThreads);
   EXPECT_EQ(resolved.size(), static_cast<std::size_t>(HostResolver::kMaxThreads));
   for (const auto& resolution : resolved) {
     EXPECT_LT(TagOf(resolution), HostResolver::kMaxThreads);
@@ -170,19 +175,30 @@ TEST(HostResolverTest, CancelDropsQueuedResolutions) {
 
 TEST(HostResolverTest, DestructionDoesNotWaitForResolutionsInProgress) {
   EventFd wakeupFd;
-  test::GetAddrInfoDelayGuard getAddrInfoDelayGuard(1000);
-  const auto start = std::chrono::steady_clock::now();
-  {
-    HostResolver resolver(wakeupFd);
-    resolver.resolve(MakeResolution("localhost", 1));
-    // Queued behind the first one if a single thread was started, or resolving too: dropped either way.
-    resolver.resolve(MakeResolution("localhost", 2));
-    std::this_thread::sleep_for(50ms);
-  }
-  EXPECT_LT(std::chrono::steady_clock::now() - start, 700ms);
+  const auto inProgress = MakeResolution("localhost", 1);
+  const auto queued = MakeResolution("localhost", 2);
+  const test::GetAddrInfoHold hold;
+  auto resolver = std::make_unique<HostResolver>(wakeupFd);
+  resolver->resolve(inProgress);
+  // Queued behind the first one if a single thread was started, or resolving too: dropped either way.
+  resolver->resolve(queued);
+  ASSERT_TRUE(test::WaitForHeldGetAddrInfoCalls(1));
 
-  // The resolutions complete after the resolver was destroyed: the event loop is not woken up.
-  std::this_thread::sleep_for(1200ms);
+  // Destroyed from another thread, so that a destruction waiting for the held resolution fails the test instead of
+  // hanging it.
+  std::future<void> destroyed = std::async(std::launch::async, [&resolver] { resolver.reset(); });
+  EXPECT_EQ(destroyed.wait_for(5s), std::future_status::ready);
+  test::ReleaseGetAddrInfoCalls();
+  destroyed.get();
+
+  // The resolutions complete after the resolver was destroyed, their threads dropping them: the event loop is not woken
+  // up.
+  const auto deadline = std::chrono::steady_clock::now() + 10s;
+  while ((inProgress.use_count() > 1 || queued.use_count() > 1) && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+  EXPECT_EQ(inProgress.use_count(), 1);
+  EXPECT_EQ(queued.use_count(), 1);
   EXPECT_FALSE(IsSignaled(wakeupFd));
 }
 #endif

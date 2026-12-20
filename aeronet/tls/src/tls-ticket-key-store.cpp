@@ -46,7 +46,7 @@ void TlsTicketKeyStore::KeyMaterial::scrub() noexcept {
   ::OPENSSL_cleanse(dataSpan.data(), dataSpan.size());
 }
 
-TlsTicketKeyStore::TlsTicketKeyStore(std::chrono::seconds lifetime, std::uint32_t maxKeys)
+TlsTicketKeyStore::TlsTicketKeyStore(std::chrono::milliseconds lifetime, std::uint32_t maxKeys)
     : _lifetime(lifetime), _maxKeys(std::max(1U, maxKeys)) {}
 
 void TlsTicketKeyStore::loadStaticKeys(std::span<const TLSConfig::SessionTicketKey> keys) {

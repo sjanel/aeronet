@@ -16,7 +16,7 @@ namespace aeronet::test {
 /// TLS-enabled HTTP/2 test server fixture.
 ///
 /// Features:
-///  * Automatic ephemeral TLS certificate generation
+///  * TLS certificate of SharedEphemeralCertKey()
 ///  * HTTP/2 protocol support (ALPN "h2")
 ///  * Unified handler works for both HTTP/1.1 and HTTP/2
 ///
@@ -32,8 +32,8 @@ struct TlsHttp2TestServer {
 
   TlsHttp2TestServer() noexcept {
     server.postConfigUpdate([](HttpServerConfig& cfg) {
-      const auto pair = MakeEphemeralCertKey();
-      cfg.withTlsCertKeyMemory(pair.first, pair.second);
+      const auto& [certPem, keyPem] = SharedEphemeralCertKey();
+      cfg.withTlsCertKeyMemory(certPem, keyPem);
 
       cfg.withTlsAlpnProtocols({"h2"});
       cfg.withHttp2(Http2Config{.enable = true});

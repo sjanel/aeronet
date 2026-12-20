@@ -126,6 +126,8 @@ TEST(HttpServerMove, MoveAfterCompressingKeepsCompressing) {
   HttpServerConfig config;
   config.compression.minBytes = 1;
   config.compression.preferredFormats = {Encoding::gzip};
+  // The event loop checks its stop predicate after each poll: a short poll interval stops it soon after the request.
+  config.withPollInterval(1ms);
   SingleHttpServer original(std::move(config));
   const std::string payload = test::MakePatternedPayload(8192);
   original.router().setDefault([&payload](const HttpRequestView&) { return HttpResponse(payload, "text/plain"); });
@@ -158,8 +160,9 @@ TEST(HttpServerMove, MoveAfterCompressingKeepsCompressing) {
 }
 
 TEST(HttpServerMove, MoveAssignWhileStopped) {
-  SingleHttpServer s1(HttpServerConfig{}.withReusePort(false));
-  SingleHttpServer s2(HttpServerConfig{}.withReusePort(false));
+  // The event loop checks its stop predicate after each poll: a short poll interval stops it soon after the request.
+  SingleHttpServer s1(HttpServerConfig{}.withReusePort(false).withPollInterval(1ms));
+  SingleHttpServer s2(HttpServerConfig{}.withReusePort(false).withPollInterval(1ms));
   auto port1 = s1.port();
   auto port2 = s2.port();
 
@@ -220,8 +223,9 @@ TEST(HttpServerMove, ServesAfterMovedFromServerIsDestroyed) {
 
 TEST(HttpServerMove, MoveConstructProbesCapturesThis) {
   std::atomic_bool stop{false};
-  // Construct original with builtin probes enabled so they get registered and capture 'this'
-  SingleHttpServer original(HttpServerConfig{}.enableBuiltinProbes(true));
+  // Construct original with builtin probes enabled so they get registered and capture 'this'. The event loop checks its
+  // stop predicate after each poll: a short poll interval stops it soon after the request.
+  SingleHttpServer original(HttpServerConfig{}.enableBuiltinProbes(true).withPollInterval(1ms));
   auto port = original.port();
 
   // Move construct server before running; handlers were registered on the original and captured its 'this'
@@ -242,7 +246,8 @@ TEST(HttpServerMove, MoveConstructProbesCapturesThis) {
 
 TEST(HttpServerMove, SingleHttpServerMove) {
   std::atomic_bool stop{false};
-  SingleHttpServer original(HttpServerConfig{});
+  // The event loop checks its stop predicate after each poll: a short poll interval stops it soon after the request.
+  SingleHttpServer original(HttpServerConfig{}.withPollInterval(1ms));
   auto port = original.port();
 
   // initial handler registered on original
@@ -612,8 +617,9 @@ TEST(HttpDrain, BeginDrainRightAfterStartIsNotLost) {
 
 TEST(HttpConfigUpdate, InlineApplyWhenStopped) {
   // Post an update while server is stopped; it should be stored and applied when
-  // the event loop next runs.
-  SingleHttpServer server(HttpServerConfig{});
+  // the event loop next runs. The event loop checks its stop predicate after each poll: a short poll interval stops it
+  // soon after.
+  SingleHttpServer server(HttpServerConfig{}.withPollInterval(1ms));
   std::atomic_bool applied{false};
   server.postConfigUpdate([&applied](HttpServerConfig& cfg) {
     cfg.withMaxRequestsPerConnection(12345);
@@ -1028,10 +1034,12 @@ TEST(SingleHttpServer, StopLeavesTeardownToEventLoopRunByAnotherThread) {
   config.withPollInterval(1ms);
   SingleHttpServer server(std::move(config));
   std::promise<void> handlerEntered;
+  std::promise<void> handlerReleased;
   std::atomic<bool> handlerDone{false};
   server.router().setPath(http::Method::GET, "/slow", [&](const HttpRequestView&) {
     handlerEntered.set_value();
-    std::this_thread::sleep_for(200ms);
+    // Bounded: a blocking stop() fails the test instead of hanging it.
+    static_cast<void>(handlerReleased.get_future().wait_for(5s));
     handlerDone.store(true, std::memory_order_relaxed);
     return HttpResponse("slow");
   });
@@ -1051,6 +1059,7 @@ TEST(SingleHttpServer, StopLeavesTeardownToEventLoopRunByAnotherThread) {
   server.stop();
   EXPECT_FALSE(handlerDone.load(std::memory_order_relaxed));  // not blocking
   EXPECT_THROW(server.start(), std::logic_error);             // its event loop has not exited yet
+  handlerReleased.set_value();
 
   runner.join();  // run() returns once the event loop completed its teardown
   EXPECT_TRUE(handlerDone.load(std::memory_order_relaxed));
