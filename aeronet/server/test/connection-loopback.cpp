@@ -1,4 +1,4 @@
-#include "http1-protocol-loopback.hpp"
+#include "connection-loopback.hpp"
 
 #include <gtest/gtest.h>
 
@@ -18,7 +18,9 @@
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/internal/connection-io.hpp"
 #include "aeronet/internal/connection-storage.hpp"
+#include "aeronet/internal/protocol-dispatch.hpp"
 #include "aeronet/native-handle.hpp"
+#include "aeronet/protocol-handler.hpp"
 #include "aeronet/router.hpp"
 #include "aeronet/test-transport.hpp"
 #include "aeronet/transport-result.hpp"
@@ -38,7 +40,7 @@
 
 namespace aeronet::test {
 
-Http1ProtocolLoopback::Http1ProtocolLoopback(HttpServerConfig config, Router router)
+ConnectionLoopback::ConnectionLoopback(HttpServerConfig config, Router router)
     : ctx(std::move(config), std::move(router)) {
   NativeHandle serverFd = kInvalidHandle;
   NativeHandle clientFd = kInvalidHandle;
@@ -78,13 +80,13 @@ Http1ProtocolLoopback::Http1ProtocolLoopback(HttpServerConfig config, Router rou
   ctx.maintenance.startHeaderReadTimer(state);
 }
 
-Http1ProtocolLoopback::~Http1ProtocolLoopback() {
+ConnectionLoopback::~ConnectionLoopback() {
   if (!closed()) {
     ctx.io.closeConnectionNow(ctx.connections.iterator(_fd));
   }
 }
 
-void Http1ProtocolLoopback::feed(std::string_view data) {
+void ConnectionLoopback::feed(std::string_view data) {
   if (closed()) {
     return;
   }
@@ -98,27 +100,33 @@ void Http1ProtocolLoopback::feed(std::string_view data) {
   }
 }
 
-void Http1ProtocolLoopback::closeClient() {
+void ConnectionLoopback::closeClient() {
   _pipe.closeClientEnd();
   feed({});
 }
 
-void Http1ProtocolLoopback::complete(internal::CloseStatus closeStatus) {
+#ifdef AERONET_ENABLE_HTTP2
+void ConnectionLoopback::startHttp2() {
+  ConnectionState& cnxState = state();
+  ASSERT_TRUE(cnxState.inBuffer.empty() && cnxState.protocolHandler == nullptr);
+  ctx.dispatch.installHttp2Handler(_fd, cnxState, false);
+}
+#endif
+
+void ConnectionLoopback::complete(internal::CloseStatus closeStatus) {
   if (closeStatus == internal::CloseStatus::Close) {
     ctx.io.closeConnection(ctx.connections.iterator(_fd));
   }
 }
 
-internal::CloseStatus Http1ProtocolLoopback::resumeDeferredInput() {
+internal::CloseStatus ConnectionLoopback::resumeDeferredInput() {
   ConnectionState& deferredState = state();
   deferredState.inputDeferred = false;
   if (deferredState.isLingering()) {
     return ctx.io.discardLingeringInput(ctx.connections.iterator(_fd));
   }
-  // The requests left in the input buffer (see SingleHttpServer::processBufferedInput()).
-  if (!deferredState.inBuffer.empty() && !deferredState.outputBlocksInput() && !deferredState.isAnyCloseRequested()) {
-    (void)ctx.http1.processRequests(ctx.connections.iterator(_fd));
-  }
+  // The requests (HTTP/2 frames) left in the input buffer.
+  ctx.dispatch.processBufferedInput(_fd);
   const ConnectionState& resumedState = state();
   if (resumedState.inputDeferred || resumedState.isAnyCloseRequested()) {
     return resumedState.canCloseConnectionForDrain() ? internal::CloseStatus::Close : internal::CloseStatus::Keep;
@@ -126,7 +134,7 @@ internal::CloseStatus Http1ProtocolLoopback::resumeDeferredInput() {
   return readAndServe();
 }
 
-internal::CloseStatus Http1ProtocolLoopback::readAndServe() {
+internal::CloseStatus ConnectionLoopback::readAndServe() {
   internal::ConnectionStorage& connections = ctx.connections;
   const HttpServerConfig& config = ctx.config;
   ConnectionState* pState = &state();
@@ -140,7 +148,7 @@ internal::CloseStatus Http1ProtocolLoopback::readAndServe() {
   }
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
-  if (internal::Http1Pipeline::PauseReadingDuringAsyncHandler(*pState)) {
+  if (pState->protocolHandler == nullptr && internal::Http1Pipeline::PauseReadingDuringAsyncHandler(*pState)) {
     return pState->canCloseConnectionForDrain() ? internal::CloseStatus::Close : internal::CloseStatus::Keep;
   }
 #endif
@@ -171,12 +179,13 @@ internal::CloseStatus Http1ProtocolLoopback::readAndServe() {
     }
     bytesRead += count;
 
-    if (ctx.http1.processRequests(connections.iterator(_fd))) {
+    // Closing, or its input deferred: no output waits for the socket, written at once.
+    if (ctx.dispatch.processConnectionInput(connections.iterator(_fd))) {
       break;
     }
     pState = &state();
-    if (pState->protocolHandler != nullptr || pState->isTunneling() || pState->tunnelPending) {
-      ADD_FAILURE() << "The HTTP/1.1 loopback does not serve other protocols than HTTP/1.1";
+    if (pState->protocol == ProtocolType::WebSocket || pState->isTunneling() || pState->tunnelPending) {
+      ADD_FAILURE() << "The connection loopback serves neither WebSocket nor CONNECT tunnels";
       return internal::CloseStatus::Close;
     }
     if (config.fairnessBudgetExhausted(bytesRead +

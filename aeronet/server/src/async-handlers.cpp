@@ -26,6 +26,7 @@
 #include "aeronet/internal/connection-storage.hpp"
 #include "aeronet/internal/http1-pipeline.hpp"
 #include "aeronet/internal/pending-updates.hpp"
+#include "aeronet/internal/protocol-dispatch.hpp"
 #include "aeronet/internal/server-context.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/middleware.hpp"
@@ -323,7 +324,7 @@ void SingleHttpServer::resumeInputAfterAsyncHandler(NativeHandle fd) {
   ConnectionState* pState = connections.pConnectionState(cnxIt);
   // Serve the requests pipelined behind the completed one: they were already read, no event will report them.
   if (!pState->inBuffer.empty()) {
-    (void)processHttp1Input(cnxIt);
+    (void)_ctx.dispatch.processHttp1Input(cnxIt);
     // As in completeOutOfBatchRead(): their handlers may have blocked.
     _ctx.maintenance.restartKeepAliveIdleWindow(fd);
     cnxIt = connections.iterator(fd);

@@ -27,6 +27,8 @@ if(AERONET_ENABLE_HTTP2)
   if(AERONET_ENABLE_HTTP_SERVER)
     # The server answers in memory, as in the Http2ProtocolHandler tests.
     aeronet_add_fuzz_test(http2-pipeline_fuzz http2/http2-pipeline_fuzz.cpp LIBRARIES aeronet_protocol_loopback)
+    # The connections served in memory as by the event loop (ConnectionLoopback), whose first bytes select the protocol.
+    aeronet_add_fuzz_test(h2c-prior-knowledge_fuzz http2/h2c-prior-knowledge_fuzz.cpp LIBRARIES aeronet_protocol_loopback)
   endif()
 endif()
 
@@ -56,7 +58,7 @@ if(AERONET_ENABLE_HTTP_CLIENT)
                         LIBRARIES aeronet_client aeronet_http aeronet_basic_test_support)
   set(_http1_response_parser_fuzz_tests http1-response-parser_fuzz proxy-tunnel_fuzz)
   if(AERONET_ENABLE_HTTP_SERVER)
-    # The server answers in memory (Http1ProtocolLoopback), its responses parsed by the client.
+    # The server answers in memory (ConnectionLoopback), its responses parsed by the client.
     aeronet_add_fuzz_test(http1-pipeline_fuzz http1/http1-pipeline_fuzz.cpp
                           LIBRARIES aeronet_protocol_loopback aeronet_client)
     list(APPEND _http1_response_parser_fuzz_tests http1-pipeline_fuzz)

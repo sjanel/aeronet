@@ -10,10 +10,8 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <mutex>
 #include <span>
-#include <string_view>
 #include <utility>
 
 #include "aeronet/chrono-lite.hpp"
@@ -26,10 +24,10 @@
 #include "aeronet/internal/connection-io.hpp"
 #include "aeronet/internal/connection-storage.hpp"
 #include "aeronet/internal/http1-pipeline.hpp"
+#include "aeronet/internal/protocol-dispatch.hpp"
 #include "aeronet/internal/server-context.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/native-handle.hpp"
-#include "aeronet/protocol-handler.hpp"
 #include "aeronet/server-stats.hpp"
 #include "aeronet/signal-handler.hpp"
 #include "aeronet/socket-ops.hpp"
@@ -536,7 +534,7 @@ bool SingleHttpServer::finalizeTlsHandshakeIfReady([[maybe_unused]] NativeHandle
   if (_ctx.config.http2.enable && state.tlsInfo.selectedAlpn() == http2::kAlpnH2) {
     // The server sends its SETTINGS right away, flushed by the caller through the protocol gather path. TCP_NODELAY
     // was set at the accept, as for any TLS connection under the default TcpNoDelayMode::Auto.
-    installHttp2Handler(fd, state, true);
+    _ctx.dispatch.installHttp2Handler(fd, state, true);
   }
 #endif
 #endif
@@ -554,7 +552,7 @@ SingleHttpServer::CloseStatus SingleHttpServer::handleWritableClient(ConnectionI
 
   // Once EPOLLOUT drained the output, resume the input left by its backpressure directly: edge-triggered polling may
   // not deliver another read event.
-  processBufferedInput(fd);
+  _ctx.dispatch.processBufferedInput(fd);
   ConnectionState& state = _ctx.connections.connectionState(fd);
   // The records that the TLS transport read ahead while the input processing was stopped are not reported by the
   // kernel either.
@@ -564,21 +562,6 @@ SingleHttpServer::CloseStatus SingleHttpServer::handleWritableClient(ConnectionI
   return state.canCloseConnectionForDrain() ? CloseStatus::Close : CloseStatus::Keep;
 }
 
-void SingleHttpServer::processBufferedInput(NativeHandle fd) {
-  // Output backpressure can leave complete input in the user-space input buffer: HTTP/2 frames above the output
-  // high-water mark, or HTTP/1 requests pipelined behind a response that waited for the socket (not processed after a
-  // close request). So can the fairness budget, once the responses to the pipelined HTTP/1 requests reached it.
-  ConnectionState* pState = _ctx.connections.pConnectionState(fd);
-  if (pState == nullptr || pState->inBuffer.empty() || pState->outputBlocksInput()) {
-    return;
-  }
-  if (pState->protocolHandler) {
-    (void)processSpecialProtocolHandler(_ctx.connections.iterator(fd));
-  } else if (!pState->isTunneling() && !pState->isAnyCloseRequested()) {
-    (void)processHttp1Input(_ctx.connections.iterator(fd));
-  }
-}
-
 SingleHttpServer::CloseStatus SingleHttpServer::resumeDeferredInput(ConnectionIt cnxIt) {
   const auto fd = cnxIt->fd();
   ConnectionState& deferredState = _ctx.connections.connectionState(cnxIt);
@@ -586,7 +569,7 @@ SingleHttpServer::CloseStatus SingleHttpServer::resumeDeferredInput(ConnectionIt
   if (deferredState.isLingering()) {
     return _ctx.io.discardLingeringInput(cnxIt);
   }
-  processBufferedInput(fd);
+  _ctx.dispatch.processBufferedInput(fd);
   ConnectionState& state = _ctx.connections.connectionState(_ctx.connections.iterator(fd));
   if (state.inputDeferred || state.isAnyCloseRequested()) {
     // Its responses reached the fairness budget or the output limit again, or it closes: nothing more to read now.
@@ -730,7 +713,7 @@ SingleHttpServer::CloseStatus SingleHttpServer::handleReadableClient(ConnectionI
         stopOnShortRead && count < chunkSize &&
         (pCnx->transport.isPlain() || (pCnx->transport.isTls() && !pCnx->transport.hasPendingReadData()));
 
-    if (processConnectionInput(cnxIt)) {
+    if (_ctx.dispatch.processConnectionInput(cnxIt)) {
       // Stopped by output waiting for the socket, the input processing recorded the input it left in the input buffer
       // or in the transport. Edge-triggered polling does not report the input left in the socket either: read it once
       // the output drained.
@@ -783,201 +766,6 @@ SingleHttpServer::CloseStatus SingleHttpServer::handleReadableClient(ConnectionI
     _ctx.io.flushOutbound(cnxIt);
   }
   return pCnx->canCloseConnectionForDrain() ? CloseStatus::Close : CloseStatus::Keep;
-}
-
-// ============================================================================
-// Protocol dispatch
-// ============================================================================
-
-bool SingleHttpServer::processConnectionInput(ConnectionIt cnxIt) {
-  ConnectionState& state = _ctx.connections.connectionState(cnxIt);
-
-  // If we have a protocol handler installed (e.g., WebSocket, HTTP/2), use it
-  if (state.protocolHandler) {
-    return processProtocolHandlerInput(cnxIt);
-  }
-
-  // Check for h2c prior knowledge: client sending HTTP/2 connection preface directly
-  // The preface is "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" (24 bytes)
-  // h2c prior knowledge only applies to non-TLS (plaintext) connections
-#ifdef AERONET_ENABLE_HTTP2
-  const HttpServerConfig& config = _ctx.config;
-  if (config.http2.enable && config.http2.enableH2c && !state.transport.isTls()) {
-    std::string_view bufView(state.inBuffer);
-    // Check if buffer starts with "PRI " (first 4 chars of HTTP/2 preface)
-    if (bufView.starts_with(http2::kConnectionPreface.substr(0, 4U))) {
-      // The preface, or its beginning: wait for the rest of it. Other bytes are an HTTP/1.1 request, answered at once
-      // (RFC 9113 §3.4), whatever its length.
-      if (http2::kConnectionPreface.starts_with(bufView.substr(0, http2::kConnectionPreface.size()))) {
-        if (bufView.size() < http2::kConnectionPreface.size()) {
-          return false;  // Need more data
-        }
-        // Switch to the HTTP/2 protocol handler, which waits for the client preface before sending SETTINGS.
-        installHttp2Handler(cnxIt->fd(), state, false);
-        return processSpecialProtocolHandler(cnxIt);
-      }
-      // Not logged above debug level, as any client can send it.
-      log::debug("Invalid HTTP/2 preface, falling back to HTTP/1.1");
-    }
-  }
-#endif
-
-  // Default to HTTP/1.1 request processing
-  return processHttp1Input(cnxIt);
-}
-
-bool SingleHttpServer::processProtocolHandlerInput(ConnectionIt cnxIt) {
-#ifdef AERONET_ENABLE_WEBSOCKET
-  if (_ctx.connections.connectionState(cnxIt).protocol == ProtocolType::WebSocket) {
-    const NativeHandle fd = cnxIt->fd();
-    const bool closeRequested = processSpecialProtocolHandler(cnxIt);
-    // A callback may have started the close handshake, whose timeout can come before the armed deadline.
-    _ctx.maintenance.refreshWebSocketDeadline(fd, _ctx.connections.connectionState(fd));
-    return closeRequested;
-  }
-#endif
-  return processSpecialProtocolHandler(cnxIt);
-}
-
-bool SingleHttpServer::processHttp1Input(ConnectionIt cnxIt) {
-  const NativeHandle fd = cnxIt->fd();
-  if (_ctx.http1.processRequests(cnxIt)) {
-    return true;
-  }
-  // The bytes following an upgrade request belong to the new protocol: no read event would report them. An upgraded
-  // connection never goes back to HTTP/1.
-  cnxIt = _ctx.connections.iterator(fd);
-  const ConnectionState& state = _ctx.connections.connectionState(cnxIt);
-  if (state.protocolHandler != nullptr && !state.inBuffer.empty() && !state.isAnyCloseRequested()) {
-    return processProtocolHandlerInput(cnxIt);
-  }
-  return false;
-}
-
-bool SingleHttpServer::processSpecialProtocolHandler(ConnectionIt cnxIt) {
-  internal::ConnectionStorage& connections = _ctx.connections;
-  // Save the client fd before entering the loop. processInput() may set up a tunnel through the tunnel bridge
-  // (HTTP/2 CONNECT), whose insertion may invalidate cnxIt by growing the POSIX fd vector or rehashing the Windows
-  // map. Re-find cnxIt by fd after each processInput() call, matching the HTTP/1.1 CONNECT path.
-  const NativeHandle clientFd = cnxIt->fd();
-
-  ConnectionState* pState = connections.pConnectionState(clientFd);
-  assert(pState != nullptr);
-  IProtocolHandler& handler = *pState->protocolHandler;
-
-  // Process input in a loop until no more bytes can be consumed.
-  // This is important for HTTP/2 where the client may send multiple frames
-  // (e.g., connection preface + SETTINGS) in a single TCP packet.
-  //
-  // Batch input processing, then gather protocol-owned frame fragments directly.
-  bool hasAccumulatedOutput = handler.hasPendingOutput();
-
-  while (!pState->inBuffer.empty()) {
-    // Convert input buffer to span of bytes
-    std::span<const std::byte> inputData(reinterpret_cast<const std::byte*>(pState->inBuffer.data()),
-                                         pState->inBuffer.size());
-
-    // Process input through the protocol handler. An exception (of a WebSocket callback, say) fails the connection
-    // instead of stopping the event loop.
-    ProtocolProcessResult result;
-    try {
-      result = handler.processInput(inputData);
-    } catch (const std::exception& ex) {
-      log::error("Exception while processing the input of fd # {}: {}", clientFd, ex.what());
-      return closeAfterInputProcessingException(clientFd);
-    } catch (...) {
-      log::error("Unknown exception while processing the input of fd # {}", clientFd);
-      return closeAfterInputProcessingException(clientFd);
-    }
-
-    // processInput may insert new elements in connections.
-    cnxIt = connections.iterator(clientFd);
-    pState = connections.pConnectionState(clientFd);
-
-    if (result.outputRefersToInput) {
-      // The output sends data from the input buffer (the payload of a WebSocket echo, say): write it before the input
-      // is erased. The handler copies the part left unsent, which waits for the writable event.
-      _ctx.io.flushOutbound(cnxIt);
-      handler.releaseInput();
-      hasAccumulatedOutput = false;
-    } else if (handler.hasPendingOutput()) {
-      // Remember that the handler owns output to gather once this input batch finishes.
-      hasAccumulatedOutput = true;
-    }
-
-    // Consume processed bytes from input buffer
-    pState->inBuffer.erase_front(result.bytesConsumed);
-
-    // Handle result
-    switch (result.action) {
-      case ProtocolProcessResult::Action::Continue:
-        [[fallthrough]];
-      case ProtocolProcessResult::Action::ResponseReady:
-        // ResponseReady was already handled above via getPendingOutput
-        // If no bytes were consumed, flush before deciding whether the socket can accept more input.
-        if (result.bytesConsumed == 0) {
-          // HTTP/2 leaves the frames received above its output high-water mark (WebSocket processes all the complete
-          // ones, whatever its output).
-          const bool stoppedByOutput = handler.type() == ProtocolType::Http2 && handler.outputBlocksInput();
-          if (hasAccumulatedOutput) {
-            _ctx.io.flushOutbound(cnxIt);
-          }
-          if (pState->stopReadingIfOutputBlocked()) {
-            return true;
-          }
-          if (stoppedByOutput) {
-            // The socket took the output at once: no event reports these frames. They are processed at the end of the
-            // event loop iteration, after the other ready connections, and before anything more is read.
-            _ctx.io.deferInput(clientFd, *pState);
-          }
-          return stoppedByOutput;
-        }
-        break;
-
-      case ProtocolProcessResult::Action::Upgrade:
-        // Should not happen for WebSocket/HTTP2 handler
-        log::warn("Unexpected upgrade action from protocol handler");
-        break;
-
-      case ProtocolProcessResult::Action::Close:
-        // Protocol wants to close gracefully - flush GOAWAY etc. before closing
-        if (hasAccumulatedOutput) {
-          _ctx.io.flushOutbound(cnxIt);
-        }
-        pState->requestDrainAndClose();
-        return true;
-
-      case ProtocolProcessResult::Action::CloseImmediate:
-        // Protocol error - flush any error frames then close immediately
-        if (hasAccumulatedOutput) {
-          _ctx.io.flushOutbound(cnxIt);
-        }
-        log::debug("Protocol handler reported error");
-        pState->requestDrainAndClose();
-        return true;
-    }
-  }
-
-  // Batch-flush all accumulated output frames in a single transport write.
-  if (hasAccumulatedOutput) {
-    _ctx.io.flushOutbound(cnxIt);
-  }
-
-  return pState->stopReadingIfOutputBlocked();
-}
-
-bool SingleHttpServer::closeAfterInputProcessingException(NativeHandle fd) {
-  // processInput() may have inserted connections (HTTP/2 CONNECT).
-  const ConnectionIt cnxIt = _ctx.connections.iterator(fd);
-  ConnectionState& state = _ctx.connections.connectionState(cnxIt);
-  state.protocolHandler->onInputProcessingException();
-  // What was processed of the input is unknown: none of it is processed again. The output may refer to it (a WebSocket
-  // echo): the handler copies that part first.
-  state.protocolHandler->releaseInput();
-  state.inBuffer.clear();
-  _ctx.io.flushOutbound(cnxIt);
-  state.requestDrainAndClose();
-  return true;
 }
 
 }  // namespace aeronet

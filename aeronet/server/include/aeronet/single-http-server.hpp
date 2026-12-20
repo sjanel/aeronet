@@ -498,32 +498,6 @@ class SingleHttpServer {
   // Returns true if the connection requested close (caller should close/return).
   bool finalizeTlsHandshakeIfReady(NativeHandle fd, ConnectionState& state);
 
-  // Dispatches input to the protocol of the connection: its protocol handler (WebSocket, HTTP/2), HTTP/2 with prior
-  // knowledge, or HTTP/1.1. Returns true if the connection should stop reading (or close).
-  bool processConnectionInput(ConnectionIt cnxIt);
-
-  // Processes the input of a connection served by a protocol handler (see processSpecialProtocolHandler()), then
-  // re-arms the deadline of a WebSocket connection. Returns true if the connection should stop reading (or close).
-  bool processProtocolHandlerInput(ConnectionIt cnxIt);
-
-  // Serves the HTTP/1.1 requests in the input buffer of the connection (see Http1Pipeline::processRequests()), then
-  // gives the bytes following an upgrade request to the new protocol.
-  // Returns true if the connection should stop reading (or close).
-  bool processHttp1Input(ConnectionIt cnxIt);
-
-  // Process WebSocket / HTTP/2 data through the protocol handler. The HTTP/2 frames left at the output high-water mark
-  // are resumed by the writable event, or by deferInput() if the socket took the output at once.
-  // Returns true if the connection should stop reading (or close).
-  bool processSpecialProtocolHandler(ConnectionIt cnxIt);
-
-  // The protocol handler of the connection whose socket is 'fd' threw while processing its input (logged): the
-  // connection closes once the handler said why (WebSocket: Close frame with InternalError). Returns true.
-  bool closeAfterInputProcessingException(NativeHandle fd);
-
-  // Serves the input already in the input buffer of a connection whose output is not blocked: the complete requests
-  // (HTTP/2 frames) left by the output backpressure or the fairness budget, that no event reports.
-  void processBufferedInput(NativeHandle fd);
-
   // Resumes the input of a connection deferred by ConnectionIo::deferInput(): serves its buffered input, then reads.
   CloseStatus resumeDeferredInput(ConnectionIt cnxIt);
 
@@ -532,12 +506,6 @@ class SingleHttpServer {
   // listenFd: the listener of the batch, read before it (the stop wakeup closes the listener).
   void restartKeepAliveIdleWindows(std::span<const EventLoop::EventFd> events, NativeHandle listenFd,
                                    std::chrono::steady_clock::time_point batchStart);
-
-#ifdef AERONET_ENABLE_HTTP2
-  // Installs the HTTP/2 protocol handler of a connection (ALPN "h2" or h2c prior knowledge), with its CONNECT tunnel
-  // bridge and its callbacks.
-  void installHttp2Handler(NativeHandle clientFd, ConnectionState& state, bool sendServerPrefaceForTls);
-#endif
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   // Processes the async callbacks posted by background threads: resumes their coroutines, or releases the ones kept for

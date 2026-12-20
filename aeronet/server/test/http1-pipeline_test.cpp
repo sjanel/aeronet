@@ -13,9 +13,9 @@
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/request-metrics.hpp"
 #include "aeronet/router.hpp"
-#include "http1-protocol-loopback.hpp"
+#include "connection-loopback.hpp"
 
-// HTTP/1.1 requests served in memory (test::Http1ProtocolLoopback): the same request received in any reads.
+// HTTP/1.1 requests served in memory (test::ConnectionLoopback): the same request received in any reads.
 namespace aeronet::internal {
 namespace {
 
@@ -28,7 +28,7 @@ Router EchoBodyRouter() {
 // The output of the server for 'input' received in two reads, the second one starting at 'splitPos' (one read with 0),
 // its client then closing the connection.
 std::string ServeSplit(std::string_view input, std::size_t splitPos, const HttpServerConfig& config) {
-  test::Http1ProtocolLoopback loop(config, EchoBodyRouter());
+  test::ConnectionLoopback loop(config, EchoBodyRouter());
   if (splitPos != 0) {
     loop.feed(input.substr(0, splitPos));
   }
@@ -44,7 +44,7 @@ std::string ServeAnyReads(std::string_view input, const HttpServerConfig& config
   for (std::size_t splitPos = 1; splitPos < input.size(); ++splitPos) {
     EXPECT_EQ(ServeSplit(input, splitPos, config), whole) << "split at " << splitPos;
   }
-  test::Http1ProtocolLoopback loop(config, EchoBodyRouter());
+  test::ConnectionLoopback loop(config, EchoBodyRouter());
   for (const char ch : input) {
     loop.feed(std::string_view(&ch, 1));
   }
@@ -54,7 +54,7 @@ std::string ServeAnyReads(std::string_view input, const HttpServerConfig& config
 }
 
 // Records the metrics of the requests of the connection, a line each.
-void RecordMetrics(test::Http1ProtocolLoopback& loop, std::string& recorded) {
+void RecordMetrics(test::ConnectionLoopback& loop, std::string& recorded) {
   loop.ctx.callbacks.metrics = [&recorded](const RequestMetrics& metrics) {
     recorded.append(Format("{} {} {} agent={} in={} reused={}\n", http::MethodToStr(metrics.method), metrics.path,
                            metrics.status, metrics.userAgent, metrics.bytesIn, metrics.reusedConnection ? 1 : 0));
@@ -123,7 +123,7 @@ TEST(Http1PipelineTest, ErrorsAreRecordedInTheRequestMetrics) {
   };
   for (const auto& [request, status] : kCases) {
     SCOPED_TRACE(request);
-    test::Http1ProtocolLoopback loop(HttpServerConfig{}.withMaxBodyBytes(16), EchoBodyRouter());
+    test::ConnectionLoopback loop(HttpServerConfig{}.withMaxBodyBytes(16), EchoBodyRouter());
     std::string recorded;
     RecordMetrics(loop, recorded);
     loop.feed(Format("GET /first HTTP/1.1\r\nHost: x\r\n\r\nPOST /error HTTP/1.1\r\nHost: x\r\nUser-Agent: ua\r\n{}",
@@ -136,7 +136,7 @@ TEST(Http1PipelineTest, ErrorsAreRecordedInTheRequestMetrics) {
 TEST(Http1PipelineTest, RejectedHeadsAreNotRecordedInTheRequestMetrics) {
   for (const std::string_view head : {"GET  HTTP/1.1\r\nHost: x\r\n\r\n", "GET / HTTP/1.1\r\n\r\n", "GET\n"}) {
     SCOPED_TRACE(head);
-    test::Http1ProtocolLoopback loop(HttpServerConfig{}, EchoBodyRouter());
+    test::ConnectionLoopback loop(HttpServerConfig{}, EchoBodyRouter());
     std::string recorded;
     RecordMetrics(loop, recorded);
     loop.feed("GET /first HTTP/1.1\r\nHost: x\r\n\r\n");
@@ -148,7 +148,7 @@ TEST(Http1PipelineTest, RejectedHeadsAreNotRecordedInTheRequestMetrics) {
 
 // The head moved since it was parsed: the request served before it was erased from the input buffer.
 TEST(Http1PipelineTest, BodyReadTimeoutIsRecordedWithItsRequest) {
-  test::Http1ProtocolLoopback loop(
+  test::ConnectionLoopback loop(
       HttpServerConfig{}.withBodyReadTimeout(std::chrono::seconds{1}).withKeepAliveTimeout(std::chrono::hours{2}),
       EchoBodyRouter());
   loop.ctx.connections.now = std::chrono::steady_clock::now();

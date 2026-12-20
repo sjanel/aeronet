@@ -339,6 +339,13 @@ struct ConnectionState : public ConnectionInfo {
   // internal::TunnelManager::resumeRelaysTowards()).
   bool relayPausedByBacklog : 1 {false};
 
+#ifdef AERONET_ENABLE_HTTP2
+  // True once the input of the connection is known not to start with the HTTP/2 connection preface of a client with
+  // prior knowledge, or once h2c cannot apply (TLS, disabled): the connection serves HTTP/1.1 (see
+  // internal::ProtocolDispatch::processConnectionInput()).
+  bool h2cRuledOut : 1 {false};
+#endif
+
   static constexpr uint8_t kReadSizeShiftNbBits = 5;
 
   // Number of times the read size of the connection was doubled from HttpServerConfig::minReadChunkBytes (see
