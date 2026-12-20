@@ -21,6 +21,7 @@
 #include "aeronet/bytes-string.hpp"
 #include "aeronet/char-hexadecimal-converter.hpp"
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/compiler-config.hpp"
 #include "aeronet/decimal-writer.hpp"
 #include "aeronet/file.hpp"
 #include "aeronet/http-constants.hpp"
@@ -928,6 +929,14 @@ bool BuildMultipartBody(const File& file, std::span<const RangeSelection> ranges
   return true;
 }
 
+AERONET_NOINLINE HttpResponse MakeMethodNotAllowedResponse(const HttpRequestView& request) {
+  static constexpr std::string_view kAllowedMethods = "GET, HEAD";
+  HttpResponse resp = request.makeResponse(http::HeaderSize(http::Allow.size(), kAllowedMethods.size()),
+                                           http::StatusCodeMethodNotAllowed);
+  internal::HttpResponseAccess::HeaderAddLineUnchecked(resp, http::Allow, kAllowedMethods);
+  return resp;
+}
+
 }  // namespace
 
 StaticFileHandler::StaticFileHandler(std::filesystem::path rootDirectory, StaticFileConfig config)
@@ -1158,139 +1167,80 @@ const StaticFileHandler::CachedFileHeaders* StaticFileHandler::resolveHeaderMeta
   return &pNode->headers;
 }
 
-HttpResponse StaticFileHandler::operator()(const HttpRequestView& request) const {
-  HttpResponse resp = internal::HttpResponseAccess::MakeUnallocated();
+HttpResponse StaticFileHandler::serveDirectory(const HttpRequestView& request, const std::filesystem::path& targetPath,
+                                               ResolveResult resolveResult) const {
+  assert(resolveResult == ResolveResult::Directory || resolveResult == ResolveResult::DirectoryRedirect);
 
-  if (request.method() != http::Method::GET && request.method() != http::Method::HEAD) {
-    static constexpr std::string_view kAllowedMethods = "GET, HEAD";
-    resp = request.makeResponse(http::HeaderSize(http::Allow.size(), kAllowedMethods.size()),
-                                http::StatusCodeMethodNotAllowed);
-    internal::HttpResponseAccess::HeaderAddLineUnchecked(resp, http::Allow, kAllowedMethods);
-    return resp;
+  // The redirect does not reveal a directory that would be answered 404 once redirected.
+  if (!isRealPathServable(targetPath, nullptr)) {
+    return request.makeResponse(http::StatusCodeNotFound);
   }
 
   const std::string_view requestPath = request.path();
+  static constexpr std::string_view kNoCache = "no-cache";
+  if (resolveResult == ResolveResult::DirectoryRedirect) {
+    static constexpr std::string_view kMovedPermanentlyBody = "Moved Permanently\n";
+    static constexpr bool kAddSlash = true;
 
-  std::filesystem::path targetPath;
-  const auto resolveResult = resolveTarget(request, targetPath);
-  if (resolveResult == ResolveResult::NotFound) {
-    resp = request.makeResponse(http::StatusCodeNotFound);
+    // The path is percent-decoded: re-encoded so that the Location is a valid URI reference, the name of the
+    // directory being able to hold any byte ('?', '%', CR, LF...), which could otherwise inject header lines.
+    const std::size_t additionalSize =
+        internal::HttpResponseAccess::LocationHeaderSize(requestPath, kAddSlash) +
+        http::HeaderSize(http::CacheControl.size(), kNoCache.size()) +               // "no-cache"
+        http::HeaderSize(http::ContentLength.size(), kMovedPermanentlyBody.size());  // "Moved Permanently\n"
+
+    HttpResponse resp = request.makeResponse(additionalSize, http::StatusCodeMovedPermanently);
+    internal::HttpResponseAccess::HeaderAddLocationUnchecked(resp, requestPath, kAddSlash);
+    internal::HttpResponseAccess::HeaderAddLineUnchecked(resp, http::CacheControl, kNoCache);
+    resp.body(kMovedPermanentlyBody);
     return resp;
   }
 
-  // resolveTarget already validated the target via status; no need to stat again.
-  if (resolveResult == ResolveResult::Directory || resolveResult == ResolveResult::DirectoryRedirect) {
-    // The redirect does not reveal a directory that would be answered 404 once redirected.
-    if (!isRealPathServable(targetPath, nullptr)) {
-      resp = request.makeResponse(http::StatusCodeNotFound);
-      return resp;
-    }
-
-    static constexpr std::string_view kNoCache = "no-cache";
-    if (resolveResult == ResolveResult::DirectoryRedirect) {
-      static constexpr std::string_view kMovedPermanentlyBody = "Moved Permanently\n";
-      static constexpr bool kAddSlash = true;
-
-      // The path is percent-decoded: re-encoded so that the Location is a valid URI reference, the name of the
-      // directory being able to hold any byte ('?', '%', CR, LF...), which could otherwise inject header lines.
-      const std::size_t additionalSize =
-          internal::HttpResponseAccess::LocationHeaderSize(requestPath, kAddSlash) +
-          http::HeaderSize(http::CacheControl.size(), kNoCache.size()) +               // "no-cache"
-          http::HeaderSize(http::ContentLength.size(), kMovedPermanentlyBody.size());  // "Moved Permanently\n"
-
-      resp = request.makeResponse(additionalSize, http::StatusCodeMovedPermanently);
-      internal::HttpResponseAccess::HeaderAddLocationUnchecked(resp, requestPath, kAddSlash);
-      internal::HttpResponseAccess::HeaderAddLineUnchecked(resp, http::CacheControl, kNoCache);
-      resp.body(kMovedPermanentlyBody);
-
-      return resp;
-    }
-
-    assert(_config.enableDirectoryIndex);
-    auto listing = CollectDirectoryListing(targetPath, _config, [this](const std::filesystem::path& linkPath) {
-      return isRealPathServable(linkPath, nullptr, /*logRefusal=*/false);
-    });
-    if (!listing.isValid) {
-      resp = request.makeResponse(http::StatusCodeInternalServerError);
-      return resp;
-    }
-
-    static constexpr std::size_t kHeadersAdditionalSize = http::HeaderSize(http::CacheControl.size(), kNoCache.size()) +
-                                                          http::HeaderSize(http::XDirectoryListingTruncated.size(), 1U);
-
-    resp = request.makeResponse(kHeadersAdditionalSize + (128UL * listing.entries.size()), http::StatusCodeOK);
-    resp.headerAddLine(http::CacheControl, kNoCache);
-    resp.headerAddLine(http::XDirectoryListingTruncated, listing.truncated ? "1" : "0");
-
-    static constexpr std::string_view kContentType = "text/html; charset=utf-8";
-    if (_config.directoryIndexRenderer) {
-      const auto rawEntries =
-          std::make_unique_for_overwrite<std::filesystem::directory_entry[]>(listing.entries.size());
-      std::transform(std::make_move_iterator(listing.entries.begin()), std::make_move_iterator(listing.entries.end()),
-                     rawEntries.get(), [](DirectoryListingEntry&& entry) { return std::move(entry.entry); });
-
-      resp.body(_config.directoryIndexRenderer(targetPath, std::span<const std::filesystem::directory_entry>(
-                                                               rawEntries.get(), listing.entries.size())),
-                kContentType);
-    } else {
-      resp.body(
-          RenderDefaultDirectoryListing(requestPath, listing.entries, listing.truncated, _config.directoryListingCss()),
-          kContentType);
-    }
-    return resp;
+  assert(_config.enableDirectoryIndex);
+  DirectoryListingResult listing =
+      CollectDirectoryListing(targetPath, _config, [this](const std::filesystem::path& linkPath) {
+        return isRealPathServable(linkPath, nullptr, /*logRefusal=*/false);
+      });
+  if (!listing.isValid) {
+    return request.makeResponse(http::StatusCodeInternalServerError);
   }
 
-  PathString pathString(targetPath);
+  static constexpr std::size_t kHeadersAdditionalSize = http::HeaderSize(http::CacheControl.size(), kNoCache.size()) +
+                                                        http::HeaderSize(http::XDirectoryListingTruncated.size(), 1U);
 
-  File file(pathString.c_str(), File::OpenMode::ReadOnly);
-  if (!file) {
-    // resolveTarget already confirmed the file exists, so failure here is a system error (e.g. EMFILE), not "not
-    // found"
-    resp = request.makeResponse(http::StatusCodeServiceUnavailable, "Unable to open file\n");
-    return resp;
+  HttpResponse resp =
+      request.makeResponse(kHeadersAdditionalSize + (128UL * listing.entries.size()), http::StatusCodeOK);
+  resp.headerAddLine(http::CacheControl, kNoCache);
+  resp.headerAddLine(http::XDirectoryListingTruncated, listing.truncated ? "1" : "0");
+
+  static constexpr std::string_view kContentType = "text/html; charset=utf-8";
+  if (_config.directoryIndexRenderer) {
+    const auto rawEntries = std::make_unique_for_overwrite<std::filesystem::directory_entry[]>(listing.entries.size());
+    std::transform(std::make_move_iterator(listing.entries.begin()), std::make_move_iterator(listing.entries.end()),
+                   rawEntries.get(), [](DirectoryListingEntry&& entry) { return std::move(entry.entry); });
+
+    resp.body(_config.directoryIndexRenderer(targetPath, std::span<const std::filesystem::directory_entry>(
+                                                             rawEntries.get(), listing.entries.size())),
+              kContentType);
+  } else {
+    resp.body(
+        RenderDefaultDirectoryListing(requestPath, listing.entries, listing.truncated, _config.directoryListingCss()),
+        kContentType);
   }
-  // Replaced since resolveTarget() checked its type (by a FIFO, opened without blocking, or a device).
-  if (!file.isRegularFile()) {
-    resp = request.makeResponse(http::StatusCodeNotFound);
-    return resp;
-  }
+  return resp;
+}
 
-  const std::size_t fileSize = file.size();
-
-  // Resolve the per-file formatted headers, reusing the cache when the file is unchanged. The file identity, size and
-  // modification time captured by the File's fstat() double as the cache validation key, so the single stat()
-  // performed at open time covers both serving and cache invalidation (no extra last_write_time() syscall).
-  CachedFileHeaders scratchMeta;
-  const CachedFileHeaders* pMeta = resolveHeaderMeta(targetPath, pathString.view, file, scratchMeta);
-  if (pMeta == nullptr) {
-    // Reached through a symbolic link leading outside of the root directory or to a hidden file, or replaced meanwhile.
-    resp = request.makeResponse(http::StatusCodeNotFound);
-    return resp;
-  }
-  const CachedFileHeaders& meta = *pMeta;
-
-  const SysTimePoint lastModified = meta.lastModified;
-  const std::string_view etagView{meta.etag, meta.etagLen};
-  const std::string_view contentTypeForFile = meta.contentType();
-
-  static constexpr std::string_view kBytes = "bytes";
-
-  const bool useSmallFilesOptimization = fileSize <= _config.inlineFileThresholdBytes;
-
-  const std::size_t additionalCapacity = 96UL + (useSmallFilesOptimization ? HttpResponse::BodySize(fileSize) : 0UL);
-
+bool StaticFileHandler::applyConditionalHeaders(const HttpRequestView& request, const CachedFileHeaders& meta,
+                                                bool useSmallFilesOptimization, HttpResponse& resp) const {
+  const std::string_view etagView = meta.etagView();
   const ConditionalOutcome conditionalOutcome =
-      _config.enableConditional ? EvaluateConditionals(request, etagView, lastModified) : ConditionalOutcome::None;
-
-  resp = request.makeResponse(additionalCapacity, http::StatusCodeNotFound);
-
-  resp.headerAddLine(http::AcceptRanges, _config.enableRange ? kBytes : "none");
+      _config.enableConditional ? EvaluateConditionals(request, etagView, meta.lastModified) : ConditionalOutcome::None;
 
   // A 304 carries the ETag and the Vary of the 200 it stands for (RFC 9110 §15.4.5): the server compresses a file read
   // into the response like any body in memory, making its ETag weak.
   HttpRequestView::BodyCompressionOutlook notModifiedOutlook;
   if (conditionalOutcome == ConditionalOutcome::NotModified && useSmallFilesOptimization) {
-    notModifiedOutlook = request.bodyCompressionOutlook(fileSize, contentTypeForFile);
+    notModifiedOutlook = request.bodyCompressionOutlook(meta.fileSize, meta.contentType());
   }
   if (_config.addEtag) {
     // ETag is always formatted when addEtag is set (a valid File guarantees a valid modification time).
@@ -1304,7 +1254,7 @@ HttpResponse StaticFileHandler::operator()(const HttpRequestView& request) const
     }
   }
   if (_config.addLastModified) {
-    resp.headerAddLine(http::LastModified, std::string_view(meta.lastModifiedStr, RFC7231DateStrLen));
+    resp.headerAddLine(http::LastModified, meta.lastModifiedView());
   }
 
   if (conditionalOutcome == ConditionalOutcome::NotModified) {
@@ -1312,55 +1262,113 @@ HttpResponse StaticFileHandler::operator()(const HttpRequestView& request) const
       resp.headerAddLine(http::Vary, http::AcceptEncoding);
     }
     resp.status(http::StatusCodeNotModified);
-    return resp;
+    return true;
   }
   if (conditionalOutcome == ConditionalOutcome::PreconditionFailed) {
     resp.status(http::StatusCodePreconditionFailed);
     resp.body("Precondition Failed\n");
+    return true;
+  }
+  return false;
+}
+
+bool StaticFileHandler::tryServeRangeRequest(const HttpRequestView& request, std::string_view rangeHeaderVal,
+                                             const CachedFileHeaders& meta, File& file, HttpResponse& resp) const {
+  if (const auto ifRange = request.headerValue(http::IfRange);
+      ifRange.has_value() && !IfRangeAllowsPartial(*ifRange, meta.etagView(), meta.lastModified)) {
+    return false;
+  }
+
+  const std::size_t fileSize = meta.fileSize;
+  const MultiRangeResult rangeResult = ParseRanges(rangeHeaderVal, fileSize, _config.maxMultipartRanges);
+
+  switch (rangeResult.kind) {
+    case MultiRangeResult::Kind::Invalid:
+    case MultiRangeResult::Kind::Unsatisfiable:
+    case MultiRangeResult::Kind::Rejected:
+      resp.status(http::StatusCodeRangeNotSatisfiable);
+      resp.headerInlineAddLine(http::ContentRange, kMaxUnsatisfiedRangeHeaderLen, [fileSize](char* out) -> std::size_t {
+        return static_cast<std::size_t>(BuildUnsatisfiedRangeHeader(fileSize, out) - out);
+      });
+      resp.body(rangeResult.kind == MultiRangeResult::Kind::Invalid ? "Invalid Range\n" : "Range Not Satisfiable\n");
+      return true;
+    case MultiRangeResult::Kind::SingleValid: {
+      const RangeSelection& sel = rangeResult.ranges[0];
+      resp.status(http::StatusCodePartialContent);
+      resp.headerInlineAddLine(http::ContentRange, kMaxRangeHeaderLen, [&sel, fileSize](char* out) -> std::size_t {
+        return static_cast<std::size_t>(BuildRangeHeader(sel.offset, sel.length, fileSize, out) - out);
+      });
+      resp.file(std::move(file), sel.offset, sel.length, meta.contentType());
+      return true;
+    }
+    case MultiRangeResult::Kind::MultiValid:
+      // false when the body exceeds maxMultipartBodySize or on read error: the caller serves the full 200 response
+      return BuildMultipartBody(file, rangeResult.ranges, fileSize, meta.contentType(), _config.maxMultipartBodySize,
+                                resp);
+    default:
+      assert(rangeResult.kind == MultiRangeResult::Kind::None);
+      return false;
+  }
+}
+
+HttpResponse StaticFileHandler::operator()(const HttpRequestView& request) const {
+  if (request.method() != http::Method::GET && request.method() != http::Method::HEAD) {
+    return MakeMethodNotAllowedResponse(request);
+  }
+
+  std::filesystem::path targetPath;
+  const ResolveResult resolveResult = resolveTarget(request, targetPath);
+  if (resolveResult == ResolveResult::NotFound) {
+    return request.makeResponse(http::StatusCodeNotFound);
+  }
+  if (resolveResult != ResolveResult::RegularFile) {
+    return serveDirectory(request, targetPath, resolveResult);
+  }
+
+  PathString pathString(targetPath);
+
+  File file(pathString.c_str(), File::OpenMode::ReadOnly);
+  if (!file) {
+    // resolveTarget already confirmed the file exists, so failure here is a system error (e.g. EMFILE), not "not
+    // found"
+    return request.makeResponse(http::StatusCodeServiceUnavailable, "Unable to open file\n");
+  }
+  // Replaced since resolveTarget() checked its type (by a FIFO, opened without blocking, or a device).
+  if (!file.isRegularFile()) {
+    return request.makeResponse(http::StatusCodeNotFound);
+  }
+
+  // Resolve the per-file formatted headers, reusing the cache when the file is unchanged. The file identity, size and
+  // modification time captured by the File's fstat() double as the cache validation key, so the single stat()
+  // performed at open time covers both serving and cache invalidation (no extra last_write_time() syscall).
+  CachedFileHeaders scratchMeta;
+  const CachedFileHeaders* pMeta = resolveHeaderMeta(targetPath, pathString.view, file, scratchMeta);
+  if (pMeta == nullptr) {
+    // Reached through a symbolic link leading outside of the root directory or to a hidden file, or replaced meanwhile.
+    return request.makeResponse(http::StatusCodeNotFound);
+  }
+  const CachedFileHeaders& meta = *pMeta;
+  const std::size_t fileSize = meta.fileSize;
+  const bool useSmallFilesOptimization = fileSize <= _config.inlineFileThresholdBytes;
+  const std::size_t additionalCapacity = 96UL + (useSmallFilesOptimization ? HttpResponse::BodySize(fileSize) : 0UL);
+
+  // string_view operands: two string literals would decay to 'const char*', measured with strlen() at run time.
+  static constexpr std::string_view kBytes = "bytes";
+  static constexpr std::string_view kNone = "none";
+
+  HttpResponse resp = request.makeResponse(additionalCapacity, http::StatusCodeOK);
+  resp.headerAddLine(http::AcceptRanges, _config.enableRange ? kBytes : kNone);
+
+  if (applyConditionalHeaders(request, meta, useSmallFilesOptimization, resp)) {
     return resp;
   }
 
   if (request.method() == http::Method::GET && _config.enableRange) {
-    if (auto rangeHeaderVal = request.headerValue(http::Range); rangeHeaderVal.has_value()) {
-      bool allowed = true;
-      if (auto ifRange = request.headerValue(http::IfRange); ifRange.has_value()) {
-        allowed = IfRangeAllowsPartial(*ifRange, etagView, lastModified);
-      }
-      if (allowed) {
-        MultiRangeResult rangeResult = ParseRanges(*rangeHeaderVal, fileSize, _config.maxMultipartRanges);
-
-        if (rangeResult.kind == MultiRangeResult::Kind::Invalid ||
-            rangeResult.kind == MultiRangeResult::Kind::Unsatisfiable ||
-            rangeResult.kind == MultiRangeResult::Kind::Rejected) {
-          resp.status(http::StatusCodeRangeNotSatisfiable);
-          resp.headerInlineAddLine(http::ContentRange, kMaxUnsatisfiedRangeHeaderLen,
-                                   [fileSize](char* out) -> std::size_t {
-                                     return static_cast<std::size_t>(BuildUnsatisfiedRangeHeader(fileSize, out) - out);
-                                   });
-          resp.body(rangeResult.kind == MultiRangeResult::Kind::Invalid ? "Invalid Range\n"
-                                                                        : "Range Not Satisfiable\n");
-          return resp;
-        }
-        if (rangeResult.kind == MultiRangeResult::Kind::SingleValid) {
-          const auto& sel = rangeResult.ranges[0];
-          resp.status(http::StatusCodePartialContent);
-          resp.headerInlineAddLine(http::ContentRange, kMaxRangeHeaderLen, [&sel, fileSize](char* out) -> std::size_t {
-            return static_cast<std::size_t>(BuildRangeHeader(sel.offset, sel.length, fileSize, out) - out);
-          });
-          resp.file(std::move(file), sel.offset, sel.length, contentTypeForFile);
-          return resp;
-        }
-        if (rangeResult.kind == MultiRangeResult::Kind::MultiValid &&
-            BuildMultipartBody(file, rangeResult.ranges, fileSize, contentTypeForFile, _config.maxMultipartBodySize,
-                               resp)) {
-          return resp;
-        }
-        // Body exceeds maxMultipartBodySize or read error - fall through to full 200 response
-      }
+    if (const auto rangeHeaderVal = request.headerValue(http::Range);
+        rangeHeaderVal.has_value() && tryServeRangeRequest(request, *rangeHeaderVal, meta, file, resp)) {
+      return resp;
     }
   }
-
-  resp.status(http::StatusCodeOK);
 
   // Small files: read into the response body (inline) so headers and body can be sent in a single write,
   // avoiding Nagle/delayed-ACK interaction and reducing syscall count. Large files use sendfile() for zero-copy.
@@ -1373,15 +1381,15 @@ HttpResponse StaticFileHandler::operator()(const HttpRequestView& request) const
           // Convert File::kError (SIZE_MAX) to 0 to signal bodyInlineSet that nothing was written
           return actualBytesRead == File::kError ? 0UL : actualBytesRead;
         },
-        contentTypeForFile);
+        meta.contentType());
 
-    if (actualBytesRead == File::kError || actualBytesRead != fileSize) {
+    if (actualBytesRead != fileSize) {
       resp.status(http::StatusCodeInternalServerError);
       resp.body("File read error\n");
       return resp;
     }
   } else {
-    resp.file(std::move(file), contentTypeForFile);
+    resp.file(std::move(file), meta.contentType());
   }
   return resp;
 }

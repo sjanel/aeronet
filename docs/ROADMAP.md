@@ -141,7 +141,6 @@ Goals: reduce duplicated code, split oversized multi-responsibility functions, a
 
 | Module | Target | Debt and performance-safe fix |
 | --- | --- | --- |
-| `server` | `static-file-handler.cpp` (`StaticFileHandler::operator()`) | 227 LOC mixing method check, directory index, LRU cache, `304`/`412`, `Range`/multipart (depth 5), and inline/`sendfile`: outline `serveDirectory()`, `tryServeRangeRequest()`, `applyConditionalHeaders()` (`AERONET_NOINLINE`). |
 | `server` | `http2-protocol-handler.cpp` (`onHeadersDecoded()`) | 230 LOC mixing admission, RFC 9113 checks, `:path`/`:authority`, `Content-Length`, redirect/encoding, `100-continue`: keep `endStream` fast path flat; extract `validateRequestTargetAndHost()` and `AERONET_NOINLINE prepareForRequestBody()`. |
 | `server` | `http1-pipeline.cpp` (`serveRequests()`, `handleExpectHeader()`) | 224 LOC (cog 100) and depth 6: outline cold leading-empty-line trimming and incomplete-body/`100-continue` paths (`AERONET_NOINLINE`, shrinks hot-loop icache); extract `emitInterimResponse()` and `handleCustomExpectationToken()`. |
 | `server` | `connection-io.cpp` (`ConnectionIo::flushOutbound()`) | 7-clause `&&` with embedded `disableWritableInterest()` side effect followed by a redundant re-check of the drained predicate: compute `outputDrained` once and flatten writable-interest toggling (removes redundant hot-path checks). |
