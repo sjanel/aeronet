@@ -271,6 +271,11 @@ AeronetAddUnitTest(
 )
 
 AeronetAddUnitTest(
+    utf8-scalar_test
+    test/utf8-scalar_test.cpp
+)
+
+AeronetAddUnitTest(
     malloc-fail-after_test
     test/malloc-fail-after_test.cpp
     LIBRARIES

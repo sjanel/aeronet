@@ -141,7 +141,6 @@ Goals: reduce duplicated code, split oversized multi-responsibility functions, a
 
 | Module | Target | Debt and performance-safe fix |
 | --- | --- | --- |
-| Cross-module (`html` / `tech`) | `html-encoding.cpp`, `utf8-scalar.hpp` | `AsciiPrefixSize` / `IsValidUtf8` duplicates `IsValidUtf8Scalar` and drives lexbor with a 4 KiB stack buffer: add `IsValidUtf8Scalar(std::string_view)` in `tech` and call it directly (perf-positive). |
 | Cross-module (`http2` / `objects`) | `http2-header-is-valid.hpp`, `http-header-is-valid.hpp` | `IsValidHTTP2HeaderName` duplicates `http::IsValidLowerCaseHeaderName` and a 256-byte lookup table: check leading `':'` and delegate to `objects`. |
 | Cross-module (`client` / `tls`) | `http-client-tls-context.cpp`, `tls-context.cpp` | `ToOpenSslTlsVersion` and min/max protocol-bound setup duplicated verbatim: export `ConfigureTlsProtocolBounds(ssl_ctx_st*, ...)` from `aeronet_tls`. |
 | Cross-module (`websocket` / `objects`) | `upgrade-handler.cpp`, `uri-host.cpp` | `IsSameOriginRequest` duplicates `http::IsSameHostAndPort` default-port stripping and CI comparison: reuse `objects`. |
