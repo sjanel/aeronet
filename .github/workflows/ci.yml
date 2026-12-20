@@ -758,11 +758,24 @@ jobs:
         shell: pwsh
 
   alpine-musl-debug:
-    name: Alpine (musl) Debug build
+    # The GCC leg keeps the plain name, a required status check of the main branch ruleset.
+    name: Alpine (musl) Debug build${{ matrix.compiler != 'gcc' && format(' ({0})', matrix.compiler) || '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { compiler: gcc, cc: gcc, cxx: g++, packages: '' }
+          # The protobuf of Alpine (31.1 in 3.24) is recent and built by GCC: from protobuf 29, some of its overloads are
+          # templates (template <int&...>) that clang >= 19 and GCC mangle differently, so a call to one of them from
+          # aeronet built by clang does not link. The Ubuntu legs cannot see it: Ubuntu ships protobuf 3.21.
+          - { compiler: clang-22, cc: clang-22, cxx: clang++-22, packages: clang22 lld22 }
     runs-on: ubuntu-latest
     timeout-minutes: 60
     container:
       image: alpine:3.24
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -774,7 +787,7 @@ jobs:
           cat /etc/alpine-release
           
           apk add --no-cache build-base cmake ninja git bash python3 linux-headers \
-            openssl-dev curl-dev protobuf-dev musl-dev
+            openssl-dev curl-dev protobuf-dev musl-dev ${{ matrix.packages }}
 
       - name: Configure with cmake
         run: |
