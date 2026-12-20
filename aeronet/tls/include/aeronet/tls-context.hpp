@@ -20,7 +20,10 @@ namespace aeronet {
 
 class TlsTicketKeyStore;
 
-// Forward declare the OpenSSL free function (signature matches OpenSSL); avoids including heavy headers here.
+// Configures the minimum and maximum TLS protocol versions of an SSL_CTX.
+// An unset minVersion defaults to TLS 1.2; an unset maxVersion leaves the library default (highest supported).
+// Throws std::runtime_error if a version is unsupported or rejected by OpenSSL.
+void ConfigureTlsProtocolBounds(ssl_ctx_st* ctx, TLSConfig::Version minVersion, TLSConfig::Version maxVersion);
 
 // RAII wrapper around SSL_CTX with minimal configuration derived from HttpServerConfig::TLSConfig.
 class TlsContext {

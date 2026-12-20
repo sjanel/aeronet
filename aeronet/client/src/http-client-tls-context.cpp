@@ -8,7 +8,6 @@
 #include <wincrypt.h>
 #endif
 
-#include <openssl/prov_ssl.h>
 #include <openssl/ssl.h>
 #include <openssl/tls1.h>
 #include <openssl/types.h>
@@ -32,7 +31,7 @@
 #include "aeronet/http-client-exception.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/tcp-connector.hpp"
-#include "aeronet/tls-config.hpp"
+#include "aeronet/tls-context.hpp"
 #include "aeronet/tls-pem.hpp"
 #include "aeronet/tls-raii.hpp"
 #include "aeronet/tls-transport.hpp"
@@ -53,19 +52,6 @@ namespace {
 
 // ALPN "http/1.1" in the wire format of OpenSSL (length-prefixed).
 constexpr unsigned char kAlpnHttp11[]{8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
-
-// Map an aeronet TLSConfig::Version onto the OpenSSL protocol constant (0 == unset / unsupported).
-constexpr int ToOpenSslTlsVersion(TLSConfig::Version ver) {
-  if (ver == TLSConfig::TLS_1_2) {
-    return TLS1_2_VERSION;
-  }
-#ifdef TLS1_3_VERSION
-  if (ver == TLSConfig::TLS_1_3) {
-    return TLS1_3_VERSION;
-  }
-#endif
-  return 0;
-}
 
 // Load a client certificate chain + private key (mutual TLS) into the context, from in-memory PEM if
 // provided, otherwise from file paths. No-op when neither is configured.
@@ -178,17 +164,10 @@ HttpClientTlsContext::HttpClientTlsContext(const HttpClientConfig& cfg) {
     throw HttpClientException("SSL_CTX_new(TLS_client_method) failed");
   }
   SSL_CTX* pSSL = ctx.get();
-  // An unset minimum is TLS 1.2, like the server's.
-  const int minVersion =
-      cfg.tlsMinVersion == TLSConfig::Version{} ? TLS1_2_VERSION : ToOpenSslTlsVersion(cfg.tlsMinVersion);
-  if (minVersion == 0 || ::SSL_CTX_set_min_proto_version(pSSL, minVersion) != 1) {
-    throw HttpClientException("Failed to set minimum TLS version");
-  }
-  if (cfg.tlsMaxVersion != TLSConfig::Version{}) {
-    const int maxVersion = ToOpenSslTlsVersion(cfg.tlsMaxVersion);
-    if (maxVersion == 0 || ::SSL_CTX_set_max_proto_version(pSSL, maxVersion) != 1) {
-      throw HttpClientException("Failed to set maximum TLS version");
-    }
+  try {
+    ConfigureTlsProtocolBounds(pSSL, cfg.tlsMinVersion, cfg.tlsMaxVersion);
+  } catch (const std::runtime_error& ex) {
+    throw HttpClientException(ex.what());
   }
   if (!cfg.tlsCipherList().empty() && ::SSL_CTX_set_cipher_list(pSSL, cfg.tlsCipherListCStr()) != 1) {
     throw HttpClientException("Failed to set TLS cipher list");
