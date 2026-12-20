@@ -6,32 +6,14 @@
 #include <cstring>
 #include <string_view>
 
+#include "aeronet/http-header-is-valid.hpp"
 #include "aeronet/is-header-whitespace.hpp"
-#include "aeronet/tchars.hpp"
 
 namespace aeronet::http2 {
 
 constexpr bool IsValidHTTP2HeaderName(std::string_view name) noexcept {
-  if (name.empty()) {
-    return false;
-  }
-  if (name.front() == ':') {
-    // Pseudo-header (:method, :path, ...). Further validation is done outside this function.
-    return true;
-  }
-  struct AllowedChars {
-    bool res[256]{};
-  };
-  static constexpr auto kAllowed = [] {
-    AllowedChars allowed{};
-    for (std::size_t ch = 0; ch < 256; ++ch) {
-      allowed.res[static_cast<unsigned char>(ch)] =
-          is_tchar(static_cast<char>(ch)) && (static_cast<char>(ch) < 'A' || static_cast<char>(ch) > 'Z');
-    }
-    return allowed;
-  }();
-
-  return std::ranges::all_of(name, [](char ch) { return kAllowed.res[static_cast<unsigned char>(ch)]; });
+  // Pseudo-header (:method, :path, ...). Further validation is done outside this function.
+  return !name.empty() && (name.front() == ':' || http::IsValidLowerCaseHeaderName(name));
 }
 
 // RFC 9113 §8.2.1 : A HTTP/2 header field value is invalid only if it contains
