@@ -16,6 +16,7 @@
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/string-equal-ignore-case.hpp"
 #include "aeronet/sv-to-sv-map.hpp"
+#include "aeronet/uri-host.hpp"
 #include "aeronet/websocket-config.hpp"
 #include "aeronet/websocket-constants.hpp"
 #include "aeronet/websocket-endpoint.hpp"
@@ -179,31 +180,24 @@ bool IsSameOriginRequest(std::string_view origin, std::string_view host, bool se
     return true;
   }
   static constexpr std::string_view kSchemeSep = "://";
-  const auto schemeEnd = origin.find(kSchemeSep);
+  const std::size_t schemeEnd = origin.find(kSchemeSep);
   if (schemeEnd == std::string_view::npos) {
     return false;  // "null" (opaque origin) or malformed
   }
   const std::string_view scheme = origin.substr(0, schemeEnd);
-  std::string_view defaultPort;
-  if (CaseInsensitiveEqual(scheme, "https")) {
-    // Over a plain connection, the scheme of the pages served by a reverse proxy terminating TLS: browsers do not let
-    // an https page open a ws:// connection itself.
-    defaultPort = ":443";
-  } else if (!secureConnection && CaseInsensitiveEqual(scheme, "http")) {
-    // Not over TLS: a page served over plain HTTP, whose content a network attacker can alter, is another origin than
-    // the TLS endpoint, whose cookies the browser would attach.
-    defaultPort = ":80";
-  } else {
+  // Over a plain connection, https is the scheme of the pages served by a reverse proxy terminating TLS: browsers do
+  // not let an https page open a ws:// connection itself. Over TLS, a page served over plain HTTP, whose content a
+  // network attacker can alter, is another origin than the TLS endpoint, whose cookies the browser would attach.
+  const bool allowedScheme =
+      CaseInsensitiveEqual(scheme, "https") || (!secureConnection && CaseInsensitiveEqual(scheme, "http"));
+  if (!allowedScheme) {
     return false;
   }
-  const auto withoutDefaultPort = [defaultPort](std::string_view authority) {
-    if (authority.ends_with(defaultPort)) {
-      authority.remove_suffix(defaultPort.size());
-    }
-    return authority;
-  };
-  return CaseInsensitiveEqual(withoutDefaultPort(origin.substr(schemeEnd + kSchemeSep.size())),
-                              withoutDefaultPort(host));
+  const std::string_view originAuthority = origin.substr(schemeEnd + kSchemeSep.size());
+  if (!http::IsValidHostAndPort(originAuthority) || !http::IsValidHostAndPort(host)) {
+    return false;
+  }
+  return http::IsSameHostAndPort(originAuthority, host, scheme);
 }
 
 namespace {

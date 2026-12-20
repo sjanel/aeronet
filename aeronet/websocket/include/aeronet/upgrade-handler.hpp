@@ -87,10 +87,11 @@ namespace upgrade {
 [[nodiscard]] ProtocolType DetectUpgradeTarget(std::string_view upgradeHeaderValue);
 
 /// Tell whether a WebSocket upgrade request comes from a page of the server itself, or from a client that is not a
-/// browser: either there is no Origin header, or its host and port (default port of its scheme omitted) are the ones
-/// of the Host header, compared case-insensitively, with the scheme of the connection: https over TLS
-/// (secureConnection), http or https otherwise (https being the scheme of the pages behind a reverse proxy terminating
-/// TLS). An opaque origin ("null") or an origin of another scheme is never the same origin.
+/// browser: either there is no Origin header, or its host and port (absent or empty port being the default one of its
+/// scheme) are the ones of the Host header, compared case-insensitively, with the scheme of the connection: https over
+/// TLS (secureConnection), http or https otherwise (https being the scheme of the pages behind a reverse proxy
+/// terminating TLS). An opaque origin ("null"), a malformed or empty authority, or an origin of another scheme is never
+/// the same origin.
 [[nodiscard]] bool IsSameOriginRequest(std::string_view origin, std::string_view host, bool secureConnection);
 
 /// Outcome of AcceptWebSocketUpgrade().
