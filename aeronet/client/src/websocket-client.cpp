@@ -175,6 +175,22 @@ void ShrinkIfOversized(Buffer& buffer, std::size_t readChunkBytes) noexcept {
   }
 }
 
+// Sets the flag of a client during a poll(), also when a callback throws.
+class InPollScope {
+ public:
+  explicit InPollScope(bool& inPoll) noexcept : _inPoll(inPoll) { _inPoll = true; }
+
+  InPollScope(const InPollScope&) = delete;
+  InPollScope(InPollScope&&) = delete;
+  InPollScope& operator=(const InPollScope&) = delete;
+  InPollScope& operator=(InPollScope&&) = delete;
+
+  ~InPollScope() { _inPoll = false; }
+
+ private:
+  bool& _inPoll;
+};
+
 // Thrown by connect(), poll() and receive() called from a callback run by poll().
 [[noreturn]] void ThrowCalledFromCallback() {
   throw std::logic_error(
@@ -324,8 +340,7 @@ void WebSocketConnection::startSession(UpgradedConnection&& upgraded,
   _pendingInput = !_in.empty() || _transport.hasPendingReadData();
   _unprocessedInput = !_in.empty();
   _writeFailed = false;
-  _writeBlocked = false;
-  _writeWantsRead = false;
+  _writeWait = TransportHint::None;
   _readWantsWrite = false;
   _reconnecting = false;
   _state = State::Open;
@@ -355,7 +370,7 @@ bool WebSocketConnection::close(websocket::CloseCode code, std::string_view reas
 bool WebSocketConnection::queued(bool ok) {
   // From a callback, poll() writes the frames once done with the received bytes. Otherwise they are written now, unless
   // the socket already refused bytes: poll() writes them all when it becomes writable.
-  if (ok && !_pClient->_inPoll && !_writeBlocked && !flush()) {
+  if (ok && !_pClient->_inPoll && _writeWait != TransportHint::WriteReady && !flush()) {
     // The connection is lost: the next poll() ends it at once (onClose is not called from a send).
     _writeFailed = true;
   }
@@ -369,8 +384,7 @@ bool WebSocketConnection::flush() {
   const SigpipeBlocker sigpipeBlocker(_transport.isTls() && _handler.pendingOutputSize() != 0);
 #endif
   StringViewBuffer& fragments = _pClient->_fragments;
-  _writeBlocked = false;
-  _writeWantsRead = false;
+  _writeWait = TransportHint::None;
   while (_handler.pendingOutputSize() != 0) {
     // The buffered frames, then the payload sent from where it is (a large compressed message): a single write call.
     _handler.getPendingOutputFragments(fragments);
@@ -382,8 +396,7 @@ bool WebSocketConnection::flush() {
     if (res.want != TransportHint::None) {
       // The socket takes no more bytes for now (written when it is writable), or TLS needs to read first (written when
       // the socket is readable, and by each poll()).
-      _writeBlocked = res.want == TransportHint::WriteReady;
-      _writeWantsRead = res.want == TransportHint::ReadReady;
+      _writeWait = res.want;
       break;
     }
   }
@@ -391,13 +404,13 @@ bool WebSocketConnection::flush() {
 }
 
 EventBmp WebSocketConnection::sessionInterest() const noexcept {
-  EventBmp interest = _writeBlocked ? EventOut : 0;
+  EventBmp interest = _writeWait == TransportHint::WriteReady ? EventOut : 0;
   if (!_paused) {
     interest |= kReadEvents;
     if (_readWantsWrite) {
       interest |= EventOut;
     }
-  } else if (_writeWantsRead) {
+  } else if (_writeWait == TransportHint::ReadReady) {
     interest |= EventIn;  // not read for messages: the write, retried, lets TLS read what it waits for
   }
   return interest;
@@ -614,7 +627,8 @@ void WebSocketConnection::notifyClose(websocket::CloseCode code, std::string_vie
 }
 
 void WebSocketConnection::writePending(bool writable) {
-  if (inSession() && _handler.pendingOutputSize() != 0 && (writable || !_writeBlocked) && !flush()) {
+  if (inSession() && _handler.pendingOutputSize() != 0 && (writable || _writeWait != TransportHint::WriteReady) &&
+      !flush()) {
     lose("connection error");
   }
 }
@@ -777,42 +791,31 @@ WebSocketConnectResult WebSocketClient::connect(HttpRequest&& upgradeRequest, co
       std::this_thread::sleep_for(slot - now);  // minConnectInterval
     }
     internal::UpgradeHandshake& handshake = *cnx._handshake;
-    cnx._key = websocket::GenerateWebSocketKey();
-    const KeyLine keyLine = MakeKeyLine(cnx._key);
-    ++cnx._attempt;
-    cnx._state = State::Connecting;
-    recordConnectAttempt(cnx);
-    handshake.run(_http, keyLine.sv());
+    beginHandshake(cnx);
+    handshake.run(_http, MakeKeyLine(cnx._key).sv());
 
     if (handshake.phase() == internal::UpgradeHandshake::Phase::Failed) {
       result.httpError = handshake.error();
-      result.pErrorMessage = ErrcToStr(handshake.error()).data();
-    } else if (handshake.response().status() != http::StatusCodeSwitchingProtocols) {
-      result.pErrorMessage = kNotSwitched;
-    } else if (const websocket::UpgradeResponseValidation validation = ValidateHandshake(handshake, cnx._key, _config);
-               !validation.valid()) {
-      result.pErrorMessage = validation.pErrorMessage;
+    } else if (const char* pErrorMessage = openSession(cnx); pErrorMessage != nullptr) {
+      result.pErrorMessage = pErrorMessage;
+    } else if (!cnx.updateInterest()) {
+      result.httpError = HttpClientErrc::ioError;
     } else {
-      cnx.startSession(handshake.takeConnection(), validation);
-      if (!watch(cnx, cnx._cnx.fd(), cnx.sessionInterest())) {
-        result.httpError = HttpClientErrc::ioError;
-        result.pErrorMessage = ErrcToStr(HttpClientErrc::ioError).data();
-      } else {
-        result.pConnection = &cnx;
-        if (callbacks.onOpen != nullptr) {
-          callbacks.onOpen(cnx);  // the frames it sends are written at once
-        }
+      result.pConnection = &cnx;
+      if (callbacks.onOpen != nullptr) {
+        callbacks.onOpen(cnx);  // the frames it sends are written at once
       }
+    }
+    if (result.httpError != HttpClientErrc::noError) {
+      result.pErrorMessage = ErrcToStr(result.httpError).data();
     }
     if (handshake.phase() == internal::UpgradeHandshake::Phase::Done) {
       result.response = std::move(handshake.response());
     }
     if (result.pConnection == nullptr) {
       removeConnection(pos);  // also when the connection would reconnect: connect() does not retry
-    } else if (!_reconnect.enabled()) {
-      cnx._handshake.reset();  // no other handshake
     } else {
-      handshake.reset();  // kept for the reconnections, with its request
+      releaseHandshake(cnx);
     }
   } catch (...) {
     // A throwing onOpen: the caller never gets the connection. It ends at once, like an invalid TLS configuration.
@@ -838,7 +841,11 @@ SteadyClock::time_point WebSocketClient::connectSlot(const WebSocketConnection& 
                                    : std::max(earliest, DeadlineAfter(it->time, _reconnect.minConnectInterval));
 }
 
-void WebSocketClient::recordConnectAttempt(const WebSocketConnection& cnx) {
+void WebSocketClient::beginHandshake(WebSocketConnection& cnx) {
+  cnx._key = websocket::GenerateWebSocketKey();
+  ++cnx._attempt;
+  cnx._state = State::Connecting;
+
   const std::chrono::milliseconds interval = _reconnect.minConnectInterval;
   if (interval == std::chrono::milliseconds::zero()) {
     return;  // nothing to space out
@@ -862,12 +869,8 @@ void WebSocketClient::scheduleHandshake(WebSocketConnection& cnx, std::chrono::m
 
 void WebSocketClient::startHandshake(WebSocketConnection& cnx) {
   internal::UpgradeHandshake& handshake = *cnx._handshake;
-  cnx._key = websocket::GenerateWebSocketKey();
-  const KeyLine keyLine = MakeKeyLine(cnx._key);
-  ++cnx._attempt;
-  cnx._state = State::Connecting;
-  recordConnectAttempt(cnx);
-  handshake.start(_http, keyLine.sv());
+  beginHandshake(cnx);
+  handshake.start(_http, MakeKeyLine(cnx._key).sv());
   const std::span<char> host = handshake.hostToResolve(_http);
   const std::string_view hostView(host.data(), host.size());
   const uint16_t port = handshake.portToResolve(_http);
@@ -901,45 +904,51 @@ void WebSocketClient::handshakeStepped(WebSocketConnection& cnx) {
   }
 }
 
-void WebSocketClient::handshakeDone(WebSocketConnection& cnx) {
+const char* WebSocketClient::openSession(WebSocketConnection& cnx) {
   internal::UpgradeHandshake& handshake = *cnx._handshake;
-  const HttpResponse& response = handshake.response();
-  if (response.status() != http::StatusCodeSwitchingProtocols) {
-    // A refusal: only retried for the statuses of retryStatuses, after their Retry-After delay.
+  if (handshake.response().status() != http::StatusCodeSwitchingProtocols) {
+    return kNotSwitched;
+  }
+  const websocket::UpgradeResponseValidation validation = ValidateHandshake(handshake, cnx._key, _config);
+  if (validation.valid()) {
+    cnx.startSession(handshake.takeConnection(), validation);
+  }
+  return validation.pErrorMessage;
+}
+
+void WebSocketClient::releaseHandshake(WebSocketConnection& cnx) const noexcept {
+  if (_reconnect.enabled()) {
+    cnx._handshake->reset();  // kept for the reconnections, with its request
+  } else {
+    cnx._handshake.reset();  // no other handshake
+  }
+}
+
+void WebSocketClient::handshakeDone(WebSocketConnection& cnx) {
+  if (const char* pErrorMessage = openSession(cnx); pErrorMessage != nullptr) {
+    // Only a refusal is retried, for the statuses of retryStatuses (all >= 400), after their Retry-After delay: not an
+    // invalid 101, from a server not speaking the protocol as offered.
     const RetryConfig& retry = _reconnect.retry;
-    handshakeFailed(cnx, kNotSwitched,
+    const HttpResponse& response = cnx._handshake->response();
+    handshakeFailed(cnx, pErrorMessage,
                     retry.retryStatuses.contains(response.status())
                         ? retry.statusRetryDelay(response.headerValueOrEmpty(http::RetryAfter), backoffDelay(cnx))
                         : kNoRetry);
     return;
   }
-  const websocket::UpgradeResponseValidation validation = ValidateHandshake(handshake, cnx._key, _config);
-  if (!validation.valid()) {
-    handshakeFailed(cnx, validation.pErrorMessage, kNoRetry);  // a server not speaking the protocol as offered
-    return;
-  }
-  cnx.startSession(handshake.takeConnection(), validation);
   if (!cnx.updateInterest()) {
     cnx._writeFailed = true;  // the next poll() ends the connection
   }
   if (cnx._callbacks.onOpen != nullptr) {
     cnx._callbacks.onOpen(cnx);  // the frames it sends are written with the others of this poll()
   }
-  if (!_reconnect.enabled()) {
-    cnx._handshake.reset();  // no other handshake
-  } else {
-    handshake.reset();  // kept for the reconnections, with its request
-  }
+  releaseHandshake(cnx);
 }
 
 void WebSocketClient::handshakeFailed(WebSocketConnection& cnx, std::string_view reason,
                                       std::chrono::milliseconds retryDelay) {
   log::warn("WebSocket client: opening handshake with {} failed: {}", cnx._handshake->request().originKey(), reason);
-  unwatch(cnx);  // the socket of the attempt is closed below
-  if (cnx._resolution != nullptr) {
-    _shared->resolver.cancel(*cnx._resolution);
-    cnx._resolution.reset();
-  }
+  stopWaiting(cnx);  // the socket of the attempt is closed below
   cnx._reconnecting = retryDelay >= std::chrono::milliseconds::zero() && !cnx._closeRequested &&
                       cnx._attempt < _reconnect.retry.maxAttempts;
   cnx._state = State::Ended;
@@ -956,12 +965,16 @@ void WebSocketClient::handshakeFailed(WebSocketConnection& cnx, std::string_view
   }
 }
 
-void WebSocketClient::abortHandshake(WebSocketConnection& cnx) {
+void WebSocketClient::stopWaiting(WebSocketConnection& cnx) {
+  unwatch(cnx);
   if (cnx._resolution != nullptr) {
     _shared->resolver.cancel(*cnx._resolution);
     cnx._resolution.reset();
   }
-  unwatch(cnx);
+}
+
+void WebSocketClient::abortHandshake(WebSocketConnection& cnx) {
+  stopWaiting(cnx);
   if (cnx._handshake != nullptr) {
     cnx._handshake->reset();
   }
@@ -1053,29 +1066,82 @@ bool WebSocketClient::readsWithoutWaiting(SteadyClock::time_point now,
                                           SteadyClock::time_point& deadline) const noexcept {
   bool readNow = false;
   for (const auto& pCnx : _connections) {
-    readNow |= pCnx->inSession() && ((pCnx->_pendingInput && !pCnx->_paused) || pCnx->_writeFailed);
+    readNow |= pCnx->inSession() && pCnx->readsWithoutWaiting();
     deadline = std::min(deadline, pCnx->nextDeadline(now));
   }
   return readNow;
+}
+
+void WebSocketClient::dispatchEvent(WebSocketConnection& cnx, EventBmp eventBmp, SteadyClock::time_point now) {
+  if (cnx._state == State::Connecting) {
+    internal::UpgradeHandshake& handshake = *cnx._handshake;
+    if (handshake.mayReplaceSocket()) {
+      unwatch(cnx);
+    }
+    handshake.advance(_http, eventBmp);
+    handshakeStepped(cnx);
+    return;
+  }
+  if ((eventBmp & EventOut) != 0) {
+    cnx.writePending(true);
+  }
+  // Readable, closed or failed: the read tells, as it does once writable for a TLS read that had to write first. A
+  // paused connection is not read (its readability is watched for a TLS write, written by serviceConnection()): closed
+  // or failed, it is no longer watched, and reads the bytes before its end once the kept messages were received. kqueue
+  // (macOS) reports the readability and the writability of a socket as two events: an ended connection is not read
+  // anymore.
+  if (!cnx.inSession()) {
+    return;
+  }
+  if (cnx._paused) {
+    if ((eventBmp & (EventErr | EventHup)) != 0) {
+      unwatch(cnx);
+    }
+  } else if ((eventBmp & ~EventOut) != 0 || cnx._readWantsWrite) {
+    cnx.read(now);
+  }
+}
+
+void WebSocketClient::serviceConnection(WebSocketConnection& cnx, SteadyClock::time_point now) {
+  switch (cnx._state) {
+    case State::Waiting:
+      if (now >= cnx._stateDeadline) {
+        // The wait goes on after an attempt to the host started since it began, also earlier in this pass: the attempts
+        // due together (polls coming late) start one after the other.
+        cnx._stateDeadline = connectSlot(cnx, now);
+        if (cnx._stateDeadline <= now) {
+          startHandshake(cnx);
+        }
+      }
+      break;
+    case State::Connecting:
+      if (now >= cnx._handshake->deadline()) {
+        cnx._handshake->expire();
+        handshakeStepped(cnx);
+      }
+      break;
+    case State::Open:
+      [[fallthrough]];
+    case State::Draining:
+      if (cnx.readsWithoutWaiting()) {
+        cnx.read(now);
+      }
+      if (cnx._state != State::Ended) {
+        cnx.checkTimeouts(now);
+      }
+      // The frames queued by the callbacks (messages, Pong, Close, Ping of an idle connection), written together.
+      cnx.writePending(false);
+      break;
+    default:
+      break;
+  }
 }
 
 std::size_t WebSocketClient::poll(std::chrono::milliseconds timeout) {
   if (_inPoll) [[unlikely]] {
     ThrowCalledFromCallback();
   }
-  // The callbacks see it set (their sends are written below, together), also when one throws.
-  struct InPollScope {
-    explicit InPollScope(bool& inPoll) noexcept : _inPoll(inPoll) { _inPoll = true; }
-
-    InPollScope(const InPollScope&) = delete;
-    InPollScope(InPollScope&&) = delete;
-    InPollScope& operator=(const InPollScope&) = delete;
-    InPollScope& operator=(InPollScope&&) = delete;
-
-    ~InPollScope() { _inPoll = false; }
-
-    bool& _inPoll;
-  };
+  // The callbacks see it set: their sends are written below, together.
   const InPollScope inPollScope(_inPoll);
 
   SteadyClock::time_point now = SteadyClock::now();
@@ -1102,38 +1168,9 @@ std::size_t WebSocketClient::poll(std::chrono::milliseconds timeout) {
         wakeup = true;
         continue;
       }
-      WebSocketConnection* pCnx = find(event.fd);
-      if (pCnx == nullptr) {
-        continue;  // no longer watched: its handshake was stopped by a callback
-      }
-      _pServed = pCnx;
-      WebSocketConnection& cnx = *pCnx;
-      if (cnx._state == State::Connecting) {
-        internal::UpgradeHandshake& handshake = *cnx._handshake;
-        if (handshake.mayReplaceSocket()) {
-          unwatch(cnx);
-        }
-        handshake.advance(_http, event.eventBmp);
-        handshakeStepped(cnx);
-        continue;
-      }
-      if ((event.eventBmp & EventOut) != 0) {
-        cnx.writePending(true);
-      }
-      // Readable, closed or failed: the read tells, as it does once writable for a TLS read that had to write first. A
-      // paused connection is not read (its readability is watched for a TLS write, written below): closed or failed,
-      // it is no longer watched, and reads the bytes before its end once the kept messages were received. kqueue
-      // (macOS) reports the readability and the writability of a socket as two events: an ended connection is not read
-      // anymore.
-      if (!cnx.inSession()) {
-        continue;
-      }
-      if (cnx._paused) {
-        if ((event.eventBmp & (EventErr | EventHup)) != 0) {
-          unwatch(cnx);
-        }
-      } else if ((event.eventBmp & ~EventOut) != 0 || cnx._readWantsWrite) {
-        cnx.read(now);
+      _pServed = find(event.fd);
+      if (_pServed != nullptr) {  // null when no longer watched: its handshake was stopped by a callback
+        dispatchEvent(*_pServed, event.eventBmp, now);
       }
     }
     if (wakeup) {
@@ -1143,39 +1180,7 @@ std::size_t WebSocketClient::poll(std::chrono::milliseconds timeout) {
     // Index based: the callbacks may add connections (connectAsync()), which are served too.
     for (uint32_t pos = 0; pos < _connections.size(); ++pos) {
       _pServed = _connections[pos].get();
-      WebSocketConnection& cnx = *_pServed;
-      switch (cnx._state) {
-        case State::Waiting:
-          if (now >= cnx._stateDeadline) {
-            // The wait goes on after an attempt to the host started since it began, also earlier in this pass: the
-            // attempts due together (polls coming late) start one after the other.
-            cnx._stateDeadline = connectSlot(cnx, now);
-            if (cnx._stateDeadline <= now) {
-              startHandshake(cnx);
-            }
-          }
-          break;
-        case State::Connecting:
-          if (now >= cnx._handshake->deadline()) {
-            cnx._handshake->expire();
-            handshakeStepped(cnx);
-          }
-          break;
-        case State::Open:
-          [[fallthrough]];
-        case State::Draining:
-          if ((cnx._pendingInput && !cnx._paused) || cnx._writeFailed) {
-            cnx.read(now);  // bytes held by TLS, or left by the read budget
-          }
-          if (cnx._state != State::Ended) {
-            cnx.checkTimeouts(now);
-          }
-          // The frames queued by the callbacks (messages, Pong, Close, Ping of an idle connection), written together.
-          cnx.writePending(false);
-          break;
-        default:
-          break;
-      }
+      serviceConnection(*_pServed, now);
     }
     // The callbacks of the last connections may have queued frames on the first ones. Index based too: a failed write
     // runs onClose, which may add connections.

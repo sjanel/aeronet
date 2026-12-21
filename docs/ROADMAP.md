@@ -192,8 +192,6 @@ Goals: reduce duplicated code, split oversized multi-responsibility functions, a
 
 | Module | Target | Debt and performance-safe fix |
 | --- | --- | --- |
-| `client` | `cookie-jar.cpp` (`CookieJar::store()`) | 145 LOC (cyc 51, already triggering GCC register spills): extract `ResolveDomainAttribute()`, `ValidateCookieSecurity()`, `replaceOrDeleteExisting()`. |
-| `client` | `websocket-client.cpp` (`poll()`, sync vs async handshake) | 142 LOC (depth 5) + ~35 LOC duplicated handshake setup/finalization/cancel: extract `dispatchEvent()`, `serviceConnection()`, handshake helpers, and merge `_writeBlocked` / `_writeWantsRead` into a 3-state `uint8_t` enum. |
 | `http2` | `hpack.cpp` (`HpackDecoder::decode()`) | 175 LOC (cyc 30): keep indexed/literal hot loop flat; outline cold dynamic-table size update, skipped-field storage reclaim, and oversized-block finalization (`AERONET_NOINLINE`, improves hot-loop icache). |
 | `http2` | `http2-connection.cpp` (`handleSettingsFrame()`, `handleHeadersFrame()`) | 107 LOC and 88 LOC: extract cold control/admission helpers (`handleSettingsAck()`, `applyPeerSettingsEntries()`, `applyPeerInitialWindowSize()`, `admitPeerStream()`). |
 | `websocket` | `websocket-deflate.cpp` (`ParseDeflateOffer()`, `ParseDeflateResponse()`) | ~50 LOC duplicated with `;`-splitting drift: unify over `http::HeaderParametersIterator` via a file-local `template <bool IsOffer>`. |

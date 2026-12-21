@@ -16,7 +16,6 @@
 
 #include "aeronet/cctype.hpp"
 #include "aeronet/chrono-lite.hpp"
-#include "aeronet/compiler-config.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-header-is-valid.hpp"
 #include "aeronet/http-request.hpp"
@@ -33,7 +32,28 @@
 
 namespace aeronet {
 
+namespace internal {
+
+// A Set-Cookie header value split into its name, value and attributes (RFC 6265bis §5.6).
+struct ParsedSetCookie {
+  std::string_view name;
+  std::string_view value;
+  // As received: without leading dot, any case, empty when absent. Then set by ResolveDomainAttribute().
+  std::string_view domain;
+  std::string_view path;  // empty when absent or not starting with '/', then set to the default path
+  SysTimePoint expiry{SysTimePoint::max()};
+  bool hostOnly{true};  // set by ResolveDomainAttribute()
+  bool hasPath{false};  // a Path attribute is present, with a valid value or not
+  bool secure{false};
+  bool httpOnly{false};
+  CookieSameSite sameSite{CookieSameSite::Default};
+};
+
+}  // namespace internal
+
 namespace {
+
+using internal::ParsedSetCookie;
 
 // Limits of a Set-Cookie header (RFC 6265bis §5.6).
 constexpr std::size_t kMaxNameValueSize = 4096;
@@ -48,7 +68,6 @@ constexpr std::size_t kMaxHostSize = 255;
 // Longest lifetime of a cookie (RFC 6265bis §5.6.1, §5.6.2).
 constexpr std::chrono::seconds kMaxLifetime = std::chrono::days{400};
 
-constexpr SysTimePoint kSessionExpiry = SysTimePoint::max();
 constexpr SysTimePoint kExpired = SysTimePoint::min();
 
 // The case-insensitive cookie name prefixes (RFC 6265bis §4.1.3), in lower-case.
@@ -321,19 +340,6 @@ constexpr bool ParseMaxAge(std::string_view value, SysTimePoint now, SysTimePoin
   return true;
 }
 
-// A Set-Cookie header value split into its name, value and attributes (RFC 6265bis §5.6).
-struct ParsedSetCookie {
-  std::string_view name;
-  std::string_view value;
-  std::string_view domain;  // without leading dot, any case, empty when absent: a host-only cookie
-  std::string_view path;    // empty when absent or not starting with '/'
-  SysTimePoint expiry{kSessionExpiry};
-  bool hasPath{false};  // a Path attribute is present, with a valid value or not
-  bool secure{false};
-  bool httpOnly{false};
-  CookieSameSite sameSite{CookieSameSite::Default};
-};
-
 // The SameSite attribute of 'value' (case-insensitive), Default for an unknown one.
 constexpr CookieSameSite ParseSameSite(std::string_view value) noexcept {
   char buf[6];  // "strict", the longest value
@@ -345,16 +351,6 @@ constexpr CookieSameSite ParseSameSite(std::string_view value) noexcept {
     return CookieSameSite::Lax;
   }
   return lowerValue == "none" ? CookieSameSite::None : CookieSameSite::Default;
-}
-
-// The cookie of 'cookies' with these identifying attributes, end() if none. Out of line to keep this loop, linear in
-// the number of cookies of a site, in registers: in the large store(), GCC can leave its iterator on the stack.
-template <class Cookies>
-AERONET_NOINLINE auto FindSameCookie(Cookies& cookies, bool hostOnly, std::string_view name, std::string_view domain,
-                                     std::string_view path) noexcept {
-  return std::ranges::find_if(cookies, [=](const auto& cookie) {
-    return cookie.hostOnly == hostOnly && cookie.name() == name && cookie.domain() == domain && cookie.path() == path;
-  });
 }
 
 // Parses 'setCookieValue'. Returns false when the whole header is ignored.
@@ -419,6 +415,46 @@ bool ParseSetCookie(std::string_view setCookieValue, SysTimePoint now, ParsedSet
   return true;
 }
 
+// Sets the domain of 'cookie', received from the lower-case 'host', whose Domain attribute is lower-cased into 'buf'
+// (RFC 6265bis §5.7 steps 5 to 7). Returns false when the cookie is refused.
+bool ResolveDomainAttribute(std::string_view host, std::span<char> buf, ParsedSetCookie& cookie) noexcept {
+  if (!cookie.domain.empty()) {
+    // Empty when longer than a host name: refused, like a public suffix, only accepted as 'host' itself, then
+    // host-only.
+    const std::string_view domain = LowerCaseInto(cookie.domain, buf);
+    if (!RegistrableDomain(domain).empty()) {
+      cookie.domain = domain;
+      cookie.hostOnly = false;
+      return DomainMatch(host, domain);
+    }
+    if (domain != host) {
+      return false;
+    }
+  }
+  cookie.domain = host;
+  return true;
+}
+
+// Whether a URL may set 'cookie', whose domain and path are resolved. Secure cookies only come from secure URLs, and so
+// do the names reserved to them, also when spelled as the value of a nameless cookie (RFC 6265bis §4.1.3, §5.7 steps
+// 14, 20 and 21).
+bool ValidateCookieSecurity(const ParsedSetCookie& cookie, bool secureUrl) noexcept {
+  // A SameSite=None cookie is Secure (RFC 6265bis §5.7 step 19).
+  if ((cookie.secure && !secureUrl) || (!cookie.secure && cookie.sameSite == CookieSameSite::None)) {
+    return false;
+  }
+  const std::string_view prefixedName = cookie.name.empty() ? cookie.value : cookie.name;
+  char prefixBuf[kSecureNamePrefix.size()];
+  const std::string_view namePrefix = LowerCaseInto(prefixedName.substr(0, sizeof(prefixBuf)), prefixBuf);
+  const bool namedSecure = cookie.secure && !cookie.name.empty();
+  if (namePrefix.starts_with(kSecureNamePrefix)) {
+    return namedSecure;
+  }
+  // A __Host- cookie has a Path attribute of "/" (RFC 6265bis §5.7 step 21): a default path of "/" does not do.
+  return !namePrefix.starts_with(kHostNamePrefix) ||
+         (namedSecure && cookie.hostOnly && cookie.hasPath && cookie.path == "/");
+}
+
 // Removes the cookies for which 'pred' is true, which is called once for each cookie, in order, and keeps the order of
 // the others. Returns the number of cookies removed.
 template <class Cookies, class Pred>
@@ -426,18 +462,6 @@ Cookies::size_type EraseCookiesIf(Cookies& cookies, Pred pred) {
   const typename Cookies::size_type sizeBefore = cookies.size();
   cookies.erase(std::ranges::remove_if(cookies, std::move(pred)).begin(), cookies.end());
   return sizeBefore - cookies.size();
-}
-
-// Sets 'data' to the name, value, domain and path of a cookie (see CookieJar::StoredCookie), in a single allocation.
-void AssignCookieData(RawChars32& data, std::string_view name, std::string_view value, std::string_view domain,
-                      std::string_view path) {
-  data.clear();
-  data.reserve(name.size() + value.size() + domain.size() + path.size());
-  char* pData = Append(name, data.data());
-  pData = Append(value, pData);
-  pData = Append(domain, pData);
-  pData = Append(path, pData);
-  data.setEnd(pData);
 }
 
 // The URL of the public API, as the cookie rules see it. Throws std::invalid_argument for a URL that HttpClient
@@ -507,136 +531,52 @@ bool CookieJar::store(internal::CookieRequestUrl url, std::string_view setCookie
   if (!ParseSetCookie(setCookieValue, now, parsed)) {
     return false;
   }
-  const bool fromScript = source == Source::Script;
   // A script cannot create an HttpOnly cookie (RFC 6265bis §5.7 step 11), nor a subresource of another site a
   // SameSite=Strict or Lax one (step 22).
-  if ((fromScript && parsed.httpOnly) ||
+  if ((source == Source::Script && parsed.httpOnly) ||
       (source == Source::CrossSiteResponse && parsed.sameSite != CookieSameSite::None &&
        parsed.sameSite != CookieSameSite::Default)) {
     return false;
   }
   char hostBuf[kMaxHostSize];
+  char domainBuf[kMaxHostSize];
   const std::string_view host = LowerCaseInto(url.host, hostBuf);
-  if (host.empty()) {
+  if (host.empty() || !ResolveDomainAttribute(host, domainBuf, parsed)) {
     return false;
+  }
+  if (parsed.path.empty()) {
+    parsed.path = DefaultPath(url.path);
   }
   const bool secureUrl = url.https || IsLoopbackHost(host);
-
-  // Domain (RFC 6265bis §5.7 steps 5 to 7): a public suffix is only accepted as the host itself, then host-only.
-  bool hostOnly = true;
-  std::string_view domain = host;
-  char domainBuf[kMaxHostSize];
-  if (!parsed.domain.empty()) {
-    // Empty when longer than a host name: refused below, like a public suffix other than 'host'.
-    const std::string_view domainAttribute = LowerCaseInto(parsed.domain, domainBuf);
-    if (RegistrableDomain(domainAttribute).empty()) {
-      if (domainAttribute != host) {
-        return false;
-      }
-    } else if (!DomainMatch(host, domainAttribute)) {
-      return false;
-    } else {
-      hostOnly = false;
-      domain = domainAttribute;
-    }
-  }
-
-  // Secure cookies only come from secure URLs, and so do the names reserved to them, also when spelled as the value of
-  // a nameless cookie (RFC 6265bis §4.1.3, §5.7 steps 14, 20 and 21).
-  if (parsed.secure && !secureUrl) {
+  if (!ValidateCookieSecurity(parsed, secureUrl)) {
     return false;
   }
-  // A SameSite=None cookie is Secure (RFC 6265bis §5.7 step 19).
-  if (parsed.sameSite == CookieSameSite::None && !parsed.secure) {
-    return false;
-  }
-  const std::string_view prefixedName = parsed.name.empty() ? parsed.value : parsed.name;
-  char prefixBuf[kSecureNamePrefix.size()];
-  const std::string_view namePrefix = LowerCaseInto(prefixedName.substr(0, sizeof(prefixBuf)), prefixBuf);
-  if (namePrefix.starts_with(kSecureNamePrefix) && (parsed.name.empty() || !parsed.secure)) {
-    return false;
-  }
-  const std::string_view path = parsed.path.empty() ? DefaultPath(url.path) : parsed.path;
-  // A __Host- cookie has a Path attribute of "/" (RFC 6265bis §5.7 step 21): a default path of "/" does not do.
-  if (namePrefix.starts_with(kHostNamePrefix) &&
-      (parsed.name.empty() || !parsed.secure || !hostOnly || !parsed.hasPath || path != "/")) {
-    return false;
-  }
-
-  // The lengths fit the 16-bit fields of StoredCookie: ParseSetCookie bounds the name and the value, and 'domain' was
-  // lower-cased into a buffer of kMaxHostSize.
-  static_assert(kMaxNameValueSize <= std::numeric_limits<decltype(StoredCookie::valueLen)>::max() &&
-                kMaxHostSize <= std::numeric_limits<decltype(StoredCookie::domainLen)>::max());
-  assert(parsed.name.size() + parsed.value.size() <= kMaxNameValueSize && domain.size() <= kMaxHostSize);
 
   const std::string_view domainKey = DomainKey(host);
   auto domainIt = _cookiesByDomain.find(domainKey);
   if (domainIt != _cookiesByDomain.end()) {
-    Cookies& cookies = domainIt->second;
-    // An http URL cannot shadow a Secure cookie of the same name (RFC 6265bis §5.7 step 16). An expired cookie, not
-    // removed yet, no longer exists.
-    if (!parsed.secure && !secureUrl && std::ranges::any_of(cookies, [&](const StoredCookie& cookie) {
-          return cookie.secure && cookie.expiry > now && cookie.name() == parsed.name &&
-                 (DomainMatch(domain, cookie.domain()) || DomainMatch(cookie.domain(), domain)) &&
-                 PathMatch(path, cookie.path());
-        })) {
-      return false;
-    }
-    const auto sameCookieIt = FindSameCookie(cookies, hostOnly, parsed.name, domain, path);
-    if (sameCookieIt != cookies.end()) {
-      const bool sameCookieExpired = sameCookieIt->expiry <= now;
-      // A script cannot replace or delete an HttpOnly cookie (RFC 6265bis §5.7 step 23).
-      if (fromScript && sameCookieIt->httpOnly && !sameCookieExpired) {
-        return false;
-      }
-      if (parsed.expiry > now && !sameCookieExpired) {
-        // Same path, same creation: the replacement keeps the position of the cookie in the sorted list.
-        StoredCookie& cookie = *sameCookieIt;
-        AssignCookieData(cookie.data, parsed.name, parsed.value, domain, path);
-        cookie.valueLen = static_cast<uint16_t>(parsed.value.size());
-        cookie.expiry = parsed.expiry;
-        cookie.lastAccess = ++_sequence;
-        cookie.secure = parsed.secure;
-        cookie.httpOnly = parsed.httpOnly;
-        cookie.sameSite = parsed.sameSite;
-        return true;
-      }
-      // Deleted, or replacing an expired cookie: a new one, created below.
-      cookies.erase(sameCookieIt);
-      --_nbCookies;
-      if (parsed.expiry <= now) {
-        if (cookies.empty()) {
-          _cookiesByDomain.erase(domainIt);
-        }
-        return true;
-      }
+    const Existing existing = replaceOrDeleteExisting(domainIt->second, parsed, secureUrl, now, source);
+    if (existing != Existing::None) {
+      return existing == Existing::Replaced;
     }
   }
   if (parsed.expiry <= now) {
-    return true;  // deletes a cookie that does not exist
+    if (domainIt != _cookiesByDomain.end() && domainIt->second.empty()) {
+      _cookiesByDomain.erase(domainIt);  // its last cookie was deleted
+    }
+    return true;
   }
 
   if (domainIt == _cookiesByDomain.end()) {
     domainIt = _cookiesByDomain.try_emplace(domainKey).first;
   }
   Cookies& cookies = domainIt->second;
-  RawChars32 data;
-  AssignCookieData(data, parsed.name, parsed.value, domain, path);
+  StoredCookie cookie;
+  cookie.assign(parsed, ++_sequence);
   // The newest cookie goes after the ones whose path is not shorter.
   const auto insertIt = std::ranges::partition_point(
-      cookies, [pathSize = path.size()](const StoredCookie& cookie) { return cookie.path().size() >= pathSize; });
-  cookies.emplace(insertIt, StoredCookie{
-                                .data = std::move(data),
-                                .expiry = parsed.expiry,
-                                .lastAccess = ++_sequence,
-                                .nameLen = static_cast<uint16_t>(parsed.name.size()),
-                                .valueLen = static_cast<uint16_t>(parsed.value.size()),
-                                .domainLen = static_cast<uint16_t>(domain.size()),
-                                .hostOnly = hostOnly,
-                                .secure = parsed.secure,
-                                .httpOnly = parsed.httpOnly,
-                                .sameSite = parsed.sameSite,
-                            });
+      cookies, [pathSize = parsed.path.size()](const StoredCookie& other) { return other.path().size() >= pathSize; });
+  cookies.insert(insertIt, std::move(cookie));
   ++_nbCookies;
   if (cookies.size() > _maxCookiesPerDomain) {
     evict(&cookies, _maxCookiesPerDomain, now);
@@ -645,6 +585,71 @@ bool CookieJar::store(internal::CookieRequestUrl url, std::string_view setCookie
     evict(nullptr, _maxCookies, now);
   }
   return true;
+}
+
+void CookieJar::StoredCookie::assign(const ParsedSetCookie& parsed, uint64_t access) {
+  // The lengths fit their 16-bit fields: ParseSetCookie() bounds the name and the value, and the domain was lower-cased
+  // into a buffer of kMaxHostSize.
+  static_assert(kMaxNameValueSize <= std::numeric_limits<decltype(valueLen)>::max() &&
+                kMaxHostSize <= std::numeric_limits<decltype(domainLen)>::max());
+  assert(parsed.name.size() + parsed.value.size() <= kMaxNameValueSize && parsed.domain.size() <= kMaxHostSize);
+
+  // Allocated before any change: the cookie stays as it is when it throws.
+  const std::size_t size = parsed.name.size() + parsed.value.size() + parsed.domain.size() + parsed.path.size();
+  if (data.capacity() < size) {
+    data = RawChars32(size);
+  }
+  char* pData = Append(parsed.name, data.data());
+  pData = Append(parsed.value, pData);
+  pData = Append(parsed.domain, pData);
+  pData = Append(parsed.path, pData);
+  data.setEnd(pData);
+
+  expiry = parsed.expiry;
+  lastAccess = access;
+  nameLen = static_cast<uint16_t>(parsed.name.size());
+  valueLen = static_cast<uint16_t>(parsed.value.size());
+  domainLen = static_cast<uint16_t>(parsed.domain.size());
+  hostOnly = parsed.hostOnly;
+  secure = parsed.secure;
+  httpOnly = parsed.httpOnly;
+  sameSite = parsed.sameSite;
+}
+
+CookieJar::Existing CookieJar::replaceOrDeleteExisting(Cookies& cookies, const ParsedSetCookie& parsed, bool secureUrl,
+                                                       SysTimePoint now, Source source) {
+  // An http URL cannot shadow a Secure cookie of the same name (RFC 6265bis §5.7 step 16). An expired cookie, not
+  // removed yet, no longer exists.
+  if (!parsed.secure && !secureUrl && std::ranges::any_of(cookies, [&parsed, now](const StoredCookie& cookie) {
+        return cookie.secure && cookie.expiry > now && cookie.name() == parsed.name &&
+               (DomainMatch(parsed.domain, cookie.domain()) || DomainMatch(cookie.domain(), parsed.domain)) &&
+               PathMatch(parsed.path, cookie.path());
+      })) {
+    return Existing::Refused;
+  }
+  // Captured by value to keep this loop, linear in the number of cookies of a site, in registers.
+  const auto sameCookieIt = std::ranges::find_if(cookies, [hostOnly = parsed.hostOnly, name = parsed.name,
+                                                           domain = parsed.domain,
+                                                           path = parsed.path](const StoredCookie& cookie) {
+    return cookie.hostOnly == hostOnly && cookie.name() == name && cookie.domain() == domain && cookie.path() == path;
+  });
+  if (sameCookieIt == cookies.end()) {
+    return Existing::None;
+  }
+  if (sameCookieIt->expiry > now) {
+    // A script cannot replace or delete an HttpOnly cookie (RFC 6265bis §5.7 step 23).
+    if (source == Source::Script && sameCookieIt->httpOnly) {
+      return Existing::Refused;
+    }
+    if (parsed.expiry > now) {
+      // Same path, same creation: the replacement keeps the position of the cookie in the sorted list.
+      sameCookieIt->assign(parsed, ++_sequence);
+      return Existing::Replaced;
+    }
+  }
+  cookies.erase(sameCookieIt);
+  --_nbCookies;
+  return Existing::None;
 }
 
 template <bool kForScript, class Jar>

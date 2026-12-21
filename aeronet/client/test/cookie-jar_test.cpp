@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -13,6 +15,7 @@
 #include "aeronet/http-client.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request.hpp"
+#include "aeronet/sys-test-support.hpp"
 #include "aeronet/timedef.hpp"
 #include "aeronet/vector.hpp"
 
@@ -850,6 +853,29 @@ TEST_F(CookieJarTest, ExpiredCookieSetAgainIsANewOne) {
   EXPECT_TRUE(set("http://other.com/", "o=; Max-Age=0", later));
   EXPECT_EQ(Names(jar), (vector<std::string>{"a"}));
 }
+
+#if AERONET_WANT_MALLOC_OVERRIDES
+// A cookie whose replacement cannot be allocated stays as it was, and so does the jar for a new one.
+TEST_F(CookieJarTest, AllocationFailureKeepsTheJar) {
+  static constexpr std::size_t kValueSize = 512;
+  const std::string largeValue(kValueSize, 'v');
+  EXPECT_TRUE(set("http://example.com/", "a=1; Path=/dir"));
+  for (const std::string_view name : {"a", "b"}) {
+    const std::string setCookieValue = std::string(name) + "=" + largeValue + "; Path=/dir; HttpOnly";
+    test::FailMallocsOfAtLeast(kValueSize);
+    EXPECT_THROW(set("http://example.com/", setCookieValue), std::bad_alloc);
+    test::ResetToSysMalloc();
+    const Cookie cookie = single();
+    EXPECT_EQ(cookie.name, "a");
+    EXPECT_EQ(cookie.value, "1");
+    EXPECT_EQ(cookie.domain, "example.com");
+    EXPECT_EQ(cookie.path, "/dir");
+    EXPECT_FALSE(cookie.httpOnly);
+  }
+  EXPECT_TRUE(set("http://example.com/", "a=" + largeValue + "; Path=/dir"));
+  EXPECT_EQ(header("http://example.com/dir"), "a=" + largeValue);
+}
+#endif
 
 }  // namespace
 }  // namespace aeronet
