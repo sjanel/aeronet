@@ -7,6 +7,7 @@
 #include <string_view>
 
 #include "aeronet/city-hash.hpp"
+#include "aeronet/compiler-config.hpp"
 #include "aeronet/file.hpp"
 #include "aeronet/hash-map.hpp"
 #include "aeronet/http-request-view.hpp"
@@ -46,7 +47,9 @@ class StaticFileHandler {
   // Storing the already-formatted bytes lets repeated requests to the same (unchanged) file skip the ETag, date
   // and Content-Type formatting entirely. Field order minimizes padding.
   struct CachedFileHeaders {
-    [[nodiscard]] std::string_view contentType() const { return {pContentType, contentTypeLen}; }
+    [[nodiscard]] std::string_view contentType() const noexcept { return {pContentType, contentTypeLen}; }
+    [[nodiscard]] std::string_view etagView() const noexcept { return {etag, etagLen}; }
+    [[nodiscard]] std::string_view lastModifiedView() const noexcept { return {lastModifiedStr, RFC7231DateStrLen}; }
 
     const char* pContentType{};                    // stable storage (MIME table / resolver / config default)
     SysTimePoint lastModified{kInvalidTimePoint};  // also the mtime validator; drives conditional comparisons
@@ -78,6 +81,23 @@ class StaticFileHandler {
   [[nodiscard]] const CachedFileHeaders* resolveHeaderMeta(const std::filesystem::path& targetPath,
                                                            std::string_view filePath, const File& file,
                                                            CachedFileHeaders& scratch) const;
+
+  // Serve a directory request: redirect to the URL with a trailing slash, or render its listing.
+  [[nodiscard]] AERONET_NOINLINE HttpResponse serveDirectory(const HttpRequestView& request,
+                                                             const std::filesystem::path& targetPath,
+                                                             ResolveResult resolveResult) const;
+
+  // Evaluate conditional preconditions, emit the validator headers (ETag, Last-Modified, and Vary on 304), and
+  // finalize 'resp' when 304 Not Modified or 412 Precondition Failed applies. Returns true when 'resp' is complete.
+  [[nodiscard]] bool applyConditionalHeaders(const HttpRequestView& request, const CachedFileHeaders& meta,
+                                             bool useSmallFilesOptimization, HttpResponse& resp) const;
+
+  // Handle Range / If-Range headers on a GET request, populating 'resp' with a 206 or 416 response when handled.
+  // Returns true when 'resp' is complete; false falls through to the full 200 response.
+  [[nodiscard]] AERONET_NOINLINE bool tryServeRangeRequest(const HttpRequestView& request,
+                                                           std::string_view rangeHeaderVal,
+                                                           const CachedFileHeaders& meta, File& file,
+                                                           HttpResponse& resp) const;
 
   // One cached entry plus its LRU-list linkage. Allocated from a pool that provides pointer-stability across
   // growth, so the map value is a plain CacheNode* and the LRU links are plain CacheNode* too - no index
