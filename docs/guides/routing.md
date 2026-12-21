@@ -50,15 +50,15 @@ A path starts with `/` and is split into segments at each `/`. Empty segments (`
 | `/assets/*` | `/assets/app.js`, `/assets/css/site.css` | none |
 | `/api/{{version}}/data` | `/api/{version}/data` | none |
 
-**Parameters.** `{name}` captures part of a segment under `name`. `{}` captures it under a numeric key, `"0"`, `"1"`, and so on in order. A path uses either named or unnamed parameters, not both. A segment may mix literals and parameters (`foo{}bar`), but two parameters must be separated by a literal.
+**Parameters.** `{name}` captures part of a segment under `name`. `{}` captures it under a numeric key, `"0"`, `"1"`, and so on in order. A path uses either named or unnamed parameters, not both. A segment may mix literals and parameters (`foo{}bar`), but two parameters must be separated by a literal: a parameter stops at the first occurrence of the literal after it, or at the last one if this literal ends the segment (`{name}s` matches `classes`).
 
 **Constraints.** `{name:pattern}` only matches values accepted by a regular expression. Simple character classes with repetitions, such as `[0-9]+`, `\d+`, or `[a-zA-Z0-9_-]{3,32}`, use a fast built-in matcher; other expressions (groups, alternation, anchors) fall back to `std::regex`. Constraints are compiled when the route is registered, and an invalid one throws `std::regex_error`. A value that fails a constraint lets matching continue with the other routes.
 
-**Wildcard.** A final segment that is exactly `*` matches any remaining suffix, slashes included. Elsewhere, and inside a longer segment (`seg*`), `*` is a literal asterisk. The suffix matched by the wildcard is not exposed as a parameter: read it from `req.path()`.
+**Wildcard.** A final segment that is exactly `*` matches any remaining suffix, slashes included: `/assets/*` does not match `/assets-old`. It also matches the path without suffix (`/assets`). Elsewhere, and inside a longer segment (`seg*`), `*` is a literal asterisk. The suffix matched by the wildcard is not exposed as a parameter: read it from `req.path()`.
 
 **Literal braces.** `{{` and `}}` stand for literal `{` and `}`.
 
-`setPath()` throws `std::invalid_argument` on an invalid pattern: a path not starting with `/`, an empty segment, an unterminated `{`, two consecutive parameters, an invalid parameter name, mixed named and unnamed parameters, or a pattern conflicting with an existing wildcard route. Registering a streaming handler for a method that already has a synchronous one, or the reverse, throws `std::logic_error`. When `setPath()` throws, it registers none of its methods.
+`setPath()` throws `std::invalid_argument` on an invalid pattern: a path not starting with `/`, an empty segment, an unterminated `{`, two consecutive parameters, an invalid parameter name, mixed named and unnamed parameters, or a pattern conflicting with an existing one: at the same place of two paths, two different segments starting with a parameter need different constraints (`/users/{id}` conflicts with `/users/{name}/posts` and `/users/{id}.txt`). Registering a streaming handler for a method that already has a synchronous one, or the reverse, throws `std::logic_error`. When `setPath()` throws, it registers none of its methods.
 
 ### Matching order
 
@@ -69,7 +69,7 @@ When several routes match a path, the most specific wins:
 3. a parameter without constraint, over
 4. the final wildcard.
 
-`/users/me` is thus served by a `/users/me` route even when `/users/{id}` exists. When several constrained parameters accept the same segment, the first registered wins.
+`/users/me` is thus served by a `/users/me` route even when `/users/{id}` exists. Segments are compared from left to right, among the routes that match the whole path: with `/users/me/posts` and `/users/{id}/files`, `/users/me/files` is served by the second one. When several constrained parameters accept the same segment, the first registered wins.
 
 ### Reading parameters
 

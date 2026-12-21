@@ -193,7 +193,6 @@ Goals: reduce duplicated code, split oversized multi-responsibility functions, a
 
 | Module | Target | Debt and performance-safe fix |
 | --- | --- | --- |
-| `http` | `router.cpp` (`ExtractConstraintPattern`, `ParsePattern`, `insertChild`, `insertRoute`) | 3 diverging `{param:constraint}` brace scanners (~75 LOC, drift on `:` and `}}`) and 153-LOC `insertRoute()` (cog 94): share `FindClosingParamBrace()` and split cold `insertRoute()` into `splitRadixEdge()`, `tryReuseOrValidateWildcard()`, `attachRoute()`. |
 | `client` | `http2-connection.cpp` (`exchangeForHttp2()`), `http1-response-parser.cpp` (`installBody()`) | 248 LOC (cyc 59) + ~30 LOC duplicated buffered decompression/body install: split `exchangeForHttp2()` into `sendRequestBody()`, `sendRequestTrailers()`, `finalizeStream()` and share `FinalizeBufferedBody()` (removes cross-protocol `friend` coupling). |
 | `client` | `cookie-jar.cpp` (`CookieJar::store()`) | 145 LOC (cyc 51, already triggering GCC register spills): extract `ResolveDomainAttribute()`, `ValidateCookieSecurity()`, `replaceOrDeleteExisting()`. |
 | `client` | `websocket-client.cpp` (`poll()`, sync vs async handshake) | 142 LOC (depth 5) + ~35 LOC duplicated handshake setup/finalization/cancel: extract `dispatchEvent()`, `serviceConnection()`, handshake helpers, and merge `_writeBlocked` / `_writeWantsRead` into a 3-state `uint8_t` enum. |

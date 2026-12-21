@@ -2,10 +2,13 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -53,6 +56,19 @@ class RouterTest : public ::testing::Test {
   alignas(HttpRequestView) std::byte httpRequestStorage[sizeof(HttpRequestView)];
 
   const HttpRequestView& dummyReq() { return *reinterpret_cast<const HttpRequestView*>(&httpRequestStorage); }
+
+  // Checks the status of the handler matched by localRouter and the value of its last path parameter (if not empty).
+  void expectMatch(Router& localRouter, http::Method method, std::string_view path, http::StatusCode status,
+                   std::string_view lastParamValue) {
+    SCOPED_TRACE(path);
+    auto res = localRouter.match(method, path);
+    ASSERT_NE(res.requestHandler(), nullptr);
+    EXPECT_EQ((*res.requestHandler())(dummyReq()).status(), status);
+    if (!lastParamValue.empty()) {
+      ASSERT_FALSE(res.pathParams().empty());
+      EXPECT_EQ(res.pathParams().back().value, lastParamValue);
+    }
+  }
 };
 
 }  // namespace
@@ -957,6 +973,12 @@ TEST_F(RouterTest, CompilePatternErrorsAndEscapes) {
 
   res = router.match(http::Method::GET, "/literal/{}/end");
   EXPECT_NE(res.requestHandler(), nullptr);
+
+  // Standalone '}' in a literal path is kept verbatim (mid-path and at end of path).
+  router.setPath(http::Method::GET, "/literal/a}b", OkHandler);
+  router.setPath(http::Method::GET, "/literal/a}", AcceptedHandler);
+  EXPECT_NE(router.match(http::Method::GET, "/literal/a}b").requestHandler(), nullptr);
+  EXPECT_NE(router.match(http::Method::GET, "/literal/a}").requestHandler(), nullptr);
 }
 
 TEST_F(RouterTest, EscapedLiteralOnlyRouteSupportsMultipleRegistrations) {
@@ -1719,10 +1741,9 @@ TEST_F(RouterTest, MatchesWildcardTerminalSegment) {
 }
 
 TEST_F(RouterTest, IsWildcardStartAsterisk_StaticBeforeCatchAll) {
-  // Register a static child under /star so subsequent insertion leaves remaining path '*'
+  // Register a route with the prefix of the wildcard
   router.setPath(http::Method::GET, "/star/x", OkHandler);
 
-  // Now insert catch-all; insertion should see '*' as the next char
   router.setPath(http::Method::POST, "/star/*", OkHandler);
 
   EXPECT_FALSE(router.match(http::Method::GET, "/star/foo/bar").hasHandler());
@@ -2024,8 +2045,6 @@ TEST_F(RouterTest, EscapedBracesInParameterPattern) {
 }
 
 TEST_F(RouterTest, CatchAllWithJustStarPath) {
-  // Test registering catch-all route with "/*" and then re-registering "*" portion - covers line 555 branch True
-  // This exercises the code path where we match with a wildcard child and path becomes "*"
   router.setPath(http::Method::POST, "/*", OkHandler);
   router.setPath(http::Method::POST, "/", AcceptedHandler);
 
@@ -2514,9 +2533,7 @@ TEST_F(RouterTest, CatchAllAfterParamExactMatchStrictTrailingSlash) {
 
 TEST_F(RouterTest, StaticAndParamSiblingWithoutCatchAllNoFallbackOnStaticDescend) {
   // Tree: /api/ node has a static child "users" and a param child "{id}", but NO catch-all.
-  // When matching /api/users, rememberCatchAllFallback is called on the /api/ node.
-  // children.back() is the Param node, so nodeType != CatchAll fires and we return early
-  // (no fallback is stored). Verifies this branch is reachable and correct.
+  // No fallback is stored when matching /api/users.
   router.setPath(http::Method::GET, "/api/users", OkHandler);
   router.setPath(http::Method::GET, "/api/{id}", AcceptedHandler);
 
@@ -2558,8 +2575,6 @@ TEST_F(RouterTest, DynamicPrefixStaticAndParamSiblingWithoutCatchAllHitsFallback
 TEST_F(RouterTest, StrictRememberedCatchAllFallbackRejectsTrailingSlashRequest) {
   router = Router(RouterConfig{}.withTrailingSlashPolicy(RouterConfig::TrailingSlashPolicy::Strict));
 
-  // Force radix traversal through "/api/{tenant}/" so matchImpl remembers the catch-all
-  // before descending into the static "users" child.
   router.setPath(http::Method::GET, "/api/{tenant}/users", OkHandler);
   router.setPath(http::Method::GET, "/api/{tenant}/*", AcceptedHandler);
 
@@ -2571,16 +2586,12 @@ TEST_F(RouterTest, StrictRememberedCatchAllFallbackRejectsTrailingSlashRequest) 
   ASSERT_NE(withoutSlash.requestHandler(), nullptr);
   EXPECT_EQ((*withoutSlash.requestHandler())(dummyReq()).status(), http::StatusCodeAccepted);
 
-  // This descends into the static "users" child, then falls back to the remembered catch-all
-  // after the deeper mismatch. In Strict mode, that fallback remains valid when the request
-  // itself has no trailing slash.
+  // The static "users" child is a dead end: the catch-all is next, valid in Strict mode without trailing slash.
   auto rememberedFallback = router.match(http::Method::GET, "/api/acme/users/extra");
   ASSERT_NE(rememberedFallback.requestHandler(), nullptr);
   EXPECT_EQ((*rememberedFallback.requestHandler())(dummyReq()).status(), http::StatusCodeAccepted);
 
-  // The request descends into the static child, then would fall back to the remembered
-  // catch-all after the deeper mismatch. Strict mode must reject that because the request
-  // ended with a trailing slash.
+  // Strict mode must reject the catch-all because the request ends with a slash.
   auto withSlash = router.match(http::Method::GET, "/api/acme/users/");
   EXPECT_EQ(withSlash.requestHandler(), nullptr);
   EXPECT_FALSE(withSlash.methodNotAllowed());
@@ -2591,7 +2602,7 @@ TEST_F(RouterTest, StrictExactMatchAtIntermediateStaticNodeWithoutWildcardChildr
 
   // These siblings split the post-param static edge into an intermediate "/v" node.
   // Matching exactly that prefix lands on a node with no terminal route and no wildcard
-  // children, so the exact-match branch must take the line-1087 false path.
+  // children.
   router.setPath(http::Method::GET, "/users/{id}/view", OkHandler);
   router.setPath(http::Method::GET, "/users/{id}/vote", AcceptedHandler);
 
@@ -2604,8 +2615,7 @@ TEST_F(RouterTest, StrictExactMatchAtIntermediateStaticNodeWithoutWildcardChildr
 TEST_F(RouterTest, StrictExactMatchCatchAllFallbackRejectsTrailingSlashAfterSplit) {
   router = Router(RouterConfig{}.withTrailingSlashPolicy(RouterConfig::TrailingSlashPolicy::Strict));
 
-  // Registering both routes splits the post-param edge into an intermediate "/" node
-  // with a static child ("view") and a trailing catch-all child.
+  // The catch-all is a sibling of the static child "/view" of the param node.
   router.setPath(http::Method::GET, "/foo/{bar}/view", OkHandler);
   router.setPath(http::Method::GET, "/foo/{bar}/*", AcceptedHandler);
 
@@ -2613,19 +2623,14 @@ TEST_F(RouterTest, StrictExactMatchCatchAllFallbackRejectsTrailingSlashAfterSpli
   ASSERT_NE(exactStatic.requestHandler(), nullptr);
   EXPECT_EQ((*exactStatic.requestHandler())(dummyReq()).status(), http::StatusCodeOK);
 
-  // This lands exactly on the intermediate "/" node. In Strict mode, the exact-match
-  // catch-all fallback must reject the request because the original request had a
-  // trailing slash, so line 1093's RHS evaluates false.
+  // In Strict mode, the catch-all must reject the request because of its trailing slash.
   auto exactWithSlash = router.match(http::Method::GET, "/foo/123/");
   EXPECT_EQ(exactWithSlash.requestHandler(), nullptr);
   EXPECT_FALSE(exactWithSlash.methodNotAllowed());
 }
 
 TEST_F(RouterTest, LateFallbackToRememberedCatchAllAfterParamChildMismatch) {
-  // Descend through a static child while remembering the /api/* catch-all,
-  // then match a param child whose continuation forces us onto a child path
-  // that does not match the remaining request. That late mismatch must use
-  // the remembered catch-all via the post-check fallback site.
+  // The mismatch after the param must go back to the catch-all.
   router.setPath(http::Method::GET, "/api/users/{id}/view", OkHandler);
   router.setPath(http::Method::GET, "/api/*", AcceptedHandler);
 
@@ -2636,6 +2641,391 @@ TEST_F(RouterTest, LateFallbackToRememberedCatchAllAfterParamChildMismatch) {
   auto fallback = router.match(http::Method::GET, "/api/users/42/extra");
   ASSERT_NE(fallback.requestHandler(), nullptr);
   EXPECT_EQ((*fallback.requestHandler())(dummyReq()).status(), http::StatusCodeAccepted);
+}
+
+TEST_F(RouterTest, ConstraintConflictDetectionIgnoresColonsAfterClosingBrace) {
+  // Trailing colons in the same segment, in a later segment, or in a second parameter
+  // must not be mistaken for a constraint on the leading unconstrained parameter.
+  for (std::string_view conflicting : {"/items/{other}:foo", "/items/{other}/tag:bar", "/items/{other}-{tag:[0-9]+}"}) {
+    SCOPED_TRACE(conflicting);
+    Router localRouter;
+    localRouter.setPath(http::Method::GET, "/items/{id}", OkHandler);
+    EXPECT_THROW(localRouter.setPath(http::Method::GET, conflicting, AcceptedHandler), std::invalid_argument);
+  }
+
+  // Conversely, a colon in a later segment must not cause a false conflict against a
+  // constrained sibling whose constraint happens to equal the text after that colon.
+  router.setPath(http::Method::GET, "/items/{id:[0-9]+}", OkHandler);
+  EXPECT_NO_THROW(router.setPath(http::Method::GET, "/items/{other}/tag:[0-9]+", AcceptedHandler));
+
+  auto numeric = router.match(http::Method::GET, "/items/42");
+  ASSERT_NE(numeric.requestHandler(), nullptr);
+  EXPECT_EQ((*numeric.requestHandler())(dummyReq()).status(), http::StatusCodeOK);
+
+  auto trailingColon = router.match(http::Method::GET, "/items/abc/tag:[0-9]+");
+  ASSERT_NE(trailingColon.requestHandler(), nullptr);
+  EXPECT_EQ((*trailingColon.requestHandler())(dummyReq()).status(), http::StatusCodeAccepted);
+  ASSERT_EQ(trailingColon.pathParams().size(), 1U);
+  EXPECT_EQ(trailingColon.pathParams()[0].key, "other");
+  EXPECT_EQ(trailingColon.pathParams()[0].value, "abc");
+}
+
+TEST_F(RouterTest, EscapedCloseBraceBeforeColonAndConstraintInParamName) {
+  router.setPath(http::Method::GET, "/x/{a}}:[0-9]{2}}/end", OkHandler);
+  router.setPath(http::Method::POST, "/x/{a}}:[0-9]{2}}/end", AcceptedHandler);
+
+  auto getRes = router.match(http::Method::GET, "/x/42/end");
+  ASSERT_NE(getRes.requestHandler(), nullptr);
+  EXPECT_EQ((*getRes.requestHandler())(dummyReq()).status(), http::StatusCodeOK);
+  ASSERT_EQ(getRes.pathParams().size(), 1U);
+  EXPECT_EQ(getRes.pathParams()[0].key, "a}}");
+  EXPECT_EQ(getRes.pathParams()[0].value, "42");
+
+  auto postRes = router.match(http::Method::POST, "/x/99/end");
+  ASSERT_NE(postRes.requestHandler(), nullptr);
+  EXPECT_EQ((*postRes.requestHandler())(dummyReq()).status(), http::StatusCodeAccepted);
+
+  EXPECT_EQ(router.match(http::Method::GET, "/x/abc/end").requestHandler(), nullptr);
+
+  // Unterminated constraint after escaped '}}' in parameter name must throw.
+  EXPECT_THROW(router.setPath(http::Method::GET, "/bad/{a}}:[0-9]+", OkHandler), std::invalid_argument);
+
+  // Escaped '}}' inside an unconstrained parameter name followed by a literal ':foo'.
+  Router literalColonRouter;
+  literalColonRouter.setPath(http::Method::GET, "/y/{a}}}:foo", OkHandler);
+  auto colonRes = literalColonRouter.match(http::Method::GET, "/y/val:foo");
+  ASSERT_NE(colonRes.requestHandler(), nullptr);
+  ASSERT_EQ(colonRes.pathParams().size(), 1U);
+  EXPECT_EQ(colonRes.pathParams()[0].key, "a}}");
+  EXPECT_EQ(colonRes.pathParams()[0].value, "val");
+  EXPECT_THROW(literalColonRouter.setPath(http::Method::GET, "/y/{other}", AcceptedHandler), std::invalid_argument);
+}
+
+TEST_F(RouterTest, ParamNodeReusedAcrossMethodsAndChildrenWithQuantifierAndEscapedBraces) {
+  // Quantifier ending with '}}' must keep its closing braces intact on the radix node so
+  // additional methods and child routes reuse the node while conflicting names still throw.
+  router.setPath(http::Method::GET, "/num/{two:[0-9]{2}}", OkHandler);
+  router.setPath(http::Method::POST, "/num/{two:[0-9]{2}}", AcceptedHandler);
+  router.setPath(http::Method::GET, "/num/{two:[0-9]{2}}/details", CreatedHandler);
+  EXPECT_THROW(router.setPath(http::Method::GET, "/num/{other:[0-9]{2}}", OkHandler), std::invalid_argument);
+
+  auto getNum = router.match(http::Method::GET, "/num/42");
+  ASSERT_NE(getNum.requestHandler(), nullptr);
+  EXPECT_EQ((*getNum.requestHandler())(dummyReq()).status(), http::StatusCodeOK);
+
+  auto postNum = router.match(http::Method::POST, "/num/42");
+  ASSERT_NE(postNum.requestHandler(), nullptr);
+  EXPECT_EQ((*postNum.requestHandler())(dummyReq()).status(), http::StatusCodeAccepted);
+
+  auto details = router.match(http::Method::GET, "/num/42/details");
+  ASSERT_NE(details.requestHandler(), nullptr);
+  EXPECT_EQ((*details.requestHandler())(dummyReq()).status(), http::StatusCodeCreated);
+
+  // Escaped braces inside mixed param segments also reuse the node for additional methods.
+  router.setPath(http::Method::GET, "/mix/{id:[0-9]+}}}/end", OkHandler);
+  router.setPath(http::Method::POST, "/mix/{id:[0-9]+}}}/end", AcceptedHandler);
+  router.setPath(http::Method::GET, "/api/{id}{{literal", OkHandler);
+  router.setPath(http::Method::POST, "/api/{id}{{literal", AcceptedHandler);
+
+  auto postMix = router.match(http::Method::POST, "/mix/42}/end");
+  ASSERT_NE(postMix.requestHandler(), nullptr);
+  EXPECT_EQ((*postMix.requestHandler())(dummyReq()).status(), http::StatusCodeAccepted);
+
+  auto postApi = router.match(http::Method::POST, "/api/123{literal");
+  ASSERT_NE(postApi.requestHandler(), nullptr);
+  EXPECT_EQ((*postApi.requestHandler())(dummyReq()).status(), http::StatusCodeAccepted);
+}
+
+TEST_F(RouterTest, EscapedBracesInStaticTextShareRadixNodesWithParams) {
+  // Escapes in the static text before a parameter: another method and a child route reuse the nodes.
+  struct EscapedStaticCase {
+    std::string_view pattern;
+    std::string_view request;
+  };
+  for (const auto [pattern, request] :
+       {EscapedStaticCase{"/api/{{v}}/{id}", "/api/{v}/7"}, EscapedStaticCase{"/a{{b/{id}", "/a{b/7"},
+        EscapedStaticCase{"/c}}d/{id}", "/c}d/7"}, EscapedStaticCase{"/e}}}/{id}", "/e}}/7"}}) {
+    SCOPED_TRACE(pattern);
+    Router localRouter;
+    localRouter.setPath(http::Method::GET, pattern, OkHandler);
+    localRouter.setPath(http::Method::POST, pattern, AcceptedHandler);
+    localRouter.setPath(http::Method::GET, std::string(pattern) + "/details", CreatedHandler);
+    expectMatch(localRouter, http::Method::GET, request, http::StatusCodeOK, "7");
+    expectMatch(localRouter, http::Method::POST, request, http::StatusCodeAccepted, "7");
+    expectMatch(localRouter, http::Method::GET, std::string(request) + "/details", http::StatusCodeCreated, "7");
+  }
+
+  // An escaped '{{' after a parameter sibling starts a static child, not a parameter.
+  Router catchAllRouter;
+  catchAllRouter.setPath(http::Method::GET, "/x/{id}", OkHandler);
+  catchAllRouter.setPath(http::Method::GET, "/x/{{a/*", AcceptedHandler);
+  expectMatch(catchAllRouter, http::Method::GET, "/x/42", http::StatusCodeOK, "42");
+  expectMatch(catchAllRouter, http::Method::GET, "/x/{a/any/thing", http::StatusCodeAccepted, "");
+
+  // Splitting an existing static edge before an escaped '{{' keeps both routes reachable.
+  Router splitRouter;
+  splitRouter.setPath(http::Method::GET, "/x/foo/{id}", OkHandler);
+  splitRouter.setPath(http::Method::GET, "/x/{{a}}/{id}", AcceptedHandler);
+  expectMatch(splitRouter, http::Method::GET, "/x/foo/1", http::StatusCodeOK, "1");
+  expectMatch(splitRouter, http::Method::GET, "/x/{a}/2", http::StatusCodeAccepted, "2");
+
+  // A parameter never matches static text starting with a literal '{', in both registration orders.
+  for (const bool paramFirst : {false, true}) {
+    SCOPED_TRACE(paramFirst);
+    Router localRouter;
+    const auto registerStatic = [&localRouter] {
+      localRouter.setPath(http::Method::GET, "/y/{{a/{id}", OkHandler);
+      localRouter.setPath(http::Method::GET, "/z/{{id}}/{x}", OkHandler);
+    };
+    const auto registerParams = [&localRouter] {
+      localRouter.setPath(http::Method::GET, "/y/{id}/b", AcceptedHandler);
+      localRouter.setPath(http::Method::GET, "/z/{id}/{x}", AcceptedHandler);
+    };
+    if (paramFirst) {
+      registerParams();
+      registerStatic();
+    } else {
+      registerStatic();
+      registerParams();
+    }
+    expectMatch(localRouter, http::Method::GET, "/y/{a/5", http::StatusCodeOK, "5");
+    expectMatch(localRouter, http::Method::GET, "/y/7/b", http::StatusCodeAccepted, "7");
+    expectMatch(localRouter, http::Method::GET, "/z/{id}/1", http::StatusCodeOK, "1");
+    expectMatch(localRouter, http::Method::GET, "/z/7/1", http::StatusCodeAccepted, "1");
+  }
+}
+
+TEST_F(RouterTest, CatchAllNeverAttachesToLiteralStarSegment) {
+  // A literal '*' segment (or a segment starting with '*') before a parameter must not swallow
+  // the final '*' of a catch-all route, in both registration orders.
+  for (const bool catchAllFirst : {false, true}) {
+    SCOPED_TRACE(catchAllFirst);
+    Router localRouter;
+    const auto registerCatchAlls = [&localRouter] {
+      localRouter.setPath(http::Method::GET, "/a/*", AcceptedHandler);
+      localRouter.setPath(http::Method::GET, "/b/*", AcceptedHandler);
+    };
+    const auto registerLiteralStars = [&localRouter] {
+      localRouter.setPath(http::Method::GET, "/a/*/{id}", OkHandler);
+      localRouter.setPath(http::Method::GET, "/b/*x/{id}", OkHandler);
+    };
+    if (catchAllFirst) {
+      registerCatchAlls();
+      registerLiteralStars();
+    } else {
+      registerLiteralStars();
+      registerCatchAlls();
+    }
+    expectMatch(localRouter, http::Method::GET, "/a/*/7", http::StatusCodeOK, "7");
+    expectMatch(localRouter, http::Method::GET, "/a/xyz", http::StatusCodeAccepted, "");
+    expectMatch(localRouter, http::Method::GET, "/a/q/r", http::StatusCodeAccepted, "");
+    expectMatch(localRouter, http::Method::GET, "/a/*", http::StatusCodeAccepted, "");
+    expectMatch(localRouter, http::Method::GET, "/b/*x/1", http::StatusCodeOK, "1");
+    expectMatch(localRouter, http::Method::GET, "/b/zz", http::StatusCodeAccepted, "");
+    expectMatch(localRouter, http::Method::GET, "/b/*", http::StatusCodeAccepted, "");
+  }
+}
+
+TEST_F(RouterTest, LiteralStarEndingSegmentNeverBecomesCatchAll) {
+  // Sibling routes split the static edge right before the final literal '*' of "f*".
+  router.setPath(http::Method::GET, "/u/{id}/f*x", OkHandler);
+  router.setPath(http::Method::GET, "/u/{id}/fa", AcceptedHandler);
+  router.setPath(http::Method::GET, "/u/{id}/f*", CreatedHandler);
+  router.setPath(http::Method::POST, "/u/{id}/f*", AcceptedHandler);
+  expectMatch(router, http::Method::GET, "/u/5/f*x", http::StatusCodeOK, "5");
+  expectMatch(router, http::Method::GET, "/u/5/fa", http::StatusCodeAccepted, "5");
+  expectMatch(router, http::Method::GET, "/u/5/f*", http::StatusCodeCreated, "5");
+  expectMatch(router, http::Method::POST, "/u/5/f*", http::StatusCodeAccepted, "5");
+  for (std::string_view notMatched : {"/u/5/fzz", "/u/5/f", "/u/5/f/any/thing"}) {
+    SCOPED_TRACE(notMatched);
+    EXPECT_EQ(router.match(http::Method::GET, notMatched).requestHandler(), nullptr);
+  }
+
+  // A literal "f*" next to a real "f/*" catch-all keeps its own handlers.
+  router.setPath(http::Method::GET, "/v/{id}/f/*", OkHandler);
+  router.setPath(http::Method::POST, "/v/{id}/f*", AcceptedHandler);
+  expectMatch(router, http::Method::GET, "/v/5/f/zz", http::StatusCodeOK, "5");
+  expectMatch(router, http::Method::POST, "/v/5/f*", http::StatusCodeAccepted, "5");
+  EXPECT_EQ(router.match(http::Method::POST, "/v/5/f/zz").requestHandler(), nullptr);
+}
+
+TEST_F(RouterTest, WildcardStartsAtASegmentBoundary) {
+  router.setPath(http::Method::GET, "/admin/*", OkHandler);
+  for (const bool withSibling : {false, true}) {
+    SCOPED_TRACE(withSibling);
+    if (withSibling) {
+      router.setPath(http::Method::GET, "/administrator/{id}", AcceptedHandler);
+      expectMatch(router, http::Method::GET, "/administrator/7", http::StatusCodeAccepted, "7");
+      // The mismatch after "/administrator/7" must not fall back to the wildcard of "/admin".
+      EXPECT_EQ(router.match(http::Method::GET, "/administrator/7/x").requestHandler(), nullptr);
+    }
+    for (std::string_view matched : {"/admin", "/admin/", "/admin/x", "/admin/x/y"}) {
+      expectMatch(router, http::Method::GET, matched, http::StatusCodeOK, "");
+    }
+    for (std::string_view notMatched : {"/administrator", "/admin.bak", "/admin-old/x", "/admi"}) {
+      SCOPED_TRACE(notMatched);
+      EXPECT_EQ(router.match(http::Method::GET, notMatched).requestHandler(), nullptr);
+    }
+  }
+}
+
+TEST_F(RouterTest, WildcardRoutesDoNotDependOnRegistrationOrder) {
+  struct Registration {
+    http::Method method;
+    std::string_view pattern;
+    http::StatusCode status;
+  };
+  struct Request {
+    http::Method method;
+    std::string_view path;
+    http::StatusCode status;  // 404 and 405 without handler
+  };
+  struct OrderCase {
+    vector<Registration> routes;
+    vector<Request> requests;
+  };
+  static constexpr auto kGet = http::Method::GET;
+  static constexpr auto kPost = http::Method::POST;
+  const OrderCase cases[] = {
+      {{{kGet, "/api/*", 200}, {kGet, "/api/users/{id}", 201}, {kPost, "/api/*", 202}},
+       {{kGet, "/api", 200},
+        {kPost, "/api", 202},
+        {kGet, "/api/x", 200},
+        {kPost, "/api/x/y", 202},
+        {kGet, "/api/users/5", 201},
+        {kPost, "/api/users/5", 405},
+        {kGet, "/api/users/5/x", 200}}},
+      {{{kGet, "/users/{id}", 200}, {kGet, "/users/{id}/*", 201}, {kGet, "/users/{id}/posts", 202}},
+       {{kGet, "/users/5", 200},
+        {kGet, "/users/5/x/y", 201},
+        {kGet, "/users/5/posts", 202},
+        {kGet, "/users/5/posts/7", 201},
+        {kGet, "/users/5/postscript", 201},
+        {kGet, "/users", 404}}},
+      {{{kGet, "/*", 200}, {kGet, "/users/{id}", 201}, {kGet, "/users/{id}/*", 202}, {kPost, "/*", 203}},
+       {{kGet, "/", 200},
+        {kGet, "/x", 200},
+        {kGet, "/users", 200},
+        {kGet, "/users/5", 201},
+        {kGet, "/users/5/x", 202},
+        {kPost, "/", 203},
+        {kPost, "/x/y", 203},
+        {kPost, "/users/5", 405}}},
+      {{{kGet, "/admin/{id}/view", 200}, {kGet, "/admin/*", 201}, {kGet, "/admin/{id:[0-9]+}/edit", 202}},
+       {{kGet, "/admin", 201},
+        {kGet, "/admin/x", 201},
+        {kGet, "/admin/x/view", 200},
+        {kGet, "/admin/x/other", 201},
+        {kGet, "/admin/7/edit", 202},
+        {kGet, "/admin/7/other", 201}}},
+      {{{kGet, "/files/*", 200}, {kGet, "/users/{id}/*", 201}, {kGet, "/{any}/{id}", 202}},
+       {{kGet, "/files", 200}, {kGet, "/users/5", 201}, {kGet, "/users/5/x", 201}, {kGet, "/other/5", 202}}},
+      // After a dead end, the next less specific route is tried
+      {{{kGet, "/api/users/{id}", 200}, {kGet, "/api/uploads/{id}", 201}, {kGet, "/api/{resource}/{id}", 202}},
+       {{kGet, "/api/users/5", 200},
+        {kGet, "/api/urls/5", 202},
+        {kGet, "/api/u/5", 202},
+        {kGet, "/api/users/5/x", 404}}},
+      {{{kGet, "/{a:[0-9]+}/x/{b}", 200}, {kGet, "/{a}/y/{b}", 201}, {kGet, "/7/{a}/{b}/z", 202}, {kPost, "/*", 203}},
+       {{kGet, "/7/x/1", 200},
+        {kGet, "/7/y/1", 201},
+        {kGet, "/a/y/1", 201},
+        {kGet, "/7/y/1/z", 202},
+        {kGet, "/a/x/1", 405},
+        {kPost, "/a/x/1", 203}}},
+      {{{kGet, "/o/{name}", 200}, {kGet, "/o/{id:[0-9]+}-x", 201}, {kGet, "/o/{id:[0-9]{2}}/y", 202}},
+       {{kGet, "/o/42-x", 201}, {kGet, "/o/a-x", 200}, {kGet, "/o/42", 200}, {kGet, "/o/42/y", 202}}},
+      {{{kGet, "/star/*", 200}, {kGet, "/star{id}", 201}},
+       {{kGet, "/star", 200}, {kGet, "/star42", 201}, {kGet, "/star/x", 200}, {kGet, "/star42/x", 404}}},
+      {{{kGet, "/star{id}", 201}}, {{kGet, "/star42", 201}, {kGet, "/star/x", 404}}},
+  };
+
+  for (const auto& [routes, requests] : cases) {
+    vector<uint32_t> order(routes.size());
+    std::iota(order.begin(), order.end(), uint32_t{0});
+    do {
+      Router localRouter;
+      std::string trace;
+      for (const uint32_t pos : order) {
+        const auto& [method, pattern, status] = routes[pos];
+        localRouter.setPath(method, pattern, [status](const HttpRequestView&) { return HttpResponse(status); });
+        trace.append(http::MethodToStr(method)).append(pattern).push_back(' ');
+      }
+      SCOPED_TRACE(trace);
+      Router copy(localRouter);
+      for (const auto& [method, path, status] : requests) {
+        SCOPED_TRACE(path);
+        for (Router* pRouter : {&localRouter, &copy}) {
+          const auto res = pRouter->match(method, path);
+          if (res.requestHandler() == nullptr) {
+            EXPECT_EQ(status, res.methodNotAllowed() ? 405 : 404);
+          } else {
+            EXPECT_EQ(status, (*res.requestHandler())(dummyReq()).status());
+          }
+        }
+      }
+    } while (std::ranges::next_permutation(order).found);
+  }
+}
+
+TEST_F(RouterTest, WildcardAfterParamInStrictModeRejectsTrailingSlash) {
+  router = Router(RouterConfig{}.withTrailingSlashPolicy(RouterConfig::TrailingSlashPolicy::Strict));
+  router.setPath(http::Method::GET, "/users/{id}", OkHandler);
+  router.setPath(http::Method::GET, "/users/{id}/*", AcceptedHandler);
+
+  expectMatch(router, http::Method::GET, "/users/5", http::StatusCodeOK, "5");
+  expectMatch(router, http::Method::GET, "/users/5/x", http::StatusCodeAccepted, "5");
+  for (std::string_view notMatched : {"/users/5/", "/users/5/x/"}) {
+    SCOPED_TRACE(notMatched);
+    EXPECT_EQ(router.match(http::Method::GET, notMatched).requestHandler(), nullptr);
+  }
+}
+
+TEST_F(RouterTest, DeadEndDropsItsParameters) {
+  router.setPath(http::Method::GET, "/{first:[0-9]+}/{second}/{third}/end", OkHandler);
+  router.setPath(http::Method::GET, "/{all}/{rest}/{last}", AcceptedHandler);
+
+  const auto res = router.match(http::Method::GET, "/1/2/3");
+  ASSERT_NE(res.requestHandler(), nullptr);
+  EXPECT_EQ((*res.requestHandler())(dummyReq()).status(), http::StatusCodeAccepted);
+  ASSERT_EQ(res.pathParams().size(), 3U);
+  EXPECT_EQ(res.pathParams()[0].key, "all");
+  EXPECT_EQ(res.pathParams()[0].value, "1");
+  EXPECT_EQ(res.pathParams()[1].value, "2");
+  EXPECT_EQ(res.pathParams()[2].value, "3");
+}
+
+TEST_F(RouterTest, LiteralAfterParamCanAlsoBeInItsValue) {
+  router.setPath(http::Method::GET, "/api/{resource}s/{id}", OkHandler);
+  router.setPath(http::Method::GET, "/files/{base}.{ext}", AcceptedHandler);
+  router.setPath(http::Method::GET, "/logs/{day}-{name}.gz", CreatedHandler);
+
+  for (const auto& [path, first, second] : {std::array<std::string_view, 3>{"/api/users/5", "user", "5"},
+                                            {"/api/classes/5", "classe", "5"},
+                                            {"/files/a.tar.gz", "a", "tar.gz"},
+                                            {"/logs/1-a.gz.gz", "1", "a.gz"}}) {
+    SCOPED_TRACE(path);
+    const auto res = router.match(http::Method::GET, path);
+    ASSERT_NE(res.requestHandler(), nullptr);
+    ASSERT_EQ(res.pathParams().size(), 2U);
+    EXPECT_EQ(res.pathParams()[0].value, first);
+    EXPECT_EQ(res.pathParams()[1].value, second);
+  }
+  EXPECT_EQ(router.match(http::Method::GET, "/logs/1.gz").requestHandler(), nullptr);
+  // The last literal cannot overlap the one before it
+  router.setPath(http::Method::GET, "/overlap/{a}-{b}-", OkHandler);
+  EXPECT_EQ(router.match(http::Method::GET, "/overlap/x-").requestHandler(), nullptr);
+  EXPECT_NE(router.match(http::Method::GET, "/overlap/x--").requestHandler(), nullptr);
+}
+
+TEST_F(RouterTest, CopyDoesNotReferToThePathsOfTheRoutes) {
+  std::string path = "/users/{id:(ab|cd)+}";
+  router.setPath(http::Method::GET, path, OkHandler);
+  path.assign(path.size(), '(');  // an invalid regular expression
+
+  Router copy(router);
+  expectMatch(copy, http::Method::GET, "/users/abcd", http::StatusCodeOK, "abcd");
+  EXPECT_EQ(copy.match(http::Method::GET, "/users/xy").requestHandler(), nullptr);
 }
 
 }  // namespace aeronet
