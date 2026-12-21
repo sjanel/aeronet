@@ -295,6 +295,16 @@ if(AERONET_ENABLE_OPENSSL)
   target_link_libraries(transport-dispatch_bench PRIVATE aeronet_tls)
 endif()
 
+# Writes on a Unix socket pair.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  AeronetAddProjectBenchmark(transport-write_bench ${AERONET_BENCH_ROOT}/internal/transport-write_bench.cpp
+                             LIBRARIES aeronet_sys aeronet_basic_test_support
+                             FOLDER "benchmarks/internal")
+  if(AERONET_ENABLE_OPENSSL)
+    target_link_libraries(transport-write_bench PRIVATE aeronet_tls)
+  endif()
+endif()
+
 # DogStatsD exports over a Unix datagram socket, Linux only.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set(AERONET_BENCH_INTERNAL_TELEMETRY ${AERONET_BENCH_ROOT}/internal/telemetry_bench.cpp)

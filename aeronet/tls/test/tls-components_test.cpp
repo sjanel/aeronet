@@ -2393,6 +2393,64 @@ TEST(TlsTransportTest, GatherWriteRetriesTheSamePendingRecordAfterWouldBlock) {
   EXPECT_EQ(received, Concatenate(views));
 }
 
+TEST(TlsTransportTest, GatherWriteIgnoresTrailingEmptyBuffers) {
+  SslTestPair pair({"http/1.1"}, {"http/1.1"});
+  ASSERT_TRUE(PerformHandshake(pair));
+  SetNonBlocking(pair.clientFd.fd());
+  EXPECT_TRUE(DrainClient(pair.clientSsl.get()).empty());
+  TlsTransport transport(std::move(pair.serverSsl));
+
+  // Below, at and above the size of a record.
+  for (const std::size_t size : {1UL, 1000UL, 16383UL, 16384UL, 40000UL}) {
+    const std::string response(size, 'r');
+    const std::string_view buffers[]{response, {}, {}};
+    const auto res = transport.write(std::span<const std::string_view>(buffers));
+    EXPECT_EQ(res.want, TransportHint::None);
+    EXPECT_EQ(res.bytesProcessed, size);
+    EXPECT_EQ(DrainClient(pair.clientSsl.get()), response);
+  }
+
+  // Nothing to write: no record is sent.
+  const std::string_view emptyBuffers[3]{};
+  for (const std::size_t nbBuffers : {0UL, 1UL, 3UL}) {
+    const auto res = transport.write(std::span<const std::string_view>(emptyBuffers, nbBuffers));
+    EXPECT_EQ(res.want, TransportHint::None);
+    EXPECT_EQ(res.bytesProcessed, 0U);
+  }
+  EXPECT_TRUE(ReceiveRawRecordLengths(pair.clientFd.fd()).empty());
+}
+
+// The server writes a response alone, then gathers it with the next ones queued behind it once the socket is full: the
+// retry starts with the bytes of the pending record, from another buffer and with more data.
+TEST(TlsTransportTest, SingleBufferWriteThatWouldBlockIsRetriedGatheredWithMoreData) {
+  SslTestPair pair({"http/1.1"}, {"http/1.1"});
+  ASSERT_TRUE(PerformHandshake(pair));
+  SetNonBlocking(pair.serverFd.fd());
+  SetNonBlocking(pair.clientFd.fd());
+  TlsTransport transport(std::move(pair.serverSsl));
+
+  const std::string response(3000, 'r');
+  std::string expected;
+  TransportResult res;
+  for (;;) {
+    res = transport.write(std::string_view(response));
+    ASSERT_NE(res.want, TransportHint::Error);
+    if (res.want == TransportHint::WriteReady) {
+      break;
+    }
+    ASSERT_EQ(res.bytesProcessed, response.size());
+    expected += response;
+  }
+  ASSERT_EQ(res.bytesProcessed, 0U);  // the record of the last response is pending
+
+  const std::string nextResponse(20000, 'n');
+  const std::string_view queued[]{response, nextResponse};
+  std::string received = DrainClient(pair.clientSsl.get());
+  std::size_t nbWouldBlock = 0;
+  received += WriteAllFragments(transport, pair.clientSsl.get(), queued, nbWouldBlock);
+  EXPECT_EQ(received, expected + response + nextResponse);
+}
+
 TEST(TlsTransportTest, SetsTheWriteModesItReliesOn) {
   SslTestPair pair({"h2"}, {"h2"});
   SSL* ssl = pair.serverSsl.get();

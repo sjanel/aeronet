@@ -123,6 +123,7 @@ Each internal micro-benchmark is its own executable named `aeronet-bench-interna
 | `decimal-writer_bench`, `-memory-utils`, `-raw-bytes-growth`, `-search-crlf`, `-string-equal-ignore-case` | none | Low-level helpers: number formatting, copies, buffer growth, CRLF search, case-insensitive comparison. |
 | `log_bench` | none | A logging call filtered out by the level and written (null sink), through `aeronet::log` and through spdlog directly. |
 | `transport-dispatch_bench` | none | Isolated virtual-versus-inline/erased transport benchmark for plain and TLS paths. |
+| `transport-write_bench` | Linux | Write of a response as a single buffer, followed by an empty one, or as a head and a body, on a socket pair and, with OpenSSL, encrypted by a TLS transport that discards its records. |
 | `aeronet-bench-frameworks` | HTTP server | Comparison with other frameworks, see [Comparative Frameworks](#comparative-frameworks). |
 | `run-aeronet-bench` | | Runs request-parse, string-equal-ignore-case, router, event-loop-poll-timeout (Linux) and, with HTTP/2, hpack, http2-frame, http2-flow-control and http2-request, reporting aggregates only. |
 | `run-aeronet-bench-json` | | Runs request-parse and writes Google Benchmark JSON to `aeronet-benchmarks.json`. |
