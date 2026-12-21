@@ -119,13 +119,25 @@ class Http1Pipeline {
   AERONET_ALWAYS_INLINE LoopAction callHandlers(ConnectionIt cnxIt, ConnectionState& state,
                                                 const Router::RoutingResult& routingResult, bool bodyReady);
 
+  // Cold path when fewer than kHttpReqLineMinLen bytes are buffered: rejects input that can no longer start a valid
+  // request line (a bare CR or LF) with 400 Bad Request, otherwise waits for more bytes.
+  AERONET_NOINLINE void handleShortInput(ConnectionIt cnxIt, ConnectionState& state, std::span<const char> input);
+
+  // Cold path when the body of the routed request has not been fully received yet: returns true to proceed immediately
+  // to an async handler, or answers a 100-continue expectation / marks the head as waiting for its body and returns
+  // false to stop the request loop.
+  [[nodiscard]] AERONET_NOINLINE bool handleIncompleteBody(ConnectionIt cnxIt, ConnectionState& state,
+                                                           const Router::RoutingResult& routingResult,
+                                                           bool found100Continue);
+
   // The client of the current request, routed, waits for 100 Continue before sending its body (RFC 9110 §10.1.1), that
   // its handler needs. Answers it right away when its final status is known without its body: a special method, a
   // request middleware answering, a CORS denial, or no handler for its method and path (404, 405, trailing slash
   // redirect). The connection then closes, its body not being read. Otherwise, sends 100 Continue, its request
   // middleware having run: its handler is called once its body is received.
-  // Returns Nothing when 100 Continue was sent, Continue or Break (as callHandlers()) when it was answered.
-  LoopAction answerBeforeBody(ConnectionIt cnxIt, ConnectionState& state, const Router::RoutingResult& routingResult);
+  // Returns true when the request was answered (connection closing), false when 100 Continue was sent.
+  [[nodiscard]] bool answerBeforeBody(ConnectionIt cnxIt, ConnectionState& state,
+                                      const Router::RoutingResult& routingResult);
 
   // Queues the interim 100 (Continue) response to the current request, whose client may wait for it before sending its
   // body.
@@ -133,7 +145,7 @@ class Http1Pipeline {
 
   // Validate the Transfer-Encoding of the current request. Returns true for chunked, the only coding supported.
   // Otherwise, queues the error response (the connection then closes) and returns false.
-  bool acceptChunkedTransferEncoding(ConnectionIt cnxIt, std::string_view transferEncoding);
+  AERONET_NOINLINE bool acceptChunkedTransferEncoding(ConnectionIt cnxIt, std::string_view transferEncoding);
 
   // Apply the response middleware of the route, then send the response to the current request. With 'close', the
   // connection closes after it.
@@ -142,7 +154,7 @@ class Http1Pipeline {
 
   // Run the streaming handler of the current request. Returns Break when the connection closes afterwards, Continue
   // otherwise.
-  LoopAction serveStreamingRequest(ConnectionIt cnxIt, const Router::RoutingResult& routingResult);
+  AERONET_NOINLINE LoopAction serveStreamingRequest(ConnectionIt cnxIt, const Router::RoutingResult& routingResult);
 
   // Decodes the body of the current request, whose head starts 'input' (the input buffer from the request on).
   // Sets consumedBytes to the bytes of the request (head, body and trailers) once Ready. With deferBody, the body is
@@ -178,17 +190,26 @@ class Http1Pipeline {
   // Handle Expect header tokens other than the built-in 100-continue, whose presence (in an HTTP/1.1 request) sets
   // found100Continue.
   // Returns true if processing should stop for this request (response already queued/sent): only its head is consumed.
-  bool handleExpectHeader(ConnectionIt cnxIt, std::string_view expectHeader, const CorsPolicy* pCorsPolicy,
-                          bool& found100Continue);
+  [[nodiscard]] AERONET_NOINLINE bool handleExpectHeader(ConnectionIt cnxIt, std::string_view expectHeader,
+                                                         const CorsPolicy* pCorsPolicy, bool& found100Continue);
+
+  // Dispatches a non-100-continue Expect token to the registered expectation callback (or responds 417 if none).
+  // Returns true if processing should stop for this request (error or final response queued).
+  [[nodiscard]] bool handleCustomExpectationToken(ConnectionIt cnxIt, std::string_view token,
+                                                  const CorsPolicy* pCorsPolicy);
+
+  // Validates and queues a 1xx interim response (other than 101 Switching Protocols) for the current request, skipping
+  // emission for HTTP/1.0 clients (RFC 9110 §15.2). Emits 500 and returns false if 'status' is invalid.
+  [[nodiscard]] bool emitInterimResponse(ConnectionIt cnxIt, http::StatusCode status);
 
   // Build & queue an automatic HTTP -> HTTPS redirect response (used when config.httpsRedirect.enabled()).
   // Derives the target from the request Host header + config.httpsRedirect, then closes the connection.
-  void emitHttpsRedirect(ConnectionIt cnxIt);
+  AERONET_NOINLINE void emitHttpsRedirect(ConnectionIt cnxIt);
 
   // Answers the OPTIONS, TRACE and CONNECT requests that are not routed like the other ones. The current request ends
   // at requestEnd in the input buffer. Without bodyReady, an OPTIONS or TRACE response closes the connection.
-  LoopAction processSpecialMethods(ConnectionIt& cnxIt, std::size_t requestEnd, const CorsPolicy* pCorsPolicy,
-                                   bool bodyReady);
+  AERONET_NOINLINE LoopAction processSpecialMethods(ConnectionIt& cnxIt, std::size_t requestEnd,
+                                                    const CorsPolicy* pCorsPolicy, bool bodyReady);
 
 #ifdef AERONET_ENABLE_WEBSOCKET
   // Answer the WebSocket upgrade request of the connection, once its request middleware ran: checks its origin, then
