@@ -141,7 +141,6 @@ Goals: reduce duplicated code, split oversized multi-responsibility functions, a
 
 | Module | Target | Debt and performance-safe fix |
 | --- | --- | --- |
-| `http` | `http-message.cpp` (`finalizeForHttp1()`, `setBodyHeaders()`) | ~249 LOC (cog 135) and 9 flags interleaved with 9 `#if` compression guards: outline cold HEAD/chunked+trailers paths (`AERONET_NOINLINE`, perf-positive for common HTTP/1.1 fast path) and compute a stack `DirectCompressionPlan` under one `#if`. |
 | `http` | `http-codec.cpp` (`HttpCodec::TryCompressBody()`) | ~205 LOC mixing header shifts, RAII restore, one-shot/streaming compression, and backward compaction: split into TU-local `static` `CompressStreamingInPlace` and `RewriteCompressedHead` on the same `RawChars`. |
 | `http` | `path-handler-entry.cpp` | ~65 LOC duplicated across `assignNormal/Async/StreamingHandler` and ~95 LOC across copy/move ctors and assignments: unify behind private member templates for handler registration and 3-way slot dispatch. |
 | `http` | `router.cpp` (`ExtractConstraintPattern`, `ParsePattern`, `insertChild`, `insertRoute`) | 3 diverging `{param:constraint}` brace scanners (~75 LOC, drift on `:` and `}}`) and 153-LOC `insertRoute()` (cog 94): share `FindClosingParamBrace()` and split cold `insertRoute()` into `splitRadixEdge()`, `tryReuseOrValidateWildcard()`, `attachRoute()`. |

@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "aeronet/amc-type-traits.hpp"
+#include "aeronet/compiler-config.hpp"
 #include "aeronet/concatenated-headers.hpp"
 #include "aeronet/decimal-writer.hpp"
 #include "aeronet/direct-compression-mode.hpp"
@@ -1245,8 +1246,12 @@ class HttpMessage {
   // Same for the 'len' raw bytes stored 'gap' bytes past the end of _data, out of its size (bodyInlineAppend()).
   std::size_t appendEncodedFromScratchOrThrow(std::size_t gap, std::size_t written);
 
-  void finalizeInlineBody(std::size_t additionalCapacity = 0);
+  AERONET_NOINLINE void finalizeInlineBody(std::size_t additionalCapacity = 0);
+#else
+  static constexpr void finalizeInlineBody(std::size_t = 0) noexcept {}
 #endif
+
+  struct DirectCompressionPlan;
 
   void removeBodyAndItsHeaders();
 
@@ -1280,6 +1285,24 @@ class HttpMessage {
 
   void finalizeForHttp1(http::Version version, Options opts, const ConcatenatedHeaders* pGlobalHeaders,
                         std::size_t minCapturedBodySize);
+
+  // Cold path of finalizeForHttp1() when trailers were added to an HTTP/1.0 message: drops them so the body keeps
+  // its Content-Length (RFC 9112 §6.1, RFC 9110 §6.5.1).
+  AERONET_NOINLINE void dropTrailersForHttp10();
+
+  // Cold path of finalizeForHttp1() for HEAD responses: drops the body (keeping file payloads with length 0 so
+  // ownership still transfers) and, when trailers are present with addTrailerHeader, emits the Trailer header before
+  // Content-Length.
+  AERONET_NOINLINE void stripHeadBodyForHttp1(std::size_t bodySz, std::size_t totalNewHeadersSize,
+                                              bool addTrailerHeader, bool hasBodyInlined, HttpPayload& embeddedPayload);
+
+  // Cold path of finalizeForHttp1() for non-HEAD, non-file messages with trailers: replaces Content-Length with
+  // optional Trailer + Transfer-Encoding: chunked, wraps the body (captured or inline) with chunk framing and final
+  // trailers, and returns the insertion point for trailing headers (global / Connection).
+  [[nodiscard]] AERONET_NOINLINE char* finalizeChunkedTrailersForHttp1(std::size_t bodySz,
+                                                                       std::size_t totalNewHeadersSize,
+                                                                       bool addTrailerHeader, bool moveBodyInline,
+                                                                       HttpPayload& embeddedPayload);
 
   // Sets the positions of the head that a constructor has just written at the start of _data, which ends at the body
   // start. Both positions are given relative to a local copy of _data.data() (char writes may alias any member, so
