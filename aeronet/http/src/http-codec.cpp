@@ -476,6 +476,272 @@ inline std::size_t MinEncodeChunkAllocSize([[maybe_unused]] Encoding encoding) {
 #endif
 }
 
+// Layout and header-edit plan computed before compressing a message body, and consumed by RewriteCompressedHead() once
+// compression succeeds.
+struct CompressedHeadPlan {
+  [[nodiscard]] std::size_t bodyCompStartPos() const noexcept { return oldDataSz + headersShift; }
+  [[nodiscard]] std::size_t capturedTrailerGrowth() const noexcept { return hasBodyCaptured ? trailersSz : 0UL; }
+  [[nodiscard]] std::size_t contentEncodingHeaderLineSz() const noexcept {
+    return http::HeaderSize(http::ContentEncoding.size(), contentEncodingStr.size());
+  }
+  [[nodiscard]] std::size_t etagShift() const noexcept {
+    return headers.strongETagPos == 0 ? 0UL : http::WeakETagPrefix.size();
+  }
+  [[nodiscard]] bool hasVaryHeader() const noexcept { return headers.vary.valueFirst != headers.vary.valueLast; }
+  [[nodiscard]] bool needVaryAcceptEncoding() const noexcept { return !headers.vary.notNeeded(); }
+  [[nodiscard]] bool addVaryHeaderLine() const noexcept { return headers.vary.absent(); }
+
+  CompressionHeaders headers;
+  std::string_view contentEncodingStr;
+  std::size_t contentTypeLinePos;
+  std::size_t contentTypeLineLen;
+  std::size_t oldBodyStartPos;
+  std::size_t oldDataSz;
+  std::size_t headersShift;
+  std::size_t trailersSz;
+  std::uint8_t nDigitsMaxCompressedSize;
+  bool sendContentLengthHeader;
+  bool useLeadingZeroes;
+  bool hasBodyCaptured;
+};
+
+struct StreamingCompressionResult {
+  std::size_t compressedSize;
+  CompressResponseResult status;
+};
+
+// Compresses 'bodySz' bytes in chunks into 'data' starting at 'plan.bodyCompStartPos()', growing 'data' on demand up to
+// 'maxCompressedBytes' while preserving space for captured trailers. For captured bodies, 'pCapturedBody' points to the
+// external source; for inline bodies, the source lives in 'data' at [plan.oldBodyStartPos, plan.oldBodyStartPos +
+// bodySz) and is refreshed across reallocations.
+[[nodiscard]] StreamingCompressionResult CompressStreamingInPlace(EncoderContext& encoder, RawChars& data,
+                                                                  const CompressedHeadPlan& plan,
+                                                                  const char* pCapturedBody, std::size_t bodySz,
+                                                                  std::size_t maxCompressedBytes,
+                                                                  std::size_t chunkLimit) {
+  const std::size_t bodyCompStartPos = plan.bodyCompStartPos();
+  const std::size_t capturedTrailerGrowth = plan.capturedTrailerGrowth();
+  assert(data.capacity() >= bodyCompStartPos + capturedTrailerGrowth);
+  std::size_t totalCompCapa =
+      std::min<std::size_t>(maxCompressedBytes, data.capacity() - bodyCompStartPos - capturedTrailerGrowth);
+  std::size_t totalCompSize = 0;
+  char* pCompBody = data.data() + bodyCompStartPos;
+  const char* pBody = plan.hasBodyCaptured ? pCapturedBody : (data.data() + plan.oldBodyStartPos);
+
+  // Grows the output room for the worst case of the next encoder call, up to maxCompressedBytes only: close to the
+  // limit, the encoder gets the rest of the budget, and input left once it is used up means that the compressed body
+  // exceeds it. Aborting as soon as the worst case exceeded the budget left most bodies of one to three chunks
+  // uncompressed.
+  const auto ensureEnoughCapacity = [&](std::size_t neededCompressedChunkCapacity) {
+    if (totalCompCapa < totalCompSize + neededCompressedChunkCapacity && totalCompCapa < maxCompressedBytes) {
+      const std::size_t newTotalCompCapa =
+          std::min(maxCompressedBytes, std::max(totalCompCapa * 2UL, totalCompSize + neededCompressedChunkCapacity));
+      const std::size_t newTotalCapacity = bodyCompStartPos + newTotalCompCapa + capturedTrailerGrowth;
+
+      // Temporarily extend size to cover compressed output so reallocUp preserves it whenever it copies into a fresh
+      // block (additional memory checks or capacities <= 1024 B), and restore it even if reserve() throws.
+      struct SizeRestorer {
+        SizeRestorer(RawChars& buf, std::size_t saved) noexcept : buf(buf), saved(saved) {}
+
+        SizeRestorer(const SizeRestorer&) = delete;
+        SizeRestorer(SizeRestorer&&) noexcept = delete;
+        SizeRestorer& operator=(const SizeRestorer&) = delete;
+        SizeRestorer& operator=(SizeRestorer&&) noexcept = delete;
+
+        ~SizeRestorer() { buf.setSize(saved); }
+
+        RawChars& buf;
+        std::size_t saved;
+      } const sizeRestorer(data, plan.oldDataSz);
+
+      data.setSize(bodyCompStartPos + totalCompSize);
+      data.reserve(newTotalCapacity);
+
+      totalCompCapa = newTotalCompCapa;
+      pCompBody = data.data() + bodyCompStartPos;
+      if (!plan.hasBodyCaptured) {
+        pBody = data.data() + plan.oldBodyStartPos;
+      }
+    }
+  };
+
+  // Compress body in chunks, with flushes in between, to be able to stop as soon as we exceed maxCompressedBytes
+  // without allocating too much memory at once for large bodies.
+  for (std::size_t offsetBody = 0; offsetBody < bodySz;) {
+    const std::size_t chunkSize = std::min<std::size_t>(bodySz - offsetBody, chunkLimit);
+
+    ensureEnoughCapacity(encoder.minEncodeChunkCapacity(chunkSize));
+    if (totalCompSize == totalCompCapa) {
+      // The budget is used up with input left: end() would write more.
+      return {.compressedSize = 0, .status = CompressResponseResult::ExceedsMaxRatio};
+    }
+
+    std::string_view chunk(pBody + offsetBody, chunkSize);
+    const EncoderResult result = encoder.encodeChunk(chunk, totalCompCapa - totalCompSize, pCompBody + totalCompSize);
+    if (result.hasError()) {
+      return {.compressedSize = 0, .status = ConvertEncoderResultErrorToCompressResponseResult(result)};
+    }
+    totalCompSize += result.writtenIfNoError();
+    assert(totalCompSize <= maxCompressedBytes);
+    // The rest of a chunk not consumed for lack of output room starts the next one, with more room.
+    offsetBody += chunkSize - chunk.size();
+  }
+
+  // Finalization flush(es).
+  const std::size_t endChunkSz = encoder.endChunkSize();
+  while (true) {
+    ensureEnoughCapacity(endChunkSz);
+    const EncoderResult result = encoder.end(totalCompCapa - totalCompSize, pCompBody + totalCompSize);
+    if (result.hasError()) {
+      return {.compressedSize = 0, .status = ConvertEncoderResultErrorToCompressResponseResult(result)};
+    }
+    const std::size_t written = result.writtenIfNoError();
+    if (written == 0) {
+      // Compression finished and meets the compression ratio requirement.
+      return {.compressedSize = totalCompSize, .status = CompressResponseResult::Compressed};
+    }
+    totalCompSize += written;
+    assert(totalCompSize <= maxCompressedBytes);
+  }
+}
+
+// Moves trailers and compressed body to their final positions in 'data', rewrites the updated head backwards
+// (DoubleCRLF, optional Content-Length, Content-Type, Content-Encoding, Vary and weak ETag prefix), updates
+// 'data.size()', and returns the new body start position.
+[[nodiscard]] std::size_t RewriteCompressedHead(RawChars& data, const CompressedHeadPlan& plan,
+                                                std::size_t totalCompSize, const char* pCapturedTrailers) noexcept {
+  // Compression succeeded at this point, we can start to move parts to their final position.
+  // We will move the HttpMessage parts from backwards to avoid overwriting data, in this order:
+  // 1) trailers
+  // 2) compressed body (only if inlined, or if Content-Length compaction shifts a captured body backwards)
+  // 3) Double CRLF (before the compressed body)
+  // 4) (optional) new Content-Length header line (with padding if needed)
+  // 5) Content-Type header line (moved)
+  // 6) new Content-Encoding header line (added)
+  // 7) new Vary header line or value update (added or updated if needed)
+  //
+  //  For inline bodies:
+  //   [headers][content-type][content-length][CRLF][uncompressed body][trailers][<headersShift>][compressed body]
+  //  For captured bodies:
+  //   [headers][content-type][content-length][CRLF][<headersShift>][compressed body]
+  //   [uncompressed body][trailers]
+
+  std::size_t newBodyStartPos = plan.oldBodyStartPos + plan.headersShift;
+
+  std::uint8_t nbDigitsContentLen = 0;
+  std::uint8_t contentLengthPadding = 0;
+  if (plan.sendContentLengthHeader) {
+    nbDigitsContentLen = ndigits(totalCompSize);
+    contentLengthPadding = static_cast<std::uint8_t>(plan.nDigitsMaxCompressedSize - nbDigitsContentLen);
+
+    if (!plan.useLeadingZeroes) {
+      newBodyStartPos -= contentLengthPadding;
+    }
+  }
+
+  // Buffer layout after trailers move to their final position:
+  //  For inline bodies:
+  //   [headers][content-type][content-length][CRLF][???][trailers][???][compressed body]
+  //  For captured bodies:
+  //   [headers][content-type][content-length][CRLF][<headersShift>][compressed body][trailers]
+  //   [uncompressed body]
+
+  char* const pData = data.data();
+  const char* const pCompBody = pData + plan.bodyCompStartPos();
+  const std::size_t newTrailersPos = newBodyStartPos + totalCompSize;
+
+  if (plan.hasBodyCaptured) {
+    if (!plan.useLeadingZeroes && contentLengthPadding != 0) {
+      // Captured bodies already have the compressed output in the reserved tail.
+      // If the Content-Length field is compacted, move the compressed output backwards by the amount of removed
+      // padding.
+      std::memmove(pData + newBodyStartPos, pCompBody, totalCompSize);
+    }
+
+    if (plan.trailersSz != 0) {
+      // Move trailers to their final position after the compressed body.
+      Copy(pCapturedTrailers, plan.trailersSz, pData + newTrailersPos);
+    }
+  } else {
+    // Move trailers first for inline bodies, since the inline source may overlap the final body area.
+    if (plan.trailersSz != 0) {
+      std::memmove(pData + newTrailersPos, pData + plan.oldDataSz - plan.trailersSz, plan.trailersSz);
+    }
+    // Move body to its final position (after the reserved tail and after the potential headers inserted for Vary and
+    // Content-Encoding).
+    Copy(pCompBody, totalCompSize, pData + newBodyStartPos);
+  }
+
+  // At this point, compressed body and trailers (if exist) are in their final position, but headers are not updated yet
+  // (Content-Length, new headers for Content-Encoding and potentially Vary) and not moved yet to their final position.
+
+  // Write DoubleCRLF before the compressed body.
+  char* pOut = pData + newBodyStartPos - http::DoubleCRLF.size();
+  CopyFixed<http::DoubleCRLF>(pOut);
+
+  if (plan.sendContentLengthHeader) {
+    // Write new Content-Length, padded with zeroes as prefix if the number of chars of the actual compressed size is
+    // smaller than the number of chars of the declared max compressed size (worst case). Example:
+    //  'content-length: 0001234' if the actual compressed size is 1234 and uncompressed size had 7 digits.
+    WriteUInt(pOut - nbDigitsContentLen, totalCompSize, nbDigitsContentLen);
+    pOut -= nbDigitsContentLen;
+
+    // Prefix with zeroes if needed. Width must match the reserved upper bound (nDigitsMaxCompressedSize),
+    // the same value used to compute headersShift above.
+    if (plan.useLeadingZeroes && contentLengthPadding != 0) {
+      std::memset(pOut - contentLengthPadding, '0', contentLengthPadding);
+      pOut -= contentLengthPadding;
+    }
+
+    // Write '\r\nContent-Length: ' just before the new Content-Length value.
+    CopyFixed<http::CRLFContentLengthHeaderSep>(pOut - http::CRLFContentLengthHeaderSep.size());
+    pOut -= http::CRLFContentLengthHeaderSep.size();
+  }
+
+  // Write '\r\nContent-Type: XXXX' just before the Content-Length line.
+  std::memmove(pOut - plan.contentTypeLineLen, pData + plan.contentTypeLinePos, plan.contentTypeLineLen);
+  pOut -= plan.contentTypeLineLen;
+
+  // Write new '\r\nContent-Encoding: XXXX' header.
+  const std::size_t contentEncodingHeaderLineSz = plan.contentEncodingHeaderLineSz();
+  WriteCRLFHeader(http::ContentEncoding, plan.contentEncodingStr, pOut - contentEncodingHeaderLineSz);
+  pOut -= contentEncodingHeaderLineSz;
+
+  // Write '\r\nVary: Accept-Encoding' if needed.
+  const bool addVaryHeaderLine = plan.addVaryHeaderLine();
+  if (addVaryHeaderLine) {
+    pOut -= kCRLFVaryAcceptEncodingLine.size();
+    CopyFixed<kCRLFVaryAcceptEncodingLine>(pOut);
+  }
+
+  // The headers before the Content-Type line get the values inserted in them: ', Accept-Encoding' (or
+  // 'Accept-Encoding' for an empty value) appended to an existing Vary header without Accept-Encoding, and the weak
+  // prefix of a strong ETag. Both are before the Content-Type line, the body headers being the last ones.
+  HeadInsertion insertions[2];
+  std::size_t nbInsertions = 0;
+  if (plan.needVaryAcceptEncoding() && !addVaryHeaderLine) {
+    const std::string_view varyInsertion =
+        plan.hasVaryHeader() ? kVarySepAcceptEncoding : kVarySepAcceptEncoding.substr(kVaryHeaderValueSep.size());
+    insertions[nbInsertions++] = {.pos = plan.headers.vary.valueLast, .str = varyInsertion};
+  }
+  const std::size_t etagShift = plan.etagShift();
+  if (etagShift != 0) {
+    insertions[nbInsertions++] = {.pos = plan.headers.strongETagPos, .str = http::WeakETagPrefix};
+    if (nbInsertions == 2 && insertions[0].pos < insertions[1].pos) {
+      std::swap(insertions[0], insertions[1]);
+    }
+  }
+  assert(pOut == pData + plan.contentTypeLinePos +
+                     (addVaryHeaderLine
+                          ? 0UL
+                          : ComputeAdditionalVaryLength(plan.needVaryAcceptEncoding(), false, plan.hasVaryHeader())) +
+                     etagShift);
+  InsertInHead(pData, plan.contentTypeLinePos, std::span<const HeadInsertion>(insertions, nbInsertions));
+
+  data.setSize(newBodyStartPos + totalCompSize + plan.trailersSz);
+  return newBodyStartPos;
+}
+
 }  // namespace
 
 bool HttpCodec::IsContentTypeAllowed(const CompressionConfig& compressionConfig, const HttpMessage& msg) noexcept {
@@ -496,71 +762,53 @@ CompressResponseResult HttpCodec::TryCompressBody(CompressionState& compressionS
   // Normally handled by HttpResponse automatically when user adds a body.
   assert(msg.hasHeader(http::ContentType));
 
-  // At this step, we will try the compression.
-  // We have two cases - either the body is in the main buffer, or it is captured.
-
   // We will only commit compression if the configured compression ratio is satisfied.
   const std::size_t maxCompressedBytes = compressionConfig.maxCompressedBytes(bodySz);
   const std::string_view contentEncodingStr = GetEncodingStr(encoding);
+  const char* const pData = msg._data.data();
 
-  const bool hasBodyCaptured = msg.hasBodyCaptured();
-  const auto trailersSz = msg.trailersSize();
-
-  const char* pData = msg._data.data();
   const CompressionHeaders compressionHeaders =
       ScanCompressionHeaders(msg, pData, compressionConfig.addVaryAcceptEncodingHeader);
   const VaryResult& varyResult = compressionHeaders.vary;
   const std::size_t etagShift = compressionHeaders.strongETagPos == 0 ? 0UL : http::WeakETagPrefix.size();
-  const bool hasVaryHeader = varyResult.valueFirst != varyResult.valueLast;
-  const bool needVaryAcceptEncoding = !varyResult.notNeeded();
-  const bool addVaryHeaderLine = varyResult.absent();
-  const std::size_t additionalVaryLen =
-      ComputeAdditionalVaryLength(needVaryAcceptEncoding, addVaryHeaderLine, hasVaryHeader);
-
+  const std::size_t additionalVaryLen = ComputeAdditionalVaryLength(!varyResult.notNeeded(), varyResult.absent(),
+                                                                    varyResult.valueFirst != varyResult.valueLast);
   const std::size_t contentEncodingHeaderLineSz =
       http::HeaderSize(http::ContentEncoding.size(), contentEncodingStr.size());
 
   const bool sendContentLengthHeader = msg._opts.sendContentLengthHeader();
-
-  // Compute offsets for the reserved tail (Content-Type + Content-Length + DoubleCRLF).
-  const auto nDigitsMaxCompressedSize = ndigits(maxCompressedBytes);
-  const std::size_t contentTypeLinePos = static_cast<std::size_t>(msg.getContentTypeHeaderLinePtr() - pData);
-  const std::size_t oldDataSz = msg.wireDataSize();
-
-  std::size_t contentTypeLineLen;
-  if (sendContentLengthHeader) {
-    const std::size_t contentLengthLinePos = static_cast<std::size_t>(msg.getLastHeaderLinePtr() - pData);
-
-    contentTypeLineLen = contentLengthLinePos - contentTypeLinePos;
-  } else {
-    const std::size_t lastHeaderValueEndPos = static_cast<std::size_t>(msg.getLastHeaderValueEndPtr() - pData);
-    contentTypeLineLen = lastHeaderValueEndPos - contentTypeLinePos;
-  }
+  const std::uint8_t nDigitsMaxCompressedSize = ndigits(maxCompressedBytes);
+  const char* const pContentTypeLine = msg.getContentTypeHeaderLinePtr();
+  const char* const pContentTypeEnd = msg.getContentTypeEndValuePtr();
 
   static_assert(http::HeaderSize(http::ContentEncoding.size(), 1U) >= std::numeric_limits<std::size_t>::digits10 + 1,
                 "headersShift cannot be negative for below logic");
 
   std::size_t headersShift = additionalVaryLen + contentEncodingHeaderLineSz + etagShift;
-
   if (sendContentLengthHeader) {
-    const std::size_t contentLengthLineLen = http::HeaderSize(http::ContentLength.size(), ndigits(bodySz));
-    const std::size_t upperContentLengthLineLen =
-        http::HeaderSize(http::ContentLength.size(), nDigitsMaxCompressedSize);
-
-    headersShift += upperContentLengthLineLen - contentLengthLineLen;
+    headersShift += nDigitsMaxCompressedSize;
+    headersShift -= ndigits(bodySz);
   }
 
-  const std::size_t capturedTrailerGrowth = hasBodyCaptured ? trailersSz : 0UL;
-
-  const std::size_t initialCompressionBufferLimit =
-      std::max<std::size_t>(compressionConfig.initialCompressionBufferLimit, MinEncodeChunkAllocSize(encoding));
-  const std::size_t initialCompressedBytes = std::min<std::size_t>(maxCompressedBytes, initialCompressionBufferLimit);
-  const std::size_t initialNeededCapacity = oldDataSz + initialCompressedBytes + headersShift + capturedTrailerGrowth;
+  const CompressedHeadPlan plan{
+      .headers = compressionHeaders,
+      .contentEncodingStr = contentEncodingStr,
+      .contentTypeLinePos = static_cast<std::size_t>(pContentTypeLine - pData),
+      .contentTypeLineLen = static_cast<std::size_t>(pContentTypeEnd - pContentTypeLine),
+      .oldBodyStartPos = msg.bodyStartPos(),
+      .oldDataSz = msg.wireDataSize(),
+      .headersShift = headersShift,
+      .trailersSz = msg.trailersSize(),
+      .nDigitsMaxCompressedSize = nDigitsMaxCompressedSize,
+      .sendContentLengthHeader = sendContentLengthHeader,
+      .useLeadingZeroes = compressionConfig.useLeadingZeroesInContentLength,
+      .hasBodyCaptured = msg.hasBodyCaptured(),
+  };
 
   // Extract embedded payload (if any) from the buffer before overwriting its storage.
   // It is put back if the compression is aborted, so that the response stays unmodified.
   struct PayloadRestorer {
-    PayloadRestorer(HttpMessage& msg, HttpPayload payload) : msg(msg), payload(std::move(payload)) {}
+    PayloadRestorer(HttpMessage& msg, HttpPayload payload) noexcept : msg(msg), payload(std::move(payload)) {}
 
     PayloadRestorer(const PayloadRestorer&) = delete;
     PayloadRestorer(PayloadRestorer&&) noexcept = delete;
@@ -581,248 +829,44 @@ CompressResponseResult HttpCodec::TryCompressBody(CompressionState& compressionS
     HttpPayload payload;
   } payloadRestorer(msg, msg.releaseEmbeddedPayload());
 
-  const HttpPayload& embeddedPayload = payloadRestorer.payload;
+  const std::size_t initialCompressionBufferLimit =
+      std::max<std::size_t>(compressionConfig.initialCompressionBufferLimit, MinEncodeChunkAllocSize(encoding));
+  const std::size_t initialCompressedBytes = std::min<std::size_t>(maxCompressedBytes, initialCompressionBufferLimit);
+  const std::size_t initialNeededCapacity =
+      plan.bodyCompStartPos() + initialCompressedBytes + plan.capturedTrailerGrowth();
 
-  // Reserve once (no realloc after we start reading internal body).
-  // We reserve for:
-  //   - worst-case tail growth (using current body digit count as upper bound)
-  //   - temp compressed output (capped by maxCompressedBytes + 1)
-  //   - final compressed output (capped by maxCompressedBytes)
-  msg.reserve(initialNeededCapacity);
+  // Reserve once (no realloc before we start reading the inline body; any embedded payload is already extracted).
+  // Note: we are before finalization of HttpResponse here, so there is no Transfer-Encoding: chunked framing yet:
+  // trailers sit directly after the body if they exist.
+  msg._data.reserve(initialNeededCapacity);
 
-  // Note: we are before the finalization of the HttpResponse here, so there is no Transfer-Encoding: chunked case to
-  // worry about (with tail \r\n0\r\n[trailers]\r\n). The trailers are directly after the body if they exist (not even a
-  // CRLF splits the body and the first trailer line).
-  const std::size_t bodyCompStartPos = oldDataSz + headersShift;
-  char* pCompBody = msg._data.data() + bodyCompStartPos;
-
-  std::string_view body;
-  if (hasBodyCaptured) {
-    body = embeddedPayload.view();
-    body.remove_suffix(trailersSz);
-  } else {
-    body = msg.bodyInMemory();
-  }
+  const char* const pCapturedBody = plan.hasBodyCaptured ? payloadRestorer.payload.view().data() : nullptr;
 
   std::size_t totalCompSize;
   if (maxCompressedBytes <= initialCompressionBufferLimit) {
-    // For small max compressed size, we can just try to compress directly to the final position without streaming.
-    const auto result = compressionState.encodeFull(encoding, body, maxCompressedBytes, pCompBody);
+    // For small max compressed size, compress directly to the final position without streaming.
+    const std::string_view body(plan.hasBodyCaptured ? pCapturedBody : (msg._data.data() + plan.oldBodyStartPos),
+                                bodySz);
+    const EncoderResult result =
+        compressionState.encodeFull(encoding, body, maxCompressedBytes, msg._data.data() + plan.bodyCompStartPos());
     if (result.hasError()) {
-      // compression failed or did not fit in maxCompressedBytes - abort compression and leave the response unmodified.
       return ConvertEncoderResultErrorToCompressResponseResult(result);
     }
     totalCompSize = result.writtenIfNoError();
   } else {
-    std::size_t totalCompCapa = std::min<std::size_t>(maxCompressedBytes, msg._data.capacity() - bodyCompStartPos);
-
-    // For larger max compressed size, we will do streaming compression with flushes, to avoid compressing more than
-    // needed in case the compression ratio is not satisfied.
-    EncoderContext* encoder = compressionState.makeContext(encoding);
-    totalCompSize = 0;
-
-    // Grows the output room for the worst case of the next encoder call, up to maxCompressedBytes only: close to the
-    // limit, the encoder gets the rest of the budget, and input left once it is used up means that the compressed body
-    // exceeds it. Aborting as soon as the worst case exceeded the budget left most bodies of one to three chunks
-    // uncompressed.
-    const auto ensureEnoughCapacity = [&msg, &totalCompSize, &totalCompCapa, &pCompBody, &body, hasBodyCaptured,
-                                       bodyCompStartPos, capturedTrailerGrowth,
-                                       maxCompressedBytes](std::size_t neededCompressedChunkCapacity) {
-      if (totalCompCapa < totalCompSize + neededCompressedChunkCapacity && totalCompCapa < maxCompressedBytes) {
-        const std::size_t newTotalCompCapa =
-            std::min(maxCompressedBytes, std::max(totalCompCapa * 2UL, totalCompSize + neededCompressedChunkCapacity));
-        const std::size_t newTotalCapacity = bodyCompStartPos + newTotalCompCapa + capturedTrailerGrowth;
-
-#ifdef AERONET_ENABLE_ADDITIONAL_MEMORY_CHECKS
-        // Temporarily extend size to cover compressed output so reallocUp preserves it.
-        const auto oldDataSz = msg._data.size();
-        msg._data.setSize(bodyCompStartPos + totalCompSize);
-#endif
-        msg.reserve(newTotalCapacity);
-#ifdef AERONET_ENABLE_ADDITIONAL_MEMORY_CHECKS
-        msg._data.setSize(oldDataSz);
-#endif
-
-        totalCompCapa = newTotalCompCapa;
-        pCompBody = msg._data.data() + bodyCompStartPos;
-        if (!hasBodyCaptured) {
-          body = msg.bodyInMemory();
-        }
-      }
-    };
-
-    // Compress body in chunks, with flushes in between, to be able to stop as soon as we exceed maxCompressedBytes
-    // without allocating too much memory at once for large bodies.
-    for (std::size_t offsetBody = 0; offsetBody < bodySz;) {
-      const std::size_t chunkSize = std::min<std::size_t>(bodySz - offsetBody, initialCompressionBufferLimit);
-
-      ensureEnoughCapacity(encoder->minEncodeChunkCapacity(chunkSize));
-      if (totalCompSize == totalCompCapa) {
-        // The budget is used up with input left: end() would write more.
-        return CompressResponseResult::ExceedsMaxRatio;
-      }
-
-      std::string_view chunk = body.substr(offsetBody, chunkSize);
-      const auto result = encoder->encodeChunk(chunk, totalCompCapa - totalCompSize, pCompBody + totalCompSize);
-      if (result.hasError()) {
-        return ConvertEncoderResultErrorToCompressResponseResult(result);
-      }
-      totalCompSize += result.writtenIfNoError();
-      assert(totalCompSize <= maxCompressedBytes);
-      // The rest of a chunk not consumed for lack of output room starts the next one, with more room.
-      offsetBody += chunkSize - chunk.size();
+    // For larger max compressed size, stream in chunks to abort early if the compression ratio is not satisfied.
+    EncoderContext* const pEncoder = compressionState.makeContext(encoding);
+    assert(pEncoder != nullptr);
+    const StreamingCompressionResult result = CompressStreamingInPlace(
+        *pEncoder, msg._data, plan, pCapturedBody, bodySz, maxCompressedBytes, initialCompressionBufferLimit);
+    if (result.status != CompressResponseResult::Compressed) {
+      return result.status;
     }
-
-    // finalization flush(es)
-    const auto endChunkSz = encoder->endChunkSize();
-    while (true) {
-      ensureEnoughCapacity(endChunkSz);
-      const EncoderResult result = encoder->end(totalCompCapa - totalCompSize, pCompBody + totalCompSize);
-      if (result.hasError()) {
-        return ConvertEncoderResultErrorToCompressResponseResult(result);
-      }
-      const std::size_t written = result.writtenIfNoError();
-      if (written == 0) {
-        // compression finished, we can proceed with this compressed body (meets compression ratio requirement)
-        break;
-      }
-      totalCompSize += written;
-      assert(totalCompSize <= maxCompressedBytes);
-    }
+    totalCompSize = result.compressedSize;
   }
 
-  // Compression succeeded at this point, we can start to move parts to their final position.
-  // We will move the HttpResponse parts from backwards to avoid overwriting data, in this order:
-  // 1) trailers
-  // 2) compressed body (only if inlined, for captured bodies the compressed body is already in its final position)
-  // 3) Double CRLF (before the compressed body)
-  // 4) (optional) new Content-Length header line (with padding if needed)
-  // 5) Content-Type header line (moved)
-  // 6) new Content-Encoding header line (added)
-  // 7) new Vary header line or value update (added or updated if needed)
-  //
-  //  For inline bodies:
-  //   [headers][content-type][content-length][CRLF][uncompressed body][trailers][<headersShift>][compressed body]
-  //  For captured bodies:
-  //   [headers][content-type][content-length][CRLF][<headersShift>][compressed body]
-  //   [uncompressed body][trailers]
-
-  auto newBodyStartPos = msg.bodyStartPos() + headersShift;
-
-  uint8_t nbDigitsContentLen = 0;
-  uint8_t contentLengthPadding = 0;
-  bool useLeadingZeroes = false;
-  if (sendContentLengthHeader) {
-    nbDigitsContentLen = ndigits(totalCompSize);
-    contentLengthPadding = static_cast<uint8_t>(nDigitsMaxCompressedSize - nbDigitsContentLen);
-    useLeadingZeroes = compressionConfig.useLeadingZeroesInContentLength;
-
-    if (!useLeadingZeroes) {
-      newBodyStartPos -= contentLengthPadding;
-    }
-  }
-
-  // Buffer layout after trailers move to their final position:
-  //  For inline bodies:
-  //   [headers][content-type][content-length][CRLF][???][trailers][???][compressed body]
-  //  For captured bodies:
-  //   [headers][content-type][content-length][CRLF][<headersShift>][compressed body][trailers]
-  //   [uncompressed body]
-
-  // The trailers must follow the compressed body at its final position.
-
-  // Move trailers first for inline bodies, since the inline source may overlap the final body area.
-  const auto newTrailersPos = newBodyStartPos + totalCompSize;
-
-  if (hasBodyCaptured) {
-    if (!useLeadingZeroes && contentLengthPadding != 0) {
-      // Captured bodies already have the compressed output in the reserved tail.
-      // If the Content-Length field is compacted, move the compressed output backwards by the amount of removed
-      // padding.
-      std::memmove(msg._data.data() + newBodyStartPos, pCompBody, totalCompSize);
-    }
-
-    if (trailersSz != 0) {
-      // Move trailers to their final position after the compressed body.
-      Copy(embeddedPayload.view().data() + bodySz, trailersSz, msg._data.data() + newTrailersPos);
-    }
-  } else {
-    if (trailersSz != 0) {
-      std::memmove(msg._data.data() + newTrailersPos, msg.trailersFlatView().data(), trailersSz);
-    }
-    // Move body to its final position (after the reserved tail and after the potential headers inserted for Vary and
-    // Content-Encoding).
-    Copy(pCompBody, totalCompSize, msg._data.data() + newBodyStartPos);
-  }
-
-  // Update body start position to the new location.
-  msg.setBodyStartPos(newBodyStartPos);
-
-  // At this point, compressed body and trailers (if exist) are in their final position, but headers are not updated yet
-  // (Content-Length, new headers for Content-Encoding and potentially Vary) and not moved yet to their final position.
-
-  // Buffer layout after compressed body move to final position (only for inline bodies, for captured bodies the
-  // compressed body is already in its final position):
-  //  [headers][content-type][content-length][CRLF][<headersShift>][compressed body][trailers]
-
-  // Write DoubleCRLF before the compressed body.
-  char* pOut = msg._data.data() + newBodyStartPos - http::DoubleCRLF.size();
-  CopyFixed<http::DoubleCRLF>(pOut);
-
-  if (sendContentLengthHeader) {
-    // Write new Content-Length, padded with zeroes as prefix if the number of chars of the actual compressed size is
-    // smaller than the number of chars of the declared max compressed size (worst case). Example:
-    //  'content-length: 0001234' if the actual compressed size is 1234 and uncompressed size had 7 digits.
-    WriteUInt(pOut - nbDigitsContentLen, totalCompSize, nbDigitsContentLen);
-    pOut -= nbDigitsContentLen;
-
-    // Prefix with zeroes if needed. Width must match the reserved upper bound (nDigitsMaxCompressedSize),
-    // the same value used to compute upperContentLengthLineLen / headersShift above.
-    if (useLeadingZeroes && contentLengthPadding != 0) {
-      std::memset(pOut - contentLengthPadding, '0', contentLengthPadding);
-      pOut -= contentLengthPadding;
-    }
-
-    // Write '\r\nContent-Length: ' just before the new Content-Length value.
-    CopyFixed<http::CRLFContentLengthHeaderSep>(pOut - http::CRLFContentLengthHeaderSep.size());
-    pOut -= http::CRLFContentLengthHeaderSep.size();
-  }
-
-  // Write '\r\nContent-Type: XXXX' just before the Content-Length line.
-  std::memmove(pOut - contentTypeLineLen, msg._data.data() + contentTypeLinePos, contentTypeLineLen);
-  pOut -= contentTypeLineLen;
-
-  // Write new '\r\nContent-Encoding: XXXX' header.
-  WriteCRLFHeader(http::ContentEncoding, contentEncodingStr, pOut - contentEncodingHeaderLineSz);
-  pOut -= contentEncodingHeaderLineSz;
-
-  // Write '\r\nVary: Accept-Encoding' if needed.
-  if (addVaryHeaderLine) {
-    pOut -= kCRLFVaryAcceptEncodingLine.size();
-    CopyFixed<kCRLFVaryAcceptEncodingLine>(pOut);
-  }
-
-  // The headers before the Content-Type line get the values inserted in them: ', Accept-Encoding' (or
-  // 'Accept-Encoding' for an empty value) appended to an existing Vary header without Accept-Encoding, and the weak
-  // prefix of a strong ETag. Both are before the Content-Type line, the body headers being the last ones.
-  HeadInsertion insertions[2];
-  std::size_t nbInsertions = 0;
-  if (needVaryAcceptEncoding && !addVaryHeaderLine) {
-    const std::string_view varyInsertion =
-        hasVaryHeader ? kVarySepAcceptEncoding : kVarySepAcceptEncoding.substr(kVaryHeaderValueSep.size());
-    insertions[nbInsertions++] = {.pos = varyResult.valueLast, .str = varyInsertion};
-  }
-  if (etagShift != 0) {
-    insertions[nbInsertions++] = {.pos = compressionHeaders.strongETagPos, .str = http::WeakETagPrefix};
-    if (nbInsertions == 2 && insertions[0].pos < insertions[1].pos) {
-      std::swap(insertions[0], insertions[1]);
-    }
-  }
-  assert(pOut == msg._data.data() + contentTypeLinePos + (addVaryHeaderLine ? 0UL : additionalVaryLen) + etagShift);
-  InsertInHead(msg._data.data(), contentTypeLinePos, std::span<const HeadInsertion>(insertions, nbInsertions));
-
-  // Finalize response metadata to reflect compression
-  msg._data.setSize(newBodyStartPos + totalCompSize + trailersSz);
+  const char* const pCapturedTrailers = plan.hasBodyCaptured ? (pCapturedBody + bodySz) : nullptr;
+  msg.setBodyStartPos(RewriteCompressedHead(msg._data, plan, totalCompSize, pCapturedTrailers));
   payloadRestorer.payload.reset();
 
   return CompressResponseResult::Compressed;

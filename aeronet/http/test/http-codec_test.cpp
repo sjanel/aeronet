@@ -43,9 +43,14 @@
 #ifdef AERONET_ENABLE_ZLIB
 #include <utility>
 
+#include "aeronet/sys-test-support.hpp"
 #include "aeronet/zlib-decoder.hpp"
 #include "aeronet/zlib-encoder.hpp"
 #include "aeronet/zlib-variant.hpp"
+
+#if AERONET_WANT_MALLOC_OVERRIDES
+#include <new>
+#endif
 #endif
 
 namespace aeronet {
@@ -1911,6 +1916,98 @@ TEST(HttpCodecCompression, UseLeadingZeroesDisabled_NoNeedToMemmove) {
   ZlibDecoder decoder(ZlibVariant::gzip);
   ASSERT_TRUE(decoder.decompressFull(resp.bodyInMemory(), /*maxDecompressedBytes=*/1UL << 20U, 32U * 1024, out));
   EXPECT_EQ(std::string_view(out), std::string_view(body));
+}
+
+TEST(HttpCodecCompression, StreamingSmallBufferGrowthPreservesCompressedBytes) {
+  CompressionConfig cfg;
+  cfg.minBytes = 16U;
+  cfg.addVaryAcceptEncodingHeader = false;
+  cfg.contentTypeAllowList.clear();
+  cfg.preferredFormats.assign(1U, Encoding::gzip);
+  cfg.maxCompressRatio = std::nextafter(1.0F, 0.0F);
+  cfg.initialCompressionBufferLimit = 32U;
+
+  CompressionState state(cfg);
+  const std::string body = test::MakeDigitsPayload(350U);
+
+  for (bool capturedBody : {false, true}) {
+    SCOPED_TRACE(Format("captured={}", capturedBody));
+    HttpResponse resp = HttpResponseTest::MakeResponse(std::string_view(), capturedBody, false, body);
+
+    ASSERT_EQ(HttpCodec::TryCompressBody(state, Encoding::gzip, resp), CompressResponseResult::Compressed);
+    EXPECT_LE(resp.capacityInlined(), 1024UL);
+    EXPECT_EQ(ParseContentLength(resp.headerValueOrEmpty(http::ContentLength)), resp.bodyInMemoryLength());
+    EXPECT_EQ(std::string_view(test::Decompress(Encoding::gzip, resp.bodyInMemory())), std::string_view(body));
+  }
+}
+
+#if AERONET_WANT_MALLOC_OVERRIDES
+TEST(HttpCodecCompression, StreamingGrowthAllocationFailureRestoresCapturedBody) {
+  CompressionConfig cfg;
+  cfg.minBytes = 16U;
+  cfg.addVaryAcceptEncodingHeader = false;
+  cfg.contentTypeAllowList.clear();
+  cfg.preferredFormats.assign(1U, Encoding::gzip);
+  cfg.maxCompressRatio = std::nextafter(1.0F, 0.0F);
+  cfg.initialCompressionBufferLimit = 32U;
+
+  CompressionState state(cfg);
+  const std::string body = test::MakeDigitsPayload(350U);
+
+  // Warm the encoder context so the failing allocations below hit TryCompressBody's buffer growth.
+  {
+    HttpResponse warmup = HttpResponseTest::MakeResponse(std::string_view(), true, false, body);
+    ASSERT_EQ(HttpCodec::TryCompressBody(state, Encoding::gzip, warmup), CompressResponseResult::Compressed);
+  }
+
+  HttpResponse resp = HttpResponseTest::MakeResponse(std::string_view(), true, true, body);
+  ASSERT_TRUE(resp.hasBodyCaptured());
+
+  // Fail the streaming growth allocation (after the initial reserve succeeds).
+  test::FailNextMalloc(1, 1);
+  EXPECT_THROW(static_cast<void>(HttpCodec::TryCompressBody(state, Encoding::gzip, resp)), std::bad_alloc);
+  test::ResetToSysMalloc();
+
+  EXPECT_TRUE(resp.hasBodyCaptured());
+  EXPECT_FALSE(resp.hasHeader(http::ContentEncoding));
+  EXPECT_EQ(resp.bodyInMemory(), body);
+  EXPECT_EQ(resp.trailerValueOrEmpty(kTrailerName), kTrailerValue);
+}
+#endif
+
+TEST(HttpCodecCompression, StreamingCapturedBodyWithTrailersKeepsTrailerCapacity) {
+  const RawChars body = test::MakeMixedPayload(2000U, 2000U);
+
+  CompressionConfig probeCfg;
+  probeCfg.minBytes = 16U;
+  probeCfg.addVaryAcceptEncodingHeader = false;
+  probeCfg.contentTypeAllowList.clear();
+  probeCfg.preferredFormats.assign(1U, Encoding::gzip);
+  probeCfg.maxCompressRatio = 0.8F;
+  CompressionState probeState(probeCfg);
+
+  HttpResponse probe(http::StatusCodeOK);
+  probe.body(std::string_view(body), http::ContentTypeApplicationOctetStream);
+  ASSERT_EQ(HttpCodec::TryCompressBody(probeState, Encoding::gzip, probe), CompressResponseResult::Compressed);
+  const std::size_t compressedSz = probe.bodyInMemoryLength();
+  ASSERT_GT(compressedSz, 64UL);
+
+  CompressionConfig cfg = probeCfg;
+  cfg.useLeadingZeroesInContentLength = true;
+  cfg.initialCompressionBufferLimit = static_cast<std::uint32_t>(compressedSz - 32U);
+  ASSERT_GT(cfg.maxCompressedBytes(body.size()), cfg.initialCompressionBufferLimit);
+  CompressionState state(cfg);
+
+  const std::string bigTrailer(2500U, 't');
+  HttpResponse resp(http::StatusCodeOK);
+  resp.body(std::string(body), http::ContentTypeApplicationOctetStream);
+  resp.trailerAddLine(kTrailerName, bigTrailer);
+  ASSERT_TRUE(resp.hasBodyCaptured());
+
+  ASSERT_EQ(HttpCodec::TryCompressBody(state, Encoding::gzip, resp), CompressResponseResult::Compressed);
+  EXPECT_LE(resp.sizeInlined(), resp.capacityInlined());
+  EXPECT_EQ(resp.trailerValueOrEmpty(kTrailerName), bigTrailer);
+  EXPECT_EQ(std::string_view(test::Decompress(Encoding::gzip, resp.bodyInMemory())), std::string_view(body));
 }
 
 #endif  // AERONET_ENABLE_ZLIB
