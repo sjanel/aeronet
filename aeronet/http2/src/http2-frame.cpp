@@ -6,12 +6,12 @@
 #include <cstring>
 #include <span>
 
+#include "aeronet/endian.hpp"
 #include "aeronet/http2-frame-types.hpp"
 #include "aeronet/http2-process-result-error-msg-strings.hpp"
 #include "aeronet/http2-process-result-error-msg.hpp"
 #include "aeronet/memory-utils.hpp"
 #include "aeronet/raw-bytes.hpp"
-#include "http2-read-write.hpp"
 
 namespace aeronet::http2 {
 
@@ -22,11 +22,11 @@ namespace aeronet::http2 {
 FrameHeader ParseFrameHeader(std::span<const std::byte> data) noexcept {
   assert(data.size() >= FrameHeader::kSize);
 
-  return {Read64BE(data.data()) & ~FrameHeader::kReservedBit, static_cast<uint8_t>(data[8])};
+  return {ReadBE<uint64_t>(data.data()) & ~FrameHeader::kReservedBit, static_cast<uint8_t>(data[8])};
 }
 
 void WriteFrameHeader(std::byte* buffer, FrameHeader header) noexcept {
-  Write64BE(buffer, header._bytes0To7);
+  WriteBE(header._bytes0To7, buffer);
   buffer[8] = static_cast<std::byte>(header._byte8);
 }
 
@@ -101,7 +101,7 @@ FrameParseResult ParseHeadersFrame(FrameHeader header, std::span<const std::byte
 
 PriorityFrame ParsePriorityFrame(std::span<const std::byte> payload) noexcept {
   PriorityFrame frame;
-  uint32_t depAndExcl = Read32BE(payload.data());
+  const uint32_t depAndExcl = ReadBE<uint32_t>(payload.data());
   frame.exclusive = (depAndExcl & 0x80000000U) != 0;
   frame.streamDependency = depAndExcl & kMaxWindowSize;
   // RFC 9113 §5.3.1: "Add one to the value to obtain a weight between 1 and 256."
@@ -117,7 +117,7 @@ FrameParseResult ParseRstStreamFrame(std::span<const std::byte> payload, RstStre
 
   static_assert(sizeof(ErrorCode) == sizeof(uint32_t), "ErrorCode must be 4 bytes (or logic below needs to change)");
 
-  out.errorCode = static_cast<ErrorCode>(Read32BE(payload.data()));
+  out.errorCode = static_cast<ErrorCode>(ReadBE<uint32_t>(payload.data()));
   return FrameParseResult::Ok;
 }
 
@@ -139,8 +139,8 @@ FrameParseResult ParseGoAwayFrame(std::span<const std::byte> payload, GoAwayFram
 
   static_assert(sizeof(ErrorCode) == sizeof(uint32_t), "ErrorCode must be 4 bytes (or logic below needs to change)");
 
-  out.lastStreamId = Read32BE(payload.data()) & kMaxWindowSize;
-  out.errorCode = static_cast<ErrorCode>(Read32BE(payload.data() + sizeof(uint32_t)));
+  out.lastStreamId = ReadBE<uint32_t>(payload.data()) & kMaxWindowSize;
+  out.errorCode = static_cast<ErrorCode>(ReadBE<uint32_t>(payload.data() + sizeof(uint32_t)));
   out.debugData = payload.subspan(2 * sizeof(uint32_t));
 
   return FrameParseResult::Ok;
@@ -151,7 +151,7 @@ FrameParseResult ParseWindowUpdateFrame(std::span<const std::byte> payload, Wind
     return FrameParseResult::FrameSizeError;
   }
 
-  out.windowSizeIncrement = Read32BE(payload.data()) & kMaxWindowSize;  // Clear reserved bit
+  out.windowSizeIncrement = ReadBE<uint32_t>(payload.data()) & kMaxWindowSize;  // Clear reserved bit
   return FrameParseResult::Ok;
 }
 
@@ -196,8 +196,7 @@ std::size_t WriteHeadersFrameWithPriority(RawBytes& buffer, uint32_t streamId, s
     depWithExcl |= 0x80000000U;
   }
 
-  Write32BE(pData, depWithExcl);
-  pData += sizeof(uint32_t);
+  pData = AppendBE(depWithExcl, pData);
 
   *pData++ = static_cast<std::byte>(weight);
   pData = Append(headerBlock.data(), headerBlock.size(), pData);
@@ -216,7 +215,7 @@ std::size_t WritePriorityFrame(RawBytes& buffer, uint32_t streamId, uint32_t str
   if (exclusive) {
     depWithExcl |= 0x80000000U;
   }
-  Write32BE(buffer.end(), depWithExcl);
+  WriteBE(depWithExcl, buffer.end());
   buffer.end()[sizeof(uint32_t)] = static_cast<std::byte>(weight);
 
   buffer.addSize(kPayloadSize);
@@ -225,7 +224,7 @@ std::size_t WritePriorityFrame(RawBytes& buffer, uint32_t streamId, uint32_t str
 
 std::size_t WriteRstStreamFrame(RawBytes& buffer, uint32_t streamId, ErrorCode errorCode) {
   const auto ret = WriteFrame(buffer, FrameType::RstStream, FrameFlags::None, streamId, sizeof(uint32_t));
-  Write32BE(buffer.end(), static_cast<uint32_t>(errorCode));
+  WriteBE(static_cast<uint32_t>(errorCode), buffer.end());
   buffer.addSize(sizeof(uint32_t));
   return ret;
 }
@@ -242,10 +241,8 @@ std::size_t WriteSettingsFrame(RawBytes& buffer, std::span<const SettingsEntry> 
 
   // Write settings entries
   for (const auto& entry : entries) {
-    Write16BE(pData, static_cast<uint16_t>(entry.id));
-    pData += sizeof(uint16_t);
-    Write32BE(pData, entry.value);
-    pData += sizeof(uint32_t);
+    pData = AppendBE(static_cast<uint16_t>(entry.id), pData);
+    pData = AppendBE(entry.value, pData);
   }
   buffer.setEnd(pData);
 
@@ -275,10 +272,8 @@ std::size_t WriteGoAwayFrame(RawBytes& buffer, uint32_t lastStreamId, ErrorCode 
   pData += FrameHeader::kSize;
 
   // Write last stream ID and error code
-  Write32BE(pData, lastStreamId);
-  pData += sizeof(uint32_t);
-  Write32BE(pData, static_cast<uint32_t>(errorCode));
-  pData += sizeof(uint32_t);
+  pData = AppendBE(lastStreamId, pData);
+  pData = AppendBE(static_cast<uint32_t>(errorCode), pData);
 
   // Write debug data
   pData = Append(reinterpret_cast<const std::byte*>(debugData.data()), debugData.size(), pData);
@@ -289,7 +284,7 @@ std::size_t WriteGoAwayFrame(RawBytes& buffer, uint32_t lastStreamId, ErrorCode 
 
 std::size_t WriteWindowUpdateFrame(RawBytes& buffer, uint32_t streamId, uint32_t windowSizeIncrement) {
   const auto ret = WriteFrame(buffer, FrameType::WindowUpdate, FrameFlags::None, streamId, sizeof(uint32_t));
-  Write32BE(buffer.end(), windowSizeIncrement & kMaxWindowSize);  // Clear reserved bit
+  WriteBE(windowSizeIncrement & kMaxWindowSize, buffer.end());  // Clear reserved bit
   buffer.addSize(sizeof(uint32_t));
   return ret;
 }

@@ -89,6 +89,11 @@ AeronetAddUnitTest(
 )
 
 AeronetAddUnitTest(
+    endian_test
+    test/endian_test.cpp
+)
+
+AeronetAddUnitTest(
     find-char_test
     test/find-char_test.cpp
 )

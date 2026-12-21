@@ -34,6 +34,8 @@ target_include_directories(aeronet_websocket
 AeronetAddUnitTest(
     sha1_test
     test/sha1_test.cpp
+    LIBRARIES
+    aeronet_tech
 )
 
 AeronetAddUnitTest(

@@ -8,6 +8,7 @@
 #include <string_view>
 
 #include "aeronet/avx2.hpp"
+#include "aeronet/endian.hpp"
 #include "aeronet/memory-utils.hpp"
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/websocket-constants.hpp"
@@ -143,8 +144,7 @@ FrameParseResult ParseFrame(std::span<const std::byte> data, std::size_t maxPayl
       result.status = FrameParseResult::Status::Incomplete;
       return result;
     }
-    // Network byte order (big-endian)
-    result.header.payloadLength = (static_cast<uint64_t>(ptr[offset]) << 8U) | static_cast<uint64_t>(ptr[offset + 1]);
+    result.header.payloadLength = ReadBE<uint16_t>(ptr + offset);
     offset += 2;
 
     // RFC 6455 §5.2: the minimal number of bytes MUST be used to encode the length
@@ -160,11 +160,7 @@ FrameParseResult ParseFrame(std::span<const std::byte> data, std::size_t maxPayl
       result.status = FrameParseResult::Status::Incomplete;
       return result;
     }
-    // Network byte order (big-endian)
-    result.header.payloadLength = 0;
-    for (std::size_t idx = 0; idx < 8; ++idx) {
-      result.header.payloadLength = (result.header.payloadLength << 8U) | static_cast<uint64_t>(ptr[offset + idx]);
-    }
+    result.header.payloadLength = ReadBE<uint64_t>(ptr + offset);
     offset += 8;
 
     // RFC 6455 §5.2: MSB must be 0 (payload length is unsigned)
@@ -417,17 +413,11 @@ inline void AppendFrameHeader(RawBytes& output, Opcode opcode, std::size_t paylo
   } else if (payloadSize <= 0xFFFFU) {
     byte1 |= kPayloadLen16;
     *pData++ = byte1;
-    // 16-bit big-endian length
-    *pData++ = static_cast<std::byte>((payloadSize >> 8U) & 0xFFU);
-    *pData++ = static_cast<std::byte>(payloadSize & 0xFFU);
+    pData = AppendBE(static_cast<uint16_t>(payloadSize), pData);
   } else {
     byte1 |= kPayloadLen64;
     *pData++ = byte1;
-    // 64-bit big-endian length
-    const uint64_t len64 = static_cast<uint64_t>(payloadSize);
-    for (int idx = 7; idx >= 0; --idx) {
-      *pData++ = static_cast<std::byte>((len64 >> static_cast<uint8_t>(idx * 8)) & 0xFFU);
-    }
+    pData = AppendBE(static_cast<uint64_t>(payloadSize), pData);
   }
 
   // Masking key (if masking)
@@ -487,12 +477,7 @@ void BuildCloseFrame(RawBytes& output, CloseCode code, std::string_view reason, 
   AppendFrameHeader(output, Opcode::Close, payloadSize, true, shouldMask, maskingKey, false, payloadSize);
 
   if (payloadSize != 0) {
-    const auto codeVal = static_cast<uint16_t>(code);
-
-    std::byte* pData = output.data() + output.size();
-
-    *pData++ = static_cast<std::byte>(static_cast<uint8_t>(codeVal >> 8U) & 0xFFU);
-    *pData++ = static_cast<std::byte>(codeVal & 0xFFU);
+    std::byte* pData = AppendBE(static_cast<uint16_t>(code), output.data() + output.size());
     pData = Append(reinterpret_cast<const std::byte*>(reason.data()), reasonLen, pData);
 
     output.setEnd(pData);
@@ -512,9 +497,7 @@ ClosePayload ParseClosePayload(std::span<const std::byte> payload) {
     result.pErrorMessage = "Close frame payload of 1 byte";
     return result;
   }
-  const auto* bytes = reinterpret_cast<const uint8_t*>(payload.data());
-  const auto code = static_cast<uint16_t>(static_cast<uint16_t>(static_cast<uint16_t>(bytes[0]) << 8U) |
-                                          static_cast<uint16_t>(bytes[1]));
+  const auto code = ReadBE<uint16_t>(payload.data());
   if (!IsValidWireCloseCode(code)) {
     result.code = CloseCode::ProtocolError;
     result.pErrorMessage = "Invalid close code";

@@ -4,11 +4,11 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <span>
 #include <type_traits>
 
 #include "aeronet/compiler-config.hpp"
+#include "aeronet/endian.hpp"
 #include "aeronet/utf8-scalar.hpp"
 #include "aeronet/websocket-constants.hpp"
 #include "aeronet/websocket-frame.hpp"
@@ -145,30 +145,10 @@ constexpr uint8_t kFourthByteSub = 0xF0U - 0x80U;
 template <bool kUnmask>
 using KernelBytes = std::conditional_t<kUnmask, uint8_t, const uint8_t>;
 
-// Loads the word at ptr with byte i in bits [8i, 8i + 8).
-template <class T>
-T LoadLittleEndian(const uint8_t* ptr) {
-  T value;
-  std::memcpy(&value, ptr, sizeof(T));
-  if constexpr (std::endian::native == std::endian::big) {
-    value = std::byteswap(value);
-  }
-  return value;
-}
-
-// Stores the word 'value' at ptr, its bits [8i, 8i + 8) at ptr + i.
-template <class T>
-void StoreLittleEndian(uint8_t* ptr, T value) {
-  if constexpr (std::endian::native == std::endian::big) {
-    value = std::byteswap(value);
-  }
-  std::memcpy(ptr, &value, sizeof(T));
-}
-
-// The masking key over 8 bytes, as a little-endian word (see LoadLittleEndian): the mask of the 8 bytes starting at a
+// The masking key over 8 bytes, as a little-endian word (see ReadLE): the mask of the 8 bytes starting at a
 // multiple of 4 from the start of the payload.
 uint64_t LittleEndianMask(MaskingKey maskingKey) {
-  const auto key = LoadLittleEndian<uint32_t>(reinterpret_cast<const uint8_t*>(&maskingKey));
+  const auto key = ReadLE<uint32_t>(reinterpret_cast<const uint8_t*>(&maskingKey));
   return key | (static_cast<uint64_t>(key) << 32U);
 }
 
@@ -178,11 +158,11 @@ constexpr uint64_t ShiftMask(uint64_t mask, std::size_t offset) noexcept {
   return std::rotr(mask, static_cast<int>((offset % kMaskingKeySize) * 8U));
 }
 
-// Loads the word 'offset' bytes after ptr as LoadLittleEndian, unmasked with 'mask' (from LittleEndianMask, ptr being
+// Loads the word 'offset' bytes after ptr as ReadLE, unmasked with 'mask' (from LittleEndianMask, ptr being
 // at a multiple of 4 from the start of the payload) if kUnmask.
 template <class T, bool kUnmask>
 T LoadWord(const uint8_t* ptr, std::size_t offset, uint64_t mask) {
-  T value = LoadLittleEndian<T>(ptr + offset);
+  T value = ReadLE<T>(ptr + offset);
   if constexpr (kUnmask) {
     value ^= static_cast<T>(ShiftMask(mask, offset));
   }
@@ -199,14 +179,14 @@ struct PartialBlock {
 // LoadPartialBlock (bytes stored twice get the same value).
 AERONET_ALWAYS_INLINE void StorePartialBlock(uint8_t* ptr, std::size_t size, PartialBlock block) {
   if (size >= 8U) {
-    StoreLittleEndian(ptr, block.low);
+    WriteLE(block.low, ptr);
     if (size != 8U) {
       // The last 8 bytes: the end of 'low', then the start of 'high'.
-      StoreLittleEndian(ptr + size - 8U, (block.low >> ((size - 8U) * 8U)) | (block.high << ((16U - size) * 8U)));
+      WriteLE((block.low >> ((size - 8U) * 8U)) | (block.high << ((16U - size) * 8U)), ptr + size - 8U);
     }
   } else if (size >= 4U) {
-    StoreLittleEndian(ptr, static_cast<uint32_t>(block.low));
-    StoreLittleEndian(ptr + size - 4U, static_cast<uint32_t>(block.low >> ((size - 4U) * 8U)));
+    WriteLE(static_cast<uint32_t>(block.low), ptr);
+    WriteLE(static_cast<uint32_t>(block.low >> ((size - 4U) * 8U)), ptr + size - 4U);
   } else if (size != 0U) {
     ptr[0] = static_cast<uint8_t>(block.low);
     ptr[size / 2] = static_cast<uint8_t>(block.low >> (size / 2U * 8U));
@@ -405,7 +385,7 @@ bool ValidateSsse3(KernelBytes<kUnmask>* ptr, std::size_t size, [[maybe_unused]]
   if constexpr (kUnmask) {
     if (rereadsLastBlock) {
       lastBlock = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + size - kBlockSize));
-      lastPrev = LoadLittleEndian<uint32_t>(ptr + size - kBlockSize - sizeof(uint32_t));
+      lastPrev = ReadLE<uint32_t>(ptr + size - kBlockSize - sizeof(uint32_t));
     }
   }
 
@@ -436,7 +416,7 @@ bool ValidateSsse3(KernelBytes<kUnmask>* ptr, std::size_t size, [[maybe_unused]]
         _mm_storeu_si128(reinterpret_cast<__m128i*>(last), input);
         prevInput = _mm_set1_epi32(static_cast<int>(lastPrev ^ lastMask));
       } else {
-        prevInput = _mm_set1_epi32(static_cast<int>(LoadLittleEndian<uint32_t>(last - sizeof(uint32_t))));
+        prevInput = _mm_set1_epi32(static_cast<int>(ReadLE<uint32_t>(last - sizeof(uint32_t))));
         input = _mm_loadu_si128(reinterpret_cast<const __m128i*>(last));
       }
     } else {
@@ -473,7 +453,7 @@ bool ValidateAvx2(KernelBytes<kUnmask>* ptr, std::size_t size, [[maybe_unused]] 
   if constexpr (kUnmask) {
     if (rereadsLastBlock) {
       lastBlock = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + size - kBlockSize));
-      lastPrev = LoadLittleEndian<uint32_t>(ptr + size - kBlockSize - sizeof(uint32_t));
+      lastPrev = ReadLE<uint32_t>(ptr + size - kBlockSize - sizeof(uint32_t));
     }
   }
 
@@ -504,7 +484,7 @@ bool ValidateAvx2(KernelBytes<kUnmask>* ptr, std::size_t size, [[maybe_unused]] 
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(last), input);
         prevInput = _mm256_set1_epi32(static_cast<int>(lastPrev ^ lastMask));
       } else {
-        prevInput = _mm256_set1_epi32(static_cast<int>(LoadLittleEndian<uint32_t>(last - sizeof(uint32_t))));
+        prevInput = _mm256_set1_epi32(static_cast<int>(ReadLE<uint32_t>(last - sizeof(uint32_t))));
         input = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(last));
       }
     } else if (remaining >= kHalfBlockSize) {
@@ -547,7 +527,7 @@ bool ValidateNeon(KernelBytes<kUnmask>* ptr, std::size_t size, [[maybe_unused]] 
   if constexpr (kUnmask) {
     if (rereadsLastBlock) {
       lastBlock = vld1q_u8(ptr + size - kBlockSize);
-      lastPrev = LoadLittleEndian<uint32_t>(ptr + size - kBlockSize - sizeof(uint32_t));
+      lastPrev = ReadLE<uint32_t>(ptr + size - kBlockSize - sizeof(uint32_t));
     }
   }
 
@@ -578,7 +558,7 @@ bool ValidateNeon(KernelBytes<kUnmask>* ptr, std::size_t size, [[maybe_unused]] 
         vst1q_u8(last, input);
         prevInput = vreinterpretq_u8_u32(vdupq_n_u32(lastPrev ^ lastMask));
       } else {
-        prevInput = vreinterpretq_u8_u32(vdupq_n_u32(LoadLittleEndian<uint32_t>(last - sizeof(uint32_t))));
+        prevInput = vreinterpretq_u8_u32(vdupq_n_u32(ReadLE<uint32_t>(last - sizeof(uint32_t))));
         input = vld1q_u8(last);
       }
     } else {
