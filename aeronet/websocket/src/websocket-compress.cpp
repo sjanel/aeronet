@@ -52,6 +52,53 @@ void RestartKeepingWindow(zstream& stream) {
   }
 }
 
+// Inflates the data of one message at the end of 'output'.
+struct MessageInflater {
+  // Inflates 'input' until its end, or until a final block ends the stream (streamEnded is then set).
+  // Returns nullptr on success, an error message otherwise.
+  const char* inflate(std::span<const std::byte> input);
+
+  zstream& stream;
+  RawBytes& output;
+  DecoderBufferManager<RawBytes> bufferManager;
+  std::size_t maxSliceSize;  // of the input given to zlib, which counts it in 32 bits
+  bool streamEnded{false};
+  bool inputLeft{false};  // some input follows the end of the stream
+};
+
+const char* MessageInflater::inflate(std::span<const std::byte> input) {
+  do {
+    const auto slice = input.first(std::min(input.size(), maxSliceSize));
+    input = input.subspan(slice.size());
+    ZSetInput(stream, reinterpret_cast<const char*>(slice.data()), static_cast<uint32_t>(slice.size()));
+
+    // The slice is inflated once zlib leaves some room in the output.
+    do {
+      // Reserves the next chunk, up to one byte beyond the limit: the decompressed size is checked below.
+      const uint32_t room = ZClampSize(bufferManager.nextReserve());
+
+      ZSetOutput(stream, reinterpret_cast<char*>(output.data() + output.size()), room);
+
+      const auto ret = ZInflate(stream, Z_NO_FLUSH);
+      if (ret == Z_STREAM_ERROR || ret == Z_DATA_ERROR || ret == Z_MEM_ERROR) {
+        return "inflate() failed";
+      }
+
+      output.addSize(room - stream.avail_out);
+
+      if (bufferManager.limitExceeded()) {
+        return "Decompressed size exceeds maximum";
+      }
+      if (ret == Z_STREAM_END) {
+        streamEnded = true;
+        inputLeft = stream.avail_in != 0 || !input.empty();
+        return nullptr;
+      }
+    } while (stream.avail_out == 0);
+  } while (!input.empty());
+  return nullptr;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -130,63 +177,33 @@ const char* WebSocketDecompressor::decompress(std::span<const std::byte> input, 
     ZInflateReset(stream);
   }
 
-  const auto feedNextSlice = [&stream, &input, maxSliceSize] {
-    const auto slice = input.first(std::min(input.size(), maxSliceSize));
-    ZSetInput(stream, reinterpret_cast<const char*>(slice.data()), static_cast<uint32_t>(slice.size()));
-    input = input.subspan(slice.size());
+  MessageInflater inflater{
+      stream,
+      output,
+      DecoderBufferManager(output, kDecompressChunkSize, maxDecompressedSize),
+      maxSliceSize,
   };
-  feedNextSlice();
-
-  DecoderBufferManager bufferManager(output, kDecompressChunkSize, maxDecompressedSize);
-
-  // The message is followed by the sync flush marker removed by the sender (0x00 0x00 0xff 0xff, RFC 7692 section
-  // 7.2.2), inflated once the message data is: it leaves the stream at a block boundary, where the next message
-  // continues it with context takeover.
-  bool trailerSet = false;
-  for (;;) {
-    // Reserves the next chunk, up to one byte beyond the limit: the decompressed size is checked below.
-    const uint32_t room = ZClampSize(bufferManager.nextReserve());
-
-    ZSetOutput(stream, reinterpret_cast<char*>(output.data() + output.size()), room);
-
-    const auto ret = ZInflate(stream, Z_NO_FLUSH);
-    if (ret == Z_STREAM_ERROR || ret == Z_DATA_ERROR || ret == Z_MEM_ERROR) {
-      return "inflate() failed";
+  if (const char* pErrorMessage = inflater.inflate(input)) {
+    return pErrorMessage;
+  }
+  if (inflater.streamEnded) {
+    // The sender ended the message with a final block (RFC 7692 §7.2.3.4): nothing of the message may follow it.
+    if (inflater.inputLeft) {
+      return "Data after the final DEFLATE block";
     }
-
-    output.addSize(room - stream.avail_out);
-
-    if (bufferManager.limitExceeded()) {
-      return "Decompressed size exceeds maximum";
+  } else {
+    // The sync flush marker removed by the sender (RFC 7692 §7.2.2) leaves the stream at a block boundary, where
+    // inflate() waits for the next block header, and where the next message continues it with context takeover.
+    // Elsewhere, the data was truncated: the rest of its last block is missing.
+    if (const char* pErrorMessage = inflater.inflate(kDeflateTrailer)) {
+      return pErrorMessage;
     }
-    if (ret == Z_STREAM_END) {
-      // The sender ended the message with a final block (RFC 7692 §7.2.3.4): nothing of the message may follow it, only
-      // a part of the trailer appended to it.
-      if (!trailerSet && (stream.avail_in != 0 || !input.empty())) {
-        return "Data after the final DEFLATE block";
-      }
-      if (!resetContext) {
-        RestartKeepingWindow(stream);
-      }
-      break;
+    if (!inflater.streamEnded && (static_cast<unsigned>(stream.data_type) & kInflateAtBlockBoundary) == 0U) {
+      return "Truncated DEFLATE data";
     }
-    if (stream.avail_out == 0) {
-      continue;  // the output is full: inflate may have more of it
-    }
-    // The input slice was inflated.
-    if (trailerSet && input.empty()) {
-      // The trailer ends the data at a block boundary, where inflate() waits for the next block header. Elsewhere, the
-      // data was truncated: the rest of its last block is missing.
-      if ((static_cast<unsigned>(stream.data_type) & kInflateAtBlockBoundary) == 0U) {
-        return "Truncated DEFLATE data";
-      }
-      break;
-    }
-    if (input.empty()) {
-      input = kDeflateTrailer;
-      trailerSet = true;
-    }
-    feedNextSlice();
+  }
+  if (inflater.streamEnded && !resetContext) {
+    RestartKeepingWindow(stream);
   }
 
   return nullptr;

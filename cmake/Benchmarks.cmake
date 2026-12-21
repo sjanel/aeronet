@@ -385,6 +385,11 @@ if(AERONET_ENABLE_WEBSOCKET)
                              LIBRARIES aeronet_websocket aeronet_tech
                              FOLDER "benchmarks/internal")
 
+  AeronetAddProjectBenchmark(websocket-handler_bench
+                             ${AERONET_BENCH_ROOT}/internal/websocket-handler_bench.cpp
+                             LIBRARIES aeronet_websocket aeronet_tech
+                             FOLDER "benchmarks/internal")
+
   # WebSocketClient against a loopback server thread streaming frames (Linux sockets).
   if(AERONET_ENABLE_HTTP_CLIENT AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     AeronetAddProjectBenchmark(websocket-client_bench

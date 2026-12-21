@@ -192,9 +192,6 @@ Goals: reduce duplicated code, split oversized multi-responsibility functions, a
 
 | Module | Target | Debt and performance-safe fix |
 | --- | --- | --- |
-| `websocket` | `websocket-deflate.cpp` (`ParseDeflateOffer()`, `ParseDeflateResponse()`) | ~50 LOC duplicated with `;`-splitting drift: unify over `http::HeaderParametersIterator` via a file-local `template <bool IsOffer>`. |
-| `websocket` | `websocket-frame.cpp` (`ParseFrame()`), `websocket-handler.cpp` (`handleDataFrame()`) | 179 LOC and 89 LOC: outline cold RSV1/extended-length parsing and fragmented/compressed reassembly (`AERONET_NOINLINE handleBufferedDataFrame()`) out of the hot 7-bit / unfragmented fast paths. |
-| `websocket` | `websocket-compress.cpp` (`WebSocketDecompressor::decompress()`) | 79 LOC with `trailerSet` mid-loop input swap and 8 exits: split into two explicit phases (payload inflate, then 4-byte trailer inflate). |
 | `web` | `js-network.cpp` (`MakeRequest()`, `Fetch()`, `OnRedirect()`) | 135 LOC (cyc 35) and overloaded `request.preflight` loop control: extract `ValidateRequestPolicy()`, `PopulateRequestHeaders()`, `ValidateFinalResponse()`, and use `enum class RedirectStatus : uint8_t` on `RedirectChain`. |
 | `web` | `js-module.cpp` (`FetchAndCompile()`, `RunInlineModule()`, `NormalizeModuleName()`) | 92 LOC + ~45 LOC duplicated QuickJS broken-map/root-error protocol: extract `FetchModuleCode()`, shared `CompileAndTrackModule()`, `FailAtRootOrStub()`, and flat `ResolveModuleTarget()`. |
 | `web` | `page.cpp` (`Page::run()`), `js-window.cpp` (`Storage` / exotic atoms) | 84-LOC `Page::run()` -> extract `finishTask()`, `runScripts()`, `drainTimers()`; ~50 LOC `Storage`/atom boilerplate -> compile-time `StorageMethod<Fn>`/`StorageGetter<Fn>` wrappers and stack `AtomKey` helper. |

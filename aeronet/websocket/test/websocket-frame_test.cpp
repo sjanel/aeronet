@@ -1140,6 +1140,22 @@ TEST_F(WebSocketFrameTest, ParsePingPayloadTooLarge) {
   EXPECT_STREQ(result.pErrorMessage, "Control frame payload too large");
 }
 
+// The extended length of a control frame is an error once received, whatever its encoding.
+TEST_F(WebSocketFrameTest, ParseControlFrameWithExtendedLength) {
+  static constexpr std::byte kPing16[]{std::byte{0x89}, std::byte{126}, std::byte{0x00}, std::byte{126}};
+  static constexpr std::byte kPing64[]{std::byte{0x89}, std::byte{127}, std::byte{0}, std::byte{0}, std::byte{0},
+                                       std::byte{0},    std::byte{0},   std::byte{1}, std::byte{0}, std::byte{0}};
+  for (const std::span<const std::byte> frame :
+       {std::span<const std::byte>(kPing16), std::span<const std::byte>(kPing64)}) {
+    for (std::size_t size = 0; size < frame.size(); ++size) {
+      EXPECT_EQ(ParseFrame(frame.first(size), kNoLimit, false).status, FrameParseResult::Status::Incomplete) << size;
+    }
+    const auto result = ParseFrame(frame, kNoLimit, false);
+    EXPECT_EQ(result.status, FrameParseResult::Status::ProtocolError);
+    EXPECT_STREQ(result.pErrorMessage, "Control frame payload too large");
+  }
+}
+
 // ============================================================================
 // Server frames must be masked validation
 // ============================================================================

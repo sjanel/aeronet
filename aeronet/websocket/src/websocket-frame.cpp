@@ -8,6 +8,7 @@
 #include <string_view>
 
 #include "aeronet/avx2.hpp"
+#include "aeronet/compiler-config.hpp"
 #include "aeronet/endian.hpp"
 #include "aeronet/memory-utils.hpp"
 #include "aeronet/raw-bytes.hpp"
@@ -45,146 +46,106 @@ std::size_t FrameHeader::headerSize() const noexcept {
   return sz;
 }
 
+namespace {
+
+// Error of a first header byte with at least one RSV bit set, or nullptr if it starts a compressed message: RSV1 is
+// only set on its first frame (RFC 7692 §6.1), and no other extension is supported.
+AERONET_NOINLINE const char* RsvBitsError(std::byte byte0, bool allowRsv1) noexcept {
+  if ((byte0 & (kRsv2Bit | kRsv3Bit)) != std::byte{0}) {
+    return "Reserved bits RSV2/RSV3 must be 0";
+  }
+  if (!allowRsv1) {
+    return "RSV1 bit set without permessage-deflate extension";
+  }
+  const auto opcode = std::bit_cast<Opcode>(byte0 & kOpcodeMask);
+  if (IsControlFrame(opcode)) {
+    return "RSV1 bit must not be set on control frames";
+  }
+  return opcode == Opcode::Continuation ? "RSV1 bit must not be set on continuation frames" : nullptr;
+}
+
+// Error of the first two bytes of a frame header, or nullptr.
+inline const char* FirstBytesError(std::byte byte0, std::byte byte1, bool isServerSide, bool allowRsv1) noexcept {
+  const bool hasRsvBits = (byte0 & (kRsv1Bit | kRsv2Bit | kRsv3Bit)) != std::byte{0};
+  if (const char* pErrorMessage = hasRsvBits ? RsvBitsError(byte0, allowRsv1) : nullptr) {
+    return pErrorMessage;
+  }
+  const std::byte rawOpcode = byte0 & kOpcodeMask;
+  if (IsReservedOpcode(rawOpcode)) {
+    return "Reserved opcode";
+  }
+  if (IsControlFrame(std::bit_cast<Opcode>(rawOpcode)) && (byte0 & kFinBit) == std::byte{0}) {
+    return "Control frames must not be fragmented";
+  }
+  // The frames of the clients must be masked, those of the servers must not.
+  if (((byte1 & kMaskBit) != std::byte{0}) != isServerSide) {
+    return isServerSide ? "Client frames must be masked" : "Server frames must not be masked";
+  }
+  return nullptr;
+}
+
+// Sets the payload length of 'result' from the 16 or 64 bits that follow the first two bytes of 'data'. Returns their
+// size, or 0 if they are incomplete or invalid (status is then set).
+inline std::size_t ParseExtendedLength(std::span<const std::byte> data, FrameParseResult& result) noexcept {
+  const bool is16Bits = (data[1] & kPayloadLenMask) == kPayloadLen16;
+  const std::size_t lengthSize = is16Bits ? sizeof(uint16_t) : sizeof(uint64_t);
+  if (data.size() < kMinFrameHeaderSize + lengthSize) {
+    return 0;  // Incomplete
+  }
+  const std::byte* pLength = data.data() + kMinFrameHeaderSize;
+  const uint64_t payloadLength = is16Bits ? ReadBE<uint16_t>(pLength) : ReadBE<uint64_t>(pLength);
+  result.header.payloadLength = payloadLength;
+
+  // RFC 6455 §5.2: the most significant bit must be 0, and the minimal number of bytes must encode the length
+  if ((payloadLength >> 63U) != 0) {
+    result.pErrorMessage = "Invalid payload length (MSB set)";
+  } else if (payloadLength < (is16Bits ? static_cast<uint64_t>(kPayloadLen16) : uint64_t{0x10000})) {
+    result.pErrorMessage = "Non-minimal extended length encoding";
+  } else if (IsControlFrame(result.header.opcode)) {
+    result.pErrorMessage = "Control frame payload too large";
+  } else {
+    return lengthSize;
+  }
+  result.status = FrameParseResult::Status::ProtocolError;
+  return 0;
+}
+
+}  // namespace
+
 FrameParseResult ParseFrame(std::span<const std::byte> data, std::size_t maxPayloadSize, bool isServerSide,
                             bool allowRsv1) {
-  FrameParseResult result;
+  FrameParseResult result;  // Incomplete
 
-  // Need at least 2 bytes for the minimal header
   if (data.size() < kMinFrameHeaderSize) {
-    result.status = FrameParseResult::Status::Incomplete;
     return result;
   }
 
-  const auto* ptr = data.data();
-
-  // Parse first byte: FIN, RSV1-3, Opcode
-  const std::byte byte0 = ptr[0];
+  // First byte: FIN, RSV1-3, Opcode. Second byte: MASK, Payload length (7 bits)
+  const std::byte byte0 = data[0];
+  const std::byte byte1 = data[1];
   result.header.fin = (byte0 & kFinBit) != std::byte{0};
   result.header.rsv1 = (byte0 & kRsv1Bit) != std::byte{0};
   result.header.rsv2 = (byte0 & kRsv2Bit) != std::byte{0};
   result.header.rsv3 = (byte0 & kRsv3Bit) != std::byte{0};
-  const std::byte rawOpcode = byte0 & kOpcodeMask;
-
-  // Validate RSV bits
-  // RSV1 is allowed when permessage-deflate is negotiated (only on data frames)
-  // RSV2 and RSV3 must always be 0 unless other extensions are negotiated
-  if (result.header.rsv2 || result.header.rsv3) {
-    result.status = FrameParseResult::Status::ProtocolError;
-    result.pErrorMessage = "Reserved bits RSV2/RSV3 must be 0";
-    return result;
-  }
-
-  // RSV1 check: allowed on data frames when permessage-deflate is active
-  if (result.header.rsv1) {
-    if (!allowRsv1) {
-      result.status = FrameParseResult::Status::ProtocolError;
-      result.pErrorMessage = "RSV1 bit set without permessage-deflate extension";
-      return result;
-    }
-    // RSV1 must not be set on control frames per RFC 7692
-    const auto opcodeVal = rawOpcode;
-    if (opcodeVal >= std::byte{0x08}) {  // Control frames
-      result.status = FrameParseResult::Status::ProtocolError;
-      result.pErrorMessage = "RSV1 bit must not be set on control frames";
-      return result;
-    }
-    // Nor on continuation frames: only the first fragment of a message tells whether it is compressed (RFC 7692 §6.1)
-    if (opcodeVal == std::byte{0x00}) {  // Opcode::Continuation
-      result.status = FrameParseResult::Status::ProtocolError;
-      result.pErrorMessage = "RSV1 bit must not be set on continuation frames";
-      return result;
-    }
-  }
-
-  // Validate opcode
-  if (IsReservedOpcode(rawOpcode)) {
-    result.status = FrameParseResult::Status::ProtocolError;
-    result.pErrorMessage = "Reserved opcode";
-    return result;
-  }
-  result.header.opcode = std::bit_cast<Opcode>(rawOpcode);
-
-  // Control frames must have FIN set
-  if (IsControlFrame(result.header.opcode) && !result.header.fin) {
-    result.status = FrameParseResult::Status::ProtocolError;
-    result.pErrorMessage = "Control frames must not be fragmented";
-    return result;
-  }
-
-  // Parse second byte: MASK, Payload length (7 bits)
-  const std::byte byte1 = ptr[1];
   result.header.masked = (byte1 & kMaskBit) != std::byte{0};
-  std::byte payloadLen7 = byte1 & kPayloadLenMask;
 
-  // Validate masking based on direction
-  if (isServerSide) {
-    // Server receiving from client: MUST be masked
-    if (!result.header.masked) {
-      result.status = FrameParseResult::Status::ProtocolError;
-      result.pErrorMessage = "Client frames must be masked";
-      return result;
-    }
-  } else {
-    // Client receiving from server: MUST NOT be masked
-    if (result.header.masked) {
-      result.status = FrameParseResult::Status::ProtocolError;
-      result.pErrorMessage = "Server frames must not be masked";
-      return result;
-    }
-  }
-
-  // Calculate header size and parse extended length
-  std::size_t headerSize = kMinFrameHeaderSize;
-  std::size_t offset = 2;
-
-  if (payloadLen7 == kPayloadLen16) {
-    // 16-bit extended length
-    headerSize += 2;
-    if (data.size() < headerSize) {
-      result.status = FrameParseResult::Status::Incomplete;
-      return result;
-    }
-    result.header.payloadLength = ReadBE<uint16_t>(ptr + offset);
-    offset += 2;
-
-    // RFC 6455 §5.2: the minimal number of bytes MUST be used to encode the length
-    if (result.header.payloadLength < static_cast<uint64_t>(kPayloadLen16)) {
-      result.status = FrameParseResult::Status::ProtocolError;
-      result.pErrorMessage = "Non-minimal extended length encoding";
-      return result;
-    }
-  } else if (payloadLen7 == kPayloadLen64) {
-    // 64-bit extended length
-    headerSize += 8;
-    if (data.size() < headerSize) {
-      result.status = FrameParseResult::Status::Incomplete;
-      return result;
-    }
-    result.header.payloadLength = ReadBE<uint64_t>(ptr + offset);
-    offset += 8;
-
-    // RFC 6455 §5.2: MSB must be 0 (payload length is unsigned)
-    if ((result.header.payloadLength >> 63U) != 0) {
-      result.status = FrameParseResult::Status::ProtocolError;
-      result.pErrorMessage = "Invalid payload length (MSB set)";
-      return result;
-    }
-
-    // RFC 6455 §5.2: the minimal number of bytes MUST be used
-    if (result.header.payloadLength <= 0xFFFF) {
-      result.status = FrameParseResult::Status::ProtocolError;
-      result.pErrorMessage = "Non-minimal extended length encoding";
-      return result;
-    }
-  } else {
-    result.header.payloadLength = static_cast<uint64_t>(payloadLen7);
-  }
-
-  // Control frames have a max payload size of 125
-  if (IsControlFrame(result.header.opcode) && result.header.payloadLength > kMaxControlFramePayload) {
+  if (const char* pErrorMessage = FirstBytesError(byte0, byte1, isServerSide, allowRsv1)) {
     result.status = FrameParseResult::Status::ProtocolError;
-    result.pErrorMessage = "Control frame payload too large";
+    result.pErrorMessage = pErrorMessage;
     return result;
+  }
+  result.header.opcode = std::bit_cast<Opcode>(byte0 & kOpcodeMask);
+
+  std::size_t headerSize = kMinFrameHeaderSize;
+  const std::byte payloadLen7 = byte1 & kPayloadLenMask;
+  if (payloadLen7 < kPayloadLen16) {
+    result.header.payloadLength = static_cast<uint64_t>(payloadLen7);
+  } else {
+    const std::size_t lengthSize = ParseExtendedLength(data, result);
+    if (lengthSize == 0) {
+      return result;
+    }
+    headerSize += lengthSize;
   }
 
   // Check against configured maximum
@@ -194,27 +155,22 @@ FrameParseResult ParseFrame(std::span<const std::byte> data, std::size_t maxPayl
     return result;
   }
 
-  // Parse masking key if present
   if (result.header.masked) {
-    headerSize += kMaskingKeySize;
-    if (data.size() < headerSize) {
-      result.status = FrameParseResult::Status::Incomplete;
+    if (data.size() < headerSize + kMaskingKeySize) {
       return result;
     }
-    std::memcpy(&result.header.maskingKey, ptr + offset, kMaskingKeySize);
-    offset += kMaskingKeySize;
+    std::memcpy(&result.header.maskingKey, data.data() + headerSize, kMaskingKeySize);
+    headerSize += kMaskingKeySize;
   }
 
   // Check if we have the complete payload
   const std::size_t totalFrameSize = headerSize + result.header.payloadLength;
   if (data.size() < totalFrameSize) {
-    result.status = FrameParseResult::Status::Incomplete;
     return result;
   }
 
-  // Frame complete!
   result.status = FrameParseResult::Status::Complete;
-  result.payload = data.subspan(offset, static_cast<std::size_t>(result.header.payloadLength));
+  result.payload = data.subspan(headerSize, static_cast<std::size_t>(result.header.payloadLength));
   result.bytesConsumed = totalFrameSize;
 
   return result;
