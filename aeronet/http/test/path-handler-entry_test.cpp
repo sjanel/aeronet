@@ -61,7 +61,17 @@ class PathHandlerEntryTest : public ::testing::Test {
   Router router;
   PathHandlerEntry entry;
 
-  void assignNormal(http::MethodBmp bmp, RequestHandler handler) { entry.assignNormalHandler(bmp, std::move(handler)); }
+  void assignNormal(http::MethodBmp bmp, RequestHandler handler) { assignNormal(entry, bmp, std::move(handler)); }
+  static void assignNormal(PathHandlerEntry& target, http::MethodBmp bmp, RequestHandler handler) {
+    target.assignNormalHandler(bmp, std::move(handler));
+  }
+
+  void assignStreaming(http::MethodBmp bmp, StreamingHandler handler) {
+    assignStreaming(entry, bmp, std::move(handler));
+  }
+  static void assignStreaming(PathHandlerEntry& target, http::MethodBmp bmp, StreamingHandler handler) {
+    target.assignStreamingHandler(bmp, std::move(handler));
+  }
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   void assignAsync(http::MethodBmp bmp, AsyncRequestHandler handler) {
@@ -501,6 +511,113 @@ TEST_F(PathHandlerEntryTest, MovePreservesNewPathConfigFields) {
   auto result = target.match(http::Method::GET, "/move-cfg-dst");
   EXPECT_EQ(result.pathConfig().requestTimeout, 500ms);
   EXPECT_EQ(result.pathConfig().maxHeaderBytes, 4096U);
+}
+
+TEST_F(PathHandlerEntryTest, AssignEmptyMethodBitmapIsNoOp) {
+  assignNormal(0U, MakeNormalHandler());
+  assignStreaming(0U, MakeStreamingHandler());
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  assignAsync(0U, MakeAsyncHandler());
+#endif
+  EXPECT_FALSE(hasAnyHandler(entry));
+}
+
+TEST_F(PathHandlerEntryTest, ConflictErrorMessagesIdentifyBothKinds) {
+  assignStreaming(static_cast<http::MethodBmp>(http::Method::POST), MakeStreamingHandler());
+  try {
+    assignNormal(http::Method::GET | http::Method::POST, MakeNormalHandler());
+    FAIL() << "Expected std::logic_error";
+  } catch (const std::logic_error& ex) {
+    EXPECT_STREQ(ex.what(), "Cannot register normal handler: streaming handler already present for path+method");
+  }
+  EXPECT_EQ(getNormalMethodBmp(entry), static_cast<http::MethodBmp>(http::Method::GET));
+  EXPECT_EQ(getStreamingMethodBmp(entry), static_cast<http::MethodBmp>(http::Method::POST));
+}
+
+TEST_F(PathHandlerEntryTest, CrossKindCopyAndMoveAssignmentReplacesExistingKind) {
+  auto& src = router.setPath(http::Method::GET, "/cross-src", MakeStreamingHandler());
+  Router target;
+  auto& dst = target.setPath(http::Method::GET, "/cross-dst", MakeNormalHandler());
+
+  dst = src;
+  EXPECT_EQ(getNormalMethodBmp(dst), 0U);
+  EXPECT_EQ(getStreamingMethodBmp(dst), static_cast<http::MethodBmp>(http::Method::GET));
+  EXPECT_EQ(target.match(http::Method::GET, "/cross-dst").handlerKind(), Router::RoutingResult::HandlerKind::Streaming);
+
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  auto& asyncSrc = router.setPath(http::Method::GET, "/cross-async-src", MakeAsyncHandler());
+  dst = asyncSrc;
+  EXPECT_EQ(getStreamingMethodBmp(dst), 0U);
+  EXPECT_EQ(getAsyncMethodBmp(dst), static_cast<http::MethodBmp>(http::Method::GET));
+  EXPECT_EQ(target.match(http::Method::GET, "/cross-dst").handlerKind(), Router::RoutingResult::HandlerKind::Async);
+#endif
+
+  auto& normalSrc = router.setPath(http::Method::GET, "/cross-move-src", MakeNormalHandler());
+  dst = std::move(normalSrc);
+  EXPECT_FALSE(hasAnyHandler(normalSrc));
+  EXPECT_EQ(getStreamingMethodBmp(dst), 0U);
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  EXPECT_EQ(getAsyncMethodBmp(dst), 0U);
+#endif
+  EXPECT_EQ(getNormalMethodBmp(dst), static_cast<http::MethodBmp>(http::Method::GET));
+  EXPECT_EQ(target.match(http::Method::GET, "/cross-dst").handlerKind(), Router::RoutingResult::HandlerKind::Request);
+}
+
+TEST_F(PathHandlerEntryTest, ThrowingCopyCleansUpAlreadyConstructedSlots) {
+  struct TrackedCallable {
+    explicit TrackedCallable(int* pLive, bool* pThrowOnCopy) noexcept : pLiveCount(pLive), pShouldThrow(pThrowOnCopy) {
+      ++(*pLiveCount);
+    }
+    TrackedCallable(const TrackedCallable& other) : pLiveCount(other.pLiveCount), pShouldThrow(other.pShouldThrow) {
+      if (*pShouldThrow) {
+        throw std::runtime_error("copy failed");
+      }
+      ++(*pLiveCount);
+    }
+    TrackedCallable(TrackedCallable&& other) noexcept : pLiveCount(other.pLiveCount), pShouldThrow(other.pShouldThrow) {
+      ++(*pLiveCount);
+    }
+    TrackedCallable& operator=(const TrackedCallable&) = delete;
+    TrackedCallable& operator=(TrackedCallable&&) = delete;
+    ~TrackedCallable() { --(*pLiveCount); }
+
+    HttpResponse operator()(const HttpRequestView&) const { return HttpResponse(http::StatusCodeOK); }
+
+    int* pLiveCount;
+    bool* pShouldThrow;
+  };
+
+  int liveCount = 0;
+  bool throwOnGet = false;
+  bool throwOnPost = false;
+
+  {
+    PathHandlerEntry src(entry);
+    assignNormal(src, static_cast<http::MethodBmp>(http::Method::GET), TrackedCallable(&liveCount, &throwOnGet));
+    assignNormal(src, static_cast<http::MethodBmp>(http::Method::POST), TrackedCallable(&liveCount, &throwOnPost));
+    ASSERT_EQ(liveCount, 2);
+
+    throwOnPost = true;
+    EXPECT_THROW(
+        {
+          const PathHandlerEntry copy(src);
+          static_cast<void>(copy);
+        },
+        std::runtime_error);
+    EXPECT_EQ(liveCount, 2);
+
+    PathHandlerEntry dst(entry);
+    assignStreaming(dst, static_cast<http::MethodBmp>(http::Method::POST), MakeStreamingHandler());
+    EXPECT_THROW(dst = src, std::runtime_error);
+    EXPECT_EQ(getNormalMethodBmp(dst), static_cast<http::MethodBmp>(http::Method::GET));
+    EXPECT_EQ(getStreamingMethodBmp(dst), 0U);
+
+    PathHandlerEntry multi(entry);
+    EXPECT_THROW(assignNormal(multi, http::Method::GET | http::Method::POST, TrackedCallable(&liveCount, &throwOnPost)),
+                 std::runtime_error);
+    EXPECT_EQ(getNormalMethodBmp(multi), static_cast<http::MethodBmp>(http::Method::GET));
+  }
+  EXPECT_EQ(liveCount, 0);
 }
 
 }  // namespace aeronet
