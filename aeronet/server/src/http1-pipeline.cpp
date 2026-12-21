@@ -96,13 +96,13 @@ struct RequestFinalizationRAII {
 };
 
 constexpr std::size_t kWaitForRequestLine = static_cast<std::size_t>(-1);
+constexpr http::MethodBmp kSpecialMethods = http::Method::OPTIONS | http::Method::CONNECT | http::Method::TRACE;
 
 // RFC 9112 §2.2: a server SHOULD ignore at least one empty line (CRLF) received before a request line - some clients
 // send one after the body of a POST request. Returns the size of the empty lines starting the input, once followed by a
 // byte that cannot start another one, or kWaitForRequestLine. Until then, they stay in the input buffer like the start
 // of a request head, bounded by maxHeaderBytes: a client sending only empty lines cannot keep its connection forever.
-// Out of line: rare, its loop would otherwise be inlined in the loop serving the requests.
-AERONET_NOINLINE std::size_t LeadingEmptyLinesSize(std::string_view input) noexcept {
+std::size_t LeadingEmptyLinesSize(std::string_view input) noexcept {
   std::string_view rest = input;
   while (rest.starts_with(http::CRLF)) {
     rest.remove_prefix(http::CRLF.size());
@@ -112,6 +112,28 @@ AERONET_NOINLINE std::size_t LeadingEmptyLinesSize(std::string_view input) noexc
     return kWaitForRequestLine;
   }
   return input.size() - rest.size();
+}
+
+// Consumes leading empty lines before a request line (RFC 9112 §2.2), advancing 'consumedBytes' and 'input'.
+// Returns true when bytes that may start a request line remain in 'input', or false when only empty lines (possibly
+// ending with a bare CR) are present so the caller should wait for more input.
+// Out of line: rare, keeps the trimming loop and branches out of the hot request loop.
+AERONET_NOINLINE bool TrimLeadingEmptyLines(std::span<char>& input, std::size_t& consumedBytes) noexcept {
+  const std::size_t emptyLinesSize = LeadingEmptyLinesSize(std::string_view(input.data(), input.size()));
+  if (emptyLinesSize == kWaitForRequestLine) {
+    if (consumedBytes != 0) {
+      // They follow a request answered by this call (some clients send one after the body of a POST request): the
+      // complete ones are consumed with it, so that an idle keep-alive connection does not keep its input buffer.
+      // Only a CR may be left, the start of another one. Received alone, they wait in the input buffer (see
+      // LeadingEmptyLinesSize()).
+      consumedBytes += input.size() - (input.size() % http::CRLF.size());
+    }
+    return false;
+  }
+  consumedBytes += emptyLinesSize;
+  input = input.subspan(emptyLinesSize);
+  assert(!input.empty());
+  return true;
 }
 
 // A response sent before the whole body was received cannot consume the request: the rest of its body would then be
@@ -170,7 +192,7 @@ bool Http1Pipeline::processRequests(ConnectionIt cnxIt) {
 bool Http1Pipeline::serveRequests(ConnectionIt cnxIt) {
   ServerContext& ctx = *_pCtx;
   ConnectionState& state = ctx.connections.connectionState(cnxIt);
-  if (state.isAnyCloseRequested() || state.tunnelPending) {
+  if (state.isAnyCloseRequested() || state.tunnelPending) [[unlikely]] {
     // The bytes still buffered (a request answered by an error, its unread body, the CONNECT request waiting for its
     // tunnel and the tunnel bytes behind it...) must not be served.
     return true;
@@ -178,7 +200,7 @@ bool Http1Pipeline::serveRequests(ConnectionIt cnxIt) {
   const NativeHandle cnxFd = cnxIt->fd();
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   if (auto* pAsyncHandlerState = state.pAsyncHandlerState();
-      pAsyncHandlerState != nullptr && pAsyncHandlerState->active) {
+      pAsyncHandlerState != nullptr && pAsyncHandlerState->active) [[unlikely]] {
     handleAsyncBodyProgress(cnxIt);
     if (pAsyncHandlerState->active || state.isAnyCloseRequested()) {
       return state.isAnyCloseRequested() || PauseReadingDuringAsyncHandler(state);
@@ -203,35 +225,25 @@ bool Http1Pipeline::serveRequests(ConnectionIt cnxIt) {
     // previous response hasn't been fully written yet, and the responses to the requests pipelined behind it would only
     // accumulate in the connection (the output batched by this call, not written yet, does not wait for the socket).
     // The reading stops too, recording the input left behind (see processRequests()).
-    if (state.isSendingFile() || (state.waitingWritable && state.hasPendingOutput())) {
+    if (state.isSendingFile() || (state.waitingWritable && state.hasPendingOutput())) [[unlikely]] {
       return true;
-    }
-    if (!input.empty() && input.front() == '\r') [[unlikely]] {
-      // A head received in part, or waiting for its body, starts with its method: these are empty lines before a
-      // request line, consumed like a request served before it.
-      assert(state.pendingRequest.headParseState == HttpRequestView::HeadParseState::None);
-      const std::size_t emptyLinesSize = LeadingEmptyLinesSize(std::string_view(input.data(), input.size()));
-      if (emptyLinesSize == kWaitForRequestLine) {
-        if (consumedInput.nbBytes != 0) {
-          // They follow a request answered by this call (some clients send one after the body of a POST request): the
-          // complete ones are consumed with it, so that an idle keep-alive connection does not keep its input buffer.
-          // Only a CR may be left, the start of another one. Received alone, they wait in the input buffer (see
-          // LeadingEmptyLinesSize()).
-          consumedInput.nbBytes += input.size() - (input.size() % http::CRLF.size());
-        }
-        break;
-      }
-      consumedInput.nbBytes += emptyLinesSize;
-      input = input.subspan(emptyLinesSize);
     }
     // All of the input was served.
     if (input.empty()) {
       break;
     }
+    if (input.front() == '\r') [[unlikely]] {
+      // A head received in part, or waiting for its body, starts with its method: these are empty lines before a
+      // request line, consumed like a request served before it.
+      assert(state.pendingRequest.headParseState == HttpRequestView::HeadParseState::None);
+      if (!TrimLeadingEmptyLines(input, consumedInput.nbBytes)) {
+        break;
+      }
+    }
     // The batched responses count as written: they will be. Checked before the header read timer of the next request
     // starts: deferred, it is served after the other ready connections, its client not being responsible for that time.
     if (ctx.config.fairnessBudgetExhausted(static_cast<std::size_t>(ctx.totalBytesWritten() - bytesWrittenAtStart) +
-                                           state.bufferedOutputBytes())) {
+                                           state.bufferedOutputBytes())) [[unlikely]] {
       ctx.io.deferInput(cnxFd, state);
       return true;
     }
@@ -244,21 +256,17 @@ bool Http1Pipeline::serveRequests(ConnectionIt cnxIt) {
     }
     // If we don't have enough bytes for the minimum request line, wait for more data, unless they can no longer start
     // one (a bare CR or LF): answered right away, like the start of a longer head, not once a timeout expires.
-    if (input.size() < http::kHttpReqLineMinLen) {
-      if (!CanStillBeValidLines(input.data(), input.data() + input.size())) [[unlikely]] {
-        ++state.requestsServed;
-        ++ctx.stats.totalRequestsServed;
-        emitSimpleError(cnxIt, http::StatusCodeBadRequest);
-      }
+    if (input.size() < http::kHttpReqLineMinLen) [[unlikely]] {
+      handleShortInput(cnxIt, state, input);
       break;
     }
 
     bool isChunked = false;
     const LoopAction headAction = readHead(cnxIt, state, input, isChunked);
-    if (headAction == LoopAction::Break) {
+    if (headAction == LoopAction::Break) [[unlikely]] {
       break;
     }
-    if (headAction == LoopAction::Continue) {
+    if (headAction == LoopAction::Continue) [[unlikely]] {
       // Answered from its head alone: its head is consumed, and the requests behind it are served (unless it announces
       // a body, the connection then closing).
       consumedInput.nbBytes += request.headSpanSize();
@@ -267,7 +275,7 @@ bool Http1Pipeline::serveRequests(ConnectionIt cnxIt) {
 
     // Route matching
     const Router::RoutingResult routingResult = ctx.router.match(request.method(), request.path());
-    if (!applyRouteLimits(cnxIt, state, routingResult)) {
+    if (!applyRouteLimits(cnxIt, state, routingResult)) [[unlikely]] {
       break;
     }
 
@@ -279,8 +287,8 @@ bool Http1Pipeline::serveRequests(ConnectionIt cnxIt) {
     // answered (interim responses, 100 Continue) the first time.
     bool found100Continue = false;
     if (!state.pendingRequest.expectationAnswered) {
-      auto optExpect = request.headerValue(http::Expect);
-      if (optExpect && handleExpectHeader(cnxIt, *optExpect, pCorsPolicy, found100Continue)) {
+      if (const auto optExpect = request.headerValue(http::Expect);
+          optExpect && handleExpectHeader(cnxIt, *optExpect, pCorsPolicy, found100Continue)) [[unlikely]] {
         // Answered without its body (an error or a final response closes the connection if it announces one): its head
         // is consumed, and the requests behind it are served.
         consumedInput.nbBytes += request.headSpanSize();
@@ -291,41 +299,21 @@ bool Http1Pipeline::serveRequests(ConnectionIt cnxIt) {
     std::size_t consumedBytes = 0;
     const BodyDecodeStatus decodeStatus =
         decodeBodyIfReady(cnxIt, input, isChunked, routingResult.pathConfig().maxBodyBytes, consumedBytes);
-    if (decodeStatus == BodyDecodeStatus::Error) {
+    if (decodeStatus == BodyDecodeStatus::Error) [[unlikely]] {
       break;
     }
     const bool bodyReady = decodeStatus == BodyDecodeStatus::Ready;
 
     ctx.maintenance.trackBodyReception(state, bodyReady);
-    if (bodyReady) {
+    if (bodyReady) [[likely]] {
       // Async handlers included: the connection takes the shared buffer over if the handler suspends.
       static constexpr bool kUsePerConnectionBodyStorage = false;
-      if (!request._body.empty() && !maybeDecompressRequestBody(cnxIt, kUsePerConnectionBodyStorage)) {
+      if (!request._body.empty() && !maybeDecompressRequestBody(cnxIt, kUsePerConnectionBodyStorage)) [[unlikely]] {
         break;
       }
       state.installAggregatedBodyBridge();
-    } else {
-#ifdef AERONET_ENABLE_ASYNC_HANDLERS
-      const bool waitForBody = routingResult.asyncRequestHandler() == nullptr;
-#else
-      static constexpr bool waitForBody = true;
-#endif
-      if (waitForBody) {
-        // Its client may wait for 100 Continue before sending its body: unless it is answered without it, 100 Continue
-        // is sent once (a body already complete with its head does not need it, RFC 9110 §10.1.1).
-        if (found100Continue) {
-          const LoopAction action = answerBeforeBody(cnxIt, state, routingResult);
-          if (action == LoopAction::Continue) {
-            continue;
-          }
-          if (action == LoopAction::Break) {
-            break;
-          }
-        }
-        // Served again once more of its body is received, without parsing its head again.
-        state.pendingRequest.headParseState = HttpRequestView::HeadParseState::WaitingForBody;
-        break;
-      }
+    } else if (!handleIncompleteBody(cnxIt, state, routingResult, found100Continue)) {
+      break;
     }
 
     RequestFinalizationRAII requestFinalizationRAII(consumedInput, consumedBytes);
@@ -333,60 +321,61 @@ bool Http1Pipeline::serveRequests(ConnectionIt cnxIt) {
     // response, wherever its request is (see serveStreamingRequest()).
     ctx.io.batchOutputOf(input.size() > consumedBytes ? &state : nullptr);
 
-    // Handle OPTIONS and TRACE per RFC 7231 §4.3
+    // Handle OPTIONS, TRACE and CONNECT per RFC 9110.
     // processSpecialMethods may insert an upstream connection and updates cnxIt if insertion invalidates it.
     // However, no need to update state because the pointer stays valid.
-    const LoopAction action =
-        processSpecialMethods(cnxIt, consumedInput.nbBytes + consumedBytes, pCorsPolicy, bodyReady);
-    if (action == LoopAction::SwitchProtocol) {
-      if (state.tunnelPending) {
-        // The CONNECT request is answered once its target is resolved and connected: the input buffer, where the
-        // request views point to, stays as is until then. The tunnel then consumes it up to the end of the request.
-        requestFinalizationRAII.consumedBytes = 0;
-        consumedInput.nbBytes = 0;
-        return true;  // stop reading
+    if (http::IsMethodSet(kSpecialMethods, request.method())) [[unlikely]] {
+      const LoopAction action =
+          processSpecialMethods(cnxIt, consumedInput.nbBytes + consumedBytes, pCorsPolicy, bodyReady);
+      if (action == LoopAction::SwitchProtocol) {
+        if (state.tunnelPending) {
+          // The CONNECT request is answered once its target is resolved and connected: the input buffer, where the
+          // request views point to, stays as is until then. The tunnel then consumes it up to the end of the request.
+          requestFinalizationRAII.consumedBytes = 0;
+          consumedInput.nbBytes = 0;
+          return true;  // stop reading
+        }
+        return state.isAnyCloseRequested();
       }
-      return state.isAnyCloseRequested();
-    }
-    if (action == LoopAction::Continue) {
-      continue;
-    }
-    if (action == LoopAction::Break) {
-      break;
+      if (action == LoopAction::Continue) {
+        continue;
+      }
+      if (action == LoopAction::Break) {
+        break;
+      }
     }
 
     const LoopAction handlerAction = callHandlers(cnxIt, state, routingResult, bodyReady);
-    if (handlerAction == LoopAction::SwitchProtocol) {
+    if (handlerAction == LoopAction::SwitchProtocol) [[unlikely]] {
       // The connection is now a WebSocket and will be handled differently
       return false;
     }
-    if (handlerAction == LoopAction::Break) {
+    if (handlerAction == LoopAction::Break) [[unlikely]] {
       break;
     }
-    if (handlerAction == LoopAction::Continue) {
+    if (handlerAction == LoopAction::Continue) [[likely]] {
       continue;
     }
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
     if (dispatchAsyncHandler(cnxIt, routingResult.sharedAsyncRequestHandler(), bodyReady, isChunked, found100Continue,
                              consumedInput.nbBytes + consumedBytes, pCorsPolicy, routingResult.postMiddlewareRange(),
-                             routingResult.pathConfig().maxBodyBytes)) {
-      if (state.pAsyncHandlerState()->active) {
-        // The request bytes are consumed by the async handler completion. With its body, along with the requests served
-        // before it: the input buffer, where its body is, must not move until then. Without, it starts the input buffer
-        // once this call returns (its head was copied), its body being received behind it.
-        requestFinalizationRAII.consumedBytes = 0;
-        if (bodyReady) {
-          consumedInput.nbBytes = 0;
-        }
-        return state.isAnyCloseRequested() || PauseReadingDuringAsyncHandler(state);
+                             routingResult.pathConfig().maxBodyBytes) &&
+        state.pAsyncHandlerState()->active) {
+      // The request bytes are consumed by the async handler completion. With its body, along with the requests served
+      // before it: the input buffer, where its body is, must not move until then. Without, it starts the input buffer
+      // once this call returns (its head was copied), its body being received behind it.
+      requestFinalizationRAII.consumedBytes = 0;
+      if (bodyReady) {
+        consumedInput.nbBytes = 0;
       }
-      // Completed right away: consumed at once with the requests pipelined around it. Serve the next one.
+      return state.isAnyCloseRequested() || PauseReadingDuringAsyncHandler(state);
     }
+    // Completed right away: consumed at once with the requests pipelined around it. Serve the next one.
 #endif
   } while (!state.isAnyCloseRequested());
 
   // Started at the last activity, before the handlers run by this call.
-  if (startedReadTimer && (state.parsingHeaders || state.waitingForBody)) {
+  if (startedReadTimer && (state.parsingHeaders || state.waitingForBody)) [[unlikely]] {
     ConnectionMaintenance::RestartReadTimer(state);
   }
   return state.isAnyCloseRequested();
@@ -570,24 +559,49 @@ AERONET_ALWAYS_INLINE Http1Pipeline::LoopAction Http1Pipeline::callHandlers(Conn
   return LoopAction::Nothing;
 }
 
-Http1Pipeline::LoopAction Http1Pipeline::answerBeforeBody(ConnectionIt cnxIt, ConnectionState& state,
-                                                          const Router::RoutingResult& routingResult) {
+void Http1Pipeline::handleShortInput(ConnectionIt cnxIt, ConnectionState& state, std::span<const char> input) {
+  if (!CanStillBeValidLines(input.data(), input.data() + input.size())) [[unlikely]] {
+    ++state.requestsServed;
+    ++_pCtx->stats.totalRequestsServed;
+    emitSimpleError(cnxIt, http::StatusCodeBadRequest);
+  }
+}
+
+bool Http1Pipeline::handleIncompleteBody(ConnectionIt cnxIt, ConnectionState& state,
+                                         const Router::RoutingResult& routingResult, bool found100Continue) {
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  if (routingResult.asyncRequestHandler() != nullptr) {
+    // Dispatched right away: the async handler runs before the body arrives (and awaits bodyAwaitable() if it needs
+    // it).
+    return true;
+  }
+#endif
+  // Its client may wait for 100 Continue before sending its body: unless it is answered without it, 100 Continue is
+  // sent once (a body already complete with its head does not need it, RFC 9110 §10.1.1).
+  if (found100Continue && answerBeforeBody(cnxIt, state, routingResult)) {
+    return false;
+  }
+  // Served again once more of its body is received, without parsing its head again.
+  state.pendingRequest.headParseState = HttpRequestView::HeadParseState::WaitingForBody;
+  return false;
+}
+
+bool Http1Pipeline::answerBeforeBody(ConnectionIt cnxIt, ConnectionState& state,
+                                     const Router::RoutingResult& routingResult) {
   // A CONNECT request is not routed: its tunnel is established once its body is received.
   if (state.request.method() != http::Method::CONNECT) {
     // Its client may send its body anyway, not waiting for 100 Continue any longer (RFC 9110 §10.1.1): a response sent
     // before it closes the connection (see CloseIfBodyPending()).
     static constexpr bool kBodyReady = false;
-    const LoopAction action = processSpecialMethods(cnxIt, 0, routingResult.corsPolicy(), kBodyReady);
-    if (action != LoopAction::Nothing) {
-      return action;
-    }
-    if (answerBeforeHandler(cnxIt, state, routingResult, kBodyReady)) {
-      return LoopAction::Continue;
+    if (processSpecialMethods(cnxIt, 0, routingResult.corsPolicy(), kBodyReady) != LoopAction::Nothing ||
+        answerBeforeHandler(cnxIt, state, routingResult, kBodyReady)) {
+      assert(state.isAnyCloseRequested());
+      return true;
     }
     state.pendingRequest.requestMiddlewareRan = true;
   }
   queue100Continue(cnxIt);
-  return LoopAction::Nothing;
+  return false;
 }
 
 void Http1Pipeline::queue100Continue(ConnectionIt cnxIt) {
@@ -833,8 +847,7 @@ void Http1Pipeline::emitHttpsRedirect(ConnectionIt cnxIt) {
 
 bool Http1Pipeline::handleExpectHeader(ConnectionIt cnxIt, std::string_view expectHeader, const CorsPolicy* pCorsPolicy,
                                        bool& found100Continue) {
-  ServerContext& ctx = *_pCtx;
-  HttpRequestView& request = ctx.connections.connectionState(cnxIt).request;
+  const HttpRequestView& request = _pCtx->connections.connectionState(cnxIt).request;
   // Parse comma-separated tokens (trim OWS). Case-insensitive comparison for 100-continue.
   for (std::size_t pos = 0; pos < expectHeader.size();) {
     const auto commaPos = expectHeader.find(',', pos);
@@ -852,81 +865,87 @@ bool Http1Pipeline::handleExpectHeader(ConnectionIt cnxIt, std::string_view expe
       found100Continue = request.version() == http::HTTP_1_1;
       continue;
     }
-    if (!ctx.callbacks.expectation) {
-      // No handler and not 100-continue -> RFC says respond 417
-      emitSimpleError(cnxIt, http::StatusCodeExpectationFailed, {});
-      return true;
-    }
-    try {
-      ExpectationResult expectationResult = ctx.callbacks.expectation(request, token);
-      switch (expectationResult.kind) {
-        case ExpectationResultKind::Reject:
-          emitSimpleError(cnxIt, http::StatusCodeExpectationFailed, {});
-          return true;
-        case ExpectationResultKind::Interim: {
-          // Emit an interim response immediately. Common case: 102 "Processing"
-          const auto status = expectationResult.interimStatus;
-          // Validate that the handler returned an informational 1xx status. 101 Switching Protocols is not an interim
-          // response: the connection would no longer speak HTTP/1.1 after it (RFC 9110 §15.2.2).
-          if (status < 100U || status >= 200U || status == http::StatusCodeSwitchingProtocols) {
-            emitSimpleError(cnxIt, http::StatusCodeInternalServerError,
-                            "Invalid interim status (must be 1xx other than 101)");
-            return true;
-          }
-          // An HTTP/1.0 client cannot receive a 1xx response (RFC 9110 §15.2): the request goes on without it.
-          if (request.version() == http::HTTP_1_0) {
-            break;
-          }
-
-          switch (status) {
-            case 100:
-              queue100Continue(cnxIt);
-              break;
-            case 102:
-              ctx.io.queueData(cnxIt, HttpMessageData(RawChars{http::HTTP11_102_PROCESSING}));
-              break;
-            default: {
-              // The reason phrase is optional, not the space before it (RFC 9112 §4).
-              static constexpr std::string_view kEmptyReasonDoubleCRLF = " \r\n\r\n";
-
-              RawChars buf(http::HTTP11SPSv.size() + 3U + kEmptyReasonDoubleCRLF.size());
-
-              char* pData = AppendFixed<http::HTTP11SPSv>(buf.data());
-              pData = writeStatusCode(pData, status);
-              pData = AppendFixed<kEmptyReasonDoubleCRLF>(pData);
-
-              buf.setEnd(pData);
-
-              ctx.io.queueData(cnxIt, HttpMessageData(std::move(buf)));
-              break;
-            }
-          }
-
-          break;
-        }
-        case ExpectationResultKind::FinalResponse:
-          // Send the provided final response immediately and skip body processing. The client may send the body that
-          // the request announces anyway (it is not required to wait for the response), which could not be told apart
-          // from the next request: the connection then closes after the response.
-          finalizeAndSendResponse(cnxIt, std::move(expectationResult.finalResponse), pCorsPolicy,
-                                  request.hasHeader(http::TransferEncoding) || !request._body.empty());
-          return true;
-
-        default:
-          assert(expectationResult.kind == ExpectationResultKind::Continue);
-          break;
-      }
-    } catch (const std::exception& ex) {
-      log::error("Exception in ExpectationHandler: {}", ex.what());
-      emitSimpleError(cnxIt, http::StatusCodeInternalServerError, {});
-      return true;
-    } catch (...) {
-      log::error("Unknown exception in ExpectationHandler");
-      emitSimpleError(cnxIt, http::StatusCodeInternalServerError, {});
+    if (handleCustomExpectationToken(cnxIt, token, pCorsPolicy)) {
       return true;
     }
   }
   return false;
+}
+
+bool Http1Pipeline::handleCustomExpectationToken(ConnectionIt cnxIt, std::string_view token,
+                                                 const CorsPolicy* pCorsPolicy) {
+  ServerContext& ctx = *_pCtx;
+  if (!ctx.callbacks.expectation) {
+    // No handler and not 100-continue -> RFC says respond 417
+    emitSimpleError(cnxIt, http::StatusCodeExpectationFailed, {});
+    return true;
+  }
+  HttpRequestView& request = ctx.connections.connectionState(cnxIt).request;
+  try {
+    ExpectationResult expectationResult = ctx.callbacks.expectation(request, token);
+    switch (expectationResult.kind) {
+      case ExpectationResultKind::Reject:
+        emitSimpleError(cnxIt, http::StatusCodeExpectationFailed, {});
+        return true;
+      case ExpectationResultKind::Interim:
+        return !emitInterimResponse(cnxIt, expectationResult.interimStatus);
+      case ExpectationResultKind::FinalResponse:
+        // Send the provided final response immediately and skip body processing. The client may send the body that
+        // the request announces anyway (it is not required to wait for the response), which could not be told apart
+        // from the next request: the connection then closes after the response.
+        finalizeAndSendResponse(cnxIt, std::move(expectationResult.finalResponse), pCorsPolicy,
+                                request.hasHeader(http::TransferEncoding) || !request._body.empty());
+        return true;
+      default:
+        assert(expectationResult.kind == ExpectationResultKind::Continue);
+        return false;
+    }
+  } catch (const std::exception& ex) {
+    log::error("Exception in ExpectationHandler: {}", ex.what());
+    emitSimpleError(cnxIt, http::StatusCodeInternalServerError, {});
+    return true;
+  } catch (...) {
+    log::error("Unknown exception in ExpectationHandler");
+    emitSimpleError(cnxIt, http::StatusCodeInternalServerError, {});
+    return true;
+  }
+}
+
+bool Http1Pipeline::emitInterimResponse(ConnectionIt cnxIt, http::StatusCode status) {
+  // Validate that the handler returned an informational 1xx status. 101 Switching Protocols is not an interim
+  // response: the connection would no longer speak HTTP/1.1 after it (RFC 9110 §15.2.2).
+  if (status < http::StatusCodeContinue || status >= http::StatusCodeOK ||
+      status == http::StatusCodeSwitchingProtocols) {
+    emitSimpleError(cnxIt, http::StatusCodeInternalServerError, "Invalid interim status (must be 1xx other than 101)");
+    return false;
+  }
+  ServerContext& ctx = *_pCtx;
+  // An HTTP/1.0 client cannot receive a 1xx response (RFC 9110 §15.2): the request goes on without it.
+  if (ctx.connections.connectionState(cnxIt).request.version() == http::HTTP_1_0) {
+    return true;
+  }
+
+  if (status == http::StatusCodeContinue) {
+    queue100Continue(cnxIt);
+    return true;
+  }
+  if (status == http::StatusCodeProcessing) {
+    ctx.io.queueData(cnxIt, HttpMessageData(RawChars{http::HTTP11_102_PROCESSING}));
+    return true;
+  }
+  // The reason phrase is optional, not the space before it (RFC 9112 §4).
+  static constexpr std::string_view kEmptyReasonDoubleCRLF = " \r\n\r\n";
+
+  RawChars buf(http::HTTP11SPSv.size() + http::StatusCodeLen + kEmptyReasonDoubleCRLF.size());
+
+  char* pData = AppendFixed<http::HTTP11SPSv>(buf.data());
+  pData = writeStatusCode(pData, status);
+  pData = AppendFixed<kEmptyReasonDoubleCRLF>(pData);
+
+  buf.setEnd(pData);
+
+  ctx.io.queueData(cnxIt, HttpMessageData(std::move(buf)));
+  return true;
 }
 
 Http1Pipeline::LoopAction Http1Pipeline::processSpecialMethods(ConnectionIt& cnxIt, std::size_t requestEnd,
