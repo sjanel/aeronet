@@ -1516,6 +1516,61 @@ TEST(HttpResponseDispatchErrors, FlushOutboundTransportNeedsWrite) {
   EXPECT_TRUE(resp.contains("needs-write")) << resp;
 }
 
+TEST(HttpResponseDispatchErrors, FlushOutboundDisableWritableFailure) {
+  test::EventLoopHookGuard hookGuard;
+  test::QueueResetGuard<decltype(test::g_write_actions)> guardWrite(test::g_write_actions);
+  test::QueueResetGuard<decltype(test::g_writev_actions)> guardWritev(test::g_writev_actions);
+  test::QueueResetGuard<decltype(test::g_on_accept_install_actions)> guardOnAccept(test::g_on_accept_install_actions);
+
+  ts.router().setDefault([](const HttpRequestView&) { return HttpResponse("disable-writable-fail"); });
+
+  // First write (queueData) hits EAGAIN -> enables writable interest (MOD #1 succeeds).
+  // Immediate flushOutbound() writes the whole response -> disables writable interest (MOD #2 fails -> closes).
+  test::g_on_accept_install_actions.push(test::AcceptInstallActions{
+      .writeActions = {},
+      .writevActions = {{-1, error::kWouldBlock}},
+      .sendfileActions = {},
+  });
+  test::PushEpollCtlAction({0, 0});
+  test::PushEpollCtlAction({-1, EIO});
+
+  const auto statsBefore = ts.server.stats();
+  test::ClientConnection client(ts.port());
+  test::sendAll(client.fd(), SimpleGetRequest("/disable-writable-fail", http::keepalive));
+
+  const auto resp = test::recvUntilClosed(client.fd(), 2000ms);
+  EXPECT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
+  EXPECT_TRUE(resp.contains("disable-writable-fail")) << resp;
+  EXPECT_EQ(ts.server.stats().epollModFailures, statsBefore.epollModFailures + 1U);
+}
+
+TEST(HttpResponseDispatchErrors, FlushOutboundEnableWritableFailure) {
+  test::EventLoopHookGuard hookGuard;
+  test::QueueResetGuard<decltype(test::g_write_actions)> guardWrite(test::g_write_actions);
+  test::QueueResetGuard<decltype(test::g_writev_actions)> guardWritev(test::g_writev_actions);
+  test::QueueResetGuard<decltype(test::g_on_accept_install_actions)> guardOnAccept(test::g_on_accept_install_actions);
+
+  ts.router().setDefault([](const HttpRequestView&) { return HttpResponse("enable-writable-fail"); });
+
+  // Two pipelined requests batch the first response without enabling writable interest, then flushOutbound() writes
+  // them together: hitting EAGAIN makes flushOutbound() call enableWritableInterest() (MOD fails -> drops and closes).
+  test::g_on_accept_install_actions.push(test::AcceptInstallActions{
+      .writeActions = {},
+      .writevActions = {{-1, error::kWouldBlock}},
+      .sendfileActions = {},
+  });
+  test::PushEpollCtlAction({-1, EIO});
+
+  const auto statsBefore = ts.server.stats();
+  test::ClientConnection client(ts.port());
+  const std::string pipelined =
+      SimpleGetRequest("/enable-writable-1", http::keepalive) + SimpleGetRequest("/enable-writable-2", http::keepalive);
+  test::sendAll(client.fd(), pipelined);
+
+  EXPECT_TRUE(test::WaitForPeerClose(client.fd(), 2000ms));
+  EXPECT_EQ(ts.server.stats().epollModFailures, statsBefore.epollModFailures + 1U);
+}
+
 // =============================================================================
 // Connection close after TLS handshake finalization
 // =============================================================================

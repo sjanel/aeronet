@@ -278,7 +278,6 @@ std::size_t ConnectionIo::writeOutput(ConnectionIt cnxIt, TransportHint& want) {
 bool ConnectionIo::flushOutbound(ConnectionIt cnxIt) {
   ServerContext& ctx = *_pCtx;
   ++ctx.stats.flushCycles;
-  TransportHint want = TransportHint::None;
   ConnectionState& state = ctx.connections.connectionState(cnxIt);
 
   const NativeHandle fd = cnxIt->fd();
@@ -299,10 +298,12 @@ bool ConnectionIo::flushOutbound(ConnectionIt cnxIt) {
     if (state.outQueue.empty()) {
       break;
     }
+    TransportHint want = TransportHint::None;
     const std::size_t written = writeOutput(cnxIt, want);
     if (want == TransportHint::Error) {
       break;
     }
+    assert(want != TransportHint::WriteReady || !state.outQueue.empty());
     if (!state.isSendingFile() && (written == 0 || want != TransportHint::None)) {
       // The socket is not writable (anymore). Wait for the writable event (enabled below) instead of retrying, which
       // would block the whole event loop for as long as the peer does not read.
@@ -317,8 +318,7 @@ bool ConnectionIo::flushOutbound(ConnectionIt cnxIt) {
       state.protocolHandler->getPendingOutputFragments(fragments);
       assert(!fragments.empty());
 
-      const auto [written, stepWant] = state.transportWrite(fragments);
-      want = stepWant;
+      const auto [written, want] = state.transportWrite(fragments);
       ctx.stats.totalBytesWrittenFlush += written;
       if (written != 0) {
         state.protocolHandler->onOutputWritten(written);
@@ -333,6 +333,7 @@ bool ConnectionIo::flushOutbound(ConnectionIt cnxIt) {
         break;
       }
       if (want != TransportHint::None || written == 0) {
+        assert(want != TransportHint::WriteReady || state.protocolHandler->hasPendingOutput());
         break;
       }
     }
@@ -346,31 +347,25 @@ bool ConnectionIo::flushOutbound(ConnectionIt cnxIt) {
     state.lastActivity = std::max(state.lastActivity, ctx.connections.now);
   }
 
-  if (state.hasPendingOutput() && !state.waitingWritable && !enableWritableInterest(cnxIt)) {
-    return httpOutputWritten;
-  }
+  const bool hasPendingOutput = state.hasPendingOutput();
+  const bool outputDrained =
+      !hasPendingOutput && !state.isSendingFile() && (!state.isTunneling() || state.tunnelOrFileBuffer.empty());
 
-  // Determine if we can drop EPOLLOUT: only when no buffered data AND no handshake wantWrite pending.
-  if (!state.isSendingFile() && !state.hasPendingOutput() && state.waitingWritable &&
-      (state.tlsEstablished || state.transport.handshakeDone()) &&
-      (!state.isTunneling() || state.tunnelOrFileBuffer.empty()) && disableWritableInterest(cnxIt) &&
-      state.isAnyCloseRequested()) {
-    return httpOutputWritten;
-  }
-  resumeInputIfOutputDrained(fd, state);
-  // Clear writable interest if no buffered data and transport no longer needs write progress.
-  // (We do not call handshakePending() here because ConnStateInternal does not expose it; transport has that.)
-  if (!state.hasPendingOutput() && !state.isSendingFile() &&
-      (!state.isTunneling() || state.tunnelOrFileBuffer.empty())) {
-    const bool transportNeedsWrite = !state.tlsEstablished && want == TransportHint::WriteReady;
-    if (transportNeedsWrite) {
-      if (!state.waitingWritable && !enableWritableInterest(cnxIt)) {
-        return httpOutputWritten;  // failure logged
-      }
-    } else if (state.waitingWritable) {
-      disableWritableInterest(cnxIt);
+  if (hasPendingOutput) {
+    if (!state.waitingWritable && !enableWritableInterest(cnxIt)) {
+      return httpOutputWritten;
+    }
+  } else if (outputDrained) {
+    // Output is drained (any TransportHint::WriteReady left bytes unwritten, handled above): drop writable interest.
+    if (state.waitingWritable && !disableWritableInterest(cnxIt)) {
+      return httpOutputWritten;
+    }
+    if (state.isAnyCloseRequested()) {
+      return httpOutputWritten;
     }
   }
+
+  resumeInputIfOutputDrained(fd, state);
   return httpOutputWritten;
 }
 
