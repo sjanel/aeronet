@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/endian.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/memory-utils-sv.hpp"
 #include "aeronet/raw-chars.hpp"
@@ -109,18 +110,18 @@ void SpanRecord::start(std::string_view name, uint64_t traceIdHigh, uint64_t tra
 
   char* pData = otlp::AppendVarint(otlp::kSpanTraceId, _fields.data());
   *pData++ = static_cast<char>(otlp::kTraceIdSize);
-  pData = otlp::AppendLittleEndian(traceIdHigh, pData);
-  pData = otlp::AppendLittleEndian(traceIdLow, pData);
+  pData = AppendLE(traceIdHigh, pData);
+  pData = AppendLE(traceIdLow, pData);
   pData = otlp::AppendVarint(otlp::kSpanSpanId, pData);
   *pData++ = static_cast<char>(otlp::kSpanIdSize);
-  pData = otlp::AppendLittleEndian(spanId, pData);
+  pData = AppendLE(spanId, pData);
   pData = AppendLengthDelimited(otlp::kSpanName, name, pData);
   pData = otlp::AppendVarint(otlp::kSpanKind, pData);
   *pData++ = static_cast<char>(otlp::kSpanKindInternal);
   pData = otlp::AppendVarint(otlp::kSpanStartTimeUnixNano, pData);
-  pData = otlp::AppendLittleEndian(startUnixNs, pData);
+  pData = AppendLE(startUnixNs, pData);
   pData = otlp::AppendVarint(otlp::kSpanFlags, pData);
-  pData = otlp::AppendLittleEndian(otlp::kSpanFlagsSampled, pData);
+  pData = AppendLE(otlp::kSpanFlagsSampled, pData);
 
   _fields.setEnd(pData);
 }
@@ -173,7 +174,7 @@ void SpanRecord::end() noexcept {
       _startUnixNs + static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count());
   _fields.ensureAvailableCapacityExponential(kSpanEndFieldsSize);
   char* pos = otlp::AppendVarint(otlp::kSpanEndTimeUnixNano, _fields.end());
-  _fields.setEnd(otlp::AppendLittleEndian(endUnixNs, pos));
+  _fields.setEnd(AppendLE(endUnixNs, pos));
   _pRecorder->endSpan(*this);
 }
 

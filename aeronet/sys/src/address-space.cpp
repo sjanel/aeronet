@@ -16,6 +16,7 @@
 
 #include "aeronet/cctype.hpp"
 #include "aeronet/char-hexadecimal-converter.hpp"
+#include "aeronet/endian.hpp"
 #include "aeronet/socket-ops.hpp"
 #include "aeronet/string-equal-ignore-case.hpp"
 
@@ -44,11 +45,6 @@ constexpr Ipv4Block kIpv4Blocks[]{
     {0x00000000U, 0xFF000000U, AddressSpace::Local},     // 0.0.0.0/8
 };
 
-// The 4 bytes at 'bytes' as an IPv4 address in host order (network order in memory).
-constexpr uint32_t Ipv4At(const unsigned char* bytes) noexcept {
-  return (uint32_t{bytes[0]} << 24U) | (uint32_t{bytes[1]} << 16U) | (uint32_t{bytes[2]} << 8U) | uint32_t{bytes[3]};
-}
-
 constexpr AddressSpace Ipv4AddressSpace(uint32_t addr) noexcept {
   for (const Ipv4Block& block : kIpv4Blocks) {
     if ((addr & block.mask) == block.prefix) {
@@ -65,7 +61,7 @@ AddressSpace Ipv6AddressSpace(const unsigned char* bytes) noexcept {
   static constexpr unsigned char kIpv4Mapped[kPrefixSize]{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
   static constexpr unsigned char kNat64[kPrefixSize]{0, 0x64, 0xFF, 0x9B, 0, 0, 0, 0, 0, 0, 0, 0};
   if (std::memcmp(bytes, kIpv4Mapped, kPrefixSize) == 0 || std::memcmp(bytes, kNat64, kPrefixSize) == 0) {
-    return Ipv4AddressSpace(Ipv4At(bytes + kPrefixSize));
+    return Ipv4AddressSpace(ReadBE<uint32_t>(bytes + kPrefixSize));
   }
   // ::1/128 (loopback) and ::/128 (unspecified)
   static constexpr unsigned char kZeros[15]{};
@@ -145,9 +141,7 @@ constexpr bool ParseIpv4(std::string_view host, uint32_t& address) noexcept {
 AddressSpace AddressSpaceOf(const sockaddr& addr) noexcept {
   if (addr.sa_family == AF_INET) {
     const auto& ipv4 = reinterpret_cast<const sockaddr_in&>(addr);
-    unsigned char bytes[4];
-    std::memcpy(bytes, &ipv4.sin_addr, sizeof(bytes));
-    return Ipv4AddressSpace(Ipv4At(bytes));
+    return Ipv4AddressSpace(ReadBE<uint32_t>(reinterpret_cast<const unsigned char*>(&ipv4.sin_addr)));
   }
   if (addr.sa_family == AF_INET6) {
     return Ipv6AddressSpace(reinterpret_cast<const sockaddr_in6&>(addr).sin6_addr.s6_addr);

@@ -3,7 +3,6 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 
 // Protobuf wire encoding (https://protobuf.dev/programming-guides/encoding/) of the OTLP messages written by aeronet
 // itself: the spans (see SpanRecord) and the headers of their batches (see SpanBatchHeader).
@@ -82,16 +81,6 @@ constexpr char* AppendPaddedVarint32(uint32_t value, char* pDest) noexcept {
   }
   *pDest++ = static_cast<char>(value);
   return pDest;
-}
-
-// Writes the little endian bytes of value at pDest (fixed32, fixed64). Returns the end of the written bytes.
-template <class T>
-char* AppendLittleEndian(T value, char* pDest) noexcept {
-  if constexpr (std::endian::native == std::endian::big) {
-    value = std::byteswap(value);
-  }
-  std::memcpy(pDest, &value, sizeof(value));
-  return pDest + sizeof(value);
 }
 
 }  // namespace aeronet::tracing::detail::otlp

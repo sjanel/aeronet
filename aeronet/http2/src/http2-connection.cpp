@@ -12,6 +12,7 @@
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/concatenated-headers.hpp"
+#include "aeronet/endian.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-headers-view.hpp"
 #include "aeronet/http-message-data.hpp"
@@ -36,7 +37,6 @@
 #include "aeronet/tracing/tracer.hpp"
 #include "aeronet/vector.hpp"
 #include "http2-frame-type-str.hpp"
-#include "http2-read-write.hpp"
 
 #ifndef NDEBUG
 #include "aeronet/string-trim.hpp"
@@ -1632,8 +1632,8 @@ Http2Connection::ProcessResult Http2Connection::handleSettingsFrame(FrameHeader 
 
   for (std::size_t idx = 0; idx < numEntries; ++idx) {
     const std::byte* entry = payload.data() + (idx * 6);
-    const SettingsParameter id = static_cast<SettingsParameter>(Read16BE(entry));
-    const uint32_t value = Read32BE(entry + 2);
+    const SettingsParameter id = static_cast<SettingsParameter>(ReadBE<uint16_t>(entry));
+    const uint32_t value = ReadBE<uint32_t>(entry + 2);
 
     switch (id) {
       case SettingsParameter::HeaderTableSize:

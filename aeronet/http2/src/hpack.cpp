@@ -14,6 +14,7 @@
 
 #include "aeronet/city-hash.hpp"
 #include "aeronet/compiler-config.hpp"
+#include "aeronet/endian.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-header-view.hpp"
 #include "aeronet/http-header.hpp"
@@ -23,7 +24,6 @@
 #include "aeronet/reserved-headers.hpp"
 #include "aeronet/toupperlower.hpp"
 #include "http2-header-is-valid.hpp"
-#include "http2-read-write.hpp"
 
 namespace aeronet::http2 {
 
@@ -658,12 +658,13 @@ char* DecodeHuffman(std::span<const std::byte> data, char* out) noexcept {
     }
     // The whole string fits in the window. Its 1 to 7 bytes are read from overlapping loads instead of a loop.
     const std::size_t size = data.size();
-    const uint64_t bytes = size >= sizeof(uint32_t)
-                               ? (static_cast<uint64_t>(Read32BE(pIn)) << 32U) |
-                                     (static_cast<uint64_t>(Read32BE(pEnd - sizeof(uint32_t))) << (64U - (8U * size)))
-                               : (static_cast<uint64_t>(pIn[0]) << 56U) |
-                                     (static_cast<uint64_t>(pIn[size / 2]) << (56U - (8U * (size / 2)))) |
-                                     (static_cast<uint64_t>(pEnd[-1]) << (64U - (8U * size)));
+    const uint64_t bytes =
+        size >= sizeof(uint32_t)
+            ? (static_cast<uint64_t>(ReadBE<uint32_t>(pIn)) << 32U) |
+                  (static_cast<uint64_t>(ReadBE<uint32_t>(pEnd - sizeof(uint32_t))) << (64U - (8U * size)))
+            : (static_cast<uint64_t>(pIn[0]) << 56U) |
+                  (static_cast<uint64_t>(pIn[size / 2]) << (56U - (8U * (size / 2)))) |
+                  (static_cast<uint64_t>(pEnd[-1]) << (64U - (8U * size)));
     nbBits = static_cast<uint32_t>(8U * size);
     window = ~bytes & (~uint64_t{0} << (64U - nbBits));
     pIn = pEnd;
@@ -675,12 +676,12 @@ char* DecodeHuffman(std::span<const std::byte> data, char* out) noexcept {
     const auto nbBytesLeft = static_cast<std::size_t>(pEnd - pIn);
     if (nbBytesLeft >= sizeof(uint64_t)) {
       assert(nbBits <= 63U);
-      window |= ~Read64BE(pIn) >> nbBits;
+      window |= ~ReadBE<uint64_t>(pIn) >> nbBits;
       pIn += (63U - nbBits) >> 3U;
       nbBits |= 56U;
     } else if (nbBytesLeft != 0) {
       assert(nbBits <= 63U);
-      window |= (~Read64BE(pEnd - sizeof(uint64_t)) << (64U - (8U * nbBytesLeft))) >> nbBits;
+      window |= (~ReadBE<uint64_t>(pEnd - sizeof(uint64_t)) << (64U - (8U * nbBytesLeft))) >> nbBits;
       const uint32_t nbBytesRead = std::min(static_cast<uint32_t>(nbBytesLeft), (63U - nbBits) >> 3U);
       pIn += nbBytesRead;
       nbBits += 8U * nbBytesRead;
@@ -1554,7 +1555,7 @@ std::size_t EncodeHuffmanIfShorter(std::string_view str, std::byte* out) noexcep
   // of pending bits are kept: there is no branch depending on the lengths of the codes.
   // Returns whether the Huffman string may still be shorter.
   const auto writePendingBits = [&] {
-    Write64BE(pOut, bits << (64U - nbPendingBits));
+    WriteBE(bits << (64U - nbPendingBits), pOut);
     pOut += nbPendingBits >> 3U;
     nbPendingBits &= 7U;
     return pOut < pOutLimit;

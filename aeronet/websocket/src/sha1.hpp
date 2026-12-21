@@ -23,6 +23,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "aeronet/endian.hpp"
+
 namespace aeronet {
 
 /// Raw 20-byte SHA-1 digest
@@ -210,10 +212,7 @@ inline void SHA1::transform(uint32_t block[kBlockInts]) noexcept {
 
 inline void SHA1::bufferToBlock(uint32_t block[kBlockInts]) const noexcept {
   for (std::size_t idx = 0; idx < kBlockInts; ++idx) {
-    block[idx] = static_cast<uint32_t>(static_cast<unsigned char>(_buffer[(4 * idx) + 3])) |
-                 static_cast<uint32_t>(static_cast<unsigned char>(_buffer[(4 * idx) + 2])) << 8U |
-                 static_cast<uint32_t>(static_cast<unsigned char>(_buffer[(4 * idx) + 1])) << 16U |
-                 static_cast<uint32_t>(static_cast<unsigned char>(_buffer[(4 * idx) + 0])) << 24U;
+    block[idx] = ReadBE<uint32_t>(_buffer + (4 * idx));
   }
 }
 
@@ -266,13 +265,9 @@ inline Sha1Digest SHA1::final() noexcept {
   block[kBlockInts - 2] = static_cast<uint32_t>(totalBits >> 32U);
   transform(block);
 
-  // Convert digest to bytes (big-endian)
   Sha1Digest result;
   for (std::size_t idx = 0; idx < 5; ++idx) {
-    result.data[(idx * 4) + 0] = static_cast<char>((_digest[idx] >> 24U) & 0xFFU);
-    result.data[(idx * 4) + 1] = static_cast<char>((_digest[idx] >> 16U) & 0xFFU);
-    result.data[(idx * 4) + 2] = static_cast<char>((_digest[idx] >> 8U) & 0xFFU);
-    result.data[(idx * 4) + 3] = static_cast<char>(_digest[idx] & 0xFFU);
+    WriteBE(_digest[idx], result.data + (idx * 4));
   }
 
   reset();
