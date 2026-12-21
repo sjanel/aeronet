@@ -61,33 +61,47 @@ class PathHandlerEntryTest : public ::testing::Test {
   Router router;
   PathHandlerEntry entry;
 
+  // Registers the staged handlers in target, as the router does.
+  static void take(PathHandlerEntry& target, PathHandlerEntry& staged) {
+    target.checkHandlerKinds(staged);
+    target.takeHandlers(staged);
+  }
+
   void assignNormal(http::MethodBmp bmp, RequestHandler handler) { assignNormal(entry, bmp, std::move(handler)); }
   static void assignNormal(PathHandlerEntry& target, http::MethodBmp bmp, RequestHandler handler) {
-    target.assignNormalHandler(bmp, std::move(handler));
+    PathHandlerEntry staged;
+    staged.assignNormalHandler(bmp, std::move(handler));
+    take(target, staged);
   }
 
   void assignStreaming(http::MethodBmp bmp, StreamingHandler handler) {
     assignStreaming(entry, bmp, std::move(handler));
   }
   static void assignStreaming(PathHandlerEntry& target, http::MethodBmp bmp, StreamingHandler handler) {
-    target.assignStreamingHandler(bmp, std::move(handler));
+    PathHandlerEntry staged;
+    staged.assignStreamingHandler(bmp, std::move(handler));
+    take(target, staged);
   }
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   void assignAsync(http::MethodBmp bmp, AsyncRequestHandler handler) {
-    entry.assignAsyncHandler(bmp, std::move(handler));
+    PathHandlerEntry staged;
+    staged.assignAsyncHandler(bmp, std::move(handler));
+    take(entry, staged);
   }
 #endif
 
 #ifdef AERONET_ENABLE_WEBSOCKET
-  static void assignWebSocketEndpoint(PathHandlerEntry& entry) {
-    entry.assignWebSocketEndpoint(WebSocketEndpoint::WithCallbacks({
+  static void assignWebSocketEndpoint(PathHandlerEntry& target) {
+    PathHandlerEntry staged;
+    staged.assignWebSocketEndpoint(WebSocketEndpoint::WithCallbacks({
         .onMessage = {},
         .onPing = {},
         .onPong = {},
         .onClose = {},
         .onError = {},
     }));
+    take(target, staged);
   }
 #endif
 
@@ -530,7 +544,7 @@ TEST_F(PathHandlerEntryTest, ConflictErrorMessagesIdentifyBothKinds) {
   } catch (const std::logic_error& ex) {
     EXPECT_STREQ(ex.what(), "Cannot register normal handler: streaming handler already present for path+method");
   }
-  EXPECT_EQ(getNormalMethodBmp(entry), static_cast<http::MethodBmp>(http::Method::GET));
+  EXPECT_EQ(getNormalMethodBmp(entry), 0U);
   EXPECT_EQ(getStreamingMethodBmp(entry), static_cast<http::MethodBmp>(http::Method::POST));
 }
 
@@ -615,7 +629,7 @@ TEST_F(PathHandlerEntryTest, ThrowingCopyCleansUpAlreadyConstructedSlots) {
     PathHandlerEntry multi(entry);
     EXPECT_THROW(assignNormal(multi, http::Method::GET | http::Method::POST, TrackedCallable(&liveCount, &throwOnPost)),
                  std::runtime_error);
-    EXPECT_EQ(getNormalMethodBmp(multi), static_cast<http::MethodBmp>(http::Method::GET));
+    EXPECT_EQ(getNormalMethodBmp(multi), 0U);
   }
   EXPECT_EQ(liveCount, 0);
 }

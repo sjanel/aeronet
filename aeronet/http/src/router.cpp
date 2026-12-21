@@ -25,6 +25,7 @@
 #include "aeronet/path-handler-entry.hpp"
 #include "aeronet/path-handlers.hpp"
 #include "aeronet/path-param-capture.hpp"
+#include "aeronet/route-group.hpp"
 #include "aeronet/router-config.hpp"
 
 #ifdef AERONET_ENABLE_WEBSOCKET
@@ -159,11 +160,8 @@ PathHandlerEntry& Router::setPath(http::Method method, std::string_view path, As
 
 #ifdef AERONET_ENABLE_WEBSOCKET
 PathHandlerEntry& Router::setWebSocket(std::string_view path, WebSocketEndpoint endpoint) {
-  endpoint.config.validate();
-  PathHandlerEntry& entry = setPathInternal({}, path, std::move(endpoint));
   // An endpoint is reached by its upgrade request, a GET, which only supportedMethods() reports (no handler).
-  _routesMethodBmp |= static_cast<http::MethodBmp>(http::Method::GET);
-  return entry;
+  return setPathInternal(static_cast<http::MethodBmp>(http::Method::GET), path, std::move(endpoint));
 }
 #endif
 
@@ -810,8 +808,8 @@ Router::RadixNode* Router::insertRoute(std::string_view path, Route&& route, boo
   }
 }
 
-PathHandlerEntry& Router::setPathInternal(http::MethodBmp methods, std::string_view path,
-                                          HandlerVariant handlerVariant) {
+PathHandlerEntry& Router::setPathInternal(http::MethodBmp methods, std::string_view path, HandlerVariant handlerVariant,
+                                          const RouteGroup* pGroup) {
   const bool pathHasTrailingSlash = MayNormalizeHasTrailingSlash(_config.trailingSlashPolicy, path);
 
   Route parsed = ParsePattern(path);
@@ -821,6 +819,39 @@ PathHandlerEntry& Router::setPathInternal(http::MethodBmp methods, std::string_v
   } else {
     parsed.hasNoSlashRegistered = true;
   }
+
+  // The handlers are built apart and taken last: if anything throws, none of them is reachable.
+  PathHandlerEntry staged;
+  std::visit(
+      [&staged, methods](auto&& handler) {
+        using T = std::decay_t<decltype(handler)>;
+        if constexpr (std::is_same_v<T, RequestHandler>) {
+          if (!handler) {
+            throw std::invalid_argument("Cannot set empty RequestHandler");
+          }
+          staged.assignNormalHandler(methods, std::forward<decltype(handler)>(handler));
+        } else if constexpr (std::is_same_v<T, StreamingHandler>) {
+          if (!handler) {
+            throw std::invalid_argument("Cannot set empty StreamingHandler");
+          }
+          staged.assignStreamingHandler(methods, std::forward<decltype(handler)>(handler));
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+        } else if constexpr (std::is_same_v<T, AsyncRequestHandler>) {
+          if (!handler) {
+            throw std::invalid_argument("Cannot set empty AsyncRequestHandler");
+          }
+          staged.assignAsyncHandler(methods, std::forward<decltype(handler)>(handler));
+#endif
+#ifdef AERONET_ENABLE_WEBSOCKET
+        } else if constexpr (std::is_same_v<T, WebSocketEndpoint>) {
+          handler.config.validate();
+          staged.assignWebSocketEndpoint(std::forward<decltype(handler)>(handler));
+#endif
+        } else {
+          static_assert(false, "Non-exhaustive visitor!");
+        }
+      },
+      std::move(handlerVariant));
 
   PathHandlerEntry* pEntry;
   if (isLiteralOnly) {
@@ -846,51 +877,14 @@ PathHandlerEntry& Router::setPathInternal(http::MethodBmp methods, std::string_v
     pEntry = &pNode->handlers;
   }
 
-  try {
-    std::visit(
-        [pEntry, methods, path](auto&& handler) {
-          using T = std::decay_t<decltype(handler)>;
-          if constexpr (std::is_same_v<T, RequestHandler>) {
-            if (!handler) {
-              throw std::invalid_argument("Cannot set empty RequestHandler");
-            }
-            if ((pEntry->_normalMethodBmp & methods) != 0) {
-              log::warn("Overwriting existing path handler for {}", path);
-            }
-            pEntry->assignNormalHandler(methods, std::forward<decltype(handler)>(handler));
-          } else if constexpr (std::is_same_v<T, StreamingHandler>) {
-            if (!handler) {
-              throw std::invalid_argument("Cannot set empty StreamingHandler");
-            }
-            if ((pEntry->_streamingMethodBmp & methods) != 0) {
-              log::warn("Overwriting existing streaming path handler for {}", path);
-            }
-            pEntry->assignStreamingHandler(methods, std::forward<decltype(handler)>(handler));
-#ifdef AERONET_ENABLE_ASYNC_HANDLERS
-          } else if constexpr (std::is_same_v<T, AsyncRequestHandler>) {
-            if (!handler) {
-              throw std::invalid_argument("Cannot set empty AsyncRequestHandler");
-            }
-            if ((pEntry->_asyncMethodBmp & methods) != 0) {
-              log::warn("Overwriting existing async path handler for {}", path);
-            }
-            pEntry->assignAsyncHandler(methods, std::forward<decltype(handler)>(handler));
-#endif
-#ifdef AERONET_ENABLE_WEBSOCKET
-          } else if constexpr (std::is_same_v<T, WebSocketEndpoint>) {
-            pEntry->assignWebSocketEndpoint(std::forward<decltype(handler)>(handler));
-#endif
-          } else {
-            static_assert(false, "Non-exhaustive visitor!");
-          }
-        },
-        std::move(handlerVariant));
-  } catch (...) {
-    // A handler of another kind already registered for a method is detected method by method: the methods before it
-    // are registered.
-    _routesMethodBmp |= pEntry->handlerMethodBmp();
-    throw;
+  pEntry->checkHandlerKinds(staged);
+  if ((pEntry->handlerMethodBmp() & staged.handlerMethodBmp()) != 0) {
+    log::warn("Overwriting existing path handler for {}", path);
   }
+  if (pGroup != nullptr) {
+    pGroup->applyGroupConfig(*pEntry);
+  }
+  pEntry->takeHandlers(staged);
 
   _routesMethodBmp |= methods;
   return *pEntry;

@@ -1364,8 +1364,12 @@ TEST_F(RouterTest, SupportedMethodsAreTheMethodsOfAllTheRoutes) {
   EXPECT_THROW(router.setPath(http::Method::PUT, "/other/{id}", StreamingHandler{}), std::invalid_argument);
   EXPECT_EQ(router.supportedMethods(), kRoutesMethods);
 
-  // A handler of another kind is detected method by method: DELETE is registered before the conflict on PATCH.
+  // A conflict on one method (PATCH) registers none of them.
   EXPECT_THROW(router.setPath(http::Method::DELETE | http::Method::PATCH, "/items/{id}", OkHandler), std::logic_error);
+  ASSERT_EQ(router.allowedMethods("/items/42"), static_cast<http::MethodBmp>(http::Method::PATCH));
+  EXPECT_EQ(router.supportedMethods(), kRoutesMethods);
+
+  router.setPath(http::Method::DELETE, "/items/{id}", OkHandler);
   ASSERT_EQ(router.allowedMethods("/items/42"), http::Method::DELETE | http::Method::PATCH);
   static constexpr http::MethodBmp kAllRoutesMethods = kRoutesMethods | http::Method::DELETE;
   EXPECT_EQ(router.supportedMethods(), kAllRoutesMethods);

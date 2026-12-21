@@ -58,7 +58,7 @@ A path starts with `/` and is split into segments at each `/`. Empty segments (`
 
 **Literal braces.** `{{` and `}}` stand for literal `{` and `}`.
 
-`setPath()` throws `std::invalid_argument` on an invalid pattern: a path not starting with `/`, an empty segment, an unterminated `{`, two consecutive parameters, an invalid parameter name, mixed named and unnamed parameters, or a pattern conflicting with an existing wildcard route. Registering a streaming handler for a method that already has a synchronous one, or the reverse, throws `std::logic_error`.
+`setPath()` throws `std::invalid_argument` on an invalid pattern: a path not starting with `/`, an empty segment, an unterminated `{`, two consecutive parameters, an invalid parameter name, mixed named and unnamed parameters, or a pattern conflicting with an existing wildcard route. Registering a streaming handler for a method that already has a synchronous one, or the reverse, throws `std::logic_error`. When `setPath()` throws, it registers none of its methods.
 
 ### Matching order
 
@@ -133,7 +133,7 @@ auto admin = api.group("/admin");  // /api/v1/admin/..., inherits the options an
 admin.setPath(http::Method::DELETE, "/cache", [](const HttpRequestView&) { return HttpResponse(204); });
 ```
 
-A group applies its options when a route is registered through it, so set them before registering routes. Options set on a route afterwards override the group's. A group does not own the router, which must outlive it.
+A group applies its options when a route is registered through it, before its handler becomes reachable, so set them before registering routes. Options set on a route afterwards override the group's. A group does not own the router, which must outlive it.
 
 ## Per-route options
 
@@ -178,6 +178,7 @@ An update is applied by the event loop at its next iteration (immediately when t
 ## Tests
 
 - Patterns, constraints, wildcard, escapes, trailing slashes, and precedence: [router_test.cpp](../../aeronet/http/test/router_test.cpp).
+- Route groups, and registrations that throw: [route-group_test.cpp](../../aeronet/http/test/route-group_test.cpp).
 - Per-route timeouts, not pushed back by the body and ending with a streamed response: `HttpContentLength.PerRouteTimeout*` in [tests/http-additional_test.cpp](../../tests/http-additional_test.cpp), and the `HttpRouteTimeout` tests in [tests/http-core_test.cpp](../../tests/http-core_test.cpp).
 - Per-route limits capped by the server limits, and following their changes: `ClampConfigs*` in [router_test.cpp](../../aeronet/http/test/router_test.cpp), `GlobalLimitsUpdateAppliesToRoutes` and `RouteLimitAboveGlobalLimitIsCapped` in [tests/http-routing_test.cpp](../../tests/http-routing_test.cpp).
 - End-to-end routing, `404` / `405`, and trailing slash redirects, their `Location` included (`HttpTrailingSlash.RedirectLocation*`): [tests/http-routing_test.cpp](../../tests/http-routing_test.cpp), and over HTTP/1.1 and HTTP/2: [tests/http-protocol-parity_test.cpp](../../tests/http-protocol-parity_test.cpp).

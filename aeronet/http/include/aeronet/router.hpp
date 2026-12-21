@@ -350,6 +350,8 @@ class Router {
   void printTree(std::ostream& os) const;
 
  private:
+  friend class RouteGroup;
+
   // Part of a segment pattern (either literal text or a parameter placeholder)
   struct SegmentPart {
     enum class Kind : std::uint8_t { Literal, Param };
@@ -444,7 +446,9 @@ class Router {
                                       >;
 #endif
 
-  PathHandlerEntry& setPathInternal(http::MethodBmp methods, std::string_view path, HandlerVariant handlerVariant);
+  // Registers the handler with the options of pGroup, if any. If it throws, none of the methods is registered.
+  PathHandlerEntry& setPathInternal(http::MethodBmp methods, std::string_view path, HandlerVariant handlerVariant,
+                                    const RouteGroup* pGroup = nullptr);
 
   // Compile a route pattern and extract param names, wildcard flag, etc.
   // Returns information needed to build the radix tree.
