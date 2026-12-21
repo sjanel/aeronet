@@ -1442,6 +1442,20 @@ TEST(ResponseParserDecompress, NoContentEncodingPassesThrough) {
   EXPECT_FALSE(resp.headerValue(http::OriginalEncodedLengthHeaderName));
 }
 
+// A Content-Encoding without value names no coding: the body and the header are kept as received.
+TEST(ResponseParserDecompress, EmptyContentEncodingPassesThrough) {
+  Decode decode;
+  Http1ResponseParser parser(decode.bodyBuf);
+  parser.reset(false);
+  parser.setDecodeContext(decode.ctx());
+  HttpResponse resp;
+  EXPECT_EQ(ParseCopy(parser, LengthFramed("", "hello"), false, resp, kMaxResponseBytes),
+            Http1ResponseParser::Status::Complete);
+  EXPECT_EQ(resp.bodyInMemory(), "hello");
+  EXPECT_EQ(resp.headerValue(http::ContentEncoding), std::optional<std::string_view>(""));
+  EXPECT_FALSE(resp.headerValue(http::OriginalEncodingHeaderName));
+}
+
 TEST(ResponseParserDecompress, IdentityEncodingPassesThroughAndDropsHeader) {
   Decode decode;
   Http1ResponseParser parser(decode.bodyBuf);

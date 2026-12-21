@@ -23,7 +23,6 @@
 #include "aeronet/http-client-config.hpp"
 #include "aeronet/http-client-error.hpp"
 #include "aeronet/http-client.hpp"
-#include "aeronet/http-codec.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-headers-view.hpp"
 #include "aeronet/http-message-common.hpp"
@@ -49,7 +48,7 @@
 #include "aeronet/timedef.hpp"
 #include "aeronet/transport-result.hpp"
 #include "aeronet/transport.hpp"
-#include "http1-response-parser.hpp"
+#include "buffered-body.hpp"
 #include "transport-io.hpp"
 
 namespace aeronet::http2::internal {
@@ -119,6 +118,7 @@ class Http2ClientEngine : private EventSink {
     _finalHeadersSeen = false;
     _responseComplete = false;
     _streamingBody = false;
+    _hasContentEncoding = false;
     _headRequest = headRequest;
     return _streamId;
   }
@@ -140,6 +140,9 @@ class Http2ClientEngine : private EventSink {
   // our side when the server responded before the request body was fully uploaded (RFC 9113 §8.1).
   [[nodiscard]] bool responseComplete() const noexcept { return _responseComplete || _streamClosed; }
   [[nodiscard]] std::string_view contentType() const noexcept { return _contentType; }
+  // Whether the body of the final response has a Content-Encoding. The one of a response without content describes the
+  // content that a GET would receive.
+  [[nodiscard]] bool codedBody() const noexcept { return _hasContentEncoding && !_bodyless; }
 
   [[nodiscard]] HttpClientErrc failureErrc() const noexcept {
     switch (_failure) {
@@ -495,6 +498,8 @@ class Http2ClientEngine : private EventSink {
       if (const auto [ptr, err] = std::from_chars(pBeg, pEnd, length); err != std::errc{} || ptr != pEnd) {
         return true;
       }
+    } else if (name == http::ContentEncoding) {
+      _hasContentEncoding = true;
     }
     ::aeronet::internal::HttpResponseAccess::HeaderAddLineUnchecked(*_resp, LowerAsciiKey{name}, value);
     return true;
@@ -627,12 +632,13 @@ class Http2ClientEngine : private EventSink {
   uint32_t _minReadChunkBytes;
   Failure _failure{Failure::None};
   bool _streamClosed{false};
-  bool _headersSeen{false};       // a response HEADERS block (interim or final) was received
-  bool _finalHeadersSeen{false};  // a non-interim (>= 200) response HEADERS block was received
-  bool _responseComplete{false};  // END_STREAM received for the response (see responseComplete())
-  bool _streamingBody{false};     // the body of the response goes to _streamer (see streamingBody())
-  bool _headRequest{false};       // the in-flight request is a HEAD
-  bool _bodyless{false};          // the final response has no content, whatever its content-length
+  bool _headersSeen{false};         // a response HEADERS block (interim or final) was received
+  bool _finalHeadersSeen{false};    // a non-interim (>= 200) response HEADERS block was received
+  bool _responseComplete{false};    // END_STREAM received for the response (see responseComplete())
+  bool _streamingBody{false};       // the body of the response goes to _streamer (see streamingBody())
+  bool _headRequest{false};         // the in-flight request is a HEAD
+  bool _bodyless{false};            // the final response has no content, whatever its content-length
+  bool _hasContentEncoding{false};  // the final response has a content-encoding line
   bool _goAwayReceived{false};
 };
 
@@ -663,12 +669,211 @@ bool ClientConnection::prepareForReuse(Transport& transport, NativeHandle fd) {
   return _type == Type::Http2 && _h2->prepareForReuse(transport, fd);
 }
 
+// The stream of one exchange: sends the request, awaits the response, then closes the stream. The methods sending the
+// request return the error of a request that cannot be sent, a failure of the client. The I/O errors, which may tell
+// that the server closed the connection, are kept apart in ioError().
+class ClientConnection::Http2Exchange {
+ public:
+  using Engine = http2::internal::Http2ClientEngine;
+
+  Http2Exchange(HttpClient& client, Engine& engine, Transport& transport, NativeHandle fd, const HttpRequest& req,
+                uint32_t streamId, SteadyClock::time_point ioDeadline, bool& requestSent) noexcept
+      : _client(client),
+        _engine(engine),
+        _transport(transport),
+        _req(req),
+        _requestSent(requestSent),
+        _ioDeadline(ioDeadline),
+        _fd(fd),
+        _streamId(streamId),
+        _endStreamSent(req.bodyLength() == 0) {}
+
+  [[nodiscard]] HttpClientErrc ioError() const noexcept { return _ioError; }
+
+  // Send the head of the request (plus the preface / housekeeping frames), its body, then its trailers. The response is
+  // read as it arrives whenever the transport makes the upload wait (see flushOutput()). Once complete, an early
+  // response (RFC 9113 §8.1: the server answers before the whole request was uploaded) stops the upload, like a failure
+  // of the exchange: finalizeStream() aborts the leftover half-open stream.
+  [[nodiscard]] HttpClientErrc sendRequest() {
+    HttpClientErrc err = sendRequestHead();
+    if (err == HttpClientErrc::noError) {
+      err = sendRequestBody();
+    }
+    if (err == HttpClientErrc::noError && _req.trailersSize() != 0 && ongoing()) {
+      err = sendRequestTrailers();
+    }
+    return err;
+  }
+
+  // Pump frames until the response is fully received (or the exchange fails). Its first bytes take a round trip at
+  // least: the first read waits for them.
+  void awaitResponse() {
+    for (bool awaitInput = true; ongoing(); awaitInput = false) {
+      // Flush housekeeping frames first (WINDOW_UPDATE for received DATA, SETTINGS ack) so a server
+      // streaming a large response is never stalled on flow control.
+      flush();
+      if (_ioError == HttpClientErrc::noError) {
+        read(awaitInput);
+      }
+    }
+  }
+
+  // Close the stream of an exchange without I/O error, detached from the engine so that the callbacks fired here have
+  // nothing to touch, then flush the last frames so that the pooled connection is clean: returns whether it is, which
+  // never affects the response. `streamErr` is the failure confined to the stream, if any.
+  // A stream that did not close through the frame-receive path needs explicit closure. A failed one is reset, which
+  // stops the response (RST_STREAM with PROTOCOL_ERROR for a malformed one, CANCEL otherwise): the DATA the server sent
+  // meanwhile is ignored when it arrives. Otherwise, finalize a stream whose final END_STREAM went out through the
+  // send path (via HEADERS, the last DATA frame, or the trailing HEADERS block), or abort the still-open half with
+  // RST_STREAM(NO_ERROR) -- an early response left the upload unfinished (RFC 9113 §8.1). All keep the pooled
+  // connection's active-stream accounting exact.
+  [[nodiscard]] bool finalizeStream(HttpClientErrc streamErr) {
+    if (!_engine.streamClosed()) {
+      http2::Http2Connection& conn = _engine.conn();
+      if (streamErr != HttpClientErrc::noError) {
+        conn.sendRstStream(_streamId, _engine.failure() == Engine::Failure::Malformed ? http2::ErrorCode::ProtocolError
+                                                                                      : http2::ErrorCode::Cancel);
+      } else if (_endStreamSent) {
+        conn.finalizeSendClosedStream(_streamId);
+      } else {
+        conn.sendRstStream(_streamId, http2::ErrorCode::NoError);
+      }
+    }
+    flush();
+    return _ioError == HttpClientErrc::noError;
+  }
+
+ private:
+  // Whether the response is still to receive, without any failure.
+  [[nodiscard]] bool ongoing() const noexcept {
+    return _ioError == HttpClientErrc::noError && _engine.failure() == Engine::Failure::None &&
+           !_engine.responseComplete();
+  }
+
+  void flush() { _ioError = _engine.flushOutput(_client, _transport, _fd, _ioDeadline, _requestSent); }
+
+  void read(bool awaitInput) { _ioError = _engine.readAndProcess(_client, _transport, _fd, _ioDeadline, awaitInput); }
+
+  [[nodiscard]] HttpClientErrc sendRequestHead() {
+    // The global headers of the configuration are already part of the request (see HttpClient::makeRequest()): they
+    // are not added again, so that a header removed from the request (Authorization on a redirect to another origin,
+    // for instance) is not sent. The cookies of the jar are sent besides the Cookie header of the request, if any.
+    const http2::ErrorCode err = _engine.conn().sendRequestHeaders(
+        _streamId, _req.method(), _req.isTlsRequest(), _req.target(), _req.hostHeaderValue(),
+        HeadersView(_req.headersFlatView()), _endStreamSent, _client.requestCookies());
+    if (err != http2::ErrorCode::NoError) {
+      log::error("HTTP/2 client: cannot open stream {} to {} ({})", _streamId, _req.originKey(), ErrorCodeName(err));
+      return HttpClientErrc::connectionClosed;
+    }
+    flush();
+    return HttpClientErrc::noError;
+  }
+
+  // Send the body under send flow control. It is either held in memory (inlined or captured) or a captured file, read
+  // in flow-control-bounded chunks (never fully materialized in memory).
+  [[nodiscard]] HttpClientErrc sendRequestBody() {
+    http2::Http2Connection& conn = _engine.conn();
+    const std::size_t bodyLen = _req.bodyLength();
+    const FilePayload* const pFilePayload = _req.filePayloadPtr();
+    const std::string_view body = _req.bodyInMemory();  // empty for a file
+    // The trailers ride in a trailing HEADERS block that carries END_STREAM (RFC 9113 §8.1): it is then held back.
+    const bool hasTrailers = _req.trailersSize() != 0;
+    std::size_t bodyOff = 0;
+    while (bodyOff < bodyLen && ongoing()) {
+      const std::size_t window = _engine.sendWindow(_streamId);
+      if (window == 0) {
+        // Flow-control stall: pump the connection until the server grants more window. The frames that its frames call
+        // for (SETTINGS and PING ACKs, WINDOW_UPDATE for the DATA of an early response) go out first: its credit may
+        // wait for them, like the one of a server window below 65535, which applies once the SETTINGS are acknowledged.
+        if (conn.hasPendingOutput()) {
+          flush();
+        } else {
+          read(/*awaitInput=*/false);
+        }
+        continue;
+      }
+      const std::size_t chunkSize = std::min({
+          bodyLen - bodyOff,
+          window,
+          http2::internal::kMaxDataBytesPerFlush,
+          static_cast<std::size_t>(conn.peerSettings().maxFrameSize),
+      });
+      const bool endStream = bodyOff + chunkSize == bodyLen && !hasTrailers;
+      const bool sent = pFilePayload != nullptr ? sendFileChunk(*pFilePayload, bodyOff, chunkSize, endStream)
+                                                : sendChunk(body.substr(bodyOff, chunkSize), endStream);
+      if (!sent) {
+        return HttpClientErrc::writeError;
+      }
+      _endStreamSent = endStream;
+      bodyOff += chunkSize;
+      flush();
+    }
+    return HttpClientErrc::noError;
+  }
+
+  [[nodiscard]] bool sendChunk(std::string_view chunk, bool endStream) {
+    return dataSent(_engine.conn().sendData(_streamId, std::as_bytes(std::span<const char>(chunk.data(), chunk.size())),
+                                            endStream));
+  }
+
+  [[nodiscard]] bool sendFileChunk(const FilePayload& filePayload, std::size_t bodyOff, std::size_t chunkSize,
+                                   bool endStream) {
+    const auto [pData, err] = _engine.conn().sendDataInline(_streamId, chunkSize, endStream);
+    if (!dataSent(err)) {
+      return false;
+    }
+    // The DATA frame header already declares chunkSize payload bytes: a short read (file truncated under us) or an
+    // I/O error would leave stale buffer bytes in that frame. Fail before it is flushed - the connection is then
+    // dropped along with its unsent output.
+    const std::size_t fileOff = filePayload.offset + bodyOff;
+    if (filePayload.file.readAt(std::span<std::byte>(pData, chunkSize), fileOff) != chunkSize) {
+      log::error("HTTP/2 client: reading request file body on stream {} failed (offset={}, remaining={})", _streamId,
+                 fileOff, filePayload.length - bodyOff);
+      return false;
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool dataSent(http2::ErrorCode err) const {
+    if (err != http2::ErrorCode::NoError) {
+      log::error("HTTP/2 client: sending DATA on stream {} failed ({})", _streamId, ErrorCodeName(err));
+      return false;
+    }
+    return true;
+  }
+
+  // Send the trailers once the whole body has gone out.
+  [[nodiscard]] HttpClientErrc sendRequestTrailers() {
+    const http2::ErrorCode err =
+        _engine.conn().sendRequestHeaders(_streamId, _req.method(), _req.isTlsRequest(), {}, {},
+                                          HeadersView(_req.trailersFlatView()), /*endStream=*/true);
+    if (err != http2::ErrorCode::NoError) {
+      log::error("HTTP/2 client: sending trailers on stream {} failed ({})", _streamId, ErrorCodeName(err));
+      return HttpClientErrc::writeError;
+    }
+    _endStreamSent = true;
+    flush();
+    return HttpClientErrc::noError;
+  }
+
+  HttpClient& _client;
+  Engine& _engine;
+  Transport& _transport;
+  const HttpRequest& _req;
+  bool& _requestSent;
+  SteadyClock::time_point _ioDeadline;
+  NativeHandle _fd;
+  uint32_t _streamId;
+  HttpClientErrc _ioError{HttpClientErrc::noError};
+  bool _endStreamSent;  // our side of the stream is closed, through HEADERS, DATA, or trailers (see finalizeStream())
+};
+
 HttpClientResult ClientConnection::exchangeForHttp2(HttpClient& client, Transport& transport, NativeHandle fd,
                                                     const HttpRequest& req, SteadyClock::time_point ioDeadline,
                                                     bool& requestSent) {
+  using Failure = http2::internal::Http2ClientEngine::Failure;
   assert(_h2 != nullptr);
   auto& engine = *_h2;
-  auto& conn = engine.conn();
   const HttpClientConfig& config = client.config();
   _keepAlive = false;
   _unanswered = Unanswered::No;
@@ -676,194 +881,54 @@ HttpClientResult ClientConnection::exchangeForHttp2(HttpClient& client, Transpor
   // Fresh connection: queue the client connection preface (magic + SETTINGS + connection WINDOW_UPDATE);
   // no-op on a pooled connection. The preface bytes ride the same flush as the first HEADERS frame, and
   // the request is sent without waiting for the server's SETTINGS (RFC 9113 §3.4).
-  conn.sendClientPreface();
+  engine.conn().sendClientPreface();
 
   RawChars& bodyBuf = client.responseBuffer();
   bodyBuf.clear();  // reuse the buffer's allocation across requests
 
   HttpResponse resp;
   ResponseStreamer& streamer = client._streamer;
-  const bool isHead = req.method() == http::Method::HEAD;
   const uint32_t streamId =
-      engine.beginExchange(resp, bodyBuf, config.maxResponseBytes, isHead, streamer.active() ? &streamer : nullptr);
-
-  // The request body is either held in memory (inlined or captured) or a captured file payload streamed
-  // from disk. Both expose their total length through bodyLength(); a file body is read into the client's
-  // reusable scratch buffer in flow-control-bounded chunks below (never fully materialized in memory).
-  const bool isFileBody = req.hasBodyFile();
-  const std::size_t bodyLen = req.bodyLength();
-  const std::string_view body = isFileBody ? std::string_view{} : req.bodyInMemory();
-  const FilePayload* filePayload = isFileBody ? req.filePayloadPtr() : nullptr;
-
-  // Request trailers (RFC 9113 §8.1) ride in a trailing HEADERS block that carries END_STREAM. When they
-  // are present, END_STREAM must be withheld from the initial HEADERS and from the final DATA frame so the
-  // stream stays open until the trailers are shipped. endStreamSent tracks whether our send side was closed
-  // (through HEADERS, DATA, or trailers) so the post-exchange cleanup below chooses finalize vs RST_STREAM.
-  bool endStreamSent = bodyLen == 0;
-
-  const auto method = req.method();
-  const bool isTlsRequest = req.isTlsRequest();
-  const std::string_view target = req.target();
-  const std::string_view authority = req.hostHeaderValue();
-
-  // The global headers of the configuration are already part of the request (see HttpClient::makeRequest()): they
-  // are not added again, so that a header removed from the request (Authorization on a redirect to another origin,
-  // for instance) is not sent. The cookies of the jar are sent besides the Cookie header of the request, if any.
-  const auto headersErr =
-      conn.sendRequestHeaders(streamId, method, isTlsRequest, target, authority, HeadersView(req.headersFlatView()),
-                              endStreamSent, client.requestCookies());
-  if (headersErr != http2::ErrorCode::NoError) {
-    log::error("HTTP/2 client: cannot open stream {} to {} ({})", streamId, req.originKey(), ErrorCodeName(headersErr));
+      engine.beginExchange(resp, bodyBuf, config.maxResponseBytes, req.method() == http::Method::HEAD,
+                           streamer.active() ? &streamer : nullptr);
+  Http2Exchange exchange(client, engine, transport, fd, req, streamId, ioDeadline, requestSent);
+  if (const HttpClientErrc sendErr = exchange.sendRequest(); sendErr != HttpClientErrc::noError) {
     engine.endExchange();
-    return std::unexpected(HttpClientErrc::connectionClosed);
+    return std::unexpected(sendErr);
   }
-
-  const bool hasTrailers = req.trailersSize() != 0;
-
-  // Ship the request head (plus preface / housekeeping frames), then the body under send flow control. The response
-  // is read as it arrives whenever the transport makes the upload wait (see flushOutput()). Once complete, an early
-  // response (RFC 9113 §8.1: the server answers before the whole request was uploaded) stops the upload; the leftover
-  // half-open stream is aborted below.
-  HttpClientErrc ioRes = engine.flushOutput(client, transport, fd, ioDeadline, requestSent);
-  std::size_t bodyOff = 0;
-  while (ioRes == HttpClientErrc::noError && bodyOff < bodyLen &&
-         engine.failure() == http2::internal::Http2ClientEngine::Failure::None && !engine.responseComplete()) {
-    const std::size_t window = engine.sendWindow(streamId);
-    if (window == 0) {
-      // Flow-control stall: pump the connection until the server grants more window. The frames that its frames call
-      // for (SETTINGS and PING ACKs, WINDOW_UPDATE for the DATA of an early response) go out first: its credit may wait
-      // for them, like the one of a server window below 65535, which applies once the SETTINGS are acknowledged.
-      ioRes = conn.hasPendingOutput() ? engine.flushOutput(client, transport, fd, ioDeadline, requestSent)
-                                      : engine.readAndProcess(client, transport, fd, ioDeadline, /*awaitInput=*/false);
-      continue;
-    }
-    const std::size_t chunkSize = std::min({
-        bodyLen - bodyOff,
-        window,
-        http2::internal::kMaxDataBytesPerFlush,
-        static_cast<std::size_t>(conn.peerSettings().maxFrameSize),
-    });
-    // Hold END_STREAM back for the trailing HEADERS block when trailers follow the body.
-    const bool endStream = (bodyOff + chunkSize == bodyLen) && !hasTrailers;
-    if (isFileBody) {
-      const auto [pData, err] = conn.sendDataInline(streamId, chunkSize, endStream);
-      if (err != http2::ErrorCode::NoError) {
-        log::error("HTTP/2 client: sending DATA on stream {} failed ({})", streamId, ErrorCodeName(err));
-        engine.endExchange();
-        return std::unexpected(HttpClientErrc::writeError);
-      }
-      const std::size_t nread =
-          filePayload->file.readAt(std::span<std::byte>(pData, chunkSize), filePayload->offset + bodyOff);
-
-      // The DATA frame header already declares chunkSize payload bytes: a short read (file truncated under us) or an
-      // I/O error would leave stale buffer bytes in that frame. Fail before it is flushed - the connection is then
-      // dropped along with its unsent output.
-      if (nread != chunkSize) {
-        log::error("HTTP/2 client: reading request file body on stream {} failed (offset={}, remaining={})", streamId,
-                   filePayload->offset + bodyOff, bodyLen - bodyOff);
-        engine.endExchange();
-        return std::unexpected(HttpClientErrc::writeError);
-      }
-    } else {
-      std::span<const std::byte> chunk = std::as_bytes(std::span<const char>(body.data() + bodyOff, chunkSize));
-      const auto dataErr = conn.sendData(streamId, chunk, endStream);
-      if (dataErr != http2::ErrorCode::NoError) {
-        log::error("HTTP/2 client: sending DATA on stream {} failed ({})", streamId, ErrorCodeName(dataErr));
-        engine.endExchange();
-        return std::unexpected(HttpClientErrc::writeError);
-      }
-    }
-
-    endStreamSent = endStreamSent || endStream;
-    bodyOff += chunkSize;
-    ioRes = engine.flushOutput(client, transport, fd, ioDeadline, requestSent);
-  }
-
-  // Ship the request trailers once the whole body has gone out. Skipped when the exchange already failed
-  // or the server answered early (RFC 9113 §8.1) -- the half-open stream is then aborted with RST_STREAM.
-  if (hasTrailers && ioRes == HttpClientErrc::noError && bodyOff == bodyLen &&
-      engine.failure() == http2::internal::Http2ClientEngine::Failure::None && !engine.responseComplete()) {
-    const auto trailerErr = conn.sendRequestHeaders(streamId, method, isTlsRequest, {}, {},
-                                                    HeadersView(req.trailersFlatView()), /*endStream=*/true);
-    if (trailerErr != http2::ErrorCode::NoError) {
-      log::error("HTTP/2 client: sending trailers on stream {} failed ({})", streamId, ErrorCodeName(trailerErr));
-      engine.endExchange();
-      return std::unexpected(HttpClientErrc::writeError);
-    }
-    endStreamSent = true;
-    ioRes = engine.flushOutput(client, transport, fd, ioDeadline, requestSent);
-  }
-
-  // Await the response: pump frames until it is fully received (or the exchange fails). Its first bytes take a round
-  // trip at least: the first read waits for them.
-  for (bool awaitInput = true;
-       ioRes == HttpClientErrc::noError && engine.failure() == http2::internal::Http2ClientEngine::Failure::None &&
-       !engine.responseComplete();
-       awaitInput = false) {
-    // Flush housekeeping frames first (WINDOW_UPDATE for received DATA, SETTINGS ack) so a server
-    // streaming a large response is never stalled on flow control.
-    ioRes = engine.flushOutput(client, transport, fd, ioDeadline, requestSent);
-    if (ioRes == HttpClientErrc::noError) {
-      ioRes = engine.readAndProcess(client, transport, fd, ioDeadline, awaitInput);
-    }
-  }
+  exchange.awaitResponse();
+  const HttpClientErrc ioErr = exchange.ioError();
 
   // A failure confined to the stream (stopped by the sink, malformed or too large response, stream reset by the server,
   // truncated content coding) leaves the connection usable. The end of a streamed body is signaled before detaching
   // the exchange (a truncated content coding fails here).
   const bool streamedBody = engine.streamingBody();
   HttpClientErrc streamErr = HttpClientErrc::noError;
-  if (ioRes == HttpClientErrc::noError) {
-    if (engine.failure() != http2::internal::Http2ClientEngine::Failure::None) {
+  if (ioErr == HttpClientErrc::noError) {
+    if (engine.failure() != Failure::None) {
       streamErr = engine.failureErrc();
     } else if (streamedBody && !streamer.finish(resp)) {
       streamErr = streamer.error();
     }
   }
-  const http2::ErrorCode resetCode = engine.failure() == http2::internal::Http2ClientEngine::Failure::Malformed
-                                         ? http2::ErrorCode::ProtocolError
-                                         : http2::ErrorCode::Cancel;
   // The server closed or reset the connection, or refused the stream, before any HEADERS of the response (see
   // closedUnanswered() and refused()).
-  const bool streamRefused = engine.failure() == http2::internal::Http2ClientEngine::Failure::StreamRefused;
+  const bool streamRefused = engine.failure() == Failure::StreamRefused;
   if (!engine.headersSeen()) {
-    if (ioRes == HttpClientErrc::noError && streamRefused) {
+    if (ioErr == HttpClientErrc::noError && streamRefused) {
       _unanswered = Unanswered::Refused;
-    } else if (ioRes == HttpClientErrc::connectionClosed || ioRes == HttpClientErrc::writeError) {
+    } else if (ioErr == HttpClientErrc::connectionClosed || ioErr == HttpClientErrc::writeError) {
       _unanswered = Unanswered::Closed;
     }
   }
   engine.endExchange();
-  if (ioRes != HttpClientErrc::noError) {
-    return std::unexpected(ioRes);  // the connection is in an unknown state: never reused
+  if (ioErr != HttpClientErrc::noError) {
+    return std::unexpected(ioErr);  // the connection is in an unknown state: never reused
   }
 
-  // A stream that did not close through the frame-receive path needs explicit closure. A failed one is reset, which
-  // stops the response (RST_STREAM with PROTOCOL_ERROR for a malformed one, CANCEL otherwise): the DATA the server sent
-  // meanwhile is ignored when it arrives. Otherwise, finalize a stream whose final END_STREAM went out through the
-  // send path (via HEADERS, the last DATA frame, or the trailing HEADERS block), or abort the still-open half with
-  // RST_STREAM(NO_ERROR) -- an early response left the upload unfinished (RFC 9113 §8.1). All keep the pooled
-  // connection's active-stream accounting exact. The per-exchange state is already detached, so the callbacks these
-  // fire have nothing to touch.
-  if (!engine.streamClosed()) {
-    if (streamErr != HttpClientErrc::noError) {
-      conn.sendRstStream(streamId, resetCode);
-    } else if (endStreamSent) {
-      conn.finalizeSendClosedStream(streamId);
-    } else {
-      conn.sendRstStream(streamId, http2::ErrorCode::NoError);
-    }
-  }
-
-  // Flush any last housekeeping frames so the pooled connection is clean; a failure here only affects
-  // reusability, never the (already complete) response.
-  bool flushedClean = true;
-  if (conn.hasPendingOutput()) {
-    flushedClean = engine.flushOutput(client, transport, fd, ioDeadline, requestSent) == HttpClientErrc::noError;
-  }
   // A refused stream drops the connection: its refusal is usually tied to it (its server at an output or stream limit),
   // and a request sent again right away on it would most likely be refused again.
-  _keepAlive = flushedClean && engine.reusable() && !streamRefused;
+  _keepAlive = exchange.finalizeStream(streamErr) && engine.reusable() && !streamRefused;
   if (streamErr != HttpClientErrc::noError) {
     return std::unexpected(streamErr);
   }
@@ -871,43 +936,26 @@ HttpClientResult ClientConnection::exchangeForHttp2(HttpClient& client, Transpor
     return resp;
   }
 
-  const std::string_view bodyView{bodyBuf};
-  std::string_view respBody = bodyView;
-  RawChars* owner = &bodyBuf;
-  // A response without content keeps its coding: it describes the content that a GET would receive.
-  if (config.decompression.enable && !isHead && resp.status() != http::StatusCodeNoContent &&
-      resp.status() != http::StatusCodeNotModified) {
-    const std::string_view respEncoding = resp.headerValueOrEmpty(http::ContentEncoding);
-    if (!respEncoding.empty()) {
-      // An empty body has nothing to decode: it is delivered like a decoded one, without its coding (as over HTTP/1.1).
-      if (!bodyView.empty()) {
-        const auto decodeRes =
-            HttpCodec::DecompressFullBody(client._codec.decompressionState, config.decompression, respEncoding,
-                                          bodyView, client._codec.decompressOut, client._codec.decompressTmp, respBody);
-        if (decodeRes.status != http::StatusCodeOK) {
-          return std::unexpected(decodeRes.status == http::StatusCodePayloadTooLarge
-                                     ? HttpClientErrc::responseTooLarge
-                                     : HttpClientErrc::malformedResponse);
-        }
-        owner = Http1ResponseParser::WholeBufferOwner(respBody, client._codec.decompressOut);
-        if (owner == nullptr) {
-          owner = Http1ResponseParser::WholeBufferOwner(respBody, bodyBuf);
-        }
-      }
-      // The body is not installed yet: the head changes cheaply.
-      HttpCodec::RecordOriginalEncoding(resp, respEncoding, bodyView.size());
+  BufferedBody body{.data = bodyBuf, .pOwner = &bodyBuf};
+  if (config.decompression.enable && engine.codedBody()) {
+    HttpClientCodec& codec = client._codec;
+    const HttpClientErrc decodeErr = DecodeBufferedBody(
+        {
+            .pState = &codec.decompressionState,
+            .pConfig = &config.decompression,
+            .pOut = &codec.decompressOut,
+            .pTmp = &codec.decompressTmp,
+        },
+        resp, body);
+    if (decodeErr != HttpClientErrc::noError) {
+      return std::unexpected(decodeErr);
     }
   }
   if (streamer.active()) {
     // Received whole: the body stays in the scratch buffers, delivered by HttpClient if it is the final response.
-    streamer.setBufferedBody(respBody, engine.contentType());
-  } else if (!bodyView.empty() || !engine.contentType().empty()) {
-    // Install the assembled body using the HTTP/1.1 ownership-rotation path: suitably-sized accumulator or
-    // decompression allocations move into the response and receive an equal-capacity empty replacement;
-    // oversized scratch remains reusable and only the smaller body is copied.
-    Http1ResponseParser::InstallBodyStorage(
-        resp, respBody, engine.contentType().empty() ? http::ContentTypeApplicationOctetStream : engine.contentType(),
-        owner);
+    streamer.setBufferedBody(body.data, engine.contentType());
+  } else {
+    InstallBufferedBody(resp, body, engine.contentType());
   }
   return resp;
 }
