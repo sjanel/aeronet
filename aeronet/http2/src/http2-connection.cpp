@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/compiler-config.hpp"
 #include "aeronet/concatenated-headers.hpp"
 #include "aeronet/endian.hpp"
 #include "aeronet/http-constants.hpp"
@@ -1125,28 +1126,6 @@ uint32_t Http2Connection::newStreamRecvWindow(uint32_t streamId) const noexcept 
              : std::max(_localSettings.initialWindowSize, kDefaultInitialWindowSize);
 }
 
-void Http2Connection::applyAcknowledgedSettings() {
-  if (_settingsAcked) {
-    return;
-  }
-  _settingsAcked = true;
-
-  if (_localSettings.initialWindowSize < kDefaultInitialWindowSize) {
-    const uint32_t reduction = kDefaultInitialWindowSize - _localSettings.initialWindowSize;
-    for (auto& [id, stream] : _streams) {
-      if (!isPeerStream(id)) {
-        continue;  // Started from the configured window (see newStreamRecvWindow())
-      }
-      // As the peer did on receiving the SETTINGS (RFC 9113 §6.9.2). The window of a stream it already sent more than
-      // the new size on is negative: without credit from us, it could not send anything anymore.
-      stream.reduceRecvWindow(reduction);
-      if (!stream.recvWindowHeld()) {
-        replenishStreamRecvWindow(stream);
-      }
-    }
-  }
-}
-
 bool Http2Connection::finalizeSendClosedStream(uint32_t streamId) {
   const auto it = _streams.find(streamId);
   if (it == _streams.end() || !it->second.isClosed()) {
@@ -1394,6 +1373,32 @@ void Http2Connection::replenishConnectionRecvWindow() {
   }
 }
 
+AERONET_ALWAYS_INLINE void Http2Connection::admitPeerStream(uint32_t streamId) {
+  ++_nbPeerStreamsOpened;
+  ++_activeStreamCount;
+  recordStreamOpened(false);
+  if (streamId - _lastPeerStreamId > 2U) [[unlikely]] {
+    recordSkippedStreamIds(streamId);
+  }
+  _lastPeerStreamId = streamId;
+  _priorityFrameCount = 0;
+
+  // The last stream of the budget of the connection (Http2Config::maxStreamsPerConnection): a graceful GOAWAY makes
+  // the client open its next streams on another connection, this one closing once its streams are served (see
+  // goAwayCompleted()). The stream ids of a client are odd: this one is its (streamId / 2 + 1)th.
+  if ((streamId / 2U) + 1U >= _localSettings.maxStreamsPerConnection) [[unlikely]] {
+    initiateGoAway(ErrorCode::NoError, ErrorMsg::MaxStreamsPerConnectionReached);
+  }
+
+  // For peer-created streams, enforce OUR max concurrent streams limit (not _peerSettings which limits streams WE
+  // initiate). Exceeding it is a stream error (RFC 9113 §5.1.2) that a peer may hit before receiving our SETTINGS:
+  // REFUSED_STREAM tells it that the request can be retried. The field block of the reset stream is still decoded by
+  // the caller, which keeps the HPACK dynamic table in sync.
+  if (_activeStreamCount > _localSettings.maxConcurrentStreams) [[unlikely]] {
+    sendRstStream(streamId, ErrorCode::RefusedStream);
+  }
+}
+
 Http2Connection::ProcessResult Http2Connection::handleHeadersFrame(FrameHeader header,
                                                                    std::span<const std::byte> payload) {
   const uint32_t streamId = header.streamId();
@@ -1435,31 +1440,8 @@ Http2Connection::ProcessResult Http2Connection::handleHeadersFrame(FrameHeader h
       _streams.erase(it);
       return connectionError(ErrorCode::EnhanceYourCalm, ErrorMsg::TooManyResetStreams);
     }
-    ++_nbPeerStreamsOpened;
-
-    ++_activeStreamCount;
-    recordStreamOpened(false);
-    if (streamId - _lastPeerStreamId > 2U) [[unlikely]] {
-      recordSkippedStreamIds(streamId);
-    }
-    _lastPeerStreamId = streamId;
-    _priorityFrameCount = 0;
-
-    // The last stream of the budget of the connection (Http2Config::maxStreamsPerConnection): a graceful GOAWAY makes
-    // the client open its next streams on another connection, this one closing once its streams are served (see
-    // goAwayCompleted()). The stream ids of a client are odd: this one is its (streamId / 2 + 1)th.
-    if ((streamId / 2U) + 1U >= _localSettings.maxStreamsPerConnection) [[unlikely]] {
-      initiateGoAway(ErrorCode::NoError, ErrorMsg::MaxStreamsPerConnectionReached);
-    }
-
-    // For peer-created streams, enforce OUR max concurrent streams limit (not _peerSettings which limits streams WE
-    // initiate). Exceeding it is a stream error (RFC 9113 §5.1.2) that a peer may hit before receiving our SETTINGS:
-    // REFUSED_STREAM tells it that the request can be retried. The reset stream still decodes its field block below,
-    // which keeps the HPACK dynamic table in sync.
-    if (_activeStreamCount > _localSettings.maxConcurrentStreams) [[unlikely]] {
-      sendRstStream(streamId, ErrorCode::RefusedStream);
-      assert(it == _streams.find(streamId));
-    }
+    admitPeerStream(streamId);
+    assert(it == _streams.find(streamId));
   }
 
   // Handle priority if present
@@ -1605,30 +1587,66 @@ Http2Connection::ProcessResult Http2Connection::handleSettingsFrame(FrameHeader 
     return connectionError(ErrorCode::ProtocolError, ErrorMsg::SETTINGSFrameOnNonZeroStream);
   }
 
-  const bool isAck = header.hasFlag(FrameFlags::SettingsAck);
-  if (isAck) {
-    if (!payload.empty()) {
-      return connectionError(ErrorCode::FrameSizeError, ErrorMsg::InvalidSETTINGSFrame);
-    }
-    assert(_state != ConnectionState::AwaitingSettings);  // rejected as a first frame by processInput()
-    _hpackDecoder.setMaxDynamicTableSize(_localSettings.headerTableSize);
-    applyAcknowledgedSettings();
-    return ProcessResult{ProcessResult::Action::Continue};
+  if (header.hasFlag(FrameFlags::SettingsAck)) {
+    return handleSettingsAck(payload);
   }
 
   if (payload.size() % 6 != 0) {
     return connectionError(ErrorCode::FrameSizeError, ErrorMsg::InvalidSETTINGSFrame);
   }
 
+  const uint32_t previousWindowSize = _peerSettings.initialWindowSize;
+  const ProcessResult result = applyPeerSettingsEntries(payload);
+  if (result.action == ProcessResult::Action::Error) {
+    return result;
+  }
+
+  sendSettingsAck();
+
+  if (_state == ConnectionState::AwaitingSettings) {
+    _state = ConnectionState::Open;
+  }
+
+  // An increase is credit granted to every stream, like a WINDOW_UPDATE of the connection: the sink resumes the sends
+  // waiting for it. Notified once the streams are updated, as its callback may finalize some.
+  if (_peerSettings.initialWindowSize > previousWindowSize && _pSink != nullptr) {
+    _pSink->onWindowUpdate(0, _peerSettings.initialWindowSize - previousWindowSize);
+  }
+
+  return ProcessResult{ProcessResult::Action::OutputReady};
+}
+
+Http2Connection::ProcessResult Http2Connection::handleSettingsAck(std::span<const std::byte> payload) {
+  if (!payload.empty()) {
+    return connectionError(ErrorCode::FrameSizeError, ErrorMsg::InvalidSETTINGSFrame);
+  }
+  assert(_state != ConnectionState::AwaitingSettings);  // rejected as a first frame by processInput()
+  _hpackDecoder.setMaxDynamicTableSize(_localSettings.headerTableSize);
+
+  if (!std::exchange(_settingsAcked, true) && _localSettings.initialWindowSize < kDefaultInitialWindowSize) {
+    const uint32_t reduction = kDefaultInitialWindowSize - _localSettings.initialWindowSize;
+    for (auto& [id, stream] : _streams) {
+      if (!isPeerStream(id)) {
+        continue;  // Started from the configured window (see newStreamRecvWindow())
+      }
+      // As the peer did on receiving the SETTINGS (RFC 9113 §6.9.2). The window of a stream it already sent more than
+      // the new size on is negative: without credit from us, it could not send anything anymore.
+      stream.reduceRecvWindow(reduction);
+      if (!stream.recvWindowHeld()) {
+        replenishStreamRecvWindow(stream);
+      }
+    }
+  }
+
+  return ProcessResult{ProcessResult::Action::Continue};
+}
+
+Http2Connection::ProcessResult Http2Connection::applyPeerSettingsEntries(std::span<const std::byte> payload) {
   // payload.size() is already bounded by SETTINGS_MAX_FRAME_SIZE, checked upstream during generic frame header parsing
   // (common protection for all types).
   const std::size_t numEntries = payload.size() / 6;
 
-  static constexpr uint32_t kUnsetWindowSizeValue = std::numeric_limits<uint32_t>::max();
-
-  static_assert(kUnsetWindowSizeValue > kMaxWindowSize, "kUnsetWindowSizeValue must be greater than kMaxWindowSize");
-
-  uint32_t newInitialWindowSize = kUnsetWindowSizeValue;  // "last wins", applied only once
+  uint32_t newInitialWindowSize = _peerSettings.initialWindowSize;  // "last wins", applied only once
 
   for (std::size_t idx = 0; idx < numEntries; ++idx) {
     const std::byte* entry = payload.data() + (idx * 6);
@@ -1673,38 +1691,27 @@ Http2Connection::ProcessResult Http2Connection::handleSettingsFrame(FrameHeader 
     }
   }
 
-  // A single pass over the streams, regardless of the number of occurrences in the frame. A closed stream, retained for
-  // its late frames, has no window anymore (RFC 9113 §6.9.2): whatever credit the peer granted on it cannot overflow.
-  uint32_t windowIncrease = 0;
-  if (newInitialWindowSize != kUnsetWindowSizeValue) {
-    for (auto& [id, stream] : _streams) {
-      if (stream.isClosed()) {
-        continue;
-      }
-      ErrorCode err = stream.updateInitialWindowSize(newInitialWindowSize);
-      if (err != ErrorCode::NoError) {
-        return connectionError(err, ErrorMsg::WindowSizeUpdateOverflow);
-      }
+  // A single pass over the streams, regardless of the number of occurrences in the frame.
+  if (newInitialWindowSize == _peerSettings.initialWindowSize) {
+    return ProcessResult{ProcessResult::Action::Continue};
+  }
+  return applyPeerInitialWindowSize(newInitialWindowSize);
+}
+
+Http2Connection::ProcessResult Http2Connection::applyPeerInitialWindowSize(uint32_t initialWindowSize) {
+  for (auto& [id, stream] : _streams) {
+    // A closed stream, retained for its late frames, has no window anymore (RFC 9113 §6.9.2): whatever credit the peer
+    // granted on it cannot overflow.
+    if (stream.isClosed()) {
+      continue;
     }
-    if (newInitialWindowSize > _peerSettings.initialWindowSize) {
-      windowIncrease = newInitialWindowSize - _peerSettings.initialWindowSize;
+    const ErrorCode err = stream.updateInitialWindowSize(initialWindowSize);
+    if (err != ErrorCode::NoError) {
+      return connectionError(err, ErrorMsg::WindowSizeUpdateOverflow);
     }
-    _peerSettings.initialWindowSize = newInitialWindowSize;
   }
-
-  sendSettingsAck();
-
-  if (_state == ConnectionState::AwaitingSettings) {
-    _state = ConnectionState::Open;
-  }
-
-  // An increase is credit granted to every stream, like a WINDOW_UPDATE of the connection: the sink resumes the sends
-  // waiting for it. Notified once the streams are updated, as its callback may finalize some.
-  if (windowIncrease != 0 && _pSink != nullptr) {
-    _pSink->onWindowUpdate(0, windowIncrease);
-  }
-
-  return ProcessResult{ProcessResult::Action::OutputReady};
+  _peerSettings.initialWindowSize = initialWindowSize;
+  return ProcessResult{ProcessResult::Action::Continue};
 }
 
 Http2Connection::ProcessResult Http2Connection::handlePingFrame(FrameHeader header,

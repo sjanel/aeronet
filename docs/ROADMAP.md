@@ -192,8 +192,6 @@ Goals: reduce duplicated code, split oversized multi-responsibility functions, a
 
 | Module | Target | Debt and performance-safe fix |
 | --- | --- | --- |
-| `http2` | `hpack.cpp` (`HpackDecoder::decode()`) | 175 LOC (cyc 30): keep indexed/literal hot loop flat; outline cold dynamic-table size update, skipped-field storage reclaim, and oversized-block finalization (`AERONET_NOINLINE`, improves hot-loop icache). |
-| `http2` | `http2-connection.cpp` (`handleSettingsFrame()`, `handleHeadersFrame()`) | 107 LOC and 88 LOC: extract cold control/admission helpers (`handleSettingsAck()`, `applyPeerSettingsEntries()`, `applyPeerInitialWindowSize()`, `admitPeerStream()`). |
 | `websocket` | `websocket-deflate.cpp` (`ParseDeflateOffer()`, `ParseDeflateResponse()`) | ~50 LOC duplicated with `;`-splitting drift: unify over `http::HeaderParametersIterator` via a file-local `template <bool IsOffer>`. |
 | `websocket` | `websocket-frame.cpp` (`ParseFrame()`), `websocket-handler.cpp` (`handleDataFrame()`) | 179 LOC and 89 LOC: outline cold RSV1/extended-length parsing and fragmented/compressed reassembly (`AERONET_NOINLINE handleBufferedDataFrame()`) out of the hot 7-bit / unfragmented fast paths. |
 | `websocket` | `websocket-compress.cpp` (`WebSocketDecompressor::decompress()`) | 79 LOC with `trailerSet` mid-loop input swap and 8 exits: split into two explicit phases (payload inflate, then 4-byte trailer inflate). |

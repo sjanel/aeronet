@@ -315,6 +315,23 @@ class HpackDecoder {
   // Join the values of the repeated fields recorded in _deferredJoins to their first one, once the block is decoded.
   void joinRepeatedFields();
 
+  // The rare steps of decode(), out of its loop. They return their outcome rather than writing it through references,
+  // which would keep the state of the loop in memory.
+
+  struct TableSizeUpdate {
+    DecodeResult::Error error{DecodeResult::Error::None};
+    uint8_t consumed{0};
+  };
+
+  // Apply the Dynamic Table Size Update that 'data' starts with (RFC 7541 §6.3).
+  [[nodiscard]] AERONET_NOINLINE TableSizeUpdate applyTableSizeUpdate(std::span<const std::byte> data);
+
+  // Give the decoded Huffman strings of a literal field that is not stored back to the storage.
+  AERONET_NOINLINE void reclaimSkippedStrings(std::string_view name, Source nameSource, const DecodedString& value);
+
+  // Release the storage if a refused block made it grow beyond 'initialCapacity', its capacity before the block.
+  AERONET_NOINLINE void releaseGrownStorage(DecodedHeaders::Storage::size_type initialCapacity);
+
   /// A value to append to a repeated field, after its separator.
   struct DeferredJoin {
     std::string_view name;  // The name of the field in the decoded headers (the same view for all its values)

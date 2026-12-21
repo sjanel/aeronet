@@ -474,6 +474,21 @@ class Http2Connection {
   // A HEADERS frame on a stream absent from _streams: opens a stream of the peer, or decodes only the field block.
   ProcessResult handleHeadersOnUnknownStream(FrameHeader header, const HeadersFrame& frame);
 
+  // Count the stream 'streamId' that the peer just opened, the last one before a graceful GOAWAY if it ends the budget
+  // of the connection. It is reset (REFUSED_STREAM) beyond the maximum number of concurrent streams.
+  AERONET_ALWAYS_INLINE void admitPeerStream(uint32_t streamId);
+
+  // The peer acknowledged our SETTINGS: they now apply to what it sends, with a smaller initial window size on the
+  // streams it may have used the default window on.
+  ProcessResult handleSettingsAck(std::span<const std::byte> payload);
+
+  // Apply the entries of a SETTINGS frame of the peer. Returns Continue, or the connection error of an invalid one.
+  ProcessResult applyPeerSettingsEntries(std::span<const std::byte> payload);
+
+  // Move the send window of the open streams to a new initial size (RFC 9113 §6.9.2). Returns Continue, or the
+  // connection error of a window that overflows.
+  ProcessResult applyPeerInitialWindowSize(uint32_t initialWindowSize);
+
   // Keep the first fragment of a field block, completed by the CONTINUATION frames that follow.
   ProcessResult startFieldBlock(uint32_t streamId, std::span<const std::byte> fragment, bool endStream);
 
@@ -513,10 +528,6 @@ class Http2Connection {
 
   // The receive window of the stream 'streamId', opened now.
   [[nodiscard]] uint32_t newStreamRecvWindow(uint32_t streamId) const noexcept;
-
-  // The peer acknowledged our SETTINGS: a smaller initial window size now applies to the streams it may have used
-  // the default window on.
-  void applyAcknowledgedSettings();
 
   // Erase the oldest closed streams beyond the retention limit. Moves the entries of _streams.
   void pruneClosedStreams();

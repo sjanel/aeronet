@@ -930,7 +930,7 @@ HpackDecoder::DecodeResult HpackDecoder::decode(std::span<const std::byte> data)
 
   bool seenRegularHeader = false;
 
-  // A refused block leaves the storage no larger than it found it (see the end).
+  // A refused block leaves the storage no larger than it found it (see releaseGrownStorage()).
   const DecodedHeaders::Storage::size_type storageCapacity = _decodedHeaders.storage.capacity();
 
   // The fields beyond the header list size limit are not stored, the block being refused: storing them could take far
@@ -989,20 +989,12 @@ HpackDecoder::DecodeResult HpackDecoder::decode(std::span<const std::byte> data)
         res.error = DecodeResult::Error::DynamicTableSizeUpdateAfterField;
         return res;
       }
-      const auto sizeResult = DecodeInteger(data.subspan(pos), 5);
-      if (sizeResult.index == DecodedIndex::kInvalidIndex) {
-        res.error = DecodeResult::Error::FailedToDecodeDynamicTableSizeUpdate;
+      const TableSizeUpdate sizeUpdate = applyTableSizeUpdate(data.subspan(pos));
+      if (sizeUpdate.error != DecodeResult::Error::None) {
+        res.error = sizeUpdate.error;
         return res;
       }
-      pos += sizeResult.consumed;
-
-      // Without this check, the encoder could make the table hold up to 4 GiB, whatever the advertised limit.
-      if (sizeResult.index > _dynamicTableSizeLimit) {
-        res.error = DecodeResult::Error::DynamicTableSizeUpdateAboveLimit;
-        return res;
-      }
-
-      _dynamicTable.setMaxSize(sizeResult.index);
+      pos += sizeUpdate.consumed;
 
     } else {
       // Literal Header Field - determine indexing mode and prefix bits
@@ -1058,36 +1050,56 @@ HpackDecoder::DecodeResult HpackDecoder::decode(std::span<const std::byte> data)
         _dynamicTable.add(name, valueResult.str, plainNameHash);
       }
 
-      if (!stored) {
-        // The decoded Huffman strings of a field beyond the limit are given back to the storage, the table holding its
-        // own copy: the strings of the next fields take their place instead of piling up. The name was decoded right
-        // before the value, unless the value needed a new block of the storage.
-        DecodedHeaders::Storage& storage = _decodedHeaders.storage;
-        if (nameSource == Source::Storage &&
-            (valueResult.source != Source::Storage || valueResult.str.data() == name.data() + name.size())) {
-          // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage)
-          storage.shrinkLastAllocated(name.data(), 0);
-        } else if (valueResult.source == Source::Storage) {
-          // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage)
-          storage.shrinkLastAllocated(valueResult.str.data(), 0);
-        }
+      if (!stored) [[unlikely]] {
+        reclaimSkippedStrings(name, nameSource, valueResult);
       }
     }
   }
 
-  if (res.headerListSize > _maxHeaderListSize) {
+  if (res.headerListSize > _maxHeaderListSize) [[unlikely]] {
     recordFieldError(DecodeResult::Error::HeaderListTooLarge);
-    if (_decodedHeaders.storage.capacity() > storageCapacity) {
-      // The longest Huffman string of a field beyond the limit (8/5 of its encoded size once decoded) may have made the
-      // storage grow: its fields being refused, it is released rather than kept for the next blocks.
-      _decodedHeaders.clear();
-      _decodedHeaders.storage = DecodedHeaders::Storage(DecodedHeaders::kStorageInitialCapacity);
-    }
+    releaseGrownStorage(storageCapacity);
   } else if (res.isSuccess() && !_deferredJoins.empty()) {
     joinRepeatedFields();
   }
 
   return res;
+}
+
+HpackDecoder::TableSizeUpdate HpackDecoder::applyTableSizeUpdate(std::span<const std::byte> data) {
+  const auto [maxSize, consumed] = DecodeInteger(data, 5);
+  if (maxSize == DecodedIndex::kInvalidIndex) {
+    return {DecodeResult::Error::FailedToDecodeDynamicTableSizeUpdate};
+  }
+  // Without this check, the encoder could make the table hold up to 4 GiB, whatever the advertised limit.
+  if (maxSize > _dynamicTableSizeLimit) {
+    return {DecodeResult::Error::DynamicTableSizeUpdateAboveLimit};
+  }
+  _dynamicTable.setMaxSize(maxSize);
+  return {DecodeResult::Error::None, consumed};
+}
+
+void HpackDecoder::reclaimSkippedStrings(std::string_view name, Source nameSource, const DecodedString& value) {
+  // The dynamic table holds its own copy of the strings: those of the next fields take their place instead of piling
+  // up. The name was decoded right before the value, unless the value needed a new block of the storage.
+  DecodedHeaders::Storage& storage = _decodedHeaders.storage;
+  if (nameSource == Source::Storage &&
+      (value.source != Source::Storage || value.str.data() == name.data() + name.size())) {
+    // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage)
+    storage.shrinkLastAllocated(name.data(), 0);
+  } else if (value.source == Source::Storage) {
+    // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage)
+    storage.shrinkLastAllocated(value.str.data(), 0);
+  }
+}
+
+void HpackDecoder::releaseGrownStorage(DecodedHeaders::Storage::size_type initialCapacity) {
+  // The longest Huffman string of a field beyond the limit (8/5 of its encoded size once decoded) may have made the
+  // storage grow: its fields being refused, it is released rather than kept for the next blocks.
+  if (_decodedHeaders.storage.capacity() > initialCapacity) {
+    _decodedHeaders.clear();
+    _decodedHeaders.storage = DecodedHeaders::Storage(DecodedHeaders::kStorageInitialCapacity);
+  }
 }
 
 HpackDecoder::DecodedString HpackDecoder::decodeString(std::span<const std::byte> data) {
