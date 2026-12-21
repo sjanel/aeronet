@@ -141,7 +141,6 @@ Goals: reduce duplicated code, split oversized multi-responsibility functions, a
 
 | Module | Target | Debt and performance-safe fix |
 | --- | --- | --- |
-| `server` | `http2-protocol-handler.cpp` (`onHeadersDecoded()`) | 230 LOC mixing admission, RFC 9113 checks, `:path`/`:authority`, `Content-Length`, redirect/encoding, `100-continue`: keep `endStream` fast path flat; extract `validateRequestTargetAndHost()` and `AERONET_NOINLINE prepareForRequestBody()`. |
 | `server` | `http1-pipeline.cpp` (`serveRequests()`, `handleExpectHeader()`) | 224 LOC (cog 100) and depth 6: outline cold leading-empty-line trimming and incomplete-body/`100-continue` paths (`AERONET_NOINLINE`, shrinks hot-loop icache); extract `emitInterimResponse()` and `handleCustomExpectationToken()`. |
 | `server` | `connection-io.cpp` (`ConnectionIo::flushOutbound()`) | 7-clause `&&` with embedded `disableWritableInterest()` side effect followed by a redundant re-check of the drained predicate: compute `outputDrained` once and flatten writable-interest toggling (removes redundant hot-path checks). |
 | `http` | `http-message.cpp` (`finalizeForHttp1()`, `setBodyHeaders()`) | ~249 LOC (cog 135) and 9 flags interleaved with 9 `#if` compression guards: outline cold HEAD/chunked+trailers paths (`AERONET_NOINLINE`, perf-positive for common HTTP/1.1 fast path) and compute a stack `DirectCompressionPlan` under one `#if`. |

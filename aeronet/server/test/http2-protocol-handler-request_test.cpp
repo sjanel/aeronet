@@ -221,8 +221,11 @@ TEST(Http2ProtocolHandler, RejectsMalformedRequestPseudoHeaderSets) {
       MakeHeaders({{":method", "GET"}, {":path", "/"}}),                                       // no :scheme
       MakeHeaders({{":method", "GE T"}, {":scheme", "https"}, {":path", "/"}}),
       MakeHeaders({{":method", "GET"}, {":scheme", ""}, {":path", "/"}}),
+      MakeHeaders({{":method", "GET"}, {":scheme", "https"}, {":authority", ""}, {":path", "/"}}),
       MakeHeaders({{":method", "GET"}, {":scheme", "https"}, {":path", ""}}),
+      MakeHeaders({{":method", "BREW"}, {":scheme", ""}, {":path", "/"}}),
       MakeHeaders({{":method", "CONNECT"}}),  // no :authority
+      MakeHeaders({{":method", "CONNECT"}, {":authority", ""}}),
       MakeHeaders({{":method", "CONNECT"}, {":authority", "example.com:443"}, {":scheme", "https"}}),
       MakeHeaders({{":method", "CONNECT"}, {":authority", "example.com:443"}, {":path", "/"}}),
       MakeHeaders({{":method", "CONNECT"}, {":authority", "example.com:443"}, {":path", ""}}),
@@ -857,10 +860,11 @@ TEST(Http2ProtocolHandler, ContentLengthNotMatchingTheBodyIsMalformed) {
     bool malformed;
   };
   static constexpr Case kCases[]{
-      {"abc", 10, false, true},      {"", 10, false, true},        {"-1", 10, false, true},
-      {"1,1", 1, false, true},       {"5", 0, false, true},        {"0", 0, false, false},
-      {"20000", 32768, false, true}, {"1000", 999, false, true},   {"1000", 999, true, true},
-      {"1000", 1000, true, false},   {"1000", 1000, false, false}, {"40000", 40000, false, false},
+      {"abc", 10, false, true},       {"", 10, false, true},         {"-1", 10, false, true},
+      {"1,1", 1, false, true},        {"5", 0, false, true},         {"99999999999999999999999999", 0, false, true},
+      {"0", 0, false, false},         {"20000", 32768, false, true}, {"1000", 999, false, true},
+      {"1000", 999, true, true},      {"1000", 1000, true, false},   {"1000", 1000, false, false},
+      {"40000", 40000, false, false},
   };
 
   uint32_t streamId = 1;

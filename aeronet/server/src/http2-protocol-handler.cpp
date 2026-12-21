@@ -190,32 +190,25 @@ ProtocolProcessResult Http2ProtocolHandler::processInput(std::span<const std::by
 
 void Http2ProtocolHandler::onHeadersDecoded(uint32_t streamId, DecodedHeaders& decodedHeaders, bool endStream) {
   auto [it, inserted] = _streams.try_emplace(streamId);
-  if (!inserted) {
+  if (!inserted) [[unlikely]] {
     // A second HEADERS block on a stream that already has one carries request trailers (RFC 9113 §8.1).
     onTrailersReceived(it, decodedHeaders, endStream);
     return;
   }
-  if (retainedOutboundBytes() >= _pCtx->config.maxOutboundBufferBytes) {
-    log::debug("Rejecting HTTP/2 stream {} at connection outbound high-water mark: retained={} limit={}", streamId,
-               retainedOutboundBytes(), _pCtx->config.maxOutboundBufferBytes);
-    _streams.erase(it);
-    _connection.sendRstStream(streamId, ErrorCode::RefusedStream);
-    _pCtx->telemetry.counterAdd("aeronet.http2.responses.rejected_outbound_limit");
-    return;
-  }
+  const bool outboundAtLimit = retainedOutboundBytes() >= _pCtx->config.maxOutboundBufferBytes;
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   // A stream closed while its deferred work runs frees its slot in the connection, but its thread, its coroutine frame
   // and its request live until the work completes: without this, opening then resetting streams would not be bounded.
-  if (_connection.activeStreamCount() + _orphanedAsyncTasks.size() > _connection.localSettings().maxConcurrentStreams)
-      [[unlikely]] {
-    log::debug("Rejecting HTTP/2 stream {}: {} async task(s) of closed streams still running", streamId,
-               _orphanedAsyncTasks.size());
-    _streams.erase(it);
-    _connection.sendRstStream(streamId, ErrorCode::RefusedStream);
-    _pCtx->telemetry.counterAdd("aeronet.http2.streams.rejected_orphaned_async_tasks");
+  const bool asyncTasksAtLimit =
+      _connection.activeStreamCount() + _orphanedAsyncTasks.size() > _connection.localSettings().maxConcurrentStreams;
+  if (outboundAtLimit || asyncTasksAtLimit) [[unlikely]] {
+#else
+  if (outboundAtLimit) [[unlikely]] {
+#endif
+    refuseOverloadedStream(it);
     return;
   }
-#endif
+
   StreamState& state = it->second;
   state.request = acquireRequest();
   StreamRequest& streamReq = *state.request;
@@ -233,49 +226,29 @@ void Http2ProtocolHandler::onHeadersDecoded(uint32_t streamId, DecodedHeaders& d
   // RFC 9113 §8.3: request pseudo-headers are context-specific, unique (enforced while decoding), and mandatory
   // according to the request form. :authority is optional for ordinary requests because a target URI can legitimately
   // have no authority component; CONNECT is the exception and requires it instead of :scheme/:path.
-  for (std::size_t pseudoHeaderIdx = 0; pseudoHeaderIdx < std::size(kPseudoHeaderNames); ++pseudoHeaderIdx) {
-    const PseudoHeader pseudoHeader = static_cast<PseudoHeader>(pseudoHeaderIdx);
-    if (decodedHeaders.hasPseudoHeader(pseudoHeader) && decodedHeaders.pseudoHeader(pseudoHeader).empty()) {
-      // There is no possible valid HTTP/2 request with an empty pseudo-header field value, so this is a protocol error.
-      rejectMalformedRequest(streamId, "empty pseudo-header field value");
-      return;
-    }
-  }
-  if (decodedHeaders.hasPseudoHeader(PseudoHeader::Status) || decodedHeaders.hasPseudoHeader(PseudoHeader::Protocol)) {
-    rejectMalformedRequest(streamId, "unexpected or unsupported pseudo-header field");
-    return;
-  }
-
   const std::string_view methodValue = decodedHeaders.pseudoHeader(PseudoHeader::Method);
-  if (!std::ranges::all_of(methodValue, [](char ch) { return is_tchar(ch); })) {
-    rejectMalformedRequest(streamId, "invalid :method pseudo-header field");
-    return;
-  }
-  if (methodValue.empty()) {
-    rejectMalformedRequest(streamId, "missing :method pseudo-header field");
-    return;
-  }
-
   const http::Method parsedMethod = http::ParseMethodStr(methodValue);
-  if (parsedMethod == http::kMethodInvalid) {
-    // Unknown extension methods are syntactically valid but unsupported by aeronet.
-    log::debug("Unknown HTTP method received: {}", methodValue);
-    sendInMemoryResponse(req, req.makeResponse(http::StatusCodeNotImplemented, "Unsupported HTTP method"));
-    releaseStreamAfterResponse(it);
-    return;
-  }
-
   const std::string_view schemeValue = decodedHeaders.pseudoHeader(PseudoHeader::Scheme);
   const std::string_view authorityValue = decodedHeaders.pseudoHeader(PseudoHeader::Authority);
   const std::string_view pathValue = decodedHeaders.pseudoHeader(PseudoHeader::Path);
   const bool isConnect = parsedMethod == http::Method::CONNECT;
-  if (isConnect) {
-    if (authorityValue.empty() || !schemeValue.empty() || !pathValue.empty()) {
-      rejectMalformedRequest(streamId, "CONNECT requires :authority and forbids :scheme and :path");
-      return;
-    }
-  } else if (schemeValue.empty() || pathValue.empty()) {
-    rejectMalformedRequest(streamId, "missing or invalid :scheme or :path pseudo-header field");
+
+  // uint32_t masks: the bitwise operators promote uint8_t operands to (signed) int.
+  static constexpr uint32_t kMethodBit = DecodedHeaders::PseudoHeaderBit(PseudoHeader::Method);
+  static constexpr uint32_t kAuthorityBit = DecodedHeaders::PseudoHeaderBit(PseudoHeader::Authority);
+  static constexpr uint32_t kOrdinaryRequiredMask = kMethodBit | DecodedHeaders::PseudoHeaderBit(PseudoHeader::Scheme) |
+                                                    DecodedHeaders::PseudoHeaderBit(PseudoHeader::Path);
+  static constexpr uint32_t kConnectRequiredMask = kMethodBit | kAuthorityBit;
+  // A mask comparison and emptiness checks accept the valid requests; rejectInvalidPseudoHeaders() finds what is wrong
+  // with the others.
+  const bool validPseudoHeaders =
+      parsedMethod != http::kMethodInvalid &&
+      (isConnect ? (decodedHeaders.pseudoHeadersMask == kConnectRequiredMask && !authorityValue.empty())
+                 : ((decodedHeaders.pseudoHeadersMask & ~kAuthorityBit) == kOrdinaryRequiredMask &&
+                    !schemeValue.empty() && !pathValue.empty() &&
+                    (!decodedHeaders.hasPseudoHeader(PseudoHeader::Authority) || !authorityValue.empty())));
+  if (!validPseudoHeaders) [[unlikely]] {
+    rejectInvalidPseudoHeaders(it, decodedHeaders, parsedMethod);
     return;
   }
 
@@ -291,67 +264,18 @@ void Http2ProtocolHandler::onHeadersDecoded(uint32_t streamId, DecodedHeaders& d
   req._pScheme = schemeValue.data();
   req._schemeLength = SafeCast<decltype(req._schemeLength)>(schemeValue.size());
 
-  const auto answerBadRequest = [this, it, &req](std::string_view reason) {
-    sendInMemoryResponse(req, req.makeResponse(http::StatusCodeBadRequest, reason));
-    releaseStreamAfterResponse(it);
-  };
-
-  if (isConnect) {
-    // As over HTTP/1.1, the path of a CONNECT request is its target (it is recorded by the access log).
-    req._pPath = req._pAuthority;
-    req._pathLength = req._authorityLength;
-  } else {
-    // RFC 9113 §8.3.1: a :path starts with '/', except the '*' of OPTIONS. Another one is refused as over HTTP/1.1: the
-    // middleware and the handlers check paths starting with '/', which "admin" would bypass for "/admin".
-    if (pathValue.front() != '/' && (pathValue != "*" || parsedMethod != http::Method::OPTIONS)) {
-      answerBadRequest("Invalid :path header - it must start with '/'");
-      return;
-    }
-    // Split :path at '?' to separate path from query string, mirroring HTTP/1.1 parsing. The decoder stores its value
-    // in the storage now owned by the request (never in the static table), so in-place decoding is safe.
-    char* pPath = const_cast<char*>(pathValue.data());
-    if (!req.decodePath(pPath, pPath + pathValue.size())) {
-      answerBadRequest("Invalid :path header - unable to decode percent-encoded characters or path is not valid UTF-8");
-      return;
-    }
-  }
-
-  // As over HTTP/1 (RFC 9112 §3.2), a request is refused when its host, from which the https redirect and the handlers
-  // build URLs, is not uri-host [ ":" port ] (RFC 9110 §7.2): in its :authority (absent when empty, see above) or its
-  // Host header field, which a request may send instead (RFC 9113 §8.3.1).
-  const std::string_view hostValue = req.headerValueOrEmpty(http::Host);
-  if (!http::IsValidHostFieldValue(authorityValue) || !http::IsValidHostFieldValue(hostValue)) {
-    answerBadRequest("Invalid :authority or Host header");
-    return;
-  }
-  // Both must name the same host (RFC 9113 §8.3.1): a handler checking one of them would otherwise trust the other.
-  // Only the :authority of a CONNECT is used, by the server itself.
-  if (!isConnect && !authorityValue.empty() && !hostValue.empty() &&
-      !http::IsSameHostAndPort(authorityValue, hostValue, schemeValue)) {
-    answerBadRequest("The Host header differs from :authority");
+  if (!validateRequestTargetAndHost(it, pathValue)) [[unlikely]] {
     return;
   }
 
   // RFC 9113 §8.1.1: a request is malformed when its content-length is not a number, or differs from the sum of the
   // lengths of its DATA frames, checked as they arrive (none follow END_STREAM). CONNECT has no content: its DATA
   // frames carry the tunneled bytes.
-  std::size_t declaredBodyLength = StreamRequest::kUnknownBodyLength;
-  bool declaredBodyTooLarge = false;
-  const auto contentLengthValue = req.headerValue(http::ContentLength);
-  if (contentLengthValue && !isConnect) {
-    const char* const pContentLengthBeg = contentLengthValue->data();
-    const char* const pContentLengthEnd = pContentLengthBeg + contentLengthValue->size();
-    const auto [ptr, errc] = std::from_chars(pContentLengthBeg, pContentLengthEnd, declaredBodyLength);
-    if (errc == std::errc::result_out_of_range) {
-      declaredBodyTooLarge = true;
-    } else if (errc != std::errc{} || ptr != pContentLengthEnd) {
-      rejectMalformedRequest(streamId, "invalid content-length");
-      return;
-    } else {
-      declaredBodyTooLarge = exceedsBodyLimits(req, declaredBodyLength);
-    }
-    if (endStream && (declaredBodyTooLarge || declaredBodyLength != 0)) {
-      rejectMalformedRequest(streamId, "non-zero content-length on a request without content");
+  DeclaredBody declaredBody;
+  if (!isConnect) {
+    const auto contentLengthValue = req.headerValue(http::ContentLength);
+    if (contentLengthValue && !parseDeclaredContentLength(streamId, req, *contentLengthValue, endStream, declaredBody))
+        [[unlikely]] {
       return;
     }
   }
@@ -375,45 +299,187 @@ void Http2ProtocolHandler::onHeadersDecoded(uint32_t streamId, DecodedHeaders& d
       _pCtx->compressionState.selector.negotiateAcceptEncoding(req.headerValueOrEmpty(http::AcceptEncoding));
   // If the client explicitly forbids identity (identity;q=0) and we have no acceptable
   // alternative encodings to offer, emit a 406 per RFC 9110 Section 12.5.3 guidance.
-  if (reject) {
-    onRequestCompleted(req, sendInMemoryResponse(req, req.makeResponse(http::StatusCodeNotAcceptable,
-                                                                       "No acceptable content-coding available")));
-    releaseStreamAfterResponse(it);
+  if (reject) [[unlikely]] {
+    rejectNotAcceptable(it);
     return;
   }
   req._responsePossibleEncoding = encoding;
 
   // CONNECT requests must be dispatched immediately after headers regardless of endStream,
   // because CONNECT has no request body - subsequent DATA frames carry tunnel payload.
-  if (endStream || req.method() == http::Method::CONNECT) {
+  if (endStream || isConnect) {
     dispatchRequest(it);
     return;
   }
 
+  prepareForRequestBody(it, declaredBody);
+}
+
+void Http2ProtocolHandler::refuseOverloadedStream(StreamsMap::iterator it) {
+  const uint32_t streamId = it->first;
+  const char* metricName = "aeronet.http2.responses.rejected_outbound_limit";
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  if (retainedOutboundBytes() < _pCtx->config.maxOutboundBufferBytes) {
+    assert(_connection.activeStreamCount() + _orphanedAsyncTasks.size() >
+           _connection.localSettings().maxConcurrentStreams);
+    log::debug("Rejecting HTTP/2 stream {}: {} async task(s) of closed streams still running", streamId,
+               _orphanedAsyncTasks.size());
+    metricName = "aeronet.http2.streams.rejected_orphaned_async_tasks";
+  } else
+#endif
+  {
+    log::debug("Rejecting HTTP/2 stream {} at connection outbound high-water mark: retained={} limit={}", streamId,
+               retainedOutboundBytes(), _pCtx->config.maxOutboundBufferBytes);
+  }
+  _streams.erase(it);
+  _connection.sendRstStream(streamId, ErrorCode::RefusedStream);
+  _pCtx->telemetry.counterAdd(metricName);
+}
+
+void Http2ProtocolHandler::rejectInvalidPseudoHeaders(StreamsMap::iterator it, const DecodedHeaders& decodedHeaders,
+                                                      http::Method parsedMethod) {
+  const uint32_t streamId = it->first;
+  for (std::size_t pseudoHeaderIdx = 0; pseudoHeaderIdx < std::size(kPseudoHeaderNames); ++pseudoHeaderIdx) {
+    const PseudoHeader pseudoHeader = static_cast<PseudoHeader>(pseudoHeaderIdx);
+    if (decodedHeaders.hasPseudoHeader(pseudoHeader) && decodedHeaders.pseudoHeader(pseudoHeader).empty()) {
+      // There is no possible valid HTTP/2 request with an empty pseudo-header field value, so this is a protocol error.
+      rejectMalformedRequest(streamId, "empty pseudo-header field value");
+      return;
+    }
+  }
+  if (decodedHeaders.hasPseudoHeader(PseudoHeader::Status) || decodedHeaders.hasPseudoHeader(PseudoHeader::Protocol)) {
+    rejectMalformedRequest(streamId, "unexpected or unsupported pseudo-header field");
+    return;
+  }
+  if (parsedMethod == http::kMethodInvalid) {
+    const std::string_view methodValue = decodedHeaders.pseudoHeader(PseudoHeader::Method);
+    if (methodValue.empty()) {
+      rejectMalformedRequest(streamId, "missing :method pseudo-header field");
+      return;
+    }
+    if (!std::ranges::all_of(methodValue, [](char ch) { return is_tchar(ch); })) {
+      rejectMalformedRequest(streamId, "invalid :method pseudo-header field");
+      return;
+    }
+    // Unknown extension methods are syntactically valid but unsupported by aeronet.
+    log::debug("Unknown HTTP method received: {}", methodValue);
+    rejectInvalidHead(it, http::StatusCodeNotImplemented, "Unsupported HTTP method");
+    return;
+  }
+  if (parsedMethod == http::Method::CONNECT) {
+    rejectMalformedRequest(streamId, "CONNECT requires :authority and forbids :scheme and :path");
+    return;
+  }
+  rejectMalformedRequest(streamId, "missing or invalid :scheme or :path pseudo-header field");
+}
+
+void Http2ProtocolHandler::rejectInvalidHead(StreamsMap::iterator it, http::StatusCode status,
+                                             std::string_view reason) {
+  HttpRequestView& req = it->second.request->request;
+  sendInMemoryResponse(req, req.makeResponse(status, reason));
+  releaseStreamAfterResponse(it);
+}
+
+void Http2ProtocolHandler::rejectNotAcceptable(StreamsMap::iterator it) {
+  HttpRequestView& req = it->second.request->request;
+  onRequestCompleted(req, sendInMemoryResponse(req, req.makeResponse(http::StatusCodeNotAcceptable,
+                                                                     "No acceptable content-coding available")));
+  releaseStreamAfterResponse(it);
+}
+
+bool Http2ProtocolHandler::validateRequestTargetAndHost(StreamsMap::iterator it, std::string_view pathValue) {
+  HttpRequestView& req = it->second.request->request;
+  const bool isConnect = req._method == http::Method::CONNECT;
+  if (isConnect) {
+    // As over HTTP/1.1, the path of a CONNECT request is its target (it is recorded by the access log).
+    req._pPath = req._pAuthority;
+    req._pathLength = req._authorityLength;
+  } else {
+    // RFC 9113 §8.3.1: a :path starts with '/', except the '*' of OPTIONS. Another one is refused as over HTTP/1.1: the
+    // middleware and the handlers check paths starting with '/', which "admin" would bypass for "/admin".
+    if (pathValue.front() != '/' && (pathValue != "*" || req._method != http::Method::OPTIONS)) [[unlikely]] {
+      rejectInvalidHead(it, http::StatusCodeBadRequest, "Invalid :path header - it must start with '/'");
+      return false;
+    }
+    // Split :path at '?' to separate path from query string, mirroring HTTP/1.1 parsing. The decoder stores its value
+    // in the storage now owned by the request (never in the static table), so in-place decoding is safe.
+    char* pPath = const_cast<char*>(pathValue.data());
+    if (!req.decodePath(pPath, pPath + pathValue.size())) [[unlikely]] {
+      rejectInvalidHead(
+          it, http::StatusCodeBadRequest,
+          "Invalid :path header - unable to decode percent-encoded characters or path is not valid UTF-8");
+      return false;
+    }
+  }
+
+  // As over HTTP/1 (RFC 9112 §3.2), a request is refused when its host, from which the https redirect and the handlers
+  // build URLs, is not uri-host [ ":" port ] (RFC 9110 §7.2): in its :authority (absent when empty, see above) or its
+  // Host header field, which a request may send instead (RFC 9113 §8.3.1).
+  const std::string_view authorityValue = req.authority();
+  const std::string_view hostValue = req.headerValueOrEmpty(http::Host);
+  if (!http::IsValidHostFieldValue(authorityValue) || !http::IsValidHostFieldValue(hostValue)) [[unlikely]] {
+    rejectInvalidHead(it, http::StatusCodeBadRequest, "Invalid :authority or Host header");
+    return false;
+  }
+  // Both must name the same host (RFC 9113 §8.3.1): a handler checking one of them would otherwise trust the other.
+  // Only the :authority of a CONNECT is used, by the server itself.
+  if (!isConnect && !authorityValue.empty() && !hostValue.empty() &&
+      !http::IsSameHostAndPort(authorityValue, hostValue, req.scheme())) [[unlikely]] {
+    rejectInvalidHead(it, http::StatusCodeBadRequest, "The Host header differs from :authority");
+    return false;
+  }
+  return true;
+}
+
+bool Http2ProtocolHandler::parseDeclaredContentLength(uint32_t streamId, const HttpRequestView& req,
+                                                      std::string_view contentLengthValue, bool endStream,
+                                                      DeclaredBody& declaredBody) {
+  const char* const pContentLengthBeg = contentLengthValue.data();
+  const char* const pContentLengthEnd = pContentLengthBeg + contentLengthValue.size();
+  const auto [ptr, errc] = std::from_chars(pContentLengthBeg, pContentLengthEnd, declaredBody.length);
+  if (errc == std::errc::result_out_of_range) {
+    declaredBody.tooLarge = true;
+  } else if (errc != std::errc{} || ptr != pContentLengthEnd) {
+    rejectMalformedRequest(streamId, "invalid content-length");
+    return false;
+  } else {
+    declaredBody.tooLarge = exceedsBodyLimits(req, declaredBody.length);
+  }
+  if (endStream && (declaredBody.tooLarge || declaredBody.length != 0)) {
+    rejectMalformedRequest(streamId, "non-zero content-length on a request without content");
+    return false;
+  }
+  return true;
+}
+
+void Http2ProtocolHandler::prepareForRequestBody(StreamsMap::iterator it, DeclaredBody declaredBody) {
   // A declared body above the server limit is refused before it is received. A smaller one is allocated at once, so
   // that its DATA frames are appended without reallocating (and copying) the body as it grows. The allocation is capped
   // by the connection receive window: a client declaring a large body without sending it allocates no more.
-  if (declaredBodyTooLarge) {
+  if (declaredBody.tooLarge) {
     rejectTooLargeBody(it);
     return;
   }
+  StreamRequest& streamReq = *it->second.request;
+  HttpRequestView& req = streamReq.request;
   // Its client may wait for 100 Continue before sending its body (RFC 9110 §10.1.1): it is sent unless the head alone
   // tells the answer, which then spares the body, as over HTTP/1.1.
-  if (declaredBodyLength != 0 && req.hasExpectContinue()) {
+  if (declaredBody.length != 0 && req.hasExpectContinue()) {
     const Router::RoutingResult routingResult = _pCtx->router.match(req.method(), req.path());
-    const std::size_t knownBodySize = declaredBodyLength == StreamRequest::kUnknownBodyLength ? 0 : declaredBodyLength;
+    const std::size_t knownBodySize =
+        declaredBody.length == StreamRequest::kUnknownBodyLength ? 0 : declaredBody.length;
     if (answerBeforeHandler(it, routingResult, knownBodySize)) {
       return;
     }
     streamReq.requestMiddlewareRan = true;
     [[maybe_unused]] const ErrorCode err =
-        _connection.sendHeaders(streamId, http::StatusCodeContinue, HeadersView{}, /*endStream=*/false);
+        _connection.sendHeaders(it->first, http::StatusCodeContinue, HeadersView{}, /*endStream=*/false);
     assert(err == ErrorCode::NoError && "sendHeaders cannot fail for a just-opened stream");
   }
-  if (declaredBodyLength != StreamRequest::kUnknownBodyLength) {
-    streamReq.declaredBodyLength = declaredBodyLength;
+  if (declaredBody.length != StreamRequest::kUnknownBodyLength) {
+    streamReq.declaredBodyLength = declaredBody.length;
     streamReq.bodyBuffer.reserve(
-        std::min(declaredBodyLength, static_cast<std::size_t>(_connection.localSettings().connectionWindowSize)));
+        std::min(declaredBody.length, static_cast<std::size_t>(_connection.localSettings().connectionWindowSize)));
   }
   // The body is awaited from the client.
   it->second.deadline = streamIdleDeadline();

@@ -11,12 +11,14 @@
 
 #include "aeronet/amc-type-traits.hpp"
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/compiler-config.hpp"
 #include "aeronet/cors-policy.hpp"
 #include "aeronet/file-payload.hpp"
 #include "aeronet/file.hpp"
 #include "aeronet/hash-map.hpp"
 #include "aeronet/hpack.hpp"
 #include "aeronet/http-message-data.hpp"
+#include "aeronet/http-method.hpp"
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-status-code.hpp"
@@ -377,8 +379,44 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// once, the input waiting meanwhile (see outputBlocksInput()).
   [[nodiscard]] bool responseExceedsPendingLimits(uint32_t streamId, const HttpResponse& response, bool isHeadMethod);
 
+  /// Result of validating a request's Content-Length header.
+  struct DeclaredBody {
+    std::size_t length{StreamRequest::kUnknownBodyLength};
+    bool tooLarge{false};
+  };
+
   /// Handle a trailing HEADERS block on an already-open request stream: request trailers (RFC 9113 §8.1).
-  void onTrailersReceived(StreamsMap::iterator it, DecodedHeaders& trailers, bool endStream);
+  AERONET_NOINLINE void onTrailersReceived(StreamsMap::iterator it, DecodedHeaders& trailers, bool endStream);
+
+  /// Refuse a newly-opened stream with REFUSED_STREAM when the connection is at its outbound or orphaned-async limit.
+  AERONET_NOINLINE void refuseOverloadedStream(StreamsMap::iterator it);
+
+  /// Reject a request whose pseudo-headers failed RFC 9113 §8.3 validation (PROTOCOL_ERROR) or carried an unsupported
+  /// extension method (501).
+  AERONET_NOINLINE void rejectInvalidPseudoHeaders(StreamsMap::iterator it, const DecodedHeaders& decodedHeaders,
+                                                   http::Method parsedMethod);
+
+  /// Answer a request refused before its head is valid (400 or 501, not recorded in request metrics) and release its
+  /// stream.
+  AERONET_NOINLINE void rejectInvalidHead(StreamsMap::iterator it, http::StatusCode status, std::string_view reason);
+
+  /// Answer 406 Not Acceptable when Accept-Encoding forbids identity and no other encoding is available, then release
+  /// the stream.
+  AERONET_NOINLINE void rejectNotAcceptable(StreamsMap::iterator it);
+
+  /// Validate and decode the request target (:path, or :authority for CONNECT) and verify :authority / Host consistency
+  /// (RFC 9113 §8.3.1, RFC 9110 §7.2). Answers 400 and releases the stream on failure.
+  [[nodiscard]] bool validateRequestTargetAndHost(StreamsMap::iterator it, std::string_view pathValue);
+
+  /// Parse and validate a request's Content-Length header (RFC 9113 §8.1.1). Resets the stream with PROTOCOL_ERROR and
+  /// returns false if malformed.
+  [[nodiscard]] AERONET_NOINLINE bool parseDeclaredContentLength(uint32_t streamId, const HttpRequestView& req,
+                                                                 std::string_view contentLengthValue, bool endStream,
+                                                                 DeclaredBody& declaredBody);
+
+  /// Prepare a non-END_STREAM non-CONNECT stream to receive its request body: refuse a declared body exceeding the
+  /// server limit (413), handle Expect: 100-continue, reserve body storage, and arm the stream idle deadline.
+  AERONET_NOINLINE void prepareForRequestBody(StreamsMap::iterator it, DeclaredBody declaredBody);
 
   /// A request for a new stream: a recycled one if any.
   [[nodiscard]] StreamRequestPtr acquireRequest();
@@ -395,7 +433,7 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   void rejectTooLargeBody(StreamsMap::iterator it);
 
   /// Reset the stream of a malformed request with PROTOCOL_ERROR (RFC 9113 §8.1.1), which releases its state.
-  void rejectMalformedRequest(uint32_t streamId, std::string_view reason);
+  AERONET_NOINLINE void rejectMalformedRequest(uint32_t streamId, std::string_view reason);
 
   /// Install the aggregated request body (applying request-body decompression) and dispatch the request.
   /// Shared by the DATA-END_STREAM path and the trailing-HEADERS (trailers) path.
@@ -453,7 +491,7 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
 
   /// Answer the request of a stream with its redirect to https (see HttpServerConfig::httpsRedirect), before its body
   /// is received: the stream is then reset (NO_ERROR) if the client did not end it.
-  void answerHttpsRedirect(StreamsMap::iterator it);
+  AERONET_NOINLINE void answerHttpsRedirect(StreamsMap::iterator it);
 
   /// Apply the CORS policy of the route to the response to the request of a stream, finalize and send it, then release
   /// the stream.
