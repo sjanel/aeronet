@@ -1,6 +1,7 @@
 #include "aeronet/path-handler-entry.hpp"
 
 #include <bit>
+#include <cassert>
 #include <memory>
 #include <stdexcept>
 #include <string_view>
@@ -161,20 +162,9 @@ void PathHandlerEntry::assignHandler(http::MethodBmp methodBmp, InputT handler) 
   if (maskedBmp == 0U) {
     return;
   }
-
-  const auto checkConflict = [this](http::MethodIdx methodIdx) {
-    if (!http::IsMethodIdxSet(this->*SlotTraits<StoredT>::kBmp, methodIdx)) {
-      VisitSlot(*this, methodIdx, [](const auto& existingSlot) {
-        using ExistingT = std::remove_cvref_t<decltype(existingSlot)>;
-        if constexpr (!std::is_same_v<ExistingT, StoredT>) {
-          ThrowHandlerConflict(SlotTraits<StoredT>::kName, SlotTraits<ExistingT>::kName);
-        }
-      });
-    }
-  };
+  assert((handlerMethodBmp() & maskedBmp) == 0U);
 
   const http::MethodIdx firstIdx = static_cast<http::MethodIdx>(std::countr_zero(maskedBmp));
-  checkConflict(firstIdx);
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   if constexpr (std::is_same_v<StoredT, SharedAsyncRequestHandler>) {
     putSlot<StoredT>(firstIdx, std::make_shared<AsyncRequestHandler>(std::move(handler)));
@@ -186,13 +176,39 @@ void PathHandlerEntry::assignHandler(http::MethodBmp methodBmp, InputT handler) 
 
   const StoredT& firstHandler = slotAs<StoredT>(firstIdx);
   const http::MethodBmp remainingBmp = static_cast<http::MethodBmp>(maskedBmp & (maskedBmp - 1U));
-  ForEachMethodIdx(remainingBmp, [this, &checkConflict, &firstHandler](http::MethodIdx methodIdx) {
-    checkConflict(methodIdx);
+  ForEachMethodIdx(remainingBmp, [this, &firstHandler](http::MethodIdx methodIdx) {
     // Each method owns its own handler copy (or independent AsyncRequestHandler clone).
     WithCopiedHandler(firstHandler, [this, methodIdx](auto&& value) {
       this->putSlot<StoredT>(methodIdx, std::forward<decltype(value)>(value));
     });
   });
+}
+
+void PathHandlerEntry::checkHandlerKinds(const PathHandlerEntry& staged) const {
+  ForEachMethodIdx(staged.handlerMethodBmp(), [this, &staged](http::MethodIdx methodIdx) {
+    VisitSlot(staged, methodIdx, [this, methodIdx](const auto& newSlot) {
+      using NewT = std::remove_cvref_t<decltype(newSlot)>;
+      VisitSlot(*this, methodIdx, [](const auto& existingSlot) {
+        using ExistingT = std::remove_cvref_t<decltype(existingSlot)>;
+        if constexpr (!std::is_same_v<ExistingT, NewT>) {
+          ThrowHandlerConflict(SlotTraits<NewT>::kName, SlotTraits<ExistingT>::kName);
+        }
+      });
+    });
+  });
+}
+
+void PathHandlerEntry::takeHandlers(PathHandlerEntry& staged) noexcept {
+  ForEachMethodIdx(staged.handlerMethodBmp(), [this, &staged](http::MethodIdx methodIdx) {
+    VisitSlot(staged, methodIdx, [this, methodIdx](auto& slot) {
+      this->putSlot<std::remove_cvref_t<decltype(slot)>>(methodIdx, std::move(slot));
+    });
+  });
+#ifdef AERONET_ENABLE_WEBSOCKET
+  if (staged._websocketEndpoint) {
+    _websocketEndpoint = std::move(staged._websocketEndpoint);
+  }
+#endif
 }
 
 PathHandlerEntry::PathHandlerEntry(const PathHandlerEntry& rhs)
@@ -301,11 +317,7 @@ void PathHandlerEntry::destroyIdx(http::MethodIdx methodIdx) noexcept {
 
 #ifdef AERONET_ENABLE_WEBSOCKET
 void PathHandlerEntry::assignWebSocketEndpoint(WebSocketEndpoint endpoint) {
-  if (_websocketEndpoint) {
-    *_websocketEndpoint = std::move(endpoint);
-  } else {
-    _websocketEndpoint = std::make_unique<WebSocketEndpoint>(std::move(endpoint));
-  }
+  _websocketEndpoint = std::make_unique<WebSocketEndpoint>(std::move(endpoint));
 }
 #endif
 

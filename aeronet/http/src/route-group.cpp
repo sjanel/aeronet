@@ -71,9 +71,7 @@ RouteGroup& RouteGroup::addResponseMiddleware(ResponseMiddleware middleware) {
 }
 
 PathHandlerEntry& RouteGroup::setPath(http::MethodBmp methods, std::string_view subpath, RequestHandler handler) {
-  auto& entry = _router->setPath(methods, FullPath(_prefix, subpath), std::move(handler));
-  applyGroupConfig(entry);
-  return entry;
+  return _router->setPathInternal(methods, FullPath(_prefix, subpath), std::move(handler), this);
 }
 
 PathHandlerEntry& RouteGroup::setPath(http::Method method, std::string_view subpath, RequestHandler handler) {
@@ -81,9 +79,7 @@ PathHandlerEntry& RouteGroup::setPath(http::Method method, std::string_view subp
 }
 
 PathHandlerEntry& RouteGroup::setPath(http::MethodBmp methods, std::string_view subpath, StreamingHandler handler) {
-  auto& entry = _router->setPath(methods, FullPath(_prefix, subpath), std::move(handler));
-  applyGroupConfig(entry);
-  return entry;
+  return _router->setPathInternal(methods, FullPath(_prefix, subpath), std::move(handler), this);
 }
 
 PathHandlerEntry& RouteGroup::setPath(http::Method method, std::string_view subpath, StreamingHandler handler) {
@@ -92,9 +88,7 @@ PathHandlerEntry& RouteGroup::setPath(http::Method method, std::string_view subp
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 PathHandlerEntry& RouteGroup::setPath(http::MethodBmp methods, std::string_view subpath, AsyncRequestHandler handler) {
-  auto& entry = _router->setPath(methods, FullPath(_prefix, subpath), std::move(handler));
-  applyGroupConfig(entry);
-  return entry;
+  return _router->setPathInternal(methods, FullPath(_prefix, subpath), std::move(handler), this);
 }
 
 PathHandlerEntry& RouteGroup::setPath(http::Method method, std::string_view subpath, AsyncRequestHandler handler) {
@@ -104,9 +98,8 @@ PathHandlerEntry& RouteGroup::setPath(http::Method method, std::string_view subp
 
 #ifdef AERONET_ENABLE_WEBSOCKET
 PathHandlerEntry& RouteGroup::setWebSocket(std::string_view subpath, WebSocketEndpoint endpoint) {
-  PathHandlerEntry& entry = _router->setWebSocket(FullPath(_prefix, subpath), std::move(endpoint));
-  applyGroupConfig(entry);
-  return entry;
+  return _router->setPathInternal(static_cast<http::MethodBmp>(http::Method::GET), FullPath(_prefix, subpath),
+                                  std::move(endpoint), this);
 }
 #endif
 

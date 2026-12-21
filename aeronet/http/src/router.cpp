@@ -25,6 +25,8 @@
 #include "aeronet/path-handler-entry.hpp"
 #include "aeronet/path-handlers.hpp"
 #include "aeronet/path-param-capture.hpp"
+#include "aeronet/route-constraint.hpp"
+#include "aeronet/route-group.hpp"
 #include "aeronet/router-config.hpp"
 
 #ifdef AERONET_ENABLE_WEBSOCKET
@@ -36,6 +38,7 @@ namespace {
 
 constexpr std::string_view kEscapedOpenBrace = "{{";
 constexpr std::string_view kEscapedCloseBrace = "}}";
+constexpr std::string_view kCatchAllSuffix = "/*";
 
 [[noreturn]] void ThrowEmptyPath() { throw std::invalid_argument("Path cannot be empty"); }
 
@@ -159,11 +162,8 @@ PathHandlerEntry& Router::setPath(http::Method method, std::string_view path, As
 
 #ifdef AERONET_ENABLE_WEBSOCKET
 PathHandlerEntry& Router::setWebSocket(std::string_view path, WebSocketEndpoint endpoint) {
-  endpoint.config.validate();
-  PathHandlerEntry& entry = setPathInternal({}, path, std::move(endpoint));
   // An endpoint is reached by its upgrade request, a GET, which only supportedMethods() reports (no handler).
-  _routesMethodBmp |= static_cast<http::MethodBmp>(http::Method::GET);
-  return entry;
+  return setPathInternal(static_cast<http::MethodBmp>(http::Method::GET), path, std::move(endpoint));
 }
 #endif
 
@@ -173,82 +173,110 @@ PathHandlerEntry& Router::setWebSocket(std::string_view path, WebSocketEndpoint 
 
 namespace {
 
-std::size_t LongestCommonPrefix(std::string_view pathA, std::string_view pathB) noexcept {
-  auto [itA, itB] = std::ranges::mismatch(pathA, pathB);
-  return static_cast<std::size_t>(itA - pathA.begin());
-}
-
-// Find the position of a wildcard (:param or {param} or *) in the path
-// Returns {start_position, end_position} of the wildcard, or npos if none found
-struct WildcardInfo {
-  std::size_t first{std::string_view::npos};
-  std::size_t last{std::string_view::npos};
+struct EscapedPrefixMatch {
+  std::size_t patternLen;
+  std::size_t textLen;
 };
 
-// Extract the constraint pattern from a segment path like "{name:pattern}..." or "{name}..."
-// Returns the constraint pattern text (empty if unconstrained).
-std::string_view ExtractConstraintPattern(std::string_view segPath) noexcept {
-  assert(!segPath.empty());
-  assert(segPath[0] == '{');
-  // Find ':' separator first
-  const auto colonPos = segPath.find(':');
-  if (colonPos == std::string_view::npos) {
-    return {};  // No constraint
-  }
-  // Find matching '}' with brace depth counting (constraint patterns may have {n} quantifiers)
-  int depth = 1;
-  std::size_t closePos = 1;
-  for (; closePos < segPath.size(); ++closePos) {
-    if (segPath[closePos] == '{') {
-      ++depth;
-    } else if (segPath[closePos] == '}') {
-      --depth;
-      if (depth == 0) {
-        break;
-      }
+// Longest common prefix of a raw route pattern and the unescaped text of a static radix node.
+// An escaped '{{' or '}}' of the pattern matches a single brace of the text, and a parameter matches nothing,
+// so the pattern is never cut inside an escape and its remainder starts with an intact parameter.
+EscapedPrefixMatch EscapedCommonPrefix(std::string_view pattern, std::string_view text) noexcept {
+  std::size_t patternPos = 0;
+  std::size_t textPos = 0;
+  for (; patternPos < pattern.size() && textPos < text.size(); ++textPos) {
+    const char ch = pattern[patternPos];
+    if (ch != text[textPos]) {
+      break;
     }
+    const bool escaped = (ch == '{' || ch == '}') && patternPos + 1U < pattern.size() && pattern[patternPos + 1U] == ch;
+    if (ch == '{' && !escaped) {
+      break;
+    }
+    patternPos += escaped ? 2U : 1U;
   }
-  // Extract constraint pattern (after ':' up to closing '}')
-  return segPath.substr(colonPos + 1, closePos - colonPos - 1);
+  return {.patternLen = patternPos, .textLen = textPos};
 }
 
-// Find start of wildcard ('{' for param or '*' for catch-all)
-WildcardInfo FindWildcard(std::string_view path) noexcept {
-  const auto maxPos = path.size() - 1U;
-  for (std::size_t pos = 0; pos < maxPos; ++pos) {
-    const char ch = path[pos];
-    if (ch != '{') {
-      continue;
-    }
-    // Handle escaped braces
-    if (path[pos + 1] == '{') {
-      ++pos;
-      continue;
-    }
+// Tells whether the raw pattern starts with a parameter placeholder (and not with an escaped '{{').
+bool StartsWithParam(std::string_view pattern) noexcept {
+  return pattern.starts_with('{') && !pattern.starts_with(kEscapedOpenBrace);
+}
 
-    // The wildcard includes everything from '{' to the end of the segment
-    // For the radix tree, we treat the entire segment containing params specially
-    std::size_t segEnd = path.find('/', pos + 1U);
-    if (segEnd == std::string_view::npos) {
-      segEnd = path.size();
+struct ParamBraceMatch {
+  std::size_t closePos{std::string_view::npos};
+  std::size_t colonPos{std::string_view::npos};
+};
+
+// Locate the closing '}' (and optional constraint separator ':') for a parameter placeholder
+// starting at openPos (where text[openPos] == '{').
+// Before ':', '}}' is treated as an escaped '}' inside the parameter name.
+// After ':', brace depth is tracked so regex quantifiers such as {n} or {m,n} stay balanced.
+ParamBraceMatch FindClosingParamBrace(std::string_view text, std::size_t openPos) noexcept {
+  assert(openPos < text.size());
+  assert(text[openPos] == '{');
+
+  for (std::size_t pos = openPos + 1U; pos < text.size(); ++pos) {
+    const char ch = text[pos];
+    if (ch == ':') {
+      int depth = 1;
+      for (std::size_t constraintPos = pos + 1U; constraintPos < text.size(); ++constraintPos) {
+        if (text[constraintPos] == '{') {
+          ++depth;
+        } else if (text[constraintPos] == '}') {
+          --depth;
+          if (depth == 0) {
+            return {.closePos = constraintPos, .colonPos = pos};
+          }
+        }
+      }
+      return {};
     }
-    return {pos, segEnd};
-  }
-  if (path.ends_with("/*")) {
-    return {path.size() - 1U, path.size()};
+    if (ch == '}') {
+      if (pos + 1U < text.size() && text[pos + 1U] == '}') {
+        ++pos;
+        continue;
+      }
+      return {.closePos = pos, .colonPos = std::string_view::npos};
+    }
   }
   return {};
 }
 
+// Extract the constraint pattern from a segment path like "{name:pattern}..." or "{name}..."
+// Returns the constraint pattern text (empty if unconstrained).
+std::string_view ExtractConstraintPattern(std::string_view segPath) noexcept {
+  const auto [closePos, colonPos] = FindClosingParamBrace(segPath, 0U);
+  assert(closePos != std::string_view::npos);
+  if (colonPos == std::string_view::npos) {
+    return {};
+  }
+  assert(colonPos < closePos);
+  return segPath.substr(colonPos + 1U, closePos - colonPos - 1U);
+}
+
+// Position of the first parameter placeholder of the raw pattern (escaped '{{' skipped), or npos.
+std::size_t FindParam(std::string_view path) noexcept {
+  for (std::size_t pos = 0; pos + 1U < path.size(); ++pos) {
+    if (path[pos] == '{') {
+      if (path[pos + 1U] != '{') {
+        return pos;
+      }
+      ++pos;
+    }
+  }
+  return std::string_view::npos;
+}
+
 }  // namespace
 
-Router::Route Router::ParsePattern(std::string_view path) {
+Router::ParsedPattern Router::ParsePattern(std::string_view path) {
   assert(!path.empty());
   if (path.front() != '/') {
     throw std::invalid_argument("Router paths must begin with '/'");
   }
 
-  Route route;
+  ParsedPattern parsed;
   bool sawNamed = false;
   bool sawUnnamed = false;
   uint32_t paramIdx = 0;
@@ -270,7 +298,7 @@ Router::Route Router::ParsePattern(std::string_view path) {
         // Continue processing as a normal literal segment.
       } else {
         // * alone in a terminal segment: this is a wildcard
-        route.hasWildcard = true;
+        parsed.route.hasWildcard = true;
         break;
       }
     }
@@ -295,44 +323,7 @@ Router::Route Router::ParsePattern(std::string_view path) {
         continue;
       }
 
-      // Find matching '}' — strategy depends on whether there's a constraint pattern
-      // First, check if there's a ':' before the first unescaped '}' (indicating a constraint)
-      std::size_t closePos = std::string_view::npos;
-      std::size_t colonPos2 = std::string_view::npos;
-      for (std::size_t sp = idx + 1; sp < segment.size(); ++sp) {
-        if (segment[sp] == ':' && colonPos2 == std::string_view::npos) {
-          colonPos2 = sp;
-        } else if (segment[sp] == '}') {
-          if (colonPos2 == std::string_view::npos) {
-            // No constraint — use FindUnescaped-style logic: skip }}
-            if (sp + 1 < segment.size() && segment[sp + 1] == '}') {
-              ++sp;  // Skip escaped }}
-              continue;
-            }
-            closePos = sp;
-            break;
-          }
-          // Has constraint — use brace-depth counting from the colon onwards
-          break;
-        }
-      }
-
-      if (colonPos2 != std::string_view::npos) {
-        // Constraint pattern present — find matching '}' with brace-depth counting
-        int braceDepth = 1;
-        for (std::size_t sp = idx + 1; sp < segment.size(); ++sp) {
-          if (segment[sp] == '{') {
-            ++braceDepth;
-          } else if (segment[sp] == '}') {
-            --braceDepth;
-            if (braceDepth == 0) {
-              closePos = sp;
-              break;
-            }
-          }
-        }
-      }
-
+      const auto [closePos, colonPos] = FindClosingParamBrace(segment, idx);
       if (closePos == std::string_view::npos) {
         throw std::invalid_argument("Unterminated '{' in router pattern");
       }
@@ -342,21 +333,16 @@ Router::Route Router::ParsePattern(std::string_view path) {
       }
       previousWasParam = true;
 
-      const std::string_view paramContent = segment.substr(idx + 1U, closePos - idx - 1U);
-
-      // Split on first ':' to separate name from constraint pattern
-      const auto colonPos = paramContent.find(':');
       std::string_view paramName;
       std::string_view constraintPattern;
-
       if (colonPos != std::string_view::npos) {
-        paramName = paramContent.substr(0, colonPos);
-        constraintPattern = paramContent.substr(colonPos + 1);
+        paramName = segment.substr(idx + 1U, colonPos - idx - 1U);
+        constraintPattern = segment.substr(colonPos + 1U, closePos - colonPos - 1U);
       } else {
-        paramName = paramContent;
+        paramName = segment.substr(idx + 1U, closePos - idx - 1U);
       }
 
-      // Reject nested braces in param names (only allowed in constraint patterns)
+      // Reject nested braces in param names (only allowed in constraint patterns).
       // Delimiter scanning above guarantees no unescaped '}' can appear in paramName:
       // any '}' before closePos is either part of an escaped '}}' pair or the delimiter itself.
       if (paramName.contains('{')) {
@@ -365,14 +351,14 @@ Router::Route Router::ParsePattern(std::string_view path) {
 
       if (paramName.empty()) {
         sawUnnamed = true;
-        route.paramNames.append(paramIdx);
+        parsed.route.paramNames.append(paramIdx);
       } else {
         sawNamed = true;
-        route.paramNames.append(paramName);
+        parsed.route.paramNames.append(paramName);
       }
 
       // Compile constraint (empty pattern = unconstrained)
-      route.paramConstraints.emplace_back(constraintPattern);
+      parsed.paramConstraints.emplace_back(constraintPattern);
 
       ++paramIdx;
       idx = closePos + 1U;
@@ -388,7 +374,7 @@ Router::Route Router::ParsePattern(std::string_view path) {
     throw std::invalid_argument("Cannot mix named and unnamed parameters in a single path pattern");
   }
 
-  return route;
+  return parsed;
 }
 
 // Increment child priority and reorder if needed, returns new position
@@ -416,411 +402,336 @@ std::size_t Router::RadixNode::incrementChildPrio(std::size_t pos) {
   return newPos;
 }
 
-Router::RadixNode* Router::insertChild(RadixNode& node, std::string_view path, const Route& route, uint32_t& paramIdx) {
+Router::RadixNode* Router::insertChild(RadixNode& node, std::string_view path,
+                                       std::span<const RouteConstraint> constraints) {
   RadixNode* pNode = &node;
 
   while (true) {
-    // Find position of first wildcard
-    const auto [wildcardFirst, wildcardLast] = FindWildcard(path);
-
-    if (wildcardFirst == std::string_view::npos) {
-      // No wildcard found, simply store the path
+    const std::size_t paramPos = FindParam(path);
+    if (paramPos == std::string_view::npos) {
+      // No parameter found, simply store the path
       pNode->path = unescapeAndAllocate(path);
       return pNode;
     }
 
     // Handle param: {name} or {name}literal or prefix{name}
-    const std::string_view wildcard(path.data() + wildcardFirst, path.data() + wildcardLast);
-    assert(!wildcard.empty());
-    if (wildcard[0] == '{') {
-      if (wildcardFirst > 0) {
-        // Insert prefix before the wildcard
-        pNode->path = unescapeAndAllocate(path.substr(0, wildcardFirst));
-        path = path.substr(wildcardFirst);
-      }
-
-      // Find the end of the segment containing the param
-      const std::size_t segEnd = path.find('/');
-      const std::string_view paramSegment = segEnd == std::string_view::npos ? path : path.substr(0, segEnd);
-
-      // Parse the param segment into parts
-      pNode->hasWildChild = true;
-      RadixNode* pChild = _nodePool.allocateAndConstruct();
-      pChild->nodeType = NodeType::Param;
-      pChild->path = unescapeAndAllocate(paramSegment);
-
-      char* currentLiteral = nullptr;
-      std::size_t currentLiteralSize = 0;
-      std::size_t currentLiteralCapacity = 0;
-
-      auto flushLiteral = [&] {
-        if (currentLiteral == nullptr) {
-          return;
-        }
-
-        _charStorage.shrinkLastAllocated(currentLiteral, currentLiteralSize);
-        pChild->paramParts.push_back({.literal = {currentLiteral, currentLiteralSize}});
-        currentLiteral = nullptr;
-        currentLiteralSize = 0;
-        currentLiteralCapacity = 0;
-      };
-
-      auto appendLiteralChar = [&](char ch, std::size_t literalUpperBound) {
-        if (currentLiteral == nullptr) {
-          assert(literalUpperBound > 0);
-          currentLiteralCapacity = literalUpperBound;
-          currentLiteral = _charStorage.allocateAndDefaultConstruct(currentLiteralCapacity);
-        }
-
-        assert(currentLiteralSize < currentLiteralCapacity);
-        currentLiteral[currentLiteralSize] = ch;
-        ++currentLiteralSize;
-      };
-
-      // Parse the segment parts (literal/param alternation)
-      for (std::size_t idx = 0; idx < paramSegment.size();) {
-        // Handle escaped braces
-        if (paramSegment.compare(idx, kEscapedOpenBrace.size(), kEscapedOpenBrace) == 0) {
-          appendLiteralChar('{', paramSegment.size() - idx);
-          idx += kEscapedOpenBrace.size();
-          continue;
-        }
-        if (paramSegment.compare(idx, kEscapedCloseBrace.size(), kEscapedCloseBrace) == 0) {
-          appendLiteralChar('}', paramSegment.size() - idx);
-          idx += kEscapedCloseBrace.size();
-          continue;
-        }
-
-        if (paramSegment[idx] != '{') {
-          // Literal character
-          appendLiteralChar(paramSegment[idx], paramSegment.size() - idx);
-          ++idx;
-          continue;
-        }
-
-        // Parameter - find matching '}' (strategy depends on whether there's a constraint ':')
-        // Check for ':' before first '}' to determine if constraint pattern is present
-        const auto delimiterPos = paramSegment.find_first_of(":}", idx + 1U);
-        assert(delimiterPos != std::string_view::npos);
-        const bool hasConstraint = paramSegment[delimiterPos] == ':';
-
-        std::size_t closePos = idx + 1;
-        if (hasConstraint) {
-          // Brace-depth counting for constraint patterns with {n} quantifiers
-          int depth = 1;
-          for (;; ++closePos) {
-            assert(closePos < paramSegment.size());
-            if (paramSegment[closePos] == '{') {
-              ++depth;
-            } else if (paramSegment[closePos] == '}') {
-              --depth;
-              if (depth == 0) {
-                break;
-              }
-            }
-          }
-        } else {
-          // FindUnescaped-style: skip }} escape sequences
-          for (;;) {
-            assert(closePos < paramSegment.size());
-            if (paramSegment[closePos] == '}') {
-              if (closePos + 1 < paramSegment.size() && paramSegment[closePos + 1] == '}') {
-                closePos += 2;  // Skip escaped }} and move to next character
-                continue;
-              }
-              break;
-            }
-            ++closePos;
-          }
-        }
-        assert(closePos < paramSegment.size());  // Already validated by ParsePattern
-
-        // should have been caught by ParsePattern
-        flushLiteral();
-        pChild->paramParts.emplace_back();
-        assert(paramIdx < route.paramConstraints.size());
-        pChild->segmentConstraints.emplace_back(route.paramConstraints[paramIdx].pattern(), _charStorage);
-        ++paramIdx;
-        idx = closePos + 1U;
-      }
-
-      flushLiteral();
-
-      // For single-param segments, store constraint on the node for efficient matching
-      if (pChild->paramParts.size() == 1) {
-        assert(paramIdx > 0);
-        assert(paramIdx - 1 < route.paramConstraints.size());
-        pChild->constraint = RouteConstraint(route.paramConstraints[paramIdx - 1].pattern(), _charStorage);
-      }
-
-      const auto firstWildcardChild = pNode->children.begin() + static_cast<ptrdiff_t>(pNode->indices.size());
-      const auto insertPos = [&] {
-        if (!pChild->constraint.empty()) {
-          // Constrained params stay before unconstrained params and before any catch-all.
-          return std::ranges::find_if(firstWildcardChild, pNode->children.end(), [](const RadixNode* pChild) {
-            return pChild->nodeType != NodeType::Param || pChild->constraint.empty();
-          });
-        }
-        return std::ranges::find_if(firstWildcardChild, pNode->children.end(),
-                                    [](const RadixNode* pChild) { return pChild->nodeType == NodeType::CatchAll; });
-      }();
-      pNode->children.insert(insertPos, pChild);
-      pNode = pChild;
-      ++pNode->priority;
-
-      // If path doesn't end with the param segment, continue with remaining path
-      if (segEnd != std::string_view::npos) {
-        path = path.substr(segEnd);
-        RadixNode* pNextChild = _nodePool.allocateAndConstruct();
-        pNextChild->priority = 1;
-        pNode->children.push_back(pNextChild);
-        pushBackIndex(*pNode, '/');
-        pNode = pNextChild;
-        continue;
-      }
-      return pNode;
+    if (paramPos > 0) {
+      // Insert prefix before the parameter
+      pNode->path = unescapeAndAllocate(path.substr(0, paramPos));
+      path = path.substr(paramPos);
     }
 
-    // Store path up to (but not including) the '/*'
-    assert(wildcardFirst > 0);
-    pNode->path = unescapeAndAllocate(path.substr(0, wildcardFirst - 1));  // Exclude the trailing '/'
+    // Find the end of the segment containing the param
+    const std::size_t segEnd = path.find('/');
+    const std::string_view paramSegment = segEnd == std::string_view::npos ? path : path.substr(0, segEnd);
 
-    // Create catch-all node
-    // Note: We don't add catch-all to indices - it's accessed via hasWildChild
+    // Parse the param segment into parts.
+    // Keep raw paramSegment so insertPath() prefix matching and constraint extraction see intact braces.
+    RadixNode* pChild = _nodePool.allocateAndConstruct();
+    pChild->nodeType = NodeType::Param;
+    pChild->path = allocatePath(paramSegment);
+
+    char* currentLiteral = nullptr;
+    std::size_t currentLiteralSize = 0;
+    std::size_t currentLiteralCapacity = 0;
+
+    auto flushLiteral = [&] {
+      if (currentLiteral == nullptr) {
+        return;
+      }
+
+      _charStorage.shrinkLastAllocated(currentLiteral, currentLiteralSize);
+      pChild->paramParts.push_back({.literal = {currentLiteral, currentLiteralSize}});
+      currentLiteral = nullptr;
+      currentLiteralSize = 0;
+      currentLiteralCapacity = 0;
+    };
+
+    auto appendLiteralChar = [&](char ch, std::size_t literalUpperBound) {
+      if (currentLiteral == nullptr) {
+        assert(literalUpperBound > 0);
+        currentLiteralCapacity = literalUpperBound;
+        currentLiteral = _charStorage.allocateAndDefaultConstruct(currentLiteralCapacity);
+      }
+
+      assert(currentLiteralSize < currentLiteralCapacity);
+      currentLiteral[currentLiteralSize] = ch;
+      ++currentLiteralSize;
+    };
+
+    // Parse the segment parts (literal/param alternation)
+    for (std::size_t idx = 0; idx < paramSegment.size();) {
+      // Handle escaped braces
+      if (paramSegment.compare(idx, kEscapedOpenBrace.size(), kEscapedOpenBrace) == 0) {
+        appendLiteralChar('{', paramSegment.size() - idx);
+        idx += kEscapedOpenBrace.size();
+        continue;
+      }
+      if (paramSegment.compare(idx, kEscapedCloseBrace.size(), kEscapedCloseBrace) == 0) {
+        appendLiteralChar('}', paramSegment.size() - idx);
+        idx += kEscapedCloseBrace.size();
+        continue;
+      }
+
+      if (paramSegment[idx] != '{') {
+        // Literal character
+        appendLiteralChar(paramSegment[idx], paramSegment.size() - idx);
+        ++idx;
+        continue;
+      }
+
+      const std::size_t closePos = FindClosingParamBrace(paramSegment, idx).closePos;
+      assert(closePos != std::string_view::npos);  // Already validated by ParsePattern
+
+      flushLiteral();
+      pChild->paramParts.emplace_back();
+      assert(!constraints.empty());
+      pChild->segmentConstraints.emplace_back(constraints.front().pattern(), _charStorage);
+      constraints = constraints.subspan(1);
+      idx = closePos + 1U;
+    }
+
+    flushLiteral();
+
+    // Constrained params stay before the unconstrained one, itself before the catch-all.
+    const bool constrained = !pChild->segmentConstraints.front().empty();
+    const auto insertPos = std::ranges::find_if(pNode->children.begin() + static_cast<ptrdiff_t>(pNode->indices.size()),
+                                                pNode->children.end(), [constrained](const RadixNode* pSibling) {
+                                                  return pSibling->nodeType == NodeType::CatchAll ||
+                                                         (constrained && pSibling->segmentConstraints.front().empty());
+                                                });
+    pNode->children.insert(insertPos, pChild);
     pNode->hasWildChild = true;
-    RadixNode* pCatchAllNode = _nodePool.allocateAndConstruct();
-    pCatchAllNode->nodeType = NodeType::CatchAll;
-    pCatchAllNode->path = allocatePath("/*");
-    pNode->children.push_back(pCatchAllNode);
-    // Do NOT add to indices: currentNode->indices.push_back('/');
+    pNode = pChild;
+    ++pNode->priority;
 
-    return pCatchAllNode;
+    // If path doesn't end with the param segment, continue with remaining path
+    if (segEnd != std::string_view::npos) {
+      path = path.substr(segEnd);
+      RadixNode* pNextChild = _nodePool.allocateAndConstruct();
+      pNextChild->priority = 1;
+      pNode->children.push_back(pNextChild);
+      pushBackIndex(*pNode, '/');
+      pNode = pNextChild;
+      continue;
+    }
+    return pNode;
   }
 }
 
-Router::RadixNode* Router::insertRoute(std::string_view path, Route&& route, bool pathHasTrailingSlash) {
+void Router::splitRadixEdge(RadixNode& node, std::size_t commonPrefixLen) {
+  const std::string_view currentPath = node.path;
+  assert(node.nodeType == NodeType::Static);
+  assert(commonPrefixLen < currentPath.size());  // 0 for the root only, split by the catch-all "/*"
+
+  // Create a child node with the remainder of the current node's path
+  RadixNode& child = *_nodePool.allocateAndConstruct();
+  child.path = currentPath.substr(commonPrefixLen);
+  child.indices = node.indices;
+  child.priority = node.priority - 1;
+  child.hasWildChild = node.hasWildChild;
+  child.paramParts = std::move(node.paramParts);
+  child.children = std::move(node.children);
+  child.handlers = std::move(node.handlers);
+  child.pRoute = node.pRoute;
+
+  // Current node becomes the common prefix
+  node.children = {&child};
+  node.indices = {};
+  pushBackIndex(node, currentPath[commonPrefixLen]);
+  node.path = currentPath.substr(0, commonPrefixLen);
+  node.hasWildChild = false;
+  node.handlers = {};
+  node.pRoute = nullptr;
+  node.paramParts.clear();
+}
+
+Router::RadixNode* Router::TryReuseOrValidateParam(RadixNode& node, std::string_view path) {
+  // Wildcard children are at the end of children array (after static children)
+  const std::size_t staticCount = node.indices.size();
+  const std::size_t totalChildren = node.children.size();
+
+  for (std::size_t wildIdx = staticCount; wildIdx < totalChildren; ++wildIdx) {
+    RadixNode* pWildcardChild = node.children[static_cast<uint32_t>(wildIdx)];
+    assert(pWildcardChild->nodeType != NodeType::Static);
+
+    if (pWildcardChild->nodeType == NodeType::CatchAll) {
+      continue;
+    }
+
+    const std::string_view nodePath = pWildcardChild->path;
+    if (!path.starts_with(nodePath)) {
+      continue;
+    }
+    // Wildcard node paths are whole-segment patterns. If there is remaining text,
+    // it must start at the next segment boundary. Otherwise this is a different
+    // wildcard shape that should fall through to conflict handling below.
+    if (nodePath.size() < path.size() && path[nodePath.size()] != '/') {
+      continue;
+    }
+
+    ++pWildcardChild->priority;
+    return pWildcardChild;
+  }
+
+  // No existing parameter child matches by path prefix.
+  // Check if this is a true conflict (same constraint, different param names) vs
+  // a legitimate alternative (different constraint).
+  const std::string_view newConstraintPattern = ExtractConstraintPattern(path);
+  for (std::size_t wildIdx = staticCount; wildIdx < totalChildren; ++wildIdx) {
+    const RadixNode* pWildcardChild = node.children[static_cast<uint32_t>(wildIdx)];
+    if (pWildcardChild->nodeType == NodeType::Param &&
+        ExtractConstraintPattern(pWildcardChild->path) == newConstraintPattern) {
+      throw std::invalid_argument("Path conflicts with existing wildcard route");
+    }
+  }
+
+  return nullptr;
+}
+
+Router::RadixNode* Router::attachRoute(RadixNode& node, Route&& route, bool pathHasTrailingSlash) {
+  if (node.pRoute == nullptr) {
+    node.pRoute = _compiledRoutePool.allocateAndConstruct(std::move(route));
+  }
+  if (pathHasTrailingSlash) {
+    node.pRoute->hasWithSlashRegistered = true;
+  } else {
+    node.pRoute->hasNoSlashRegistered = true;
+  }
+  return &node;
+}
+
+Router::RadixNode* Router::insertRoute(std::string_view path, ParsedPattern&& parsed, bool pathHasTrailingSlash) {
+  if (!parsed.route.hasWildcard) {
+    return attachRoute(*insertPath(path, parsed.paramConstraints), std::move(parsed.route), pathHasTrailingSlash);
+  }
+
+  // A catch-all is always the last child of the node ending its prefix ("/files" for "/files/*"), whatever the
+  // registration order.
+  assert(path.ends_with(kCatchAllSuffix));
+  path.remove_suffix(kCatchAllSuffix.size());
+  RadixNode& prefixNode = *insertPath(path, parsed.paramConstraints);
+  if (!prefixNode.hasWildChild || prefixNode.children.back()->nodeType != NodeType::CatchAll) {
+    RadixNode* pCatchAllNode = _nodePool.allocateAndConstruct();
+    pCatchAllNode->nodeType = NodeType::CatchAll;
+    pCatchAllNode->path = kCatchAllSuffix;
+    prefixNode.children.push_back(pCatchAllNode);
+    prefixNode.hasWildChild = true;
+  }
+  return attachRoute(*prefixNode.children.back(), std::move(parsed.route), pathHasTrailingSlash);
+}
+
+Router::RadixNode* Router::insertPath(std::string_view path, std::span<const RouteConstraint> constraints) {
   if (_pRootNode == nullptr) {
     _pRootNode = _nodePool.allocateAndConstruct();
+    ++_pRootNode->priority;
+    return path.empty() ? _pRootNode : insertChild(*_pRootNode, path, constraints);
   }
 
   RadixNode* pNode = _pRootNode;
   ++pNode->priority;
-  uint32_t paramIdx = 0;
-
-  // Empty tree case
-  if (pNode->path.empty()) {
-    assert(pNode->indices.empty());
-    pNode = insertChild(*pNode, path, route, paramIdx);
-
-    // Store route metadata
-    pNode->pRoute = _compiledRoutePool.allocateAndConstruct();
-    pNode->pRoute->paramNames = std::move(route.paramNames);
-    pNode->pRoute->paramConstraints = std::move(route.paramConstraints);
-    pNode->pRoute->hasWildcard = route.hasWildcard;
-    if (pathHasTrailingSlash) {
-      pNode->pRoute->hasWithSlashRegistered = true;
-    } else {
-      pNode->pRoute->hasNoSlashRegistered = true;
-    }
-    return pNode;
-  }
 
   // Walk the tree
   while (true) {
-    // Find the longest common prefix
     const std::string_view currentPath = pNode->path;
-    const std::size_t commonPrefixLen = LongestCommonPrefix(path, currentPath);
-
-    // Split edge if common prefix is shorter than current node's path
-    if (commonPrefixLen < currentPath.size()) {
-      // Create a child node with the remainder of the current node's path
-      RadixNode& child = *_nodePool.allocateAndConstruct();
-      child.path = currentPath.substr(commonPrefixLen);
-      child.indices = pNode->indices;
-      child.priority = pNode->priority - 1;
-      child.hasWildChild = pNode->hasWildChild;
-      child.paramParts = std::move(pNode->paramParts);
-      child.children = std::move(pNode->children);
-      child.handlers = std::move(pNode->handlers);
-      child.pRoute = pNode->pRoute;
-
-      // Current node becomes the common prefix
-      pNode->children = {&child};
-      pNode->indices = {};
-      pushBackIndex(*pNode, currentPath[commonPrefixLen]);
-      pNode->path = currentPath.substr(0, commonPrefixLen);
-      pNode->hasWildChild = false;
-      pNode->handlers = {};
-      pNode->pRoute = nullptr;
-      pNode->paramParts.clear();
+    // Static nodes hold unescaped text, Param nodes their raw pattern segment, already matched
+    // against path by TryReuseOrValidateParam().
+    std::size_t matchedPatternLen = currentPath.size();
+    if (pNode->nodeType == NodeType::Static) {
+      const auto [patternLen, textLen] = EscapedCommonPrefix(path, currentPath);
+      // Split edge if common prefix is shorter than current node's path
+      if (textLen < currentPath.size()) {
+        splitRadixEdge(*pNode, textLen);
+      }
+      matchedPatternLen = patternLen;
+    } else {
+      assert(pNode->nodeType == NodeType::Param);
+      assert(path.starts_with(currentPath));
     }
 
-    // Make new node a child of this node
-    if (commonPrefixLen < path.size()) {
-      path = path.substr(commonPrefixLen);
-      const char firstChar = path[0];
-
-      // First, check if a static child with the next path byte exists
-      const std::string_view indices(pNode->indices.data(), pNode->indices.size());
-      const auto foundPos = indices.find(firstChar);
-      if (foundPos != std::string_view::npos) {
-        pNode = pNode->children[static_cast<uint32_t>(pNode->incrementChildPrio(foundPos))];
-        continue;
-      }
-
-      // No static match found. If we have a wildcard child and the path starts with a wildcard,
-      // try to use it. Also check for catch-all pattern "/*" or the post-prefix remainder "*".
-      if (pNode->hasWildChild && (firstChar == '{' || path == "*" || path == "/*")) {
-        // Wildcard children are at the end of children array (after static children)
-        // Static children count = indices.size()
-        const auto staticCount = indices.size();
-        const auto totalChildren = pNode->children.size();
-        bool matched = false;
-
-        for (auto wildIdx = staticCount; wildIdx < totalChildren; ++wildIdx) {
-          RadixNode* pWildcardChild = pNode->children[static_cast<uint32_t>(wildIdx)];
-          assert(pWildcardChild->nodeType != NodeType::Static);
-
-          // Special case for catch-all: if both are catch-all, allow re-registration
-          if (pWildcardChild->nodeType == NodeType::CatchAll) {
-            if (path != "*" && path != "/*") {
-              continue;
-            }
-            assert(pWildcardChild->pRoute != nullptr);
-            assert(pWildcardChild->pRoute->hasWildcard);
-            if (pathHasTrailingSlash) {
-              pWildcardChild->pRoute->hasWithSlashRegistered = true;
-            } else {
-              pWildcardChild->pRoute->hasNoSlashRegistered = true;
-            }
-            return pWildcardChild;
-          }
-
-          const std::string_view nodePath = pWildcardChild->path;
-          if (!path.starts_with(nodePath)) {
-            continue;
-          }
-          // Wildcard node paths are whole-segment patterns. If there is remaining text,
-          // it must start at the next segment boundary. Otherwise this is a different
-          // wildcard shape that should fall through to conflict handling below.
-          if (nodePath.size() < path.size() && path[nodePath.size()] != '/') {
-            continue;
-          }
-
-          pNode = pWildcardChild;
-          ++pNode->priority;
-          matched = true;
-          paramIdx += static_cast<uint32_t>(std::ranges::count_if(
-              pNode->paramParts, [](const SegmentPart& part) { return part.kind() == SegmentPart::Kind::Param; }));
-          break;
-        }
-
-        if (matched) {
-          continue;
-        }
-
-        // No existing wildcard child matches by path prefix.
-        // Check if this is a true conflict (same constraint, different param names) vs
-        // a legitimate alternative (different constraint).
-        if (firstChar == '{') {
-          const auto newConstraintPattern = ExtractConstraintPattern(path);
-          for (auto wildIdx = staticCount; wildIdx < totalChildren; ++wildIdx) {
-            const RadixNode* pWildcardChild = pNode->children[static_cast<uint32_t>(wildIdx)];
-            if (pWildcardChild->nodeType != NodeType::Param) {
-              continue;
-            }
-
-            const auto existingConstraintPattern = ExtractConstraintPattern(pWildcardChild->path);
-            if (newConstraintPattern == existingConstraintPattern) {
-              throw std::invalid_argument("Path conflicts with existing wildcard route");
-            }
-          }
-        }
-        // Different constraint - fall through to insert a new wildcard child
-      }
-
-      // - Param nodes are created in insertChild() like this:
-      //   pNode->children.push_back(child);
-      //   where child is the next segment, not '/'.
-      // - A param node only ever has:
-      //   * zero children
-      //   * or a static child whose path starts with '/', but never an index '/'
-      // - indices is only populated for static children, never for param edges.
-      // -> below condition is always true, unreachable param '/' child
-      assert(pNode->nodeType != NodeType::Param || firstChar != '/' || pNode->children.size() != 1);
-
-      // No matching child found, insert new one
-      // Don't create a static child if the path is a catch-all pattern
-      if (firstChar != '{' && path != "*" && path != "/*") {
-        pushBackIndex(*pNode, firstChar);
-        RadixNode* pChild = _nodePool.allocateAndConstruct();
-        // If there are wildcard children, they must stay at the end.
-        // Insert static child before all wildcard children
-        if (pNode->hasWildChild) {
-          assert(!pNode->children.empty());
-          const auto insertPos = pNode->children.begin() + static_cast<ptrdiff_t>(pNode->indices.size() - 1);
-          pNode->children.insert(insertPos, pChild);
-        } else {
-          pNode->children.push_back(pChild);
-        }
-        pNode->incrementChildPrio(pNode->indices.size() - 1);
-        pNode = pChild;
-      }
-
-      if (path == "*" || path == "/*") {
-        pNode->hasWildChild = true;
-        RadixNode* pCatchAllChild = _nodePool.allocateAndConstruct();
-        pCatchAllChild->nodeType = NodeType::CatchAll;
-        pCatchAllChild->path = allocatePath("/*");
-        pNode->children.push_back(pCatchAllChild);
-        pNode = pCatchAllChild;
-      } else {
-        pNode = insertChild(*pNode, path, route, paramIdx);
-      }
-
-      // Store route metadata
-      assert(pNode->pRoute == nullptr);
-      pNode->pRoute = _compiledRoutePool.allocateAndConstruct();
-      pNode->pRoute->paramNames = std::move(route.paramNames);
-      pNode->pRoute->paramConstraints = std::move(route.paramConstraints);
-      pNode->pRoute->hasWildcard = route.hasWildcard;
-
-      if (pathHasTrailingSlash) {
-        pNode->pRoute->hasWithSlashRegistered = true;
-      } else {
-        pNode->pRoute->hasNoSlashRegistered = true;
-      }
+    // We've reached the end of the path
+    if (matchedPatternLen == path.size()) {
       return pNode;
     }
 
-    // We've reached the end of the path, this node should have the handler
-    if (pNode->pRoute == nullptr) {
-      pNode->pRoute = _compiledRoutePool.allocateAndConstruct();
-      pNode->pRoute->paramNames = std::move(route.paramNames);
-      pNode->pRoute->paramConstraints = std::move(route.paramConstraints);
-      pNode->pRoute->hasWildcard = route.hasWildcard;
+    path = path.substr(matchedPatternLen);
+
+    if (StartsWithParam(path)) {
+      // Reuse an existing parameter child, or validate against conflicts.
+      if (pNode->hasWildChild) {
+        if (RadixNode* pReused = TryReuseOrValidateParam(*pNode, path); pReused != nullptr) {
+          constraints = constraints.subspan(pReused->segmentConstraints.size());
+          pNode = pReused;
+          continue;
+        }
+      }
+      return insertChild(*pNode, path, constraints);
     }
 
-    if (pathHasTrailingSlash) {
-      pNode->pRoute->hasWithSlashRegistered = true;
-    } else {
-      pNode->pRoute->hasNoSlashRegistered = true;
+    // An escaped '{{' or '}}' is a single brace in the indices.
+    const char firstChar = path[0];
+    const std::string_view indices(pNode->indices.data(), pNode->indices.size());
+    if (const std::size_t foundPos = indices.find(firstChar); foundPos != std::string_view::npos) {
+      pNode = pNode->children[static_cast<uint32_t>(pNode->incrementChildPrio(foundPos))];
+      continue;
     }
-    return pNode;
+
+    // The path continues after a Param node with '/': its single static child would have been found.
+    assert(pNode->nodeType != NodeType::Param || pNode->indices.empty());
+
+    // No matching child found, insert a new static one, before the wildcard children which must stay at the end.
+    pushBackIndex(*pNode, firstChar);
+    RadixNode* pChild = _nodePool.allocateAndConstruct();
+    pNode->children.insert(pNode->children.begin() + static_cast<ptrdiff_t>(pNode->indices.size() - 1), pChild);
+    pNode->incrementChildPrio(pNode->indices.size() - 1);
+    return insertChild(*pChild, path, constraints);
   }
 }
 
-PathHandlerEntry& Router::setPathInternal(http::MethodBmp methods, std::string_view path,
-                                          HandlerVariant handlerVariant) {
+PathHandlerEntry& Router::setPathInternal(http::MethodBmp methods, std::string_view path, HandlerVariant handlerVariant,
+                                          const RouteGroup* pGroup) {
   const bool pathHasTrailingSlash = MayNormalizeHasTrailingSlash(_config.trailingSlashPolicy, path);
 
-  Route parsed = ParsePattern(path);
-  const bool isLiteralOnly = parsed.paramNames.empty() && !parsed.hasWildcard;
+  ParsedPattern parsed = ParsePattern(path);
+  const bool isLiteralOnly = parsed.route.paramNames.empty() && !parsed.route.hasWildcard;
   if (pathHasTrailingSlash) {
-    parsed.hasWithSlashRegistered = true;
+    parsed.route.hasWithSlashRegistered = true;
   } else {
-    parsed.hasNoSlashRegistered = true;
+    parsed.route.hasNoSlashRegistered = true;
   }
+
+  // The handlers are built apart and taken last: if anything throws, none of them is reachable.
+  PathHandlerEntry staged;
+  std::visit(
+      [&staged, methods](auto&& handler) {
+        using T = std::decay_t<decltype(handler)>;
+        if constexpr (std::is_same_v<T, RequestHandler>) {
+          if (!handler) {
+            throw std::invalid_argument("Cannot set empty RequestHandler");
+          }
+          staged.assignNormalHandler(methods, std::forward<decltype(handler)>(handler));
+        } else if constexpr (std::is_same_v<T, StreamingHandler>) {
+          if (!handler) {
+            throw std::invalid_argument("Cannot set empty StreamingHandler");
+          }
+          staged.assignStreamingHandler(methods, std::forward<decltype(handler)>(handler));
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+        } else if constexpr (std::is_same_v<T, AsyncRequestHandler>) {
+          if (!handler) {
+            throw std::invalid_argument("Cannot set empty AsyncRequestHandler");
+          }
+          staged.assignAsyncHandler(methods, std::forward<decltype(handler)>(handler));
+#endif
+#ifdef AERONET_ENABLE_WEBSOCKET
+        } else if constexpr (std::is_same_v<T, WebSocketEndpoint>) {
+          handler.config.validate();
+          staged.assignWebSocketEndpoint(std::forward<decltype(handler)>(handler));
+#endif
+        } else {
+          static_assert(false, "Non-exhaustive visitor!");
+        }
+      },
+      std::move(handlerVariant));
 
   PathHandlerEntry* pEntry;
   if (isLiteralOnly) {
@@ -846,51 +757,14 @@ PathHandlerEntry& Router::setPathInternal(http::MethodBmp methods, std::string_v
     pEntry = &pNode->handlers;
   }
 
-  try {
-    std::visit(
-        [pEntry, methods, path](auto&& handler) {
-          using T = std::decay_t<decltype(handler)>;
-          if constexpr (std::is_same_v<T, RequestHandler>) {
-            if (!handler) {
-              throw std::invalid_argument("Cannot set empty RequestHandler");
-            }
-            if ((pEntry->_normalMethodBmp & methods) != 0) {
-              log::warn("Overwriting existing path handler for {}", path);
-            }
-            pEntry->assignNormalHandler(methods, std::forward<decltype(handler)>(handler));
-          } else if constexpr (std::is_same_v<T, StreamingHandler>) {
-            if (!handler) {
-              throw std::invalid_argument("Cannot set empty StreamingHandler");
-            }
-            if ((pEntry->_streamingMethodBmp & methods) != 0) {
-              log::warn("Overwriting existing streaming path handler for {}", path);
-            }
-            pEntry->assignStreamingHandler(methods, std::forward<decltype(handler)>(handler));
-#ifdef AERONET_ENABLE_ASYNC_HANDLERS
-          } else if constexpr (std::is_same_v<T, AsyncRequestHandler>) {
-            if (!handler) {
-              throw std::invalid_argument("Cannot set empty AsyncRequestHandler");
-            }
-            if ((pEntry->_asyncMethodBmp & methods) != 0) {
-              log::warn("Overwriting existing async path handler for {}", path);
-            }
-            pEntry->assignAsyncHandler(methods, std::forward<decltype(handler)>(handler));
-#endif
-#ifdef AERONET_ENABLE_WEBSOCKET
-          } else if constexpr (std::is_same_v<T, WebSocketEndpoint>) {
-            pEntry->assignWebSocketEndpoint(std::forward<decltype(handler)>(handler));
-#endif
-          } else {
-            static_assert(false, "Non-exhaustive visitor!");
-          }
-        },
-        std::move(handlerVariant));
-  } catch (...) {
-    // A handler of another kind already registered for a method is detected method by method: the methods before it
-    // are registered.
-    _routesMethodBmp |= pEntry->handlerMethodBmp();
-    throw;
+  pEntry->checkHandlerKinds(staged);
+  if ((pEntry->handlerMethodBmp() & staged.handlerMethodBmp()) != 0) {
+    log::warn("Overwriting existing path handler for {}", path);
   }
+  if (pGroup != nullptr) {
+    pGroup->applyGroupConfig(*pEntry);
+  }
+  pEntry->takeHandlers(staged);
 
   _routesMethodBmp |= methods;
   return *pEntry;
@@ -906,39 +780,37 @@ bool Router::matchParamParts(std::span<const SegmentPart> parts, std::string_vie
   uint32_t constraintIdx = 0;
 
   for (uint32_t idx = 0; idx < parts.size(); ++idx) {
-    const SegmentPart& part = parts[idx];
-
-    if (part.kind() == SegmentPart::Kind::Literal) {
-      assert(pos <= segment.size());
-      // With current part construction and capture progression, literal parts are
-      // reached only at already-aligned positions.
-      assert(segment.substr(pos).starts_with(part.literal));
-      pos += part.literal.size();
+    if (parts[idx].kind() == SegmentPart::Kind::Literal) {
+      // Its position was found with the parameter before it
+      assert(segment.substr(pos).starts_with(parts[idx].literal));
+      pos += parts[idx].literal.size();
       continue;
     }
 
-    // Parameter capture
-    const auto captureStart = pos;
-    auto captureEnd = segment.size();
-
-    if (idx + 1 < parts.size()) {
-      const SegmentPart& next = parts[idx + 1];
-      assert(next.kind() == SegmentPart::Kind::Literal);
-      const std::size_t found = segment.find(next.literal, pos);
-      if (found == std::string_view::npos) {
-        return false;
+    // A parameter stops at the first occurrence of the next literal, which ends the segment if it is the last part.
+    std::size_t captureEnd = segment.size();
+    if (idx + 1U < parts.size()) {
+      const std::string_view nextLiteral = parts[idx + 1U].literal;
+      assert(!nextLiteral.empty());
+      if (idx + 2U < parts.size()) {
+        captureEnd = segment.find(nextLiteral, pos);
+        if (captureEnd == std::string_view::npos) {
+          return false;
+        }
+      } else {
+        if (!segment.substr(pos).ends_with(nextLiteral)) {
+          return false;
+        }
+        captureEnd -= nextLiteral.size();
       }
-      captureEnd = found;
-      pos = found;
-    } else {
-      pos = segment.size();
     }
 
-    const auto captured = segment.substr(captureStart, captureEnd - captureStart);
+    const std::string_view captured = segment.substr(pos, captureEnd - pos);
+    pos = captureEnd;
 
-    // Validate constraint
     assert(constraintIdx < constraints.size());
-    if (!constraints[constraintIdx].matches(captured, _uint32VectorBuffer)) {
+    const RouteConstraint& constraint = constraints[constraintIdx];
+    if (!constraint.empty() && !constraint.matches(captured, _uint32VectorBuffer)) {
       return false;
     }
     ++constraintIdx;
@@ -946,218 +818,102 @@ bool Router::matchParamParts(std::span<const SegmentPart> parts, std::string_vie
     _matchStateBuffer.push_back(captured);
   }
 
-  return pos == segment.size();
+  assert(pos == segment.size());
+  return true;
 }
 
 const Router::RadixNode* Router::matchImpl(std::string_view path, bool requestHasTrailingSlash) {
   assert(_pRootNode != nullptr);
 
   _matchStateBuffer.clear();
-  const RadixNode* pNode = _pRootNode;
-  const RadixNode* pCatchAllFallback = nullptr;
-  decltype(_matchStateBuffer.size()) catchAllFallbackMatchStateSize = 0;
+  if (!path.starts_with(_pRootNode->path)) {
+    return nullptr;
+  }
+  // A catch-all pattern never ends with a slash: in Strict mode, neither do the paths that it matches.
+  const bool allowCatchAll =
+      _config.trailingSlashPolicy != RouterConfig::TrailingSlashPolicy::Strict || !requestHasTrailingSlash;
+  return matchChildren(_pRootNode, path.substr(_pRootNode->path.size()), allowCatchAll);
+}
 
-  // Drops the views captured after the first 'nbViews' (backtracking).
-  auto restoreMatchState = [this](uint32_t nbViews) { _matchStateBuffer.setEnd(_matchStateBuffer.data() + nbViews); };
-
-  auto rememberCatchAllFallback = [&](const RadixNode* node) {
-    const auto wildcardIdx = node->indices.size();
-    if (wildcardIdx >= node->children.size()) {
-      return;
-    }
-
-    const RadixNode* pLastWildcardChild = node->children.back();
-    if (pLastWildcardChild->nodeType != NodeType::CatchAll) {
-      return;
-    }
-    assert(pLastWildcardChild->pRoute != nullptr);
-
-    pCatchAllFallback = pLastWildcardChild;
-    catchAllFallbackMatchStateSize = _matchStateBuffer.size();
-  };
-
-  auto fallbackToCatchAll = [&] -> const RadixNode* {
-    if (pCatchAllFallback == nullptr) {
-      return nullptr;
-    }
-
-    restoreMatchState(catchAllFallbackMatchStateSize);
-    if (_config.trailingSlashPolicy == RouterConfig::TrailingSlashPolicy::Strict && requestHasTrailingSlash) {
-      return nullptr;
-    }
-
-    assert(pCatchAllFallback->pRoute != nullptr);
-    assert(_config.trailingSlashPolicy != RouterConfig::TrailingSlashPolicy::Strict ||
-           pCatchAllFallback->pRoute->hasNoSlashRegistered);
-    return pCatchAllFallback;
-  };
-
-  // Walk the tree
+// NOLINTNEXTLINE(misc-no-recursion) - its depth is bounded by the registered patterns
+const Router::RadixNode* Router::matchChildren(const RadixNode* pNode, std::string_view path, bool allowCatchAll) {
+  // The last candidate of a node is followed by this loop, the others by a recursive call.
   while (true) {
-    const std::string_view prefix = pNode->path;
-
-    if (path.size() > prefix.size()) {
-      if (path.starts_with(prefix)) {
-        path.remove_prefix(prefix.size());
-        const char firstChar = path[0];
-
-        // First, try to match a static child by finding one whose path is a prefix of remaining path
-        const std::string_view indices(pNode->indices.data(), pNode->indices.size());
-        for (std::size_t idx = 0; idx < indices.size(); ++idx) {
-          if (indices[idx] == firstChar) {
-            const RadixNode* pChild = pNode->children[static_cast<uint32_t>(idx)];
-            const std::string_view childPath = pChild->path;
-            // Verify this child's path is actually a prefix of remaining path
-            if (path.starts_with(childPath)) {
-              rememberCatchAllFallback(pNode);
-              pNode = pChild;
-              goto continueWalk;
-            }
-            // Index matched but prefix didn't - fall through to try wildcard
-          }
-        }
-
-        // No static match. Try wildcard children if present
-        if (pNode->hasWildChild) {
-          // Wildcard children are at the end of children array (after static children)
-          const auto staticCount = pNode->indices.size();
-          const auto totalChildren = pNode->children.size();
-
-          // Find param end (either '/' or path end) - shared by all param children
-          const std::size_t segEnd = path.find('/');
-          // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage)
-          const std::string_view segment(path.data(), std::min(segEnd, path.size()));
-
-          // Try each wildcard child in order (constrained first, unconstrained last)
-          for (auto wildIdx = staticCount; wildIdx < totalChildren; ++wildIdx) {
-            const RadixNode* pWildcardChild = pNode->children[static_cast<uint32_t>(wildIdx)];
-
-            if (pWildcardChild->nodeType == NodeType::Param) {
-              // Save match state buffer position for backtracking
-              const auto savedBufferSize = _matchStateBuffer.size();
-
-              // Validate constraint on the captured segment
-              if (!pWildcardChild->constraint.empty() &&
-                  !pWildcardChild->constraint.matches(segment, _uint32VectorBuffer)) {
-                // Constraint failed - try next wildcard child
-                continue;
-              }
-
-              // Match param pattern if we have parts
-              assert(!pWildcardChild->paramParts.empty());
-              const bool matched =
-                  matchParamParts(pWildcardChild->paramParts, segment, pWildcardChild->segmentConstraints);
-
-              if (!matched) {
-                // Restore match state buffer
-                restoreMatchState(savedBufferSize);
-                continue;
-              }
-
-              const RadixNode* pParamNode = pWildcardChild;
-
-              // Continue to next segment if there's more path
-              if (segEnd < path.size()) {
-                if (!pParamNode->children.empty()) {
-                  path.remove_prefix(segEnd);
-                  pNode = pParamNode->children[0];
-                  goto continueWalk;
-                }
-                // More path but no children - restore and try next alternative
-                restoreMatchState(savedBufferSize);
-                continue;
-              }
-
-              // End of path
-              if (pParamNode->pRoute != nullptr) {
-                if (_config.trailingSlashPolicy != RouterConfig::TrailingSlashPolicy::Strict) {
-                  return pParamNode;
-                }
-                // In this end-of-segment path, a trailing slash would have produced
-                // a remaining "/..." child traversal above.
-                assert(!requestHasTrailingSlash);
-                assert(pParamNode->pRoute->hasNoSlashRegistered);
-                return pParamNode;
-              }
-
-              // In non-strict policies, trailing slashes are normalized on registration,
-              // so a standalone slash child is not expected to carry a terminal route.
-              assert(_config.trailingSlashPolicy == RouterConfig::TrailingSlashPolicy::Strict ||
-                     pParamNode->children.size() != 1 || pParamNode->children[0]->path != "/" ||
-                     pParamNode->children[0]->pRoute == nullptr);
-
-              // This param child matched structurally but has no handler at this position.
-              // Restore and try next alternative.
-              restoreMatchState(savedBufferSize);
-              continue;
-            }
-
-            assert(pWildcardChild->nodeType == NodeType::CatchAll);
-            // Catch-all matches everything remaining
-            pNode = pWildcardChild;
-            assert(pNode->pRoute != nullptr);
-            if (_config.trailingSlashPolicy != RouterConfig::TrailingSlashPolicy::Strict) {
-              return pNode;
-            }
-            if (requestHasTrailingSlash) {
-              return nullptr;
-            }
-
-            // Catch-all patterns strictly end in '*' (e.g. "/*"), never in '/'.
-            // Because of this, pathHasTrailingSlash is always false during their registration,
-            // which guarantees that pRoute->hasNoSlashRegistered is set to true.
-            assert(pNode->pRoute->hasNoSlashRegistered);
-            return pNode;
-          }
-        }
-
-        // No matching child found - this path segment does not match any registered route.
-        // Return nullptr so the caller can fall back to the default handler (e.g. static files).
-        return fallbackToCatchAll();
-      }
-    } else if (path == prefix) {
-      // Exact match - we should have reached the node containing the handler
+    if (path.empty()) {
       if (pNode->pRoute != nullptr) {
-        if (_config.trailingSlashPolicy != RouterConfig::TrailingSlashPolicy::Strict) {
-          return pNode;
-        }
-        // In strict mode, reaching exact node match implies registration exists for this
-        // request slash variant at this node.
-        assert(requestHasTrailingSlash ? pNode->pRoute->hasWithSlashRegistered : pNode->pRoute->hasNoSlashRegistered);
         return pNode;
       }
+      // "/files/*" also matches "/files"
+      if (allowCatchAll && pNode->hasWildChild && pNode->children.back()->nodeType == NodeType::CatchAll) {
+        return pNode->children.back();
+      }
+      return nullptr;
+    }
 
-      // Wildcard children are ordered as params then optional catch-all.
-      // So if any wildcard child exists and the last one is catch-all, that's the only
-      // exact-match fallback candidate at this node.
-      const auto wildcardIdx = pNode->indices.size();
-      if (wildcardIdx < pNode->children.size()) {
-        const RadixNode* pLastWildcardChild = pNode->children.back();
-        if (pLastWildcardChild->nodeType == NodeType::CatchAll) {
-          assert(pLastWildcardChild->pRoute != nullptr);
-          // If we had a trailing slash on the request, but the CatchAll was registered
-          // without it (handled automatically at registration), Strict mode should reject it.
-          if (_config.trailingSlashPolicy != RouterConfig::TrailingSlashPolicy::Strict || !requestHasTrailingSlash) {
-            return pLastWildcardChild;
-          }
+    const RadixNode* pStaticChild = nullptr;
+    const char firstChar = path[0];
+    const auto nbStaticChildren = static_cast<uint32_t>(pNode->indices.size());
+    // A plain loop: faster than a call to memchr() for these few characters
+    for (uint32_t childIdx = 0; childIdx < nbStaticChildren; ++childIdx) {
+      if (pNode->indices[childIdx] == firstChar) {
+        const RadixNode* pChild = pNode->children[childIdx];
+        if (path.starts_with(pChild->path)) {
+          pStaticChild = pChild;
         }
+        break;
       }
     }
 
-    // Nothing found
-    if (const RadixNode* pFallback = fallbackToCatchAll(); pFallback != nullptr) {
-      return pFallback;
+    if (!pNode->hasWildChild) {
+      if (pStaticChild == nullptr) {
+        return nullptr;
+      }
+      path.remove_prefix(pStaticChild->path.size());
+      pNode = pStaticChild;
+      continue;
     }
 
-    // Outside strict mode, registration strips trailing slashes, so the only node whose
-    // prefix exceeds the remaining path by exactly one trailing '/' is an intermediate split node.
-    assert(_config.trailingSlashPolicy == RouterConfig::TrailingSlashPolicy::Strict ||
-           prefix.size() != path.size() + 1 || !prefix.starts_with(path) || prefix[path.size()] != '/' ||
-           pNode->pRoute == nullptr);
+    const auto nbCaptures = _matchStateBuffer.size();
+    // Drops the views captured by the candidates which do not match the whole path
+    const auto dropCaptures = [this, nbCaptures] { _matchStateBuffer.setEnd(_matchStateBuffer.data() + nbCaptures); };
 
-    return nullptr;
+    if (pStaticChild != nullptr) {
+      const RadixNode* pMatched = matchChildren(pStaticChild, path.substr(pStaticChild->path.size()), allowCatchAll);
+      if (pMatched != nullptr) {
+        return pMatched;
+      }
+      dropCaptures();
+    }
 
-  continueWalk:;
+    // Then the wildcard children, after the static ones: constrained params, unconstrained param, catch-all.
+    const std::string_view segment = path.substr(0, path.find('/'));
+    const RadixNode* pLastChild = pNode->children.back();
+    for (uint32_t childIdx = nbStaticChildren;; ++childIdx) {
+      const RadixNode* pChild = pNode->children[childIdx];
+
+      if (pChild->nodeType == NodeType::CatchAll) {
+        // It starts at a segment boundary: "/admin/*" does not match "/administrator".
+        assert(pChild == pLastChild);
+        return allowCatchAll && segment.empty() ? pChild : nullptr;
+      }
+
+      const bool matched = matchParamParts(pChild->paramParts, segment, pChild->segmentConstraints);
+      if (pChild == pLastChild) {
+        if (!matched) {
+          return nullptr;
+        }
+        path.remove_prefix(segment.size());
+        pNode = pChild;
+        break;
+      }
+      if (matched) {
+        const RadixNode* pMatched = matchChildren(pChild, path.substr(segment.size()), allowCatchAll);
+        if (pMatched != nullptr) {
+          return pMatched;
+        }
+      }
+      dropCaptures();
+    }
   }
 }
 
@@ -1428,8 +1184,6 @@ void Router::cloneNodesFrom(const Router& other) {
         part.literal = allocatePath(part.literal);
       }
     }
-    dst->constraint =
-        src->constraint.empty() ? RouteConstraint{} : RouteConstraint(src->constraint.pattern(), _charStorage);
     dst->segmentConstraints.clear();
     dst->segmentConstraints.reserve(src->segmentConstraints.size());
     for (const auto& constraint : src->segmentConstraints) {
@@ -1440,15 +1194,7 @@ void Router::cloneNodesFrom(const Router& other) {
     // so the source tree must not contain two nodes sharing the same Route*.
     if (src->pRoute != nullptr) {
       assert(!routeMap.contains(src->pRoute));
-      Route* cloned = _compiledRoutePool.allocateAndConstruct();
-      cloned->paramNames = src->pRoute->paramNames;
-      cloned->paramConstraints.reserve(src->pRoute->paramConstraints.size());
-      for (const auto& constraint : src->pRoute->paramConstraints) {
-        cloned->paramConstraints.emplace_back(constraint.pattern(), _charStorage);
-      }
-      cloned->hasWildcard = src->pRoute->hasWildcard;
-      cloned->hasNoSlashRegistered = src->pRoute->hasNoSlashRegistered;
-      cloned->hasWithSlashRegistered = src->pRoute->hasWithSlashRegistered;
+      Route* cloned = _compiledRoutePool.allocateAndConstruct(*src->pRoute);
       routeMap.emplace(src->pRoute, cloned);
       dst->pRoute = cloned;
     } else {
@@ -1491,9 +1237,7 @@ void Router::clear() noexcept {
 }
 
 std::string_view Router::unescapeAndAllocate(std::string_view input) {
-  if (input.empty()) {
-    return {};
-  }
+  assert(!input.empty());
   char* dst = _charStorage.allocateAndDefaultConstruct(input.size());
   char* pDst = dst;
   for (std::size_t charIdx = 0; charIdx < input.size(); ++charIdx, ++pDst) {

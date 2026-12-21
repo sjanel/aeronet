@@ -155,6 +155,8 @@ class PathHandlerEntry {
 
   PathHandlerEntry() noexcept = default;
 
+  // Build the handler of each method of methodBmp, which must have none in this entry. If a copy throws, the handlers
+  // already built remain: registered routes only get them through takeHandlers().
   void assignNormalHandler(http::MethodBmp methodBmp, RequestHandler handler);
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   void assignAsyncHandler(http::MethodBmp methodBmp, AsyncRequestHandler handler);
@@ -224,6 +226,12 @@ class PathHandlerEntry {
     return handlerMethodBmp() != 0U;
 #endif
   }
+
+  // Throws std::logic_error if a method of staged has a handler of another kind in this entry.
+  void checkHandlerKinds(const PathHandlerEntry& staged) const;
+
+  // Moves the handlers and the WebSocket endpoint of staged, accepted by checkHandlerKinds(), into this entry.
+  void takeHandlers(PathHandlerEntry& staged) noexcept;
 
   template <class StoredT>
   struct SlotTraits;

@@ -89,6 +89,8 @@ class RouteGroup {
   [[nodiscard]] RouteGroup group(std::string_view subprefix) const;
 
  private:
+  friend class Router;
+
   void applyGroupConfig(PathHandlerEntry& entry) const;
 
   Router* _router;

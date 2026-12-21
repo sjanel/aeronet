@@ -350,6 +350,8 @@ class Router {
   void printTree(std::ostream& os) const;
 
  private:
+  friend class RouteGroup;
+
   // Part of a segment pattern (either literal text or a parameter placeholder)
   struct SegmentPart {
     enum class Kind : std::uint8_t { Literal, Param };
@@ -362,10 +364,15 @@ class Router {
   // Metadata about a compiled route pattern
   struct Route {
     ConcatenatedStrings32 paramNames;
-    vector<RouteConstraint> paramConstraints;  // one per param (empty = unconstrained)
     bool hasWildcard{false};
     bool hasNoSlashRegistered{false};
     bool hasWithSlashRegistered{false};
+  };
+
+  // A pattern being registered. The constraints refer to its text: the radix nodes keep their own copies.
+  struct ParsedPattern {
+    Route route;
+    vector<RouteConstraint> paramConstraints;  // one per param (empty = unconstrained)
   };
 
   // Type of a radix tree node
@@ -417,10 +424,7 @@ class Router {
     // Pattern info for param nodes (the parts within a segment like "prefix{id}suffix")
     vector<SegmentPart> paramParts;
 
-    // Constraint for this param node (empty = unconstrained). Only valid when nodeType == Param.
-    RouteConstraint constraint;
-
-    // Constraints for each parameter part in this segment.
+    // Constraints for each parameter part in this segment (empty = unconstrained). Only for param nodes.
     vector<RouteConstraint> segmentConstraints;
 
     // Handlers registered at this node (single entry, slash variants tracked in CompiledRoute)
@@ -444,17 +448,32 @@ class Router {
                                       >;
 #endif
 
-  PathHandlerEntry& setPathInternal(http::MethodBmp methods, std::string_view path, HandlerVariant handlerVariant);
+  // Registers the handler with the options of pGroup, if any. If it throws, none of the methods is registered.
+  PathHandlerEntry& setPathInternal(http::MethodBmp methods, std::string_view path, HandlerVariant handlerVariant,
+                                    const RouteGroup* pGroup = nullptr);
 
   // Compile a route pattern and extract param names, wildcard flag, etc.
   // Returns information needed to build the radix tree.
-  static Route ParsePattern(std::string_view path);
+  static ParsedPattern ParsePattern(std::string_view path);
 
   // Insert a route into the radix tree, splitting edges as needed
-  RadixNode* insertRoute(std::string_view path, Route&& route, bool pathHasTrailingSlash);
+  RadixNode* insertRoute(std::string_view path, ParsedPattern&& parsed, bool pathHasTrailingSlash);
+
+  // Return the node ending the path (without its catch-all suffix), created if needed.
+  // constraints: those of the parameters of path, in order (same for insertChild).
+  RadixNode* insertPath(std::string_view path, std::span<const RouteConstraint> constraints);
+
+  // Split a static radix edge at commonPrefixLen, moving its suffix and metadata to a new child
+  void splitRadixEdge(RadixNode& node, std::size_t commonPrefixLen);
+
+  // Reuse a matching Param child or throw if a sibling Param has the same constraint
+  static RadixNode* TryReuseOrValidateParam(RadixNode& node, std::string_view path);
+
+  // Attach route metadata (if absent) and mark the registered trailing-slash variant on node
+  RadixNode* attachRoute(RadixNode& node, Route&& route, bool pathHasTrailingSlash);
 
   // Insert a child node at the appropriate position based on priority
-  RadixNode* insertChild(RadixNode& node, std::string_view path, const Route& route, uint32_t& paramIdx);
+  RadixNode* insertChild(RadixNode& node, std::string_view path, std::span<const RouteConstraint> constraints);
 
   // Match a parameter pattern against a path segment, applying per-param constraints.
   bool matchParamParts(std::span<const SegmentPart> parts, std::string_view segment,
@@ -462,6 +481,9 @@ class Router {
 
   // Main matching implementation using radix tree traversal
   const RadixNode* matchImpl(std::string_view path, bool requestHasTrailingSlash);
+
+  // Match the path after pNode, trying its children from the most to the least specific.
+  const RadixNode* matchChildren(const RadixNode* pNode, std::string_view path, bool allowCatchAll);
 
   const PathHandlerEntry* computePathHandlerEntry(const RadixNode& matchedNode, bool pathHasTrailingSlash,
                                                   RoutingResult::RedirectSlashMode& redirectSlashMode) const;

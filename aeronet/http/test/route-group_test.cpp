@@ -2,6 +2,11 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
+#include <stdexcept>
+#include <string_view>
+#include <utility>
+
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/cors-policy.hpp"
 #include "aeronet/http-method.hpp"
@@ -36,8 +41,35 @@ StreamingHandler MakeStreamingHandler() {
   return [](const HttpRequestView&, HttpResponseWriter&) {};
 }
 
+// Handler or middleware whose copies throw while *pThrowOnCopy is set.
+struct ThrowingCopy {
+  explicit ThrowingCopy(const bool* pThrow) noexcept : pThrowOnCopy(pThrow) {}
+  ThrowingCopy(const ThrowingCopy& other) : pThrowOnCopy(other.pThrowOnCopy) {
+    if (*pThrowOnCopy) {
+      throw std::runtime_error("copy failed");
+    }
+  }
+  ThrowingCopy(ThrowingCopy&&) noexcept = default;
+  ThrowingCopy& operator=(const ThrowingCopy&) = delete;
+  ThrowingCopy& operator=(ThrowingCopy&&) = delete;
+  ~ThrowingCopy() = default;
+
+  HttpResponse operator()(const HttpRequestView&) const { return HttpResponse(http::StatusCodeOK); }
+  MiddlewareResult operator()(HttpRequestView&) const { return MiddlewareResult::Continue(); }
+
+  const bool* pThrowOnCopy;
+};
+
 class RouteGroupTest : public ::testing::Test {
  protected:
+  // Checks that path has a handler for method, with the options of a group of one middleware and maxBodyBytes.
+  void expectProtected(http::Method method, std::string_view path, std::size_t maxBodyBytes) {
+    const auto result = router.match(method, path);
+    EXPECT_NE(result.requestHandler(), nullptr);
+    EXPECT_EQ(result.preMiddlewareRange().size(), 1U);
+    EXPECT_EQ(result.pathConfig().maxBodyBytes, maxBodyBytes);
+  }
+
   Router router;
 };
 
@@ -255,6 +287,84 @@ TEST_F(RouteGroupTest, WebSocketHandlerRegistration) {
   auto result = router.match(http::Method::GET, "/ws-api/chat");
   EXPECT_NE(result.webSocketEndpoint(), nullptr);
   EXPECT_EQ(result.pathConfig().maxHeaderBytes, 512U);
+}
+#endif
+
+// A failed registration must not leave a handler reachable without the middleware and limits of its group.
+TEST_F(RouteGroupTest, HandlerKindConflictRegistersNoMethod) {
+  router.setPath(http::Method::POST, "/admin/users", MakeStreamingHandler());
+  auto admin = router.group("/admin");
+  admin.withMaxBodyBytes(4096).addRequestMiddleware([](HttpRequestView&) { return MiddlewareResult::Continue(); });
+
+  EXPECT_THROW(admin.setPath(http::Method::GET | http::Method::POST, "/users", MakeHandler()), std::logic_error);
+  EXPECT_EQ(router.allowedMethods("/admin/users"), static_cast<http::MethodBmp>(http::Method::POST));
+  EXPECT_EQ(router.supportedMethods(), static_cast<http::MethodBmp>(http::Method::POST));
+
+  // The route already there keeps its own options.
+  const auto post = router.match(http::Method::POST, "/admin/users");
+  EXPECT_NE(post.streamingHandler(), nullptr);
+  EXPECT_TRUE(post.preMiddlewareRange().empty());
+
+  admin.setPath(http::Method::GET, "/users", MakeHandler());
+  expectProtected(http::Method::GET, "/admin/users", 4096U);
+}
+
+TEST_F(RouteGroupTest, ThrowingHandlerCopyRegistersNoMethod) {
+  bool throwOnCopy = false;
+  auto admin = router.group("/admin");
+  admin.withMaxBodyBytes(4096).addRequestMiddleware([](HttpRequestView&) { return MiddlewareResult::Continue(); });
+  const RequestHandler handler{ThrowingCopy(&throwOnCopy)};
+
+  for (std::string_view subpath : {"/users", "/users/{id}"}) {
+    SCOPED_TRACE(subpath);
+    RequestHandler firstCopy(handler);
+    throwOnCopy = true;
+    EXPECT_THROW(admin.setPath(http::Method::GET | http::Method::POST, subpath, std::move(firstCopy)),
+                 std::runtime_error);
+    throwOnCopy = false;
+  }
+  EXPECT_EQ(router.supportedMethods(), 0U);
+  EXPECT_EQ(router.allowedMethods("/admin/users"), 0U);
+  EXPECT_EQ(router.allowedMethods("/admin/users/42"), 0U);
+
+  admin.setPath(http::Method::GET | http::Method::POST, "/users", handler);
+  expectProtected(http::Method::GET, "/admin/users", 4096U);
+  expectProtected(http::Method::POST, "/admin/users", 4096U);
+}
+
+TEST_F(RouteGroupTest, ThrowingMiddlewareCopyRegistersNoHandler) {
+  bool throwOnCopy = false;
+  auto admin = router.group("/admin");
+  admin.withMaxBodyBytes(4096).addRequestMiddleware(ThrowingCopy(&throwOnCopy));
+
+  throwOnCopy = true;
+  EXPECT_THROW(admin.setPath(http::Method::GET, "/users", MakeHandler()), std::runtime_error);
+  EXPECT_THROW(admin.setPath(http::Method::GET, "/users/{id}", MakeHandler()), std::runtime_error);
+#ifdef AERONET_ENABLE_WEBSOCKET
+  EXPECT_THROW(admin.setWebSocket("/ws", WebSocketEndpoint{}), std::runtime_error);
+  EXPECT_EQ(router.match(http::Method::GET, "/admin/ws").webSocketEndpoint(), nullptr);
+#endif
+  EXPECT_EQ(router.supportedMethods(), 0U);
+  for (std::string_view path : {"/admin/users", "/admin/users/42"}) {
+    SCOPED_TRACE(path);
+    const auto result = router.match(http::Method::GET, path);
+    EXPECT_EQ(result.requestHandler(), nullptr);
+    EXPECT_FALSE(result.methodNotAllowed());
+  }
+
+  throwOnCopy = false;
+  admin.setPath(http::Method::GET, "/users", MakeHandler());
+  admin.setPath(http::Method::GET, "/users/{id}", MakeHandler());
+  expectProtected(http::Method::GET, "/admin/users", 4096U);
+  expectProtected(http::Method::GET, "/admin/users/42", 4096U);
+}
+
+#ifdef AERONET_ENABLE_WEBSOCKET
+TEST_F(RouteGroupTest, WebSocketInvalidConfigIsRejected) {
+  WebSocketEndpoint endpoint;
+  endpoint.config.maxMessageSize = 0;
+  EXPECT_THROW(router.group("/ws-api").setWebSocket("/chat", std::move(endpoint)), std::invalid_argument);
+  EXPECT_EQ(router.supportedMethods(), 0U);
 }
 #endif
 
