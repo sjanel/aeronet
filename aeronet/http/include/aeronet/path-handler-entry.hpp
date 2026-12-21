@@ -150,6 +150,9 @@ class PathHandlerEntry {
     uint32_t maxHeaderBytes{static_cast<uint32_t>(-1)};
   };
 
+  enum class SlotTransferMode : uint8_t { Copy, Move };
+  enum class SlotInitMode : uint8_t { Construct, Assign };
+
   PathHandlerEntry() noexcept = default;
 
   void assignNormalHandler(http::MethodBmp methodBmp, RequestHandler handler);
@@ -181,17 +184,27 @@ class PathHandlerEntry {
     );
   }
 
+  template <class StoredT>
+  [[nodiscard]] StoredT& slotAs(http::MethodIdx methodIdx) noexcept {
+    return reinterpret_cast<StoredT&>(_handlers[methodIdx]);
+  }
+
+  template <class StoredT>
+  [[nodiscard]] const StoredT& slotAs(http::MethodIdx methodIdx) const noexcept {
+    return reinterpret_cast<const StoredT&>(_handlers[methodIdx]);
+  }
+
   [[nodiscard]] const RequestHandler* requestHandlerPtr(http::MethodIdx methodIdx) const {
-    return &reinterpret_cast<const RequestHandler&>(_handlers[methodIdx]);
+    return &slotAs<RequestHandler>(methodIdx);
   }
 
   [[nodiscard]] const StreamingHandler* streamingHandlerPtr(http::MethodIdx methodIdx) const {
-    return &reinterpret_cast<const StreamingHandler&>(_handlers[methodIdx]);
+    return &slotAs<StreamingHandler>(methodIdx);
   }
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   [[nodiscard]] const SharedAsyncRequestHandler* asyncHandlerPtr(http::MethodIdx methodIdx) const {
-    return &reinterpret_cast<const SharedAsyncRequestHandler&>(_handlers[methodIdx]);
+    return &slotAs<SharedAsyncRequestHandler>(methodIdx);
   }
 #endif
 
@@ -204,23 +217,32 @@ class PathHandlerEntry {
 #endif
 
   /// Check if this entry has any handlers (HTTP or WebSocket).
-  [[nodiscard]] bool hasAnyHandler() const {
+  [[nodiscard]] bool hasAnyHandler() const noexcept {
 #ifdef AERONET_ENABLE_WEBSOCKET
-    return _normalMethodBmp != 0U || _streamingMethodBmp != 0U
-#ifdef AERONET_ENABLE_ASYNC_HANDLERS
-           || _asyncMethodBmp != 0U
-#endif
-           || hasWebSocketEndpoint();
+    return handlerMethodBmp() != 0U || hasWebSocketEndpoint();
 #else
-    return _normalMethodBmp != 0U || _streamingMethodBmp != 0U
-#ifdef AERONET_ENABLE_ASYNC_HANDLERS
-           || _asyncMethodBmp != 0U
-#endif
-        ;
+    return handlerMethodBmp() != 0U;
 #endif
   }
 
-  void destroyIdx(http::MethodIdx methodIdx);
+  template <class StoredT>
+  struct SlotTraits;
+
+  template <class Self, class Fn>
+  static bool VisitSlot(Self& entry, http::MethodIdx methodIdx, const Fn& fn);
+
+  template <class StoredT, class InputT>
+  void assignHandler(http::MethodBmp methodBmp, InputT handler);
+
+  template <class StoredT, class Value>
+  void putSlot(http::MethodIdx methodIdx, Value&& value);
+
+  template <SlotTransferMode kTransfer, SlotInitMode kInit, class Rhs>
+  void transferSlotsFrom(Rhs& rhs);
+
+  void destroyAll() noexcept;
+
+  void destroyIdx(http::MethodIdx methodIdx) noexcept;
 
   http::MethodBmp _normalMethodBmp{};
   http::MethodBmp _streamingMethodBmp{};

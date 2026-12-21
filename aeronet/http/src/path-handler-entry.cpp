@@ -1,10 +1,14 @@
 #include "aeronet/path-handler-entry.hpp"
 
+#include <bit>
 #include <memory>
 #include <stdexcept>
+#include <string_view>
+#include <type_traits>
 #include <utility>
 
 #include "aeronet/cors-policy.hpp"
+#include "aeronet/format-lite.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/middleware.hpp"
 #include "aeronet/path-handlers.hpp"
@@ -15,37 +19,197 @@
 
 namespace aeronet {
 
-PathHandlerEntry::PathHandlerEntry(const PathHandlerEntry& rhs)
-    : _normalMethodBmp(rhs._normalMethodBmp),
-      _streamingMethodBmp(rhs._streamingMethodBmp),
+namespace {
+
+[[noreturn]] void ThrowHandlerConflict(std::string_view newKind, std::string_view existingKind) {
+  throw std::logic_error(
+      Format("Cannot register {} handler: {} handler already present for path+method", newKind, existingKind));
+}
+
+template <class Fn>
+void ForEachMethodIdx(http::MethodBmp methodBmp, const Fn& fn) noexcept(noexcept(fn(http::MethodIdx{}))) {
+  for (http::MethodBmp remaining = static_cast<http::MethodBmp>(methodBmp & http::kAllMethods); remaining != 0U;
+       remaining = static_cast<http::MethodBmp>(remaining & (remaining - 1U))) {
+    fn(static_cast<http::MethodIdx>(std::countr_zero(remaining)));
+  }
+}
+
+// Passes a copy of 'src' to 'sink' without returning a reference to a parameter (each async slot owns an independent
+// AsyncRequestHandler clone, while normal/streaming handlers are passed by const reference to copy directly).
+template <class StoredT, class Sink>
+void WithCopiedHandler(const StoredT& src, const Sink& sink) {
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
-      _asyncMethodBmp(rhs._asyncMethodBmp),
+  if constexpr (std::is_same_v<StoredT, SharedAsyncRequestHandler>) {
+    sink(CloneAsyncRequestHandler(src));
+  } else
 #endif
+  {
+    sink(src);
+  }
+}
+
 #ifdef AERONET_ENABLE_WEBSOCKET
-      _websocketEndpoint(rhs._websocketEndpoint ? std::make_unique<WebSocketEndpoint>(*rhs._websocketEndpoint)
-                                                : nullptr),
+std::unique_ptr<WebSocketEndpoint> CloneWebSocketEndpoint(const std::unique_ptr<WebSocketEndpoint>& endpoint) {
+  return endpoint ? std::make_unique<WebSocketEndpoint>(*endpoint) : nullptr;
+}
+#endif
+
+}  // namespace
+
+template <>
+struct PathHandlerEntry::SlotTraits<RequestHandler> {
+  static constexpr std::string_view kName = "normal";
+  static constexpr http::MethodBmp PathHandlerEntry::* kBmp = &PathHandlerEntry::_normalMethodBmp;
+};
+
+template <>
+struct PathHandlerEntry::SlotTraits<StreamingHandler> {
+  static constexpr std::string_view kName = "streaming";
+  static constexpr http::MethodBmp PathHandlerEntry::* kBmp = &PathHandlerEntry::_streamingMethodBmp;
+};
+
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+template <>
+struct PathHandlerEntry::SlotTraits<SharedAsyncRequestHandler> {
+  static constexpr std::string_view kName = "async";
+  static constexpr http::MethodBmp PathHandlerEntry::* kBmp = &PathHandlerEntry::_asyncMethodBmp;
+};
+#endif
+
+template <class Self, class Fn>
+bool PathHandlerEntry::VisitSlot(Self& entry, http::MethodIdx methodIdx, const Fn& fn) {
+  if (http::IsMethodIdxSet(entry._normalMethodBmp, methodIdx)) {
+    fn(entry.template slotAs<RequestHandler>(methodIdx));
+    return true;
+  }
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  if (http::IsMethodIdxSet(entry._asyncMethodBmp, methodIdx)) {
+    fn(entry.template slotAs<SharedAsyncRequestHandler>(methodIdx));
+    return true;
+  }
+#endif
+  if (http::IsMethodIdxSet(entry._streamingMethodBmp, methodIdx)) {
+    fn(entry.template slotAs<StreamingHandler>(methodIdx));
+    return true;
+  }
+  return false;
+}
+
+template <class StoredT, class Value>
+void PathHandlerEntry::putSlot(http::MethodIdx methodIdx, Value&& value) {
+  http::MethodBmp& targetBmp = this->*SlotTraits<StoredT>::kBmp;
+  const http::MethodBmp localMethodBmp = http::MethodBmpFromIdx(methodIdx);
+  StoredT& slot = slotAs<StoredT>(methodIdx);
+  if ((localMethodBmp & targetBmp) != 0U) {
+    // Replacing an existing async slot decrements its shared_ptr, keeping any suspended coroutine alive.
+    slot = std::forward<Value>(value);
+  } else {
+    std::construct_at(&slot, std::forward<Value>(value));
+    targetBmp |= localMethodBmp;
+  }
+}
+
+template <PathHandlerEntry::SlotTransferMode kTransfer, PathHandlerEntry::SlotInitMode kInit, class Rhs>
+void PathHandlerEntry::transferSlotsFrom(Rhs& rhs) {
+  constexpr bool kIsMove = kTransfer == SlotTransferMode::Move;
+  constexpr bool kIsConstruct = kInit == SlotInitMode::Construct;
+  const http::MethodBmp activeBmp =
+      kIsConstruct ? rhs.handlerMethodBmp() : static_cast<http::MethodBmp>(handlerMethodBmp() | rhs.handlerMethodBmp());
+
+  ForEachMethodIdx(activeBmp, [this, &rhs](http::MethodIdx methodIdx) {
+    const auto handleSlot = [this, methodIdx](auto& rhsSlot) {
+      using StoredT = std::remove_cvref_t<decltype(rhsSlot)>;
+      const auto write = [this, methodIdx](auto&& value) {
+        if constexpr (kIsConstruct) {
+          std::construct_at(&this->slotAs<StoredT>(methodIdx), std::forward<decltype(value)>(value));
+          this->*SlotTraits<StoredT>::kBmp |= http::MethodBmpFromIdx(methodIdx);
+        } else {
+          if (!http::IsMethodIdxSet(this->*SlotTraits<StoredT>::kBmp, methodIdx)) {
+            this->destroyIdx(methodIdx);
+          }
+          this->putSlot<StoredT>(methodIdx, std::forward<decltype(value)>(value));
+        }
+      };
+
+      if constexpr (kIsMove) {
+        write(std::move(rhsSlot));
+        std::destroy_at(&rhsSlot);
+      } else {
+        WithCopiedHandler(rhsSlot, write);
+      }
+    };
+
+    if constexpr (kIsConstruct) {
+      VisitSlot(rhs, methodIdx, handleSlot);
+    } else if (!VisitSlot(rhs, methodIdx, handleSlot)) {
+      destroyIdx(methodIdx);
+    }
+  });
+
+  if constexpr (kIsMove) {
+    rhs._normalMethodBmp = 0U;
+    rhs._streamingMethodBmp = 0U;
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+    rhs._asyncMethodBmp = 0U;
+#endif
+  }
+}
+
+template <class StoredT, class InputT>
+void PathHandlerEntry::assignHandler(http::MethodBmp methodBmp, InputT handler) {
+  const http::MethodBmp maskedBmp = static_cast<http::MethodBmp>(methodBmp & http::kAllMethods);
+  if (maskedBmp == 0U) {
+    return;
+  }
+
+  const auto checkConflict = [this](http::MethodIdx methodIdx) {
+    if (!http::IsMethodIdxSet(this->*SlotTraits<StoredT>::kBmp, methodIdx)) {
+      VisitSlot(*this, methodIdx, [](const auto& existingSlot) {
+        using ExistingT = std::remove_cvref_t<decltype(existingSlot)>;
+        if constexpr (!std::is_same_v<ExistingT, StoredT>) {
+          ThrowHandlerConflict(SlotTraits<StoredT>::kName, SlotTraits<ExistingT>::kName);
+        }
+      });
+    }
+  };
+
+  const http::MethodIdx firstIdx = static_cast<http::MethodIdx>(std::countr_zero(maskedBmp));
+  checkConflict(firstIdx);
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  if constexpr (std::is_same_v<StoredT, SharedAsyncRequestHandler>) {
+    putSlot<StoredT>(firstIdx, std::make_shared<AsyncRequestHandler>(std::move(handler)));
+  } else
+#endif
+  {
+    putSlot<StoredT>(firstIdx, std::move(handler));
+  }
+
+  const StoredT& firstHandler = slotAs<StoredT>(firstIdx);
+  const http::MethodBmp remainingBmp = static_cast<http::MethodBmp>(maskedBmp & (maskedBmp - 1U));
+  ForEachMethodIdx(remainingBmp, [this, &checkConflict, &firstHandler](http::MethodIdx methodIdx) {
+    checkConflict(methodIdx);
+    // Each method owns its own handler copy (or independent AsyncRequestHandler clone).
+    WithCopiedHandler(firstHandler, [this, methodIdx](auto&& value) {
+      this->putSlot<StoredT>(methodIdx, std::forward<decltype(value)>(value));
+    });
+  });
+}
+
+PathHandlerEntry::PathHandlerEntry(const PathHandlerEntry& rhs)
+    :
+#ifdef AERONET_ENABLE_WEBSOCKET
+      _websocketEndpoint(CloneWebSocketEndpoint(rhs._websocketEndpoint)),
 #endif
       _corsPolicy(rhs._corsPolicy),
       _preMiddleware(rhs._preMiddleware),
       _postMiddleware(rhs._postMiddleware),
       _pathConfig(rhs._pathConfig),
       _configuredLimits(rhs._configuredLimits) {
-  for (http::MethodIdx methodIdx = 0; methodIdx < http::kNbMethods; ++methodIdx) {
-    const HandlerStorage& rhsStorage = rhs._handlers[methodIdx];
-    HandlerStorage& lhsStorage = _handlers[methodIdx];
-
-    if (http::IsMethodIdxSet(_normalMethodBmp, methodIdx)) {
-      std::construct_at(&reinterpret_cast<RequestHandler&>(lhsStorage),
-                        reinterpret_cast<const RequestHandler&>(rhsStorage));
-#ifdef AERONET_ENABLE_ASYNC_HANDLERS
-    } else if (http::IsMethodIdxSet(_asyncMethodBmp, methodIdx)) {
-      std::construct_at(&reinterpret_cast<SharedAsyncRequestHandler&>(lhsStorage),
-                        CloneAsyncRequestHandler(reinterpret_cast<const SharedAsyncRequestHandler&>(rhsStorage)));
-#endif
-    } else if (http::IsMethodIdxSet(_streamingMethodBmp, methodIdx)) {
-      std::construct_at(&reinterpret_cast<StreamingHandler&>(lhsStorage),
-                        reinterpret_cast<const StreamingHandler&>(rhsStorage));
-    }
+  try {
+    transferSlotsFrom<SlotTransferMode::Copy, SlotInitMode::Construct>(rhs);
+  } catch (...) {
+    destroyAll();
+    throw;
   }
 }
 
@@ -59,83 +223,20 @@ PathHandlerEntry::PathHandlerEntry(PathHandlerEntry&& rhs) noexcept
       _postMiddleware(std::move(rhs._postMiddleware)),
       _pathConfig(rhs._pathConfig),
       _configuredLimits(rhs._configuredLimits) {
-  for (http::MethodIdx methodIdx = 0; methodIdx < http::kNbMethods; ++methodIdx) {
-    HandlerStorage& rhsStorage = rhs._handlers[methodIdx];
-    HandlerStorage& lhsStorage = _handlers[methodIdx];
-
-    if (http::IsMethodIdxSet(rhs._normalMethodBmp, methodIdx)) {
-      std::construct_at(&reinterpret_cast<RequestHandler&>(lhsStorage),
-                        std::move(reinterpret_cast<RequestHandler&>(rhsStorage)));
-#ifdef AERONET_ENABLE_ASYNC_HANDLERS
-    } else if (http::IsMethodIdxSet(rhs._asyncMethodBmp, methodIdx)) {
-      std::construct_at(&reinterpret_cast<SharedAsyncRequestHandler&>(lhsStorage),
-                        std::move(reinterpret_cast<SharedAsyncRequestHandler&>(rhsStorage)));
-#endif
-    } else if (http::IsMethodIdxSet(rhs._streamingMethodBmp, methodIdx)) {
-      std::construct_at(&reinterpret_cast<StreamingHandler&>(lhsStorage),
-                        std::move(reinterpret_cast<StreamingHandler&>(rhsStorage)));
-    }
-  }
-
-  _normalMethodBmp = std::exchange(rhs._normalMethodBmp, 0U);
-  _streamingMethodBmp = std::exchange(rhs._streamingMethodBmp, 0U);
-#ifdef AERONET_ENABLE_ASYNC_HANDLERS
-  _asyncMethodBmp = std::exchange(rhs._asyncMethodBmp, 0U);
-#endif
+  transferSlotsFrom<SlotTransferMode::Move, SlotInitMode::Construct>(rhs);
 }
 
 PathHandlerEntry& PathHandlerEntry::operator=(const PathHandlerEntry& rhs) {
   if (&rhs != this) [[likely]] {
 #ifdef AERONET_ENABLE_WEBSOCKET
-    _websocketEndpoint =
-        rhs._websocketEndpoint ? std::make_unique<WebSocketEndpoint>(*rhs._websocketEndpoint) : nullptr;
+    _websocketEndpoint = CloneWebSocketEndpoint(rhs._websocketEndpoint);
 #endif
     _corsPolicy = rhs._corsPolicy;
     _preMiddleware = rhs._preMiddleware;
     _postMiddleware = rhs._postMiddleware;
     _pathConfig = rhs._pathConfig;
     _configuredLimits = rhs._configuredLimits;
-
-    for (http::MethodIdx methodIdx = 0; methodIdx < http::kNbMethods; ++methodIdx) {
-      HandlerStorage& lhsStorage = _handlers[methodIdx];
-      const HandlerStorage& rhsStorage = rhs._handlers[methodIdx];
-
-      if (http::IsMethodIdxSet(rhs._normalMethodBmp, methodIdx)) {
-        if (http::IsMethodIdxSet(_normalMethodBmp, methodIdx)) {
-          reinterpret_cast<RequestHandler&>(lhsStorage) = reinterpret_cast<const RequestHandler&>(rhsStorage);
-        } else {
-          destroyIdx(methodIdx);
-          std::construct_at(&reinterpret_cast<RequestHandler&>(lhsStorage),
-                            reinterpret_cast<const RequestHandler&>(rhsStorage));
-        }
-#ifdef AERONET_ENABLE_ASYNC_HANDLERS
-      } else if (http::IsMethodIdxSet(rhs._asyncMethodBmp, methodIdx)) {
-        auto clone = CloneAsyncRequestHandler(reinterpret_cast<const SharedAsyncRequestHandler&>(rhsStorage));
-        if (http::IsMethodIdxSet(_asyncMethodBmp, methodIdx)) {
-          reinterpret_cast<SharedAsyncRequestHandler&>(lhsStorage) = std::move(clone);
-        } else {
-          destroyIdx(methodIdx);
-          std::construct_at(&reinterpret_cast<SharedAsyncRequestHandler&>(lhsStorage), std::move(clone));
-        }
-#endif
-      } else if (http::IsMethodIdxSet(rhs._streamingMethodBmp, methodIdx)) {
-        if (http::IsMethodIdxSet(_streamingMethodBmp, methodIdx)) {
-          reinterpret_cast<StreamingHandler&>(lhsStorage) = reinterpret_cast<const StreamingHandler&>(rhsStorage);
-        } else {
-          destroyIdx(methodIdx);
-          std::construct_at(&reinterpret_cast<StreamingHandler&>(lhsStorage),
-                            reinterpret_cast<const StreamingHandler&>(rhsStorage));
-        }
-      } else {
-        destroyIdx(methodIdx);
-      }
-    }
-
-    _normalMethodBmp = rhs._normalMethodBmp;
-    _streamingMethodBmp = rhs._streamingMethodBmp;
-#ifdef AERONET_ENABLE_ASYNC_HANDLERS
-    _asyncMethodBmp = rhs._asyncMethodBmp;
-#endif
+    transferSlotsFrom<SlotTransferMode::Copy, SlotInitMode::Assign>(rhs);
   }
   return *this;
 }
@@ -150,57 +251,12 @@ PathHandlerEntry& PathHandlerEntry::operator=(PathHandlerEntry&& rhs) noexcept {
     _postMiddleware = std::move(rhs._postMiddleware);
     _pathConfig = rhs._pathConfig;
     _configuredLimits = rhs._configuredLimits;
-
-    for (http::MethodIdx methodIdx = 0; methodIdx < http::kNbMethods; ++methodIdx) {
-      HandlerStorage& lhsStorage = _handlers[methodIdx];
-      HandlerStorage& rhsStorage = rhs._handlers[methodIdx];
-
-      if (http::IsMethodIdxSet(rhs._normalMethodBmp, methodIdx)) {
-        if (http::IsMethodIdxSet(_normalMethodBmp, methodIdx)) {
-          reinterpret_cast<RequestHandler&>(lhsStorage) = std::move(reinterpret_cast<RequestHandler&>(rhsStorage));
-        } else {
-          destroyIdx(methodIdx);
-          std::construct_at(&reinterpret_cast<RequestHandler&>(lhsStorage),
-                            std::move(reinterpret_cast<RequestHandler&>(rhsStorage)));
-        }
-#ifdef AERONET_ENABLE_ASYNC_HANDLERS
-      } else if (http::IsMethodIdxSet(rhs._asyncMethodBmp, methodIdx)) {
-        if (http::IsMethodIdxSet(_asyncMethodBmp, methodIdx)) {
-          reinterpret_cast<SharedAsyncRequestHandler&>(lhsStorage) =
-              std::move(reinterpret_cast<SharedAsyncRequestHandler&>(rhsStorage));
-        } else {
-          destroyIdx(methodIdx);
-          std::construct_at(&reinterpret_cast<SharedAsyncRequestHandler&>(lhsStorage),
-                            std::move(reinterpret_cast<SharedAsyncRequestHandler&>(rhsStorage)));
-        }
-#endif
-      } else if (http::IsMethodIdxSet(rhs._streamingMethodBmp, methodIdx)) {
-        if (http::IsMethodIdxSet(_streamingMethodBmp, methodIdx)) {
-          reinterpret_cast<StreamingHandler&>(lhsStorage) = std::move(reinterpret_cast<StreamingHandler&>(rhsStorage));
-        } else {
-          destroyIdx(methodIdx);
-          std::construct_at(&reinterpret_cast<StreamingHandler&>(lhsStorage),
-                            std::move(reinterpret_cast<StreamingHandler&>(rhsStorage)));
-        }
-      } else {
-        destroyIdx(methodIdx);
-      }
-    }
-
-    _normalMethodBmp = std::exchange(rhs._normalMethodBmp, 0U);
-    _streamingMethodBmp = std::exchange(rhs._streamingMethodBmp, 0U);
-#ifdef AERONET_ENABLE_ASYNC_HANDLERS
-    _asyncMethodBmp = std::exchange(rhs._asyncMethodBmp, 0U);
-#endif
+    transferSlotsFrom<SlotTransferMode::Move, SlotInitMode::Assign>(rhs);
   }
   return *this;
 }
 
-PathHandlerEntry::~PathHandlerEntry() {
-  for (http::MethodIdx methodIdx = 0; methodIdx < http::kNbMethods; ++methodIdx) {
-    destroyIdx(methodIdx);
-  }
-}
+PathHandlerEntry::~PathHandlerEntry() { destroyAll(); }
 
 PathHandlerEntry& PathHandlerEntry::cors(CorsPolicy corsPolicy) {
   this->_corsPolicy = std::move(corsPolicy);
@@ -218,119 +274,29 @@ PathHandlerEntry& PathHandlerEntry::after(ResponseMiddleware middleware) {
 }
 
 void PathHandlerEntry::assignNormalHandler(http::MethodBmp methodBmp, RequestHandler handler) {
-  const RequestHandler* pLastRequestHandler = nullptr;
-  for (http::MethodIdx methodIdx = 0; methodIdx < http::kNbMethods; ++methodIdx) {
-    if (!http::IsMethodIdxSet(methodBmp, methodIdx)) {
-      continue;
-    }
-    HandlerStorage& storage = _handlers[methodIdx];
-    http::MethodBmp localMethodBmp = http::MethodBmpFromIdx(methodIdx);
-
-    if ((localMethodBmp & _normalMethodBmp) != 0) {
-      if (pLastRequestHandler == nullptr) {
-        // NOLINTNEXTLINE(bugprone-use-after-move)
-        reinterpret_cast<RequestHandler&>(storage) = std::move(handler);
-        pLastRequestHandler = &reinterpret_cast<RequestHandler&>(storage);
-      } else {
-        reinterpret_cast<RequestHandler&>(storage) = *pLastRequestHandler;
-      }
-    } else if ((localMethodBmp & _streamingMethodBmp) != 0) {
-      throw std::logic_error("Cannot register normal handler: streaming handler already present for path+method");
-#ifdef AERONET_ENABLE_ASYNC_HANDLERS
-    } else if ((localMethodBmp & _asyncMethodBmp) != 0) {
-      throw std::logic_error("Cannot register normal handler: async handler already present for path+method");
-#endif
-    } else {
-      _normalMethodBmp |= localMethodBmp;
-      if (pLastRequestHandler == nullptr) {
-        // NOLINTNEXTLINE(bugprone-use-after-move)
-        std::construct_at(&reinterpret_cast<RequestHandler&>(storage), std::move(handler));
-        pLastRequestHandler = &reinterpret_cast<RequestHandler&>(storage);
-      } else {
-        std::construct_at(&reinterpret_cast<RequestHandler&>(storage), *pLastRequestHandler);
-      }
-    }
-  }
+  assignHandler<RequestHandler>(methodBmp, std::move(handler));
 }
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 void PathHandlerEntry::assignAsyncHandler(http::MethodBmp methodBmp, AsyncRequestHandler handler) {
-  const SharedAsyncRequestHandler* pLastAsyncHandler = nullptr;
-  for (http::MethodIdx methodIdx = 0; methodIdx < http::kNbMethods; ++methodIdx) {
-    if (!http::IsMethodIdxSet(methodBmp, methodIdx)) {
-      continue;
-    }
-    HandlerStorage& storage = _handlers[methodIdx];
-    http::MethodBmp localMethodBmp = http::MethodBmpFromIdx(methodIdx);
-
-    // Each method has its own copy of the handler, like for the other handler kinds.
-    // NOLINTNEXTLINE(bugprone-use-after-move)
-    auto newHandler = pLastAsyncHandler == nullptr ? std::make_shared<AsyncRequestHandler>(std::move(handler))
-                                                   : CloneAsyncRequestHandler(*pLastAsyncHandler);
-    if ((localMethodBmp & _asyncMethodBmp) != 0) {
-      // A request suspended in the replaced handler keeps it alive.
-      reinterpret_cast<SharedAsyncRequestHandler&>(storage) = std::move(newHandler);
-    } else if ((localMethodBmp & _normalMethodBmp) != 0) {
-      throw std::logic_error("Cannot register async handler: normal handler already present for path+method");
-    } else if ((localMethodBmp & _streamingMethodBmp) != 0) {
-      throw std::logic_error("Cannot register async handler: streaming handler already present for path+method");
-    } else {
-      _asyncMethodBmp |= localMethodBmp;
-      std::construct_at(&reinterpret_cast<SharedAsyncRequestHandler&>(storage), std::move(newHandler));
-    }
-    pLastAsyncHandler = &reinterpret_cast<const SharedAsyncRequestHandler&>(storage);
-  }
+  assignHandler<SharedAsyncRequestHandler>(methodBmp, std::move(handler));
 }
 #endif
 
 void PathHandlerEntry::assignStreamingHandler(http::MethodBmp methodBmp, StreamingHandler handler) {
-  const StreamingHandler* pLastStreamingHandler = nullptr;
-  for (http::MethodIdx methodIdx = 0; methodIdx < http::kNbMethods; ++methodIdx) {
-    if (!http::IsMethodIdxSet(methodBmp, methodIdx)) {
-      continue;
-    }
-    HandlerStorage& storage = _handlers[methodIdx];
-    http::MethodBmp localMethodBmp = http::MethodBmpFromIdx(methodIdx);
-
-    if ((localMethodBmp & _streamingMethodBmp) != 0) {
-      if (pLastStreamingHandler == nullptr) {
-        // NOLINTNEXTLINE(bugprone-use-after-move)
-        reinterpret_cast<StreamingHandler&>(storage) = std::move(handler);
-        pLastStreamingHandler = &reinterpret_cast<StreamingHandler&>(storage);
-      } else {
-        reinterpret_cast<StreamingHandler&>(storage) = *pLastStreamingHandler;
-      }
-    } else if ((localMethodBmp & _normalMethodBmp) != 0) {
-      throw std::logic_error("Cannot register streaming handler: normal handler already present for path+method");
-#ifdef AERONET_ENABLE_ASYNC_HANDLERS
-    } else if ((localMethodBmp & _asyncMethodBmp) != 0) {
-      throw std::logic_error("Cannot register streaming handler: async handler already present for path+method");
-#endif
-    } else {
-      _streamingMethodBmp |= localMethodBmp;
-      if (pLastStreamingHandler == nullptr) {
-        // NOLINTNEXTLINE(bugprone-use-after-move)
-        std::construct_at(&reinterpret_cast<StreamingHandler&>(storage), std::move(handler));
-        pLastStreamingHandler = &reinterpret_cast<StreamingHandler&>(storage);
-      } else {
-        std::construct_at(&reinterpret_cast<StreamingHandler&>(storage), *pLastStreamingHandler);
-      }
-    }
-  }
+  assignHandler<StreamingHandler>(methodBmp, std::move(handler));
 }
 
-void PathHandlerEntry::destroyIdx(http::MethodIdx methodIdx) {
-  HandlerStorage& storage = _handlers[methodIdx];
+void PathHandlerEntry::destroyAll() noexcept {
+  ForEachMethodIdx(handlerMethodBmp(), [this](http::MethodIdx methodIdx) noexcept { destroyIdx(methodIdx); });
+}
 
-  if (http::IsMethodIdxSet(_normalMethodBmp, methodIdx)) {
-    std::destroy_at(&reinterpret_cast<RequestHandler&>(storage));
-#ifdef AERONET_ENABLE_ASYNC_HANDLERS
-  } else if (http::IsMethodIdxSet(_asyncMethodBmp, methodIdx)) {
-    std::destroy_at(&reinterpret_cast<SharedAsyncRequestHandler&>(storage));
-#endif
-  } else if (http::IsMethodIdxSet(_streamingMethodBmp, methodIdx)) {
-    std::destroy_at(&reinterpret_cast<StreamingHandler&>(storage));
-  }
+void PathHandlerEntry::destroyIdx(http::MethodIdx methodIdx) noexcept {
+  VisitSlot(*this, methodIdx, [this, methodIdx](auto& slot) noexcept {
+    using StoredT = std::remove_cvref_t<decltype(slot)>;
+    std::destroy_at(&slot);
+    this->*SlotTraits<StoredT>::kBmp ^= http::MethodBmpFromIdx(methodIdx);
+  });
 }
 
 #ifdef AERONET_ENABLE_WEBSOCKET
