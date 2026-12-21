@@ -120,10 +120,6 @@ std::size_t HttpMessage::bodyLength() const noexcept {
 
 namespace {
 
-#if defined(AERONET_ENABLE_BROTLI) || defined(AERONET_ENABLE_ZLIB) || defined(AERONET_ENABLE_ZSTD)
-constexpr std::string_view kVaryValueSep = ", ";
-#endif
-
 // Whether the comma-separated list 'list' (trimmed) has the element 'element' (case-insensitive), or, when
 // 'wildcardMatches', the element '*'.
 bool ListHasElement(std::string_view list, std::string_view element, bool wildcardMatches) {
@@ -257,6 +253,150 @@ void HttpMessage::headerImpl(LowerAsciiKey key, std::string_view value) {
   overrideHeaderUnchecked(first, last, TrimmedValidHeaderValue(value));
 }
 
+#if defined(AERONET_ENABLE_BROTLI) || defined(AERONET_ENABLE_ZLIB) || defined(AERONET_ENABLE_ZSTD)
+struct HttpMessage::DirectCompressionPlan {
+  enum class VaryAction : std::uint8_t { None, AddHeader, AppendValue };
+
+  static constexpr std::string_view kVaryValueSep = ", ";
+
+  [[nodiscard]] static DirectCompressionPlan Compute(HttpMessage& message, std::string_view contentTypeValue,
+                                                     std::size_t newBodySize, BodySetContext context,
+                                                     bool setInlineBody) {
+    DirectCompressionPlan plan;
+    const bool hadDirectCompression = message._opts.isAutomaticDirectCompression();
+    // We do NOT use direct compression for captured bodies - they will be compressed at finalization if needed.
+    // A HEAD message stores no body, so there is nothing to compress: a response to a HEAD request is only made one
+    // when no content coding was negotiated (see HttpRequestView::makeResponseOptions()).
+    const bool tryCompression = setInlineBody && (!message.hasContentEncoding() || hadDirectCompression) &&
+                                message._opts.directCompressionPossible(newBodySize, contentTypeValue) &&
+                                !message.isPartialContentResponse();
+    plan.addEncodingHeaders = tryCompression && !message.hasContentEncoding();
+
+    // invariant: if we had direct compression, we must have had content encoding, because it's forbidden to remove
+    // content encoding header when body is set.
+    assert(!hadDirectCompression || message.hasContentEncoding());
+
+    plan.removeEncodingHeaders = hadDirectCompression && !tryCompression;
+
+    // A body that would be compressed for a client accepting a coding (never a file): the response to a client
+    // accepting none is selected with Accept-Encoding too, and varies on it (RFC 9110 §12.5.5).
+    plan.identityVaries =
+        context != BodySetContext::File &&
+        message._opts.identityVariantVaries(newBodySize, contentTypeValue, context == BodySetContext::Inline) &&
+        !message._opts.isVaryAcceptEncodingListed() && !message.hasContentEncoding() &&
+        !message.isPartialContentResponse();
+
+    assert(!plan.removeEncodingHeaders || (!plan.addEncodingHeaders && !plan.identityVaries));
+
+    if (plan.addEncodingHeaders) {
+      plan.extraSize +=
+          http::HeaderSize(http::ContentEncoding.size(), GetEncodingStr(message._opts._pickedEncoding).size());
+    }
+    if ((plan.addEncodingHeaders && message._opts.isAddVaryAcceptEncoding()) || plan.identityVaries) {
+      const auto [varyFirst, varyLast] = HeadersLinearSearch(message.headersFlatView(), http::Vary);
+      if (varyFirst == nullptr) {
+        plan.varyAction = VaryAction::AddHeader;
+        plan.extraSize += http::HeaderSize(http::Vary.size(), http::AcceptEncoding.size());
+      } else if (!ListHasElement(std::string_view(varyFirst, varyLast), http::AcceptEncoding, true)) {
+        plan.varyAction = VaryAction::AppendValue;
+        plan.extraSize += http::AcceptEncoding.size() + kVaryValueSep.size();
+      }
+    }
+    // do not remove the space taken by content encoding and vary headers when removing content encoding to keep code
+    // simple, but could be added if we want to be more aggressive on saving space when switching from compressed to
+    // uncompressed response
+
+    // only reserve body size if not captured (so inline) and not head
+    if (setInlineBody) {
+      if (tryCompression) {
+        CompressionState& compressionState = *message._opts._pCompressionState;
+        EncoderContext& encoderCtx = *compressionState.makeContext(message._opts._pickedEncoding);
+        plan.extraSize += encoderCtx.minEncodeChunkCapacity(newBodySize);
+      } else {
+        plan.extraSize += newBodySize;
+      }
+    } else {
+      // A payload (captured body, file or HEAD size-only) will be embedded right after the head: reserve its storage
+      // now to avoid a second reallocation (and a possible bad_alloc once the headers are already written).
+      plan.extraSize += EmbeddedPayload::kMaxFootprint;
+    }
+
+    return plan;
+  }
+
+  static void ApplyForNewBody(const DirectCompressionPlan& plan, HttpMessage& message) {
+    // No body headers yet: the encoding headers are appended, before the body headers written below.
+    assert(!plan.removeEncodingHeaders);  // only a previous direct compression has encoding headers to remove
+    if (plan.varyAction == VaryAction::AddHeader) {
+      message.headerAddLineUnchecked(http::Vary, http::AcceptEncoding);
+    } else if (plan.varyAction == VaryAction::AppendValue) {
+      message.headerAppendValueImpl(http::Vary, http::AcceptEncoding, kVaryValueSep);
+    }
+    if (plan.addEncodingHeaders) {
+      message.headerAddLineUnchecked(http::ContentEncoding, GetEncodingStr(message._opts._pickedEncoding));
+    }
+  }
+
+  static void PrepareExistingBody(const DirectCompressionPlan& plan, HttpMessage& message, uint64_t bodyStart) {
+    if (plan.removeEncodingHeaders || plan.varyAction == VaryAction::AppendValue) {
+      // Drop the old inline body (it is replaced) so that the header changes below do not move it around.
+      message._data.setSize(bodyStart);
+      if (plan.removeEncodingHeaders) {
+        message.removeContentEncodingHeaders();
+      } else {
+        message.headerAppendValueImpl(http::Vary, http::AcceptEncoding, kVaryValueSep);
+      }
+    }
+  }
+
+  [[nodiscard]] static char* WriteReplacingHeaders(const DirectCompressionPlan& plan, const HttpMessage& message,
+                                                   char* pData) {
+    if (plan.varyAction == VaryAction::AddHeader) {
+      pData = WriteCRLFHeader(http::Vary, http::AcceptEncoding, pData);
+    }
+    if (plan.addEncodingHeaders) {
+      pData = WriteCRLFHeader(http::ContentEncoding, GetEncodingStr(message._opts._pickedEncoding), pData);
+    }
+    return pData;
+  }
+
+  static void CommitOptions(const DirectCompressionPlan& plan, HttpMessage& message) noexcept {
+    if (plan.addEncodingHeaders) {
+      message._opts.setHasContentEncoding();
+      message._opts.setAutomaticDirectCompression();
+    }
+    if (plan.identityVaries) {
+      message._opts.setVaryAcceptEncodingListed();
+    }
+  }
+
+  std::size_t extraSize{0};
+  VaryAction varyAction{VaryAction::None};
+  bool addEncodingHeaders{false};
+  bool removeEncodingHeaders{false};
+  bool identityVaries{false};
+};
+#else
+struct HttpMessage::DirectCompressionPlan {
+  [[nodiscard]] static constexpr DirectCompressionPlan Compute(HttpMessage&, std::string_view, std::size_t newBodySize,
+                                                               BodySetContext, bool setInlineBody) noexcept {
+    // Only reserve body size if not captured (so inline) and not HEAD; otherwise reserve embedded payload storage right
+    // after the head to avoid a second reallocation (and a possible bad_alloc once the headers are already written).
+    return DirectCompressionPlan{setInlineBody ? newBodySize : EmbeddedPayload::kMaxFootprint};
+  }
+
+  static constexpr void ApplyForNewBody(const DirectCompressionPlan&, HttpMessage&) noexcept {}
+  static constexpr void PrepareExistingBody(const DirectCompressionPlan&, HttpMessage&, uint64_t) noexcept {}
+  [[nodiscard]] static constexpr char* WriteReplacingHeaders(const DirectCompressionPlan&, const HttpMessage&,
+                                                             char* pData) noexcept {
+    return pData;
+  }
+  static constexpr void CommitOptions(const DirectCompressionPlan&, HttpMessage&) noexcept {}
+
+  std::size_t extraSize;
+};
+#endif
+
 void HttpMessage::setBodyHeaders(std::string_view contentTypeValue, std::size_t newBodySize, BodySetContext context) {
   if (trailersSize() != 0) [[unlikely]] {
     throw std::logic_error("Cannot set body after the first trailer");
@@ -273,94 +413,19 @@ void HttpMessage::setBodyHeaders(std::string_view contentTypeValue, std::size_t 
 
   contentTypeValue = CheckContentType(contentTypeValue);
 
-  const std::size_t newContentTypeHeaderSize = http::HeaderSize(http::ContentType.size(), contentTypeValue.size());
   const bool setInlineBody = context == BodySetContext::Inline && !isHead();
+  const DirectCompressionPlan plan =
+      DirectCompressionPlan::Compute(*this, contentTypeValue, newBodySize, context, setInlineBody);
 
-  std::size_t neededNewSize = newContentTypeHeaderSize;
+  std::size_t neededNewSize = http::HeaderSize(http::ContentType.size(), contentTypeValue.size()) + plan.extraSize;
   if (_opts.sendContentLengthHeader()) {
-    const auto newContentLengthHeaderSize = http::HeaderSize(http::ContentLength.size(), nchars(newBodySize));
-    neededNewSize += newContentLengthHeaderSize;
-  }
-
-#if defined(AERONET_ENABLE_BROTLI) || defined(AERONET_ENABLE_ZLIB) || defined(AERONET_ENABLE_ZSTD)
-  const bool hadDirectCompression = _opts.isAutomaticDirectCompression();
-  // We do NOT use direct compression for captured bodies - they will be compressed at finalization if needed.
-  // A HEAD message stores no body, so there is nothing to compress: a response to a HEAD request is only made one when
-  // no content coding was negotiated (see HttpRequestView::makeResponseOptions()).
-  const bool tryCompression = setInlineBody && (!hasContentEncoding() || hadDirectCompression) &&
-                              _opts.directCompressionPossible(newBodySize, contentTypeValue) &&
-                              !isPartialContentResponse();
-  const bool addEncodingHeaders = tryCompression && !hasContentEncoding();
-
-  // invariant: if we had direct compression, we must have had content encoding, because it's forbidden to remove
-  // content encoding header when body is set.
-  assert(!hadDirectCompression || hasContentEncoding());
-
-  const bool removeEncodingHeaders = hadDirectCompression && !tryCompression;
-
-  // A body that would be compressed for a client accepting a coding (never a file): the response to a client accepting
-  // none is selected with Accept-Encoding too, and varies on it (RFC 9110 §12.5.5).
-  const bool identityVaries =
-      context != BodySetContext::File &&
-      _opts.identityVariantVaries(newBodySize, contentTypeValue, context == BodySetContext::Inline) &&
-      !_opts.isVaryAcceptEncodingListed() && !hasContentEncoding() && !isPartialContentResponse();
-
-  bool addVaryHeader = false;
-  bool appendVaryValue = false;
-  if (addEncodingHeaders) {
-    neededNewSize += http::HeaderSize(http::ContentEncoding.size(), GetEncodingStr(_opts._pickedEncoding).size());
-  }
-  if ((addEncodingHeaders && _opts.isAddVaryAcceptEncoding()) || identityVaries) {
-    const auto [varyFirst, varyLast] = HeadersLinearSearch(headersFlatView(), http::Vary);
-    if (varyFirst == nullptr) {
-      addVaryHeader = true;
-      neededNewSize += http::HeaderSize(http::Vary.size(), http::AcceptEncoding.size());
-    } else if (!ListHasElement(std::string_view(varyFirst, varyLast), http::AcceptEncoding, true)) {
-      appendVaryValue = true;
-      neededNewSize += http::AcceptEncoding.size() + kVaryValueSep.size();
-    }
-  }
-  // do not remove the space taken by content encoding and vary headers when removing content encoding to keep code
-  // simple, but could be added if we want to be more aggressive on saving space when switching from compressed to
-  // uncompressed response
-
-#endif
-
-  // only reserve body size if not captured (so inline) and not head
-  if (setInlineBody) {
-#if defined(AERONET_ENABLE_BROTLI) || defined(AERONET_ENABLE_ZLIB) || defined(AERONET_ENABLE_ZSTD)
-    if (tryCompression) {
-      CompressionState& compressionState = *_opts._pCompressionState;
-      EncoderContext& encoderCtx = *compressionState.makeContext(_opts._pickedEncoding);
-
-      neededNewSize += encoderCtx.minEncodeChunkCapacity(newBodySize);
-    } else {
-#endif
-      neededNewSize += newBodySize;
-#if defined(AERONET_ENABLE_BROTLI) || defined(AERONET_ENABLE_ZLIB) || defined(AERONET_ENABLE_ZSTD)
-    }
-#endif
-  } else {
-    // A payload (captured body, file or HEAD size-only) will be embedded right after the head: reserve its storage now
-    // to avoid a second reallocation (and a possible bad_alloc once the headers are already written).
-    neededNewSize += EmbeddedPayload::kMaxFootprint;
+    neededNewSize += http::HeaderSize(http::ContentLength.size(), nchars(newBodySize));
   }
 
   char* pData;
   if (!hadBody) {
     _data.ensureAvailableCapacityExponential(neededNewSize);
-#if defined(AERONET_ENABLE_BROTLI) || defined(AERONET_ENABLE_ZLIB) || defined(AERONET_ENABLE_ZSTD)
-    // No body headers yet: the encoding headers are appended, before the body headers written below.
-    assert(!removeEncodingHeaders);  // only a previous direct compression has encoding headers to remove
-    if (addVaryHeader) {
-      headerAddLineUnchecked(http::Vary, http::AcceptEncoding);
-    } else if (appendVaryValue) {
-      headerAppendValueImpl(http::Vary, http::AcceptEncoding, kVaryValueSep);
-    }
-    if (addEncodingHeaders) {
-      headerAddLineUnchecked(http::ContentEncoding, GetEncodingStr(_opts._pickedEncoding));
-    }
-#endif
+    DirectCompressionPlan::ApplyForNewBody(plan, *this);
     pData = WriteHeader(http::ContentType, contentTypeValue, _data.data() + bodyStartPos() - http::CRLF.size());
   } else {
     const uint64_t bodyStart = bodyStartPos();
@@ -373,37 +438,13 @@ void HttpMessage::setBodyHeaders(std::string_view contentTypeValue, std::size_t 
     if (neededNewSize > oldContentTypeAndLengthSize + oldBodyLenInlined) {
       _data.ensureAvailableCapacityExponential(neededNewSize - oldContentTypeAndLengthSize - oldBodyLenInlined);
     }
-#if defined(AERONET_ENABLE_BROTLI) || defined(AERONET_ENABLE_ZLIB) || defined(AERONET_ENABLE_ZSTD)
-    // Drop the old inline body (it is replaced) so that the header changes below do not move it around.
-    _data.setSize(bodyStart);
-    if (removeEncodingHeaders) {
-      removeContentEncodingHeaders();
-    } else if (appendVaryValue) {
-      headerAppendValueImpl(http::Vary, http::AcceptEncoding, kVaryValueSep);
-    }
-#endif
+    DirectCompressionPlan::PrepareExistingBody(plan, *this, bodyStart);
     // Rewrite the body headers from the start of the old Content-Type line, preceded by the new encoding headers (body
     // headers stay last).
-    pData = getContentTypeHeaderLinePtr();
-#if defined(AERONET_ENABLE_BROTLI) || defined(AERONET_ENABLE_ZLIB) || defined(AERONET_ENABLE_ZSTD)
-    if (addVaryHeader) {
-      pData = WriteCRLFHeader(http::Vary, http::AcceptEncoding, pData);
-    }
-    if (addEncodingHeaders) {
-      pData = WriteCRLFHeader(http::ContentEncoding, GetEncodingStr(_opts._pickedEncoding), pData);
-    }
-#endif
+    pData = DirectCompressionPlan::WriteReplacingHeaders(plan, *this, getContentTypeHeaderLinePtr());
     pData = WriteCRLFHeader(http::ContentType, contentTypeValue, pData);
   }
-#if defined(AERONET_ENABLE_BROTLI) || defined(AERONET_ENABLE_ZLIB) || defined(AERONET_ENABLE_ZSTD)
-  if (addEncodingHeaders) {
-    _opts.setHasContentEncoding();
-    _opts.setAutomaticDirectCompression();
-  }
-  if (identityVaries) {
-    _opts.setVaryAcceptEncodingListed();
-  }
-#endif
+  DirectCompressionPlan::CommitOptions(plan, *this);
   if (_opts.sendContentLengthHeader()) {
     pData = WriteCRLFHeader(http::ContentLength, newBodySize, pData);
   }
@@ -974,13 +1015,11 @@ void HttpMessage::headerRemoveValueImpl(LowerAsciiKey key, std::string_view valu
 }
 
 void HttpMessage::finalizeHeadersAndBody() {
-#if defined(AERONET_ENABLE_BROTLI) || defined(AERONET_ENABLE_ZLIB) || defined(AERONET_ENABLE_ZSTD)
   // If the response has trailers, the finalization of the body was made at the first added trailer in
   // trailerAddLineImpl.
   if (_opts.isAutomaticDirectCompression() && trailersSize() == 0) {
     finalizeInlineBody();
   }
-#endif
 }
 
 [[nodiscard]] std::string_view HttpMessage::trailerValueOrEmpty(LowerAsciiKey key) const noexcept {
@@ -1318,23 +1357,43 @@ inline bool StatusAllowsSynthesizedContentLengthZero(bool isHttpRequest, const c
 
 constexpr std::string_view kTrailerHeaderAndSep = JoinStringView_v<http::Trailer, http::HeaderSep>;
 
+constexpr std::string_view kEndChunkedBody = "\r\n0\r\n";
+
+std::string_view PayloadTrailers(const HttpPayload& payload, std::size_t trailersLen) noexcept {
+  const std::string_view payloadView = payload.view();
+  return payloadView.substr(payloadView.size() - trailersLen);
+}
+
+constexpr std::size_t TrailerHeaderValueSize(std::string_view flatTrailersView) noexcept {
+  std::size_t size = 0;
+  for (const auto& [name, value] : HeadersView(flatTrailersView)) {
+    size += name.size() + kTrailerValueSep.size();
+  }
+  assert(size > kTrailerValueSep.size());
+  return size - kTrailerValueSep.size();
+}
+
+constexpr char* WriteTrailerHeader(char* pData, std::string_view flatTrailersView) {
+  pData = AppendFixed<kTrailerHeaderAndSep>(pData);
+  bool isFirst = true;
+  for (const auto& [name, value] : HeadersView(flatTrailersView)) {
+    if (isFirst) {
+      isFirst = false;
+    } else {
+      pData = AppendFixed<kTrailerValueSep>(pData);
+    }
+    pData = Append(name, pData);
+  }
+  return pData;
+}
+
 constexpr char* ReplaceContentLengthWithTransferEncoding(char* pData, std::string_view newTrailersFlatView,
                                                          bool addTrailerHeader) {
   pData = pData + http::CRLF.size();
 
   // If adding Trailer header, write it now
   if (addTrailerHeader) {
-    pData = AppendFixed<kTrailerHeaderAndSep>(pData);
-
-    bool isFirst = true;
-    for (const auto& [name, value] : HeadersView(newTrailersFlatView)) {
-      if (isFirst) {
-        isFirst = false;
-      } else {
-        pData = AppendFixed<kTrailerValueSep>(pData);
-      }
-      pData = Append(name, pData);
-    }
+    pData = WriteTrailerHeader(pData, newTrailersFlatView);
     pData = AppendFixed<http::CRLF>(pData);
   }
 
@@ -1344,28 +1403,195 @@ constexpr char* ReplaceContentLengthWithTransferEncoding(char* pData, std::strin
   return pData - http::CRLF.size();
 }
 
-constexpr std::string_view kEndChunkedBody = "\r\n0\r\n";
-
 }  // namespace
+
+void HttpMessage::dropTrailersForHttp10() {
+  // Trailers need the chunked transfer coding, which an HTTP/1.0 recipient does not understand (RFC 9112 §6.1): they
+  // are dropped (RFC 9110 §6.5.1), and the body keeps its Content-Length.
+  if (hasBodyCaptured()) {
+    HttpPayload* pPayload = getHttpPayload();
+    pPayload->truncate(pPayload->size() - trailersSize());
+  } else {
+    _data.setSize(_data.size() - trailersSize());
+  }
+  _opts._trailerLen = 0;
+  // A direct compression ended with the first trailer (see trailerAddLineImpl): its body is complete.
+  _opts.resetAutomaticDirectCompression();
+}
+
+void HttpMessage::stripHeadBodyForHttp1(std::size_t bodySz, std::size_t totalNewHeadersSize, bool addTrailerHeader,
+                                        bool hasBodyInlined, HttpPayload& embeddedPayload) {
+  // For HEAD responses we must not transmit the body, but keep file payloads intact so ownership can be transferred
+  // by finalizeForHttp1. For inline bodies we still erase the inline bytes.
+  if (embeddedPayload.isFilePayload()) {
+    // The file of a HEAD response is never sent, its length has only been needed for its Content-Length header.
+    embeddedPayload.getIfFilePayload()->length = 0;
+    return;
+  }
+
+  if (trailersSize() != 0 && addTrailerHeader) {
+    // Strategy: we will override Content-Length header with Trailer header, so that we know we will not override
+    // trailers themselves during the append. At the end, we will append the Content-Length header back.
+    std::string_view flatTrailersView =
+        embeddedPayload.hasCapturedBody() ? PayloadTrailers(embeddedPayload, trailersSize()) : internalTrailers();
+    const std::size_t trailerHeaderValueSize = TrailerHeaderValueSize(flatTrailersView);
+
+    const std::size_t neededCapacity =
+        totalNewHeadersSize + http::HeaderSize(http::Trailer.size(), trailerHeaderValueSize);
+    _data.ensureAvailableCapacity(neededCapacity);
+
+    if (hasBodyInlined) {
+      flatTrailersView = internalTrailers();  // may have been reallocated
+      char* newTrailersDataPtr = _data.data() + (flatTrailersView.data() - _data.data()) + neededCapacity;
+      std::memmove(newTrailersDataPtr, flatTrailersView.data(), flatTrailersView.size());
+      flatTrailersView = std::string_view(newTrailersDataPtr, flatTrailersView.size());
+    }
+
+    char* pData = WriteTrailerHeader(getLastHeaderLinePtr() + http::CRLF.size(), flatTrailersView);
+    pData = AppendFixed<http::CRLFContentLengthHeaderSep>(pData);
+    pData = WriteUInt(pData, bodySz, ndigits(bodySz));
+    pData = AppendFixed<http::DoubleCRLF>(pData);
+
+    setBodyStartPosAndDataEnd(pData);
+  } else if (hasBodyInlined) {
+    _data.setSize(_data.size() - bodySz - trailersSize());
+  }
+  _opts._trailerLen = 0;
+  embeddedPayload = {};
+}
+
+char* HttpMessage::finalizeChunkedTrailersForHttp1(std::size_t bodySz, std::size_t totalNewHeadersSize,
+                                                   bool addTrailerHeader, bool moveBodyInline,
+                                                   HttpPayload& embeddedPayload) {
+  // RFC 7230 §4.1.2: Trailers require chunked transfer encoding.
+  // Convert response to chunked format before proceeding with finalization.
+  // Note: HEAD responses don't transmit body/trailers.
+
+  // Calculate size difference between Content-Length header and Transfer-Encoding: chunked header
+  // Content-Length: N -> Transfer-Encoding: chunked
+  // Old header size: CRLF + "content-length" + ": " + value
+  // New header size: CRLF + "transfer-encoding" + ": " + "chunked"
+  // The value may be longer than nchars(bodySz): the compression of the body pads it with leading zeros.
+  const auto contentLengthValueLen = static_cast<std::uint8_t>(getLastHeaderValueEndPtr() - getLastHeaderValuePtr());
+  int64_t headerSizeDiff = TransferEncodingHeaderSizeDiff(contentLengthValueLen);
+
+  const bool hasBodyCaptured = embeddedPayload.hasCapturedBody();
+  const std::string_view trailersView =
+      hasBodyCaptured ? PayloadTrailers(embeddedPayload, trailersSize()) : internalTrailers();
+
+  if (addTrailerHeader) {
+    headerSizeDiff +=
+        static_cast<int64_t>(http::HeaderSize(http::Trailer.size(), TrailerHeaderValueSize(trailersView)));
+  }
+
+  // Calculate extra space needed for chunked framing:
+  // Before body: hex(len)\r\n
+  // After body (before trailers): \r\n0\r\n
+  const auto hexDigits = HexDigits(bodySz);
+
+  if (hasBodyCaptured) {
+    // External payload case: body is in captured buffer, trailers are also there.
+    // We need to:
+    // 1. Replace Content-Length header with Transfer-Encoding: chunked in _data
+    // 2. Wrap external body with chunked framing
+    const std::size_t headAndChunkLineDiff = http::CRLF.size() + hexDigits + static_cast<std::size_t>(headerSizeDiff);
+    std::size_t neededSize = headAndChunkLineDiff;
+    if (moveBodyInline) {
+      neededSize += embeddedPayload.size() + kEndChunkedBody.size() + http::CRLF.size();
+    }
+
+    _data.ensureAvailableCapacity(totalNewHeadersSize + neededSize +
+                                  (moveBodyInline ? 0UL : EmbeddedPayload::kMaxFootprint));
+
+    char* pHeadersInsert =
+        ReplaceContentLengthWithTransferEncoding(getLastHeaderLinePtr(), trailersView, addTrailerHeader);
+    char* pDoubleCRLF = pHeadersInsert + totalNewHeadersSize;
+    char* pData = ToLowerHex(bodySz, pDoubleCRLF + http::DoubleCRLF.size());
+    pData = AppendFixed<http::CRLF>(pData);
+
+    CopyFixed<http::DoubleCRLF>(pDoubleCRLF);
+
+    if (moveBodyInline) {
+      const std::string_view bodyAndTrailersView = embeddedPayload.view();
+
+      // Body only without trailers
+      // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage)
+      pData = Append(bodyAndTrailersView.data(), bodySz, pData);
+      pData = AppendFixed<kEndChunkedBody>(pData);
+      pData = Append(bodyAndTrailersView.data() + bodySz, trailersSize(), pData);
+      CopyFixed<http::CRLF>(pData);
+
+      embeddedPayload = {};
+    } else {
+      // Now, the rest will be done in the external payload. The body does not move, only the chunk footers are added.
+      embeddedPayload.ensureAvailableCapacity(kEndChunkedBody.size() + http::CRLF.size());
+      embeddedPayload.insert(bodySz, kEndChunkedBody);
+      embeddedPayload.append(http::CRLF);
+    }
+    // The chunk size line and the updated headers are part of the head (before the embedded payload or inline body).
+    adjustBodyStart(static_cast<int64_t>(headAndChunkLineDiff));
+    _data.addSize(neededSize);
+    return pHeadersInsert;
+  }
+
+  // Inline body case: body and trailers are in _data.
+  // For up to 64 bits size (actually, 375 bits, see below), diffSz cannot be negative.
+  // In fact, to be negative, the size must be so large that the decimal representation size minus the hex
+  // representation size is greater than constantDiff. This happens for sizes that are larger than 2^375 (approx
+  // 10^113), which is way beyond any practical HTTP body size.
+  // with constantDiff = len("transfer-encoding") - len("content-length") + len(endChunkedBody) + len(\r\n\r\n)
+  //                   = 19
+  static constexpr std::size_t kMaxTheoreticalBodySize = std::numeric_limits<std::size_t>::max();
+  static constexpr int64_t kMinHeaderSizeDiff = TransferEncodingHeaderSizeDiff(nchars(kMaxTheoreticalBodySize));
+  static constexpr uint8_t kMaxHexDigits = HexDigits(kMaxTheoreticalBodySize);
+  static constexpr int64_t kMinAddedSizeForChunked =
+      static_cast<int64_t>(kMaxHexDigits + kEndChunkedBody.size() + http::DoubleCRLF.size());
+
+  static_assert(kMinHeaderSizeDiff + kMinAddedSizeForChunked >= 0, "Need to care for overflows otherwise");
+
+  const std::size_t diffSz =
+      hexDigits + kEndChunkedBody.size() + http::DoubleCRLF.size() + static_cast<std::size_t>(headerSizeDiff);
+  _data.ensureAvailableCapacity(totalNewHeadersSize + diffSz);
+
+  const auto oldBodyPos = bodyStartPos();
+  const auto oldTrailerPos = oldBodyPos + bodySz;
+
+  // Strategy: work from back to front to avoid overwriting data we need.
+  // Final layout: [headers with TE:chunked][DoubleCRLF][chunk-header][body][chunk-end][last-chunk][trailers][CRLF]
+  const auto newHexPos = oldBodyPos + totalNewHeadersSize + static_cast<std::size_t>(headerSizeDiff);
+  const auto newBodyDataPos = newHexPos + hexDigits + http::CRLF.size();
+  const auto newLastChunkPos = newBodyDataPos + bodySz + http::CRLF.size();
+  const auto newTrailersPos = newLastChunkPos + 1UL + http::CRLF.size();  // "0\r\n"
+  const std::string_view newTrailersFlatView(_data.data() + newTrailersPos, trailersSize());
+
+  // Write final CRLF first (at the very end), then move trailers, write "\r\n0\r\n", move body, write chunk header.
+  CopyFixed<http::CRLF>(_data.data() + newTrailersPos + trailersSize());
+  std::memmove(_data.data() + newTrailersPos, _data.data() + oldTrailerPos, trailersSize());
+  CopyFixed<kEndChunkedBody>(_data.data() + newLastChunkPos - http::CRLF.size());
+  std::memmove(_data.data() + newBodyDataPos, _data.data() + oldBodyPos, bodySz);
+  CopyFixed<http::CRLF>(ToLowerHex(bodySz, _data.data() + newHexPos));
+
+  // Move and update headers: replace Content-Length with Transfer-Encoding: chunked.
+  char* pHeadersInsert =
+      ReplaceContentLengthWithTransferEncoding(getLastHeaderLinePtr(), newTrailersFlatView, addTrailerHeader);
+  CopyFixed<http::DoubleCRLF>(pHeadersInsert + totalNewHeadersSize);
+
+  _data.addSize(diffSz);
+  // Leave totalNewHeadersSize to be added by the shared tail of finalizeForHttp1().
+  setBodyStartPosNoCheck(newBodyDataPos - totalNewHeadersSize);
+  _opts._trailerLen += static_cast<decltype(_opts._trailerLen)>(kEndChunkedBody.size() + http::CRLF.size());
+  return pHeadersInsert;
+}
 
 void HttpMessage::finalizeForHttp1(http::Version version, Options opts, const ConcatenatedHeaders* pGlobalHeaders,
                                    std::size_t minCapturedBodySize) {
   assert(_opts.sendContentLengthHeader());  // This method is called in HTTP/1.x where Content-Length header is expected
   const bool isHttp10 = version == http::HTTP_1_0;
   if (isHttp10 && _opts._trailerLen != 0) [[unlikely]] {
-    // Trailers need the chunked transfer coding, which an HTTP/1.0 recipient does not understand (RFC 9112 §6.1): they
-    // are dropped (RFC 9110 §6.5.1), and the body keeps its Content-Length.
-    if (hasBodyCaptured()) {
-      HttpPayload* pPayload = getHttpPayload();
-      pPayload->truncate(pPayload->size() - trailersSize());
-    } else {
-      _data.setSize(_data.size() - trailersSize());
-    }
-    _opts._trailerLen = 0;
-    // A direct compression ended with the first trailer (see trailerAddLineImpl): its body is complete.
-    _opts.resetAutomaticDirectCompression();
+    dropTrailersForHttp10();
   }
-  if (opts.isHeadMethod()) {
+  const bool isHeadMethod = opts.isHeadMethod();
+  if (isHeadMethod) [[unlikely]] {
     // The body of a HEAD response is dropped below, but its Content-Length is the length of the complete compressed
     // body of a direct compression.
     finalizeHeadersAndBody();
@@ -1377,30 +1603,12 @@ void HttpMessage::finalizeForHttp1(http::Version version, Options opts, const Co
   // A response carries an HTTP/1.1 status line, whose connection persists by default (RFC 9112 §9.3): its close is
   // always announced. An HTTP/1.0 recipient closes the connection by default: its persistence is announced too.
   const bool addConnectionHeader = isClose || isHttp10;
-  const bool hasHeaders = !headersFlatView().empty();
-  const bool isHeadMethod = opts.isHeadMethod();
-  const bool addTrailerHeader = trailersSize() != 0 && opts.isAddTrailerHeader();
-
   const bool hasBodyInlined = this->hasBodyInlined();
-  const bool hasBodyCaptured = this->hasBodyCaptured();
 
   // We need to release the embedded payload before overwriting new headers on its storage.
   HttpPayload embeddedPayload = releaseEmbeddedPayload();
-
   const bool hasBodyFile = embeddedPayload.isFilePayload();
-  if (isHeadMethod && hasBodyFile) {
-    // The file of a HEAD response is never sent, its length has only been needed for its Content-Length header.
-    embeddedPayload.getIfFilePayload()->length = 0;
-  }
-
-  // Trailers of a captured body live at the end of its payload, which has just been released from this message.
-  const auto currentTrailers = [this, &embeddedPayload, hasBodyCaptured] -> std::string_view {
-    if (hasBodyCaptured) {
-      const std::string_view payloadView = embeddedPayload.view();
-      return payloadView.substr(payloadView.size() - trailersSize());
-    }
-    return trailersFlatView();
-  };
+  const bool hasBodyCaptured = embeddedPayload.hasCapturedBody();
 
   // Synthesize a `Content-Length: 0` for empty-body responses that don't already frame their (absent) body,
   // so keep-alive clients can reuse the connection immediately instead of waiting for connection close.
@@ -1423,15 +1631,13 @@ void HttpMessage::finalizeForHttp1(http::Version version, Options opts, const Co
     return embeddedPayload.empty() ? 0UL : EmbeddedPayload::kMaxFootprint;
   };
 
-  // Bytes written in _data after the new headers, before the embedded payload (chunked framing of captured bodies).
-  std::size_t embeddedPayloadHeadExtra = 0;
-
+  assert(_opts.isPrepared() || pGlobalHeaders != nullptr);
+  const bool applyGlobalHeaders = !_opts.isPrepared() && !pGlobalHeaders->empty();
   std::bitset<HttpServerConfig::kMaxGlobalHeaders> globalHeadersToSkipBmp;
-
-  bool writeAllGlobalHeaders = !_opts.isPrepared();
-  if (writeAllGlobalHeaders) {
+  bool writeAllGlobalHeaders = true;
+  if (applyGlobalHeaders) {
+    const bool hasHeaders = !headersFlatView().empty();
     std::size_t pos = 0;
-    assert(pGlobalHeaders != nullptr);
     for (std::string_view headerKeyVal : *pGlobalHeaders) {
       const std::string_view key = headerKeyVal.substr(0, headerKeyVal.find(':'));
       if (hasHeaders && hasHeader(LowerAsciiKey{key})) {
@@ -1441,7 +1647,6 @@ void HttpMessage::finalizeForHttp1(http::Version version, Options opts, const Co
       } else {
         totalNewHeadersSize += headerKeyVal.size() + http::CRLF.size();
       }
-
       ++pos;
     }
   }
@@ -1451,56 +1656,8 @@ void HttpMessage::finalizeForHttp1(http::Version version, Options opts, const Co
   char* pHeadersInsert = nullptr;
 
   if ((bodySz == 0 && !_opts.isAutomaticDirectCompression()) || isHeadMethod || hasBodyFile) {
-    // For HEAD responses we must not transmit the body, but keep file payloads intact so ownership can be transferred
-    // by finalizeForHttp1. For inline bodies we still erase the inline bytes.
-    if (isHeadMethod && !hasBodyFile) {
-      if (trailersSize() != 0 && addTrailerHeader) {
-        // Strategy: we will override Content-Length header with Trailer header, so that we know we will not override
-        // trailers themselves during the append. At the end, we will append the Content-Length header back.
-        std::size_t trailerHeaderValueSize = 0;
-        std::string_view flatTrailersView = currentTrailers();
-        for (const auto& [name, value] : HeadersView(flatTrailersView)) {
-          trailerHeaderValueSize += name.size() + kTrailerValueSep.size();
-        }
-        assert(trailerHeaderValueSize > kTrailerValueSep.size());
-        trailerHeaderValueSize -= kTrailerValueSep.size();
-
-        const auto neededCapacity =
-            totalNewHeadersSize + http::HeaderSize(http::Trailer.size(), trailerHeaderValueSize);
-        _data.ensureAvailableCapacity(neededCapacity);
-
-        if (hasBodyInlined) {
-          flatTrailersView = internalTrailers();  // may have been reallocated
-          char* newTrailersDataPtr = _data.data() + (flatTrailersView.data() - _data.data()) + neededCapacity;
-          std::memmove(newTrailersDataPtr, flatTrailersView.data(), flatTrailersView.size());
-          flatTrailersView = std::string_view(newTrailersDataPtr, flatTrailersView.size());
-        }
-
-        char* pData = getLastHeaderLinePtr() + http::CRLF.size();
-
-        pData = AppendFixed<kTrailerHeaderAndSep>(pData);
-
-        bool isFirst = true;
-        for (const auto& [name, value] : HeadersView(flatTrailersView)) {
-          if (!isFirst) {
-            pData = AppendFixed<kTrailerValueSep>(pData);
-          }
-          pData = Append(name, pData);
-          isFirst = false;
-        }
-
-        pData = AppendFixed<http::CRLFContentLengthHeaderSep>(pData);
-
-        pData = WriteUInt(pData, bodySz, ndigits(bodySz));
-
-        pData = AppendFixed<http::DoubleCRLF>(pData);
-
-        setBodyStartPosAndDataEnd(pData);
-      } else if (hasBodyInlined) {
-        _data.setSize(_data.size() - bodySz - trailersSize());
-      }
-      _opts._trailerLen = 0;
-      embeddedPayload = {};
+    if (isHeadMethod) [[unlikely]] {
+      stripHeadBodyForHttp1(bodySz, totalNewHeadersSize, opts.isAddTrailerHeader(), hasBodyInlined, embeddedPayload);
     }
 
     if (totalNewHeadersSize != 0) {
@@ -1516,17 +1673,13 @@ void HttpMessage::finalizeForHttp1(http::Version version, Options opts, const Co
     }
   } else {  // body > 0 && !isHeadMethod && !hasFileBody()
     const bool moveBodyInline = hasBodyCaptured && bodySz + trailersSize() <= minCapturedBodySize;
-    if (trailersSize() == 0) {
-#if defined(AERONET_ENABLE_BROTLI) || defined(AERONET_ENABLE_ZLIB) || defined(AERONET_ENABLE_ZSTD)
-      if (_opts.isAutomaticDirectCompression()) {
+    if (trailersSize() == 0) [[likely]] {
+      if (_opts.isAutomaticDirectCompression()) [[unlikely]] {
         finalizeInlineBody(totalNewHeadersSize);
         bodySz = bodyInlinedSize();
       } else {
-#endif
         _data.ensureAvailableCapacity(totalNewHeadersSize + (moveBodyInline ? bodySz : embeddedPayloadReserve()));
-#if defined(AERONET_ENABLE_BROTLI) || defined(AERONET_ENABLE_ZLIB) || defined(AERONET_ENABLE_ZSTD)
       }
-#endif
       char* pOldBody = _data.data() + bodyStartPos();
       pHeadersInsert = pOldBody - http::DoubleCRLF.size();
       if (moveBodyInline) {
@@ -1535,178 +1688,23 @@ void HttpMessage::finalizeForHttp1(http::Version version, Options opts, const Co
           CopyFixed<http::DoubleCRLF>(pHeadersInsert + totalNewHeadersSize);
         }
         Copy(embeddedPayload.view(), pOldBody + totalNewHeadersSize);
-
         _data.addSize(bodySz);
-
         embeddedPayload = {};
       } else if (totalNewHeadersSize != 0) {
         if (!hasBodyCaptured) {
           // Move inline body to its final place
           std::memmove(pOldBody + totalNewHeadersSize, pOldBody, bodySz);
         }
-
         // Copy \r\n\r\n to its final place
         CopyFixed<http::DoubleCRLF>(pHeadersInsert + totalNewHeadersSize);
       }
     } else {
-      // RFC 7230 §4.1.2: Trailers require chunked transfer encoding.
-      // Convert response to chunked format before proceeding with finalization.
-      // Note: HEAD responses don't transmit body/trailers.
-
-      // Calculate size difference between Content-Length header and Transfer-Encoding: chunked header
-      // Content-Length: N -> Transfer-Encoding: chunked
-      // Old header size: CRLF + "content-length" + ": " + value
-      // New header size: CRLF + "transfer-encoding" + ": " + "chunked"
-      // The value may be longer than nchars(bodySz): the compression of the body pads it with leading zeros.
-      const auto contentLengthValueLen =
-          static_cast<std::uint8_t>(getLastHeaderValueEndPtr() - getLastHeaderValuePtr());
-      int64_t headerSizeDiff = TransferEncodingHeaderSizeDiff(contentLengthValueLen);
-
-      if (addTrailerHeader) {
-        // We need to add the Trailer header as well
-        std::size_t trailerHeaderValueSz = 0;
-
-        for (const auto& [name, value] : HeadersView(currentTrailers())) {
-          trailerHeaderValueSz += name.size() + kTrailerValueSep.size();
-        }
-        assert(trailerHeaderValueSz != 0);
-        trailerHeaderValueSz -= kTrailerValueSep.size();
-
-        headerSizeDiff += static_cast<int64_t>(http::HeaderSize(http::Trailer.size(), trailerHeaderValueSz));
-      }
-
-      // Calculate extra space needed for chunked framing:
-      // Before body: hex(len)\r\n
-      // After body (before trailers): \r\n0\r\n
-      const auto hexDigits = HexDigits(bodySz);
-
-      if (hasBodyCaptured) {
-        // External payload case: body is in captured buffer, trailers are also there
-        // We need to:
-        // 1. Replace Content-Length header with Transfer-Encoding: chunked in _data
-        // 2. Wrap external body with chunked framing
-
-        std::size_t neededSize = http::CRLF.size() + hexDigits + static_cast<std::size_t>(headerSizeDiff);
-        if (moveBodyInline) {
-          neededSize += embeddedPayload.size() + kEndChunkedBody.size() + http::CRLF.size();
-        }
-
-        _data.ensureAvailableCapacity(totalNewHeadersSize + neededSize +
-                                      (moveBodyInline ? 0 : embeddedPayloadReserve()));
-
-        char* newDoubleCRLFPtr = _data.data() + bodyStartPos() - http::DoubleCRLF.size() + totalNewHeadersSize +
-                                 static_cast<std::size_t>(headerSizeDiff);
-
-        // Now update headers in _data: replace Content-Length with Transfer-Encoding: chunked
-        // Find and replace Content-Length header
-        pHeadersInsert =
-            ReplaceContentLengthWithTransferEncoding(getLastHeaderLinePtr(), currentTrailers(), addTrailerHeader);
-
-        char* pData = ToLowerHex(bodySz, pHeadersInsert + totalNewHeadersSize + http::DoubleCRLF.size());
-
-        pData = AppendFixed<http::CRLF>(pData);
-
-        CopyFixed<http::DoubleCRLF>(newDoubleCRLFPtr);
-
-        if (moveBodyInline) {
-          auto bodyAndTrailersView = embeddedPayload.view();
-
-          // Body only without trailers
-          // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage)
-          pData = Append(bodyAndTrailersView.data(), bodySz, pData);
-
-          // Write end chunked body
-          pData = AppendFixed<kEndChunkedBody>(pData);
-
-          // trailers
-          pData = Append(bodyAndTrailersView.data() + bodySz, trailersSize(), pData);
-
-          // Final CRLF
-          CopyFixed<http::CRLF>(pData);
-
-          embeddedPayload = {};
-        } else {
-          // Now, the rest will be done in the external payload. The body does not move, only the chunk
-          // headers/footers are added.
-          embeddedPayload.ensureAvailableCapacity(kEndChunkedBody.size() + http::CRLF.size());
-          embeddedPayload.insert(bodySz, kEndChunkedBody);
-          embeddedPayload.append(http::CRLF);
-          // The chunk size line and the updated headers are part of the head, before the embedded payload.
-          embeddedPayloadHeadExtra = neededSize;
-        }
-        _data.addSize(neededSize);
-      } else {
-        // Inline body case: body and trailers are in _data
-
-        // Calculate new total size (including final CRLF after trailers)
-
-        // For up to 64 bits size (actually, 375 bits, see below), diffSz cannot be negative.
-        // In fact, to be negative, the size must be so large that the decimal representation size minus the hex
-        // representation size is greater than constantDiff. This happens for sizes that are larger than 2^375 (approx
-        // 10^113), which is way beyond any practical HTTP body size.
-        // with constantDiff = len("transfer-encoding") - len("content-length") + len(endChunkedBody) + len(\r\n\r\n)
-        //                   = 19
-        static constexpr std::size_t kMaxTheoreticalBodySize = std::numeric_limits<std::size_t>::max();
-        static constexpr int64_t kMinHeaderSizeDiff = TransferEncodingHeaderSizeDiff(nchars(kMaxTheoreticalBodySize));
-        static constexpr uint8_t kMaxHexDigits = HexDigits(kMaxTheoreticalBodySize);
-        static constexpr int64_t kMinAddedSizeForChunked =
-            static_cast<int64_t>(kMaxHexDigits + kEndChunkedBody.size() + http::DoubleCRLF.size());
-
-        static_assert(kMinHeaderSizeDiff + kMinAddedSizeForChunked >= 0, "Need to care for overflows otherwise");
-
-        std::size_t diffSz =
-            hexDigits + kEndChunkedBody.size() + http::DoubleCRLF.size() + static_cast<std::size_t>(headerSizeDiff);
-
-        std::size_t neededSize = totalNewHeadersSize + diffSz;
-        _data.ensureAvailableCapacity(neededSize);
-
-        const auto oldBodyPos = bodyStartPos();
-        const auto oldTrailerPos = oldBodyPos + bodySz;
-
-        // Strategy: work from back to front to avoid overwriting data we need
-        // Final layout: [headers with
-        // TE:chunked][DoubleCRLF][chunk-header][body][chunk-end][last-chunk][trailers][CRLF]
-
-        const auto newHexPos = oldBodyPos + totalNewHeadersSize + static_cast<std::size_t>(headerSizeDiff);
-
-        // Calculate positions in new layout
-        const auto newBodyDataPos = newHexPos + hexDigits + http::CRLF.size();
-        const auto newLastChunkPos = newBodyDataPos + bodySz + http::CRLF.size();
-        const auto newTrailersPos = newLastChunkPos + 1UL + http::CRLF.size();  // "0\r\n"
-        const std::string_view newTrailersFlatView(_data.data() + newTrailersPos, trailersSize());
-
-        // Write final CRLF first (it's at the very end)
-        CopyFixed<http::CRLF>(_data.data() + newTrailersPos + trailersSize());
-
-        // Move trailers (they go before final CRLF) - use offset, not old view
-        std::memmove(_data.data() + newTrailersPos, _data.data() + oldTrailerPos, trailersSize());
-
-        // Write last-chunk "\r\n0\r\n"
-        CopyFixed<kEndChunkedBody>(_data.data() + newLastChunkPos - http::CRLF.size());
-
-        // Move body data - use offset, not old view
-        std::memmove(_data.data() + newBodyDataPos, _data.data() + oldBodyPos, bodySz);
-
-        // Write chunk header "hex(len)\r\n"
-        CopyFixed<http::CRLF>(ToLowerHex(bodySz, _data.data() + newHexPos));
-
-        // Move and update headers: replace Content-Length with Transfer-Encoding: chunked
-        // Move everything before body (headers and DoubleCRLF)
-        // Find Content-Length header position (relative to start)
-        pHeadersInsert =
-            ReplaceContentLengthWithTransferEncoding(getLastHeaderLinePtr(), newTrailersFlatView, addTrailerHeader);
-
-        CopyFixed<http::DoubleCRLF>(pHeadersInsert + totalNewHeadersSize);
-
-        // Update buffer size and body start position
-        _data.addSize(diffSz);
-        setBodyStartPosNoCheck(newBodyDataPos);
-        _opts._trailerLen += static_cast<decltype(_opts._trailerLen)>(kEndChunkedBody.size() + http::CRLF.size());
-      }
+      pHeadersInsert = finalizeChunkedTrailersForHttp1(bodySz, totalNewHeadersSize, opts.isAddTrailerHeader(),
+                                                       moveBodyInline, embeddedPayload);
     }
   }
 
-  if (!_opts.isPrepared() && !pGlobalHeaders->empty()) {
+  if (applyGlobalHeaders) {
     // The global headers to write are counted in totalNewHeadersSize: the head branches above have set pHeadersInsert.
     if (writeAllGlobalHeaders) {
       assert(pHeadersInsert != nullptr);
@@ -1726,22 +1724,22 @@ void HttpMessage::finalizeForHttp1(http::Version version, Options opts, const Co
     }
   }
 
+  // The headers below are counted in totalNewHeadersSize (then != 0): the head branches above have set pHeadersInsert.
   if (addConnectionHeader) {
+    assert(pHeadersInsert != nullptr);
     pHeadersInsert = WriteCRLFHeader(http::Connection, connectionValue, pHeadersInsert);
   }
 
   if (addContentLengthZero) {
     static constexpr std::string_view kContentLengthZero = "\r\ncontent-length: 0";
-    // pHeadersInsert is guaranteed non-null here: addContentLengthZero implies bodySz == 0 (empty-body
-    // branch) and totalNewHeadersSize != 0, so the branch above set pHeadersInsert.
+    assert(pHeadersInsert != nullptr);
     CopyFixed<kContentLengthZero>(pHeadersInsert);
   }
 
+  adjustBodyStart(static_cast<int64_t>(totalNewHeadersSize));
   if (embeddedPayload.empty()) {
-    adjustBodyStart(static_cast<int64_t>(totalNewHeadersSize));
     _data.addSize(totalNewHeadersSize);
   } else {
-    adjustBodyStart(static_cast<int64_t>(totalNewHeadersSize + embeddedPayloadHeadExtra));
     _data.setSize(bodyStartPos());
     EmbeddedPayload::EmplaceNoRealloc(_data, std::move(embeddedPayload));
     _opts.setHasEmbeddedPayload();  // last: the bit means "object constructed"
