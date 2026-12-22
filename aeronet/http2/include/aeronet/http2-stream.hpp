@@ -13,6 +13,9 @@ namespace aeronet::http2 {
 /// Manages stream state, flow control, and priority information.
 class Http2Stream {
  public:
+  /// The id of no stream: stream identifiers have 31 bits.
+  static constexpr uint32_t kNoStreamId = ~uint32_t{0};
+
   /// Create a new stream with the given ID and equal send/receive windows.
   /// Client-initiated streams have odd IDs, server-initiated have even IDs.
   explicit Http2Stream(uint32_t streamId, uint32_t initialWindowSize = kDefaultInitialWindowSize) noexcept;

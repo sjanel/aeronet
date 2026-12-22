@@ -68,6 +68,11 @@ AeronetAddUnitTest(
 )
 
 AeronetAddUnitTest(
+    city-hash_test
+    test/city-hash_test.cpp
+)
+
+AeronetAddUnitTest(
     decimal-writer_test
     test/decimal-writer_test.cpp
     LIBRARIES

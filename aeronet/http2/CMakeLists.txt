@@ -19,6 +19,13 @@ target_include_directories(aeronet_http2
 
 # Unit tests
 AeronetAddUnitTest(
+    chunk-buffer-pool_test
+    test/chunk-buffer-pool_test.cpp
+    LIBRARIES
+    aeronet_http2
+)
+
+AeronetAddUnitTest(
     hpack_test
     test/hpack_test.cpp
     LIBRARIES
@@ -45,6 +52,13 @@ AeronetAddUnitTest(
 AeronetAddUnitTest(
     http2-frame_test
     test/http2-frame_test.cpp
+    LIBRARIES
+    aeronet_http2
+)
+
+AeronetAddUnitTest(
+    http2-stream-table_test
+    test/http2-stream-table_test.cpp
     LIBRARIES
     aeronet_http2
 )

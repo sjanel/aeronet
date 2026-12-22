@@ -12,7 +12,6 @@
 
 #include "aeronet/format-lite.hpp"
 #include "aeronet/hpack.hpp"
-#include "aeronet/http-header.hpp"
 #include "aeronet/vector.hpp"
 
 namespace aeronet::http2 {
@@ -253,7 +252,7 @@ std::string TableDifference(const HpackDynamicTable& table, const ModelHpackDeco
                   model.tableSize(), model.maxTableSize());
   }
   for (std::size_t idx = 0; idx < model.entries().size(); ++idx) {
-    const http::Header& entry = table[static_cast<uint32_t>(idx)];
+    const HpackDynamicTable::Entry& entry = table[static_cast<uint32_t>(idx)];
     const auto& [name, value] = model.entries()[idx];
     if (entry.name() != name || entry.value() != value) {
       return Format("entry {} is '{}: {}' instead of '{}: {}'", idx, entry.name(), entry.value(), name, value);

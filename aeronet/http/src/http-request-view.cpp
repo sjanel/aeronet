@@ -977,6 +977,42 @@ void HttpRequestView::shrinkAndMaybeClear() {
   shrinkMap(_pathParams);
 }
 
+#ifdef AERONET_ENABLE_HTTP2
+void HttpRequestView::reset(std::size_t maxKeptBuckets) noexcept {
+  for (SvToSvMap* pMap : {&_headers, &_trailers, &_pathParams, &_queryParams}) {
+    if (pMap->bucket_count() > maxKeptBuckets) {
+      *pMap = SvToSvMap{};
+    }
+  }
+  _headers.clear();
+  resetBodyState();
+
+  _pPath = nullptr;
+  _pAuthority = nullptr;
+  _pScheme = nullptr;
+  _pDecodedQueryParams = nullptr;
+  _pGlobalHeaders = nullptr;
+  _pRecycledBuffer = nullptr;
+  _pConnectionInfo = nullptr;
+  _pCompressionState = nullptr;
+  _reqStart = {};
+  _headSpanSize = 0;
+  _traceSpan.reset();
+  _pathLength = 0;
+  _authorityLength = 0;
+  _streamId = 0;
+  _schemeLength = 0;
+  _decodedQueryParamsLength = 0;
+  _method = http::kMethodInvalid;
+  _version = {};
+  _responsePossibleEncoding = Encoding::none;
+  _framingFields = 0;
+  _addTrailerHeader = false;
+  _addVaryAcceptEncoding = false;
+  _doNotSendContentLengthHeader = false;
+}
+#endif
+
 void HttpRequestView::end(http::StatusCode respStatusCode) noexcept {
   // End the span after response is finalized. Its duration is the one of the span: no attribute repeats it.
   if (_traceSpan) {

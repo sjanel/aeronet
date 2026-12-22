@@ -10,9 +10,9 @@
 
 #include "aeronet/amc-type-traits.hpp"
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/chunk-buffer-pool.hpp"
 #include "aeronet/compiler-config.hpp"
 #include "aeronet/concatenated-headers.hpp"
-#include "aeronet/hash-map.hpp"
 #include "aeronet/hpack.hpp"
 #include "aeronet/http-headers-view.hpp"
 #include "aeronet/http-message-data.hpp"
@@ -23,6 +23,7 @@
 #include "aeronet/http2-frame-types.hpp"
 #include "aeronet/http2-frame.hpp"
 #include "aeronet/http2-process-result-error-msg.hpp"
+#include "aeronet/http2-stream-table.hpp"
 #include "aeronet/http2-stream.hpp"
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/sv-buffer.hpp"
@@ -178,7 +179,8 @@ class Http2Connection {
 
   /// Notify that output was successfully written to the transport.
   /// @param bytesWritten Number of bytes written
-  void onOutputWritten(std::size_t bytesWritten);
+  /// @param pChunkBufferPool Gets the buffers of the DATA written whole that it can reuse, if not null
+  void onOutputWritten(std::size_t bytesWritten, ChunkBufferPool* pChunkBufferPool = nullptr);
 
   /// Discard all queued output without changing protocol or flow-control state.
   void discardPendingOutput() noexcept;
@@ -234,8 +236,6 @@ class Http2Connection {
   // Frame sending
   // ============================
 
-  ErrorCode prepareSendHeaders(uint32_t streamId, bool endStream);
-
   /// Encode and send headers for a request, without its connection-specific fields (RFC 9113 §8.2.2).
   /// Use magic value empty target to indicate trailers.
   /// @param cookies Cookie-pairs separated by "; " (the cookies of a jar), each sent as a cookie field of its own
@@ -251,9 +251,16 @@ class Http2Connection {
   /// @param endStream True to set END_STREAM flag
   /// @param pGlobalHeaders Headers to send unless present in `headers`. They must not hold any connection-specific
   ///                       field (see HttpServerConfig::http2GlobalHeaders()).
+  /// @param date The value of the Date header of a response, which `headers` must not hold. Nothing is sent if empty.
   /// @return ErrorCode if the operation failed, NoError otherwise
   [[nodiscard]] ErrorCode sendHeaders(uint32_t streamId, http::StatusCode statusCode, HeadersView headersView,
-                                      bool endStream, const ConcatenatedHeaders* pGlobalHeaders = nullptr);
+                                      bool endStream, const ConcatenatedHeaders* pGlobalHeaders = nullptr,
+                                      std::string_view date = {});
+
+  /// Same as above on a stream of this connection (see getStream()), without looking it up.
+  [[nodiscard]] ErrorCode sendHeaders(Http2Stream& stream, http::StatusCode statusCode, HeadersView headersView,
+                                      bool endStream, const ConcatenatedHeaders* pGlobalHeaders = nullptr,
+                                      std::string_view date = {});
 
   /// Send DATA frame.
   /// @param streamId Stream ID
@@ -264,12 +271,33 @@ class Http2Connection {
 
   /// Send `data` without copying it: `owner` holds its memory (its message bytes or its embedded payload) and is kept
   /// until the data is written. A small `data` is copied beside its frame header instead, leaving `owner` untouched.
+  /// With an empty `owner`, the caller keeps the memory until the output is written, or calls retainUntilWritten().
   [[nodiscard]] ErrorCode sendData(uint32_t streamId, HttpMessageData&& owner, std::span<const std::byte> data,
                                    bool endStream);
 
   /// Send a subrange of an owned allocation without copying it.
   [[nodiscard]] ErrorCode sendData(uint32_t streamId, RawBytes&& owner, std::size_t dataOffset, std::size_t dataSize,
                                    bool endStream);
+
+  /// Same as above on a stream of this connection (see getStream()), without looking it up.
+  [[nodiscard]] ErrorCode sendData(Http2Stream& stream, std::span<const std::byte> data, bool endStream);
+  [[nodiscard]] ErrorCode sendData(Http2Stream& stream, HttpMessageData&& owner, std::span<const std::byte> data,
+                                   bool endStream);
+  [[nodiscard]] ErrorCode sendData(Http2Stream& stream, RawBytes&& owner, std::size_t dataOffset, std::size_t dataSize,
+                                   bool endStream);
+
+  /// The largest DATA payload that sendData() copies beside its frame header: one transport write then covers a batch
+  /// of small responses. Larger bodies keep their owned allocation, gathered by the write without a copy.
+  static constexpr uint32_t kMaxInlineDataFrameCopySize = 1024;
+
+  /// The room in the output for the payload of the next frame, a DATA frame of `dataSize` bytes (at most
+  /// kMaxInlineDataFrameCopySize): sendData() does not copy the data written there, if it is the next call.
+  [[nodiscard]] std::byte* nextInlineDataPayload(std::size_t dataSize);
+
+  /// Take over the memory of `sentData`, sent with sendData() and an empty owner, if some of it is not written yet:
+  /// `owner`, which holds it, is kept until it is. Otherwise, or if the frames not written are less than half of it
+  /// and could be copied instead, `owner` is left untouched: it can be released.
+  void retainUntilWritten(HttpMessageData&& owner, std::span<const std::byte> sentData) noexcept;
 
   [[nodiscard]] std::pair<std::byte*, ErrorCode> sendDataInline(uint32_t streamId, std::size_t dataSize,
                                                                 bool endStream);
@@ -312,6 +340,10 @@ class Http2Connection {
   /// @return true if the stream is closed
   bool finalizeSendClosedStream(uint32_t streamId);
 
+  /// Same as above on a stream of this connection (see getStream()), without invoking the stream-closed callback: the
+  /// sink, which finalizes the stream itself, holds nothing about it anymore. The stream may be erased.
+  bool finalizeAnsweredStream(Http2Stream& stream);
+
   // ============================
   // Settings
   // ============================
@@ -347,10 +379,8 @@ class Http2Connection {
  private:
   friend class Http2ConnectionTest;
 
-  using StreamsMap = FlatHashMap<uint32_t, Http2Stream>;
-
-  // When the retained closed streams are pruned. Not while a frame is processed: its handler keeps an iterator to its
-  // stream across the sink callbacks, which erasing another stream from _streams could move.
+  // When the retained closed streams are pruned. Not while a frame is processed: its handler keeps a reference to its
+  // stream across the sink callbacks, which may close it, and others after it.
   enum class ClosedStreamsPruning : uint8_t {
     Immediate,   // no frame is processed: at the closing of a stream
     AfterFrame,  // a frame is processed, and no stream was closed meanwhile yet
@@ -396,6 +426,18 @@ class Http2Connection {
     // owning the memory of their payload.
     [[nodiscard]] OutputBlock splitBefore(uint32_t frameIndex) { return {*this, frameIndex}; }
 
+    // Whether the payload of the block starts in 'data'.
+    [[nodiscard]] bool isPayloadIn(std::span<const std::byte> data) const noexcept {
+      return reinterpret_cast<std::uintptr_t>(_pPayload) - reinterpret_cast<std::uintptr_t>(data.data()) < data.size();
+    }
+
+    // Own the memory of the payload from now on.
+    void setOwner(HttpMessageData&& owner) noexcept { _owner = std::move(owner); }
+
+    // Send the payload from a copy of it from now on, if it has fewer than 'maxSize' bytes. Returns false, the payload
+    // staying where it is, if it is larger or if the memory of the copy cannot be allocated.
+    [[nodiscard]] bool copyPayload(std::size_t maxSize) noexcept;
+
     // Send a copy of 'frame' after those of the Control block, not written yet.
     void appendControlFrame(std::span<const std::byte> frame);
 
@@ -420,7 +462,8 @@ class Http2Connection {
 
     void consume(std::size_t bytesWritten) noexcept;
 
-    void release() noexcept;
+    // Release its memory, whose payload buffer goes to 'pChunkBufferPool' if not null.
+    void release(ChunkBufferPool* pChunkBufferPool) noexcept;
 
     using trivially_relocatable = std::bool_constant<amc::is_trivially_relocatable_v<HttpMessageData> &&
                                                      amc::is_trivially_relocatable_v<RawBytes32>>;
@@ -496,7 +539,12 @@ class Http2Connection {
   // Stream management
   // ============================
 
-  void closeStream(StreamsMap::iterator it, ErrorCode errorCode = ErrorCode::NoError);
+  // The stream to send HEADERS on, opened if this endpoint did not yet. nullptr if it cannot open it.
+  [[nodiscard]] Http2Stream* findOrOpenStream(uint32_t streamId);
+
+  // Account for the closing of a stream, once, and prune the oldest closed ones: this one may be erased, unless a frame
+  // is processed. The sink is told unless !notifySink.
+  void closeStream(Http2Stream& stream, ErrorCode errorCode = ErrorCode::NoError, bool notifySink = true);
 
   // Whether a stream was initiated by the peer: odd ids are initiated by the client, even ones by the server.
   [[nodiscard]] bool isPeerStream(uint32_t streamId) const noexcept { return ((streamId & 1U) != 0) == _isServer; }
@@ -529,7 +577,7 @@ class Http2Connection {
   // The receive window of the stream 'streamId', opened now.
   [[nodiscard]] uint32_t newStreamRecvWindow(uint32_t streamId) const noexcept;
 
-  // Erase the oldest closed streams beyond the retention limit. Moves the entries of _streams.
+  // Erase the oldest closed streams beyond the retention limit.
   void pruneClosedStreams();
 
   // ============================
@@ -552,9 +600,9 @@ class Http2Connection {
   // compression error fails the connection.
   ProcessResult discardFieldBlock(std::span<const std::byte> headerBlock);
 
-  // Process the complete field block of a HEADERS frame (and of its CONTINUATION frames) on the stream `it`: decoded
-  // and delivered, or only decoded when the stream does not accept it.
-  ProcessResult processFieldBlock(StreamsMap::iterator it, std::span<const std::byte> headerBlock, bool endStream);
+  // Process the complete field block of a HEADERS frame (and of its CONTINUATION frames) on a stream: decoded and
+  // delivered, or only decoded when the stream does not accept it.
+  ProcessResult processFieldBlock(Http2Stream& stream, std::span<const std::byte> headerBlock, bool endStream);
 
   // ============================
   // Output helpers
@@ -564,7 +612,8 @@ class Http2Connection {
 
   void sendSettingsAck();
 
-  [[nodiscard]] ErrorCode prepareSendData(uint32_t streamId, std::size_t dataSize, bool endStream);
+  // Check that a stream can send this DATA, and account for it.
+  [[nodiscard]] ErrorCode prepareSendData(Http2Stream& stream, std::size_t dataSize, bool endStream);
 
   void queueDataBlock(HttpMessageData&& owner, std::span<const std::byte> data, uint32_t streamId, bool endStream) {
     queueOutputBlock(std::move(owner), data, streamId, endStream, OutputBlock::Kind::Data);
@@ -635,7 +684,7 @@ class Http2Connection {
   uint32_t _activeStreamCount{0};  // after _peerSettings, in the room left before the 8-byte aligned fields
 
   // Stream management
-  StreamsMap _streams;
+  Http2StreamTable _streams;
   // The closed streams retained in _streams for their late frames, oldest first (see pruneClosedStreams()).
   vector<uint32_t> _closedStreamsFifo;
   // The stream ids that the client skipped, oldest first: its last ranges only (see recordSkippedStreamIds()). Empty

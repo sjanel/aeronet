@@ -217,10 +217,15 @@ TEST(HttpResponseDataTest, AppendLeavesTheBufferToRelease) {
 
 TEST(HttpResponseDataTest, ReleaseBufferClearsTheData) {
   HttpMessageData data(RawChars{"Header"}, HttpPayload(std::string("Body")));
+  const char* pStorage = data.firstBuffer().data();
   data.addOffset(3);
 
-  EXPECT_GT(data.releaseBuffer().capacity(), 0U);
+  const RawChars buffer = data.releaseBuffer();
+  EXPECT_EQ(buffer.data(), pStorage);
+  EXPECT_TRUE(buffer.empty());
   EXPECT_TRUE(data.empty());
+  EXPECT_EQ(data.secondBuffer(), "");
+  EXPECT_EQ(data.retainedSize(), 0U);
   // Nothing left to release.
   EXPECT_EQ(data.releaseBuffer().capacity(), 0U);
 }

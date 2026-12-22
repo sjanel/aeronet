@@ -904,10 +904,8 @@ CloseStatus TunnelManager::relayToStream(ConnectionIt cnxIt, bool stopOnShortRea
                                                                                             : CloseStatus::Keep;
     }
 
-    // Looked up at each round: the writes of the previous one may have completed responses waiting for the output,
-    // whose streams, once closed, prune the oldest closed ones, moving the entries of the stream map (see
-    // Http2Connection::pruneClosedStreams()). Its client is not read meanwhile, and only this function ends the side of
-    // the server: it can still send.
+    // Looked up at each round, rather than kept across the writes of the previous one. Its client is not read
+    // meanwhile, and only this function ends the side of the server: it can still send.
     const http2::Http2Stream* pStream = h2Connection.getStream(streamId);
     assert(pStream != nullptr && pStream->canSend());
     const int32_t win = std::min(pStream->sendWindow(), h2Connection.connectionSendWindow());

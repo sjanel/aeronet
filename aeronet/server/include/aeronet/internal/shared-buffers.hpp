@@ -3,6 +3,10 @@
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/sv-buffer.hpp"
 
+#ifdef AERONET_ENABLE_HTTP2
+#include "aeronet/chunk-buffer-pool.hpp"
+#endif
+
 namespace aeronet::internal {
 
 struct SharedBuffers {
@@ -13,6 +17,9 @@ struct SharedBuffers {
     trailersOrTraceEcho.shrink_to_fit();
     response.shrink_to_fit();
     sv.shrink_to_fit();
+#ifdef AERONET_ENABLE_HTTP2
+    chunkBuffers.releaseUnused();
+#endif
   }
 
   RawChars buf;  // can be used for any kind of temporary buffer
@@ -26,6 +33,9 @@ struct SharedBuffers {
   // HttpRequestView::makeResponse()).
   RawChars response;
   StringViewBuffer sv;  // scratch views for chunked decoding and protocol gather writes
+#ifdef AERONET_ENABLE_HTTP2
+  http2::ChunkBufferPool chunkBuffers;  // for the files sent over HTTP/2
+#endif
 };
 
 }  // namespace aeronet::internal

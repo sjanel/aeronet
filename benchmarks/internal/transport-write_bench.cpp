@@ -2,6 +2,7 @@
 //  - a single buffer: head and body stored contiguously, the most common response
 //  - the same buffer followed by an empty one: a gather write must not cost more than the write of the single buffer
 //  - a head and a body in separate buffers (captured body): a small head is gathered with the start of its body
+// and of the DATA frames of a HTTP/2 response, whose size decides how they share the TLS records.
 //
 // The plain cases write on a socket pair, read back in each iteration. The TLS ones encrypt with OpenSSL, the records
 // being discarded instead of written on a socket: they measure the copies and the encryption only.
@@ -15,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "aeronet/base-fd.hpp"
 #include "aeronet/transport-result.hpp"
@@ -132,6 +134,49 @@ void BM_TlsWrite(benchmark::State& state, Shape shape) {
 BENCHMARK_CAPTURE(BM_TlsWrite, SingleBuffer, Shape::SingleBuffer)->Apply(ResponseSizes);
 BENCHMARK_CAPTURE(BM_TlsWrite, EmptySecondBuffer, Shape::EmptySecondBuffer)->Apply(ResponseSizes);
 BENCHMARK_CAPTURE(BM_TlsWrite, HeadAndBody, Shape::HeadAndBody)->Apply(ResponseSizes);
+
+// How the DATA frames of an HTTP/2 response are cut: of the maximum size (16384 bytes, each one overlapping two TLS
+// records with its header), or so that each one ends with a record, the first one behind the HEADERS frame.
+enum class DataFraming : std::uint8_t { MaxFrameSize, RecordAligned };
+
+// Write of a HTTP/2 response with a body of the given size, gathered as Http2Connection does.
+void BM_TlsWriteDataFrames(benchmark::State& state, DataFraming framing) {
+  static constexpr std::size_t kHeadersFrameSize = 60;
+  static constexpr std::size_t kFrameHeaderSize = 9;
+  static constexpr std::size_t kMaxFrameSize = 16384;
+  static constexpr std::size_t kRecordSize = 16384;
+
+  Transport transport = MakeDiscardingTlsTransport();
+  const auto bodySize = static_cast<std::size_t>(state.range(0));
+  const std::string headers(kHeadersFrameSize + kFrameHeaderSize, 'h');
+  const std::string body(bodySize, 'b');
+  std::vector<std::string_view> buffers;
+  std::size_t nbBytes = 0;
+  for (std::size_t pos = 0; pos != bodySize;) {
+    const std::string_view frameHeaders =
+        std::string_view(headers).substr(pos == 0 ? 0 : kHeadersFrameSize);  // the HEADERS frame before the first one
+    const std::size_t maxPayloadSize =
+        framing == DataFraming::MaxFrameSize ? kMaxFrameSize : kRecordSize - frameHeaders.size();
+    const std::string_view payload = std::string_view(body).substr(pos, maxPayloadSize);
+    buffers.push_back(frameHeaders);
+    buffers.push_back(payload);
+    nbBytes += frameHeaders.size() + payload.size();
+    pos += payload.size();
+  }
+  for ([[maybe_unused]] auto iteration : state) {
+    if (transport.write(std::span<const std::string_view>(buffers)).bytesProcessed != nbBytes) {
+      state.SkipWithError("incomplete write");
+      break;
+    }
+  }
+  state.SetBytesProcessed(state.iterations() * state.range(0));
+  state.counters["records"] = static_cast<double>((nbBytes + kRecordSize - 1U) / kRecordSize);
+}
+
+void BodySizes(benchmark::Benchmark* bench) { bench->Arg(16000)->Arg(16384)->Arg(65536)->Arg(1 << 20); }
+
+BENCHMARK_CAPTURE(BM_TlsWriteDataFrames, MaxFrameSize, DataFraming::MaxFrameSize)->Apply(BodySizes);
+BENCHMARK_CAPTURE(BM_TlsWriteDataFrames, RecordAligned, DataFraming::RecordAligned)->Apply(BodySizes);
 #endif
 
 }  // namespace

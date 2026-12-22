@@ -10,7 +10,6 @@
 
 #include "aeronet/connection-state.hpp"
 #include "aeronet/file-payload.hpp"
-#include "aeronet/header-write.hpp"
 #include "aeronet/http-headers-view.hpp"
 #include "aeronet/http-request-dispatch.hpp"
 #include "aeronet/http-request-view.hpp"
@@ -26,6 +25,7 @@
 #include "aeronet/native-handle.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/router.hpp"
+#include "aeronet/time-constants.hpp"
 #include "aeronet/writer-transport.hpp"
 
 namespace aeronet::http2 {
@@ -43,21 +43,22 @@ namespace aeronet::http2 {
 class Http2WriterTransport final : public IWriterTransport {
  public:
   /// The server context, the connection, the pipeline and the routing result of the request must outlive the transport.
+  /// So must the stream: no frame is processed while the handler runs, it stays open.
   /// @param fd The socket of the connection. Without one (kInvalidHandle), the owner of the protocol handler writes its
   ///        output once the streaming handler returned.
   /// @param existingDeferredBytes The bytes retained by the pending sends of the other streams, which must not change
   ///        while the handler runs (see Http2ProtocolHandler::onOutputWritten()).
   Http2WriterTransport(::aeronet::internal::ServerContext& ctx, NativeHandle fd, Http2Connection& connection,
-                       uint32_t streamId, const RequestPipeline& pipeline, const Router::RoutingResult& routingResult,
+                       Http2Stream& stream, const RequestPipeline& pipeline, const Router::RoutingResult& routingResult,
                        std::size_t existingDeferredBytes)
       : _pCtx(&ctx),
         _pConnection(&connection),
+        _pStream(&stream),
         _pPipeline(&pipeline),
         _pRoutingResult(&routingResult),
         _existingDeferredBytes(existingDeferredBytes),
         _maxConnectionPendingBytes(ctx.config.maxOutboundBufferBytes),
         _maxStreamPendingBytes(connection.localSettings().maxStreamPendingBytes),
-        _streamId(streamId),
         _fd(fd) {}
 
   void prepareHead(HttpResponse& response, const HttpRequestView& req) override {
@@ -71,9 +72,6 @@ class Http2WriterTransport final : public IWriterTransport {
 
     response.finalizeHeadersAndBody();
 
-    // Finalize Date header (same as sendResponse path), at the time the headers are emitted.
-    CopyCRLFDateHeader(_pCtx->dateHeader.current(), response._data.data() + response.dateHeaderStartPos());
-
     if (!reserveConnectionCapacity(FrameHeader::kSize + response.headersFlatViewWithDate().size())) {
       return false;
     }
@@ -86,10 +84,12 @@ class Http2WriterTransport final : public IWriterTransport {
     const bool hasFileBody = pFilePayload != nullptr && !isHead && pFilePayload->length != 0;
     const bool endStream = pFilePayload != nullptr && !hasFileBody;
 
-    const ErrorCode err = _pConnection->sendHeaders(_streamId, response.status(),
-                                                    HeadersView(response.headersFlatViewWithDate()), endStream);
+    // The Date header (same as sendResponse path) is the one of the time the headers are emitted.
+    const ErrorCode err =
+        _pConnection->sendHeaders(*_pStream, response.status(), response.headers(), endStream,
+                                  /*pGlobalHeaders=*/nullptr, {_pCtx->dateHeader.current(), RFC7231DateStrLen});
     if (err != ErrorCode::NoError) {
-      log::error("HTTP/2 streaming: failed to send headers on stream {}: {}", _streamId, ErrorCodeName(err));
+      log::error("HTTP/2 streaming: failed to send headers on stream {}: {}", _pStream->id(), ErrorCodeName(err));
       return false;
     }
 
@@ -119,9 +119,9 @@ class Http2WriterTransport final : public IWriterTransport {
         return false;
       }
       const ErrorCode err =
-          _pConnection->sendData(_streamId, std::as_bytes(std::span<const char>(part)), /*endStream=*/false);
+          _pConnection->sendData(*_pStream, std::as_bytes(std::span<const char>(part)), /*endStream=*/false);
       if (err != ErrorCode::NoError) {
-        log::error("HTTP/2 streaming: failed to send data on stream {}: {}", _streamId, ErrorCodeName(err));
+        log::error("HTTP/2 streaming: failed to send data on stream {}: {}", _pStream->id(), ErrorCodeName(err));
         return false;
       }
       // While the socket is full, the write is retried once as many bytes more wait, not for each write of the handler.
@@ -163,9 +163,9 @@ class Http2WriterTransport final : public IWriterTransport {
       if (!reserveConnectionCapacity(FrameHeader::kSize)) {
         return false;
       }
-      const ErrorCode err = _pConnection->sendData(_streamId, std::span<const std::byte>{}, /*endStream=*/true);
+      const ErrorCode err = _pConnection->sendData(*_pStream, std::span<const std::byte>{}, /*endStream=*/true);
       if (err != ErrorCode::NoError) {
-        log::error("HTTP/2 streaming: failed to send END_STREAM on stream {}: {}", _streamId, ErrorCodeName(err));
+        log::error("HTTP/2 streaming: failed to send END_STREAM on stream {}: {}", _pStream->id(), ErrorCodeName(err));
         return false;
       }
       return true;
@@ -177,9 +177,9 @@ class Http2WriterTransport final : public IWriterTransport {
         return false;
       }
       const ErrorCode err =
-          _pConnection->sendHeaders(_streamId, http::StatusCode{}, HeadersView(trailers), /*endStream=*/true);
+          _pConnection->sendHeaders(*_pStream, http::StatusCode{}, HeadersView(trailers), /*endStream=*/true);
       if (err != ErrorCode::NoError) {
-        log::error("HTTP/2 streaming: failed to send trailers on stream {}: {}", _streamId, ErrorCodeName(err));
+        log::error("HTTP/2 streaming: failed to send trailers on stream {}: {}", _pStream->id(), ErrorCodeName(err));
         return false;
       }
       return true;
@@ -189,15 +189,15 @@ class Http2WriterTransport final : public IWriterTransport {
     if (!reserveConnectionCapacity(FrameHeader::kSize)) {
       return false;
     }
-    const ErrorCode err = _pConnection->sendData(_streamId, std::span<const std::byte>{}, /*endStream=*/true);
+    const ErrorCode err = _pConnection->sendData(*_pStream, std::span<const std::byte>{}, /*endStream=*/true);
     if (err != ErrorCode::NoError) {
-      log::error("HTTP/2 streaming: failed to send END_STREAM on stream {}: {}", _streamId, ErrorCodeName(err));
+      log::error("HTTP/2 streaming: failed to send END_STREAM on stream {}: {}", _pStream->id(), ErrorCodeName(err));
       return false;
     }
     return true;
   }
 
-  [[nodiscard]] uint32_t logId() const override { return _streamId; }
+  [[nodiscard]] uint32_t logId() const override { return _pStream->id(); }
 
   // ============================
   // Post-handler state extraction
@@ -227,9 +227,8 @@ class Http2WriterTransport final : public IWriterTransport {
 
   // The body bytes that the windows of the stream and of the connection allow to send.
   [[nodiscard]] std::size_t sendCredit() const noexcept {
-    const Http2Stream* pStream = _pConnection->getStream(_streamId);
-    assert(pStream != nullptr && "no frame is processed while the handler runs: its stream stays open");
-    return static_cast<std::size_t>(std::max(std::min(pStream->sendWindow(), _pConnection->connectionSendWindow()), 0));
+    return static_cast<std::size_t>(
+        std::max(std::min(_pStream->sendWindow(), _pConnection->connectionSendWindow()), 0));
   }
 
   // Writes the output of the connection as far as its socket takes it. Returns false once the connection closes: the
@@ -293,6 +292,7 @@ class Http2WriterTransport final : public IWriterTransport {
 
   ::aeronet::internal::ServerContext* _pCtx;
   Http2Connection* _pConnection;
+  Http2Stream* _pStream;
   const RequestPipeline* _pPipeline;
   const Router::RoutingResult* _pRoutingResult;
   std::size_t _existingDeferredBytes;
@@ -300,7 +300,6 @@ class Http2WriterTransport final : public IWriterTransport {
   std::size_t _unwrittenOutputSize{0};
   uint32_t _maxConnectionPendingBytes;
   uint32_t _maxStreamPendingBytes;
-  uint32_t _streamId;
   NativeHandle _fd;
   bool _isHead{false};
 

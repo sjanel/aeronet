@@ -922,6 +922,12 @@ class HttpRequestView {
     }
   }
 
+#ifdef AERONET_ENABLE_HTTP2
+  // Makes it a new request again, in place: as default-constructed, but its maps keep their memory, up to
+  // 'maxKeptBuckets' buckets each.
+  void reset(std::size_t maxKeptBuckets) noexcept;
+#endif
+
   // Resets the state derived from the body and the routing of the request, set again for each attempt to serve it.
   // Inlined: it is part of the parsing of every request head.
   AERONET_ALWAYS_INLINE void resetBodyState() noexcept {

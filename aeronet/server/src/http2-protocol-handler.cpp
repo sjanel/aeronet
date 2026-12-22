@@ -11,16 +11,18 @@
 #include <span>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
+#include <variant>
 
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/chunk-buffer-pool.hpp"
 #include "aeronet/concatenated-headers.hpp"
 #include "aeronet/connect-target.hpp"
 #include "aeronet/connection-state.hpp"
 #include "aeronet/cors-policy.hpp"
 #include "aeronet/file-payload.hpp"
 #include "aeronet/file.hpp"
-#include "aeronet/header-write.hpp"
 #include "aeronet/hpack.hpp"
 #include "aeronet/http-codec.hpp"
 #include "aeronet/http-constants.hpp"
@@ -62,6 +64,7 @@
 #include "aeronet/supported-accept-encoding.hpp"
 #include "aeronet/sv-to-sv-map.hpp"
 #include "aeronet/tchars.hpp"
+#include "aeronet/time-constants.hpp"
 #include "aeronet/timedef.hpp"
 #include "aeronet/tracing/tracer.hpp"
 #include "aeronet/tunnel-bridge.hpp"
@@ -71,7 +74,6 @@
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 #include <coroutine>
-#include <variant>
 
 #include "aeronet/request-task.hpp"
 #endif
@@ -107,22 +109,7 @@ constexpr std::size_t kMaxRecycledMapBuckets = 64;
 Http2ProtocolHandler::StreamRequest::~StreamRequest() = default;
 
 void Http2ProtocolHandler::StreamRequest::clear() noexcept {
-  // Start over from a new request, giving it back the buckets of the maps of this one.
-  HttpRequestView newRequest;
-  for (const auto pMap : {
-           &HttpRequestView::_headers,
-           &HttpRequestView::_trailers,
-           &HttpRequestView::_pathParams,
-           &HttpRequestView::_queryParams,
-       }) {
-    SvToSvMap& map = request.*pMap;
-    if (map.bucket_count() <= kMaxRecycledMapBuckets) {
-      map.clear();
-      (newRequest.*pMap).swap(map);
-    }
-  }
-  request = std::move(newRequest);
-
+  request.reset(kMaxRecycledMapBuckets);
   if (bodyBuffer.capacity() <= kMaxRecycledBufferBytes) {
     bodyBuffer.clear();
   } else {
@@ -189,12 +176,14 @@ ProtocolProcessResult Http2ProtocolHandler::processInput(std::span<const std::by
 }
 
 void Http2ProtocolHandler::onHeadersDecoded(uint32_t streamId, DecodedHeaders& decodedHeaders, bool endStream) {
-  auto [it, inserted] = _streams.try_emplace(streamId);
-  if (!inserted) [[unlikely]] {
+  // The ids of the streams that a client opens increase (RFC 9113 §5.1.1, checked by the connection).
+  if (streamId <= _lastRequestStreamId) [[unlikely]] {
     // A second HEADERS block on a stream that already has one carries request trailers (RFC 9113 §8.1).
-    onTrailersReceived(it, decodedHeaders, endStream);
+    onTrailersReceived(streamId, decodedHeaders, endStream);
     return;
   }
+  _lastRequestStreamId = streamId;
+
   const bool outboundAtLimit = retainedOutboundBytes() >= _pCtx->config.maxOutboundBufferBytes;
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   // A stream closed while its deferred work runs frees its slot in the connection, but its thread, its coroutine frame
@@ -205,14 +194,13 @@ void Http2ProtocolHandler::onHeadersDecoded(uint32_t streamId, DecodedHeaders& d
 #else
   if (outboundAtLimit) [[unlikely]] {
 #endif
-    refuseOverloadedStream(it);
+    refuseOverloadedStream(streamId);
     return;
   }
 
-  StreamState& state = it->second;
-  state.request = acquireRequest();
-  StreamRequest& streamReq = *state.request;
-
+  // Most requests are answered before this function returns: only the ones that wait for something join _streams.
+  StreamRequestPtr request = acquireRequest();
+  StreamRequest& streamReq = *request;
   HttpRequestView& req = streamReq.request;
 
   req.init(_pCtx->config, _pCtx->compressionState, nullptr);
@@ -248,7 +236,7 @@ void Http2ProtocolHandler::onHeadersDecoded(uint32_t streamId, DecodedHeaders& d
                     !schemeValue.empty() && !pathValue.empty() &&
                     (!decodedHeaders.hasPseudoHeader(PseudoHeader::Authority) || !authorityValue.empty())));
   if (!validPseudoHeaders) [[unlikely]] {
-    rejectInvalidPseudoHeaders(it, decodedHeaders, parsedMethod);
+    rejectInvalidPseudoHeaders(request, decodedHeaders, parsedMethod);
     return;
   }
 
@@ -264,7 +252,7 @@ void Http2ProtocolHandler::onHeadersDecoded(uint32_t streamId, DecodedHeaders& d
   req._pScheme = schemeValue.data();
   req._schemeLength = SafeCast<decltype(req._schemeLength)>(schemeValue.size());
 
-  if (!validateRequestTargetAndHost(it, pathValue)) [[unlikely]] {
+  if (!validateRequestTargetAndHost(request, pathValue, decodedHeaders.field(RecordedField::Host))) [[unlikely]] {
     return;
   }
 
@@ -272,12 +260,11 @@ void Http2ProtocolHandler::onHeadersDecoded(uint32_t streamId, DecodedHeaders& d
   // lengths of its DATA frames, checked as they arrive (none follow END_STREAM). CONNECT has no content: its DATA
   // frames carry the tunneled bytes.
   DeclaredBody declaredBody;
-  if (!isConnect) {
-    const auto contentLengthValue = req.headerValue(http::ContentLength);
-    if (contentLengthValue && !parseDeclaredContentLength(streamId, req, *contentLengthValue, endStream, declaredBody))
-        [[unlikely]] {
-      return;
-    }
+  if (!isConnect && decodedHeaders.hasField(RecordedField::ContentLength) &&
+      !parseDeclaredContentLength(req, decodedHeaders.field(RecordedField::ContentLength), endStream, declaredBody))
+      [[unlikely]] {
+    recycleRequest(request);
+    return;
   }
 
   // Create trace span for HTTP/2 request (mirrors HTTP/1 span from initTrySetHead)
@@ -291,16 +278,16 @@ void Http2ProtocolHandler::onHeadersDecoded(uint32_t streamId, DecodedHeaders& d
 
   // Automatic HTTP -> HTTPS redirect of the requests of a plaintext listener (h2c), as for HTTP/1.1.
   if (_pCtx->config.httpsRedirect.enabled()) {
-    answerHttpsRedirect(it);
+    answerHttpsRedirect(request);
     return;
   }
 
   const auto [encoding, reject] =
-      _pCtx->compressionState.selector.negotiateAcceptEncoding(req.headerValueOrEmpty(http::AcceptEncoding));
+      _pCtx->compressionState.selector.negotiateAcceptEncoding(decodedHeaders.field(RecordedField::AcceptEncoding));
   // If the client explicitly forbids identity (identity;q=0) and we have no acceptable
   // alternative encodings to offer, emit a 406 per RFC 9110 Section 12.5.3 guidance.
   if (reject) [[unlikely]] {
-    rejectNotAcceptable(it);
+    answerInMemory(request, req.makeResponse(http::StatusCodeNotAcceptable, "No acceptable content-coding available"));
     return;
   }
   req._responsePossibleEncoding = encoding;
@@ -308,15 +295,14 @@ void Http2ProtocolHandler::onHeadersDecoded(uint32_t streamId, DecodedHeaders& d
   // CONNECT requests must be dispatched immediately after headers regardless of endStream,
   // because CONNECT has no request body - subsequent DATA frames carry tunnel payload.
   if (endStream || isConnect) {
-    dispatchRequest(it);
+    dispatchRequest(request);
     return;
   }
 
-  prepareForRequestBody(it, declaredBody);
+  awaitRequestBody(request, declaredBody, decodedHeaders.hasField(RecordedField::Expect));
 }
 
-void Http2ProtocolHandler::refuseOverloadedStream(StreamsMap::iterator it) {
-  const uint32_t streamId = it->first;
+void Http2ProtocolHandler::refuseOverloadedStream(uint32_t streamId) {
   const char* metricName = "aeronet.http2.responses.rejected_outbound_limit";
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   if (retainedOutboundBytes() < _pCtx->config.maxOutboundBufferBytes) {
@@ -331,64 +317,68 @@ void Http2ProtocolHandler::refuseOverloadedStream(StreamsMap::iterator it) {
     log::debug("Rejecting HTTP/2 stream {} at connection outbound high-water mark: retained={} limit={}", streamId,
                retainedOutboundBytes(), _pCtx->config.maxOutboundBufferBytes);
   }
-  _streams.erase(it);
   _connection.sendRstStream(streamId, ErrorCode::RefusedStream);
   _pCtx->telemetry.counterAdd(metricName);
 }
 
-void Http2ProtocolHandler::rejectInvalidPseudoHeaders(StreamsMap::iterator it, const DecodedHeaders& decodedHeaders,
+void Http2ProtocolHandler::rejectInvalidPseudoHeaders(StreamRequestPtr& request, const DecodedHeaders& decodedHeaders,
                                                       http::Method parsedMethod) {
-  const uint32_t streamId = it->first;
-  for (std::size_t pseudoHeaderIdx = 0; pseudoHeaderIdx < std::size(kPseudoHeaderNames); ++pseudoHeaderIdx) {
-    const PseudoHeader pseudoHeader = static_cast<PseudoHeader>(pseudoHeaderIdx);
-    if (decodedHeaders.hasPseudoHeader(pseudoHeader) && decodedHeaders.pseudoHeader(pseudoHeader).empty()) {
-      // There is no possible valid HTTP/2 request with an empty pseudo-header field value, so this is a protocol error.
-      rejectMalformedRequest(streamId, "empty pseudo-header field value");
-      return;
+  const std::string_view malformedReason = [&decodedHeaders, parsedMethod] -> std::string_view {
+    for (std::size_t pseudoHeaderIdx = 0; pseudoHeaderIdx < std::size(kPseudoHeaderNames); ++pseudoHeaderIdx) {
+      const PseudoHeader pseudoHeader = static_cast<PseudoHeader>(pseudoHeaderIdx);
+      if (decodedHeaders.hasPseudoHeader(pseudoHeader) && decodedHeaders.pseudoHeader(pseudoHeader).empty()) {
+        // There is no possible valid HTTP/2 request with an empty pseudo-header field value, so this is a protocol
+        // error.
+        return "empty pseudo-header field value";
+      }
     }
-  }
-  if (decodedHeaders.hasPseudoHeader(PseudoHeader::Status) || decodedHeaders.hasPseudoHeader(PseudoHeader::Protocol)) {
-    rejectMalformedRequest(streamId, "unexpected or unsupported pseudo-header field");
-    return;
-  }
-  if (parsedMethod == http::kMethodInvalid) {
-    const std::string_view methodValue = decodedHeaders.pseudoHeader(PseudoHeader::Method);
-    if (methodValue.empty()) {
-      rejectMalformedRequest(streamId, "missing :method pseudo-header field");
-      return;
+    if (decodedHeaders.hasPseudoHeader(PseudoHeader::Status) ||
+        decodedHeaders.hasPseudoHeader(PseudoHeader::Protocol)) {
+      return "unexpected or unsupported pseudo-header field";
     }
-    if (!std::ranges::all_of(methodValue, [](char ch) { return is_tchar(ch); })) {
-      rejectMalformedRequest(streamId, "invalid :method pseudo-header field");
-      return;
+    if (parsedMethod == http::kMethodInvalid) {
+      const std::string_view methodValue = decodedHeaders.pseudoHeader(PseudoHeader::Method);
+      if (methodValue.empty()) {
+        return "missing :method pseudo-header field";
+      }
+      if (!std::ranges::all_of(methodValue, [](char ch) { return is_tchar(ch); })) {
+        return "invalid :method pseudo-header field";
+      }
+      return {};
     }
+    if (parsedMethod == http::Method::CONNECT) {
+      return "CONNECT requires :authority and forbids :scheme and :path";
+    }
+    return "missing or invalid :scheme or :path pseudo-header field";
+  }();
+  if (malformedReason.empty()) {
     // Unknown extension methods are syntactically valid but unsupported by aeronet.
-    log::debug("Unknown HTTP method received: {}", methodValue);
-    rejectInvalidHead(it, http::StatusCodeNotImplemented, "Unsupported HTTP method");
+    log::debug("Unknown HTTP method received: {}", decodedHeaders.pseudoHeader(PseudoHeader::Method));
+    rejectInvalidHead(request, http::StatusCodeNotImplemented, "Unsupported HTTP method");
     return;
   }
-  if (parsedMethod == http::Method::CONNECT) {
-    rejectMalformedRequest(streamId, "CONNECT requires :authority and forbids :scheme and :path");
-    return;
-  }
-  rejectMalformedRequest(streamId, "missing or invalid :scheme or :path pseudo-header field");
+  rejectMalformedRequest(request->request.streamId(), malformedReason);
+  recycleRequest(request);
 }
 
-void Http2ProtocolHandler::rejectInvalidHead(StreamsMap::iterator it, http::StatusCode status,
+void Http2ProtocolHandler::rejectInvalidHead(StreamRequestPtr& request, http::StatusCode status,
                                              std::string_view reason) {
-  HttpRequestView& req = it->second.request->request;
-  sendInMemoryResponse(req, req.makeResponse(status, reason));
-  releaseStreamAfterResponse(it);
+  HttpRequestView& req = request->request;
+  Http2Stream& stream = streamOf(req);
+  sendInMemoryResponse(stream, req, req.makeResponse(status, reason));
+  releaseAnsweredRequest(request, stream);
 }
 
-void Http2ProtocolHandler::rejectNotAcceptable(StreamsMap::iterator it) {
-  HttpRequestView& req = it->second.request->request;
-  onRequestCompleted(req, sendInMemoryResponse(req, req.makeResponse(http::StatusCodeNotAcceptable,
-                                                                     "No acceptable content-coding available")));
-  releaseStreamAfterResponse(it);
+void Http2ProtocolHandler::answerInMemory(StreamRequestPtr& request, HttpResponse&& response) {
+  HttpRequestView& req = request->request;
+  Http2Stream& stream = streamOf(req);
+  onRequestCompleted(req, sendInMemoryResponse(stream, req, std::move(response)));
+  releaseAnsweredRequest(request, stream);
 }
 
-bool Http2ProtocolHandler::validateRequestTargetAndHost(StreamsMap::iterator it, std::string_view pathValue) {
-  HttpRequestView& req = it->second.request->request;
+bool Http2ProtocolHandler::validateRequestTargetAndHost(StreamRequestPtr& request, std::string_view pathValue,
+                                                        std::string_view hostValue) {
+  HttpRequestView& req = request->request;
   const bool isConnect = req._method == http::Method::CONNECT;
   if (isConnect) {
     // As over HTTP/1.1, the path of a CONNECT request is its target (it is recorded by the access log).
@@ -398,7 +388,7 @@ bool Http2ProtocolHandler::validateRequestTargetAndHost(StreamsMap::iterator it,
     // RFC 9113 §8.3.1: a :path starts with '/', except the '*' of OPTIONS. Another one is refused as over HTTP/1.1: the
     // middleware and the handlers check paths starting with '/', which "admin" would bypass for "/admin".
     if (pathValue.front() != '/' && (pathValue != "*" || req._method != http::Method::OPTIONS)) [[unlikely]] {
-      rejectInvalidHead(it, http::StatusCodeBadRequest, "Invalid :path header - it must start with '/'");
+      rejectInvalidHead(request, http::StatusCodeBadRequest, "Invalid :path header - it must start with '/'");
       return false;
     }
     // Split :path at '?' to separate path from query string, mirroring HTTP/1.1 parsing. The decoder stores its value
@@ -406,7 +396,7 @@ bool Http2ProtocolHandler::validateRequestTargetAndHost(StreamsMap::iterator it,
     char* pPath = const_cast<char*>(pathValue.data());
     if (!req.decodePath(pPath, pPath + pathValue.size())) [[unlikely]] {
       rejectInvalidHead(
-          it, http::StatusCodeBadRequest,
+          request, http::StatusCodeBadRequest,
           "Invalid :path header - unable to decode percent-encoded characters or path is not valid UTF-8");
       return false;
     }
@@ -416,73 +406,67 @@ bool Http2ProtocolHandler::validateRequestTargetAndHost(StreamsMap::iterator it,
   // build URLs, is not uri-host [ ":" port ] (RFC 9110 §7.2): in its :authority (absent when empty, see above) or its
   // Host header field, which a request may send instead (RFC 9113 §8.3.1).
   const std::string_view authorityValue = req.authority();
-  const std::string_view hostValue = req.headerValueOrEmpty(http::Host);
   if (!http::IsValidHostFieldValue(authorityValue) || !http::IsValidHostFieldValue(hostValue)) [[unlikely]] {
-    rejectInvalidHead(it, http::StatusCodeBadRequest, "Invalid :authority or Host header");
+    rejectInvalidHead(request, http::StatusCodeBadRequest, "Invalid :authority or Host header");
     return false;
   }
   // Both must name the same host (RFC 9113 §8.3.1): a handler checking one of them would otherwise trust the other.
   // Only the :authority of a CONNECT is used, by the server itself.
   if (!isConnect && !authorityValue.empty() && !hostValue.empty() &&
       !http::IsSameHostAndPort(authorityValue, hostValue, req.scheme())) [[unlikely]] {
-    rejectInvalidHead(it, http::StatusCodeBadRequest, "The Host header differs from :authority");
+    rejectInvalidHead(request, http::StatusCodeBadRequest, "The Host header differs from :authority");
     return false;
   }
   return true;
 }
 
-bool Http2ProtocolHandler::parseDeclaredContentLength(uint32_t streamId, const HttpRequestView& req,
-                                                      std::string_view contentLengthValue, bool endStream,
-                                                      DeclaredBody& declaredBody) {
+bool Http2ProtocolHandler::parseDeclaredContentLength(const HttpRequestView& req, std::string_view contentLengthValue,
+                                                      bool endStream, DeclaredBody& declaredBody) {
   const char* const pContentLengthBeg = contentLengthValue.data();
   const char* const pContentLengthEnd = pContentLengthBeg + contentLengthValue.size();
   const auto [ptr, errc] = std::from_chars(pContentLengthBeg, pContentLengthEnd, declaredBody.length);
   if (errc == std::errc::result_out_of_range) {
     declaredBody.tooLarge = true;
   } else if (errc != std::errc{} || ptr != pContentLengthEnd) {
-    rejectMalformedRequest(streamId, "invalid content-length");
+    rejectMalformedRequest(req.streamId(), "invalid content-length");
     return false;
   } else {
     declaredBody.tooLarge = exceedsBodyLimits(req, declaredBody.length);
   }
   if (endStream && (declaredBody.tooLarge || declaredBody.length != 0)) {
-    rejectMalformedRequest(streamId, "non-zero content-length on a request without content");
+    rejectMalformedRequest(req.streamId(), "non-zero content-length on a request without content");
     return false;
   }
   return true;
 }
 
-void Http2ProtocolHandler::prepareForRequestBody(StreamsMap::iterator it, DeclaredBody declaredBody) {
-  // A declared body above the server limit is refused before it is received. A smaller one is allocated at once, so
-  // that its DATA frames are appended without reallocating (and copying) the body as it grows. The allocation is capped
-  // by the connection receive window: a client declaring a large body without sending it allocates no more.
+void Http2ProtocolHandler::awaitRequestBody(StreamRequestPtr& request, DeclaredBody declaredBody, bool hasExpect) {
+  HttpRequestView& req = request->request;
+  // A declared body above the server limit is refused before it is received.
   if (declaredBody.tooLarge) {
-    rejectTooLargeBody(it);
+    answerInMemory(request, req.makeResponse(http::StatusCodePayloadTooLarge));
     return;
   }
-  StreamRequest& streamReq = *it->second.request;
-  HttpRequestView& req = streamReq.request;
+  const uint32_t streamId = req.streamId();
   // Its client may wait for 100 Continue before sending its body (RFC 9110 §10.1.1): it is sent unless the head alone
   // tells the answer, which then spares the body, as over HTTP/1.1.
-  if (declaredBody.length != 0 && req.hasExpectContinue()) {
+  if (hasExpect && declaredBody.length != 0 && req.hasExpectContinue()) {
     const Router::RoutingResult routingResult = _pCtx->router.match(req.method(), req.path());
     const std::size_t knownBodySize =
         declaredBody.length == StreamRequest::kUnknownBodyLength ? 0 : declaredBody.length;
-    if (answerBeforeHandler(it, routingResult, knownBodySize)) {
+    if (answerBeforeHandler(request, routingResult, knownBodySize)) {
       return;
     }
-    streamReq.requestMiddlewareRan = true;
+    request->requestMiddlewareRan = true;
     [[maybe_unused]] const ErrorCode err =
-        _connection.sendHeaders(it->first, http::StatusCodeContinue, HeadersView{}, /*endStream=*/false);
+        _connection.sendHeaders(streamId, http::StatusCodeContinue, HeadersView{}, /*endStream=*/false);
     assert(err == ErrorCode::NoError && "sendHeaders cannot fail for a just-opened stream");
   }
-  if (declaredBody.length != StreamRequest::kUnknownBodyLength) {
-    streamReq.declaredBodyLength = declaredBody.length;
-    streamReq.bodyBuffer.reserve(
-        std::min(declaredBody.length, static_cast<std::size_t>(_connection.localSettings().connectionWindowSize)));
-  }
-  // The body is awaited from the client.
-  it->second.deadline = streamIdleDeadline();
+  request->declaredBodyLength = declaredBody.length;
+
+  StreamState& state = _streams[streamId];
+  state.request = std::move(request);
+  state.deadline = streamIdleDeadline();
 }
 
 void Http2ProtocolHandler::onData(uint32_t streamId, std::span<const std::byte> data, bool endStream) {
@@ -523,28 +507,51 @@ void Http2ProtocolHandler::onData(uint32_t streamId, std::span<const std::byte> 
   }
 
   StreamRequest& streamReq = *state.request;
+  RawChars& bodyBuffer = streamReq.bodyBuffer;
 
   // The body is bounded while it is received, by the server limit: the route limit, which cannot exceed it, is
   // checked once the request is routed.
-  if (exceedsBodyLimits(streamReq.request, streamReq.bodyBuffer.size() + data.size())) {
-    rejectTooLargeBody(it);
+  const std::size_t bodySize = bodyBuffer.size() + data.size();
+  if (exceedsBodyLimits(streamReq.request, bodySize)) {
+    StreamRequestPtr request = extractRequest(it);
+    answerInMemory(request, request->request.makeResponse(http::StatusCodePayloadTooLarge));
     return;
   }
-  if (streamReq.bodyBuffer.size() + data.size() > streamReq.declaredBodyLength) {
+  if (bodySize > streamReq.declaredBodyLength) {
     rejectMalformedRequest(streamId, "request body longer than its content-length");
     return;
   }
 
-  // Accumulate body data
-  streamReq.bodyBuffer.append(reinterpret_cast<const char*>(data.data()), data.size());
+  // A body received in a single frame, as most of the small ones are, is read from the input, without copying it.
+  std::string_view body(reinterpret_cast<const char*>(data.data()), data.size());
+  if (!data.empty() && (!endStream || !bodyBuffer.empty())) {
+    if (bodyBuffer.empty() && streamReq.declaredBodyLength != StreamRequest::kUnknownBodyLength) {
+      // Allocated at once, so that the next frames are appended without reallocating (and copying) the body as it
+      // grows. The allocation is capped by the connection receive window: a client declaring a large body without
+      // sending it allocates no more.
+      bodyBuffer.reserve(std::min(streamReq.declaredBodyLength,
+                                  static_cast<std::size_t>(_connection.localSettings().connectionWindowSize)));
+    }
+    bodyBuffer.append(body);
+  }
 
   // When the client attached request trailers, END_STREAM rides the trailing HEADERS block instead of the
   // final DATA frame; the body is then finalized and dispatched from onTrailersReceived.
   if (endStream) {
-    finalizeRequestBodyAndDispatch(it);
+    if (!bodyBuffer.empty()) {
+      body = bodyBuffer;
+    }
+    finalizeRequestBodyAndDispatch(it, body);
   } else if (!data.empty()) {
     state.deadline = streamIdleDeadline();
   }
+}
+
+Http2ProtocolHandler::StreamRequestPtr Http2ProtocolHandler::extractRequest(StreamsMap::iterator it) {
+  assert(it->second.hasRequest() && !it->second.pending);
+  StreamRequestPtr request = std::move(it->second.request);
+  _streams.erase(it);
+  return request;
 }
 
 bool Http2ProtocolHandler::exceedsBodyLimits(const HttpRequestView& request, std::size_t bodySize) const {
@@ -554,36 +561,29 @@ bool Http2ProtocolHandler::exceedsBodyLimits(const HttpRequestView& request, std
           HttpCodec::WillDecompress(_pCtx->config.decompression, request.headers()));
 }
 
-void Http2ProtocolHandler::rejectTooLargeBody(StreamsMap::iterator it) {
-  HttpRequestView& req = it->second.request->request;
-  onRequestCompleted(req, sendInMemoryResponse(req, req.makeResponse(http::StatusCodePayloadTooLarge)));
-  // A response without body is never deferred: the stream entry is released.
-  assert(!it->second.pending);
-  releaseStreamAfterResponse(it);
-}
-
 void Http2ProtocolHandler::rejectMalformedRequest(uint32_t streamId, std::string_view reason) {
   log::debug("Malformed HTTP/2 request on stream {}: {}", streamId, reason);
   _connection.resetMalformedStream(streamId);
 }
 
-void Http2ProtocolHandler::finalizeRequestBodyAndDispatch(StreamsMap::iterator it) {
-  const uint32_t streamId = it->first;
-  StreamRequest& streamReq = *it->second.request;
-  HttpRequestView& req = streamReq.request;
-
+void Http2ProtocolHandler::finalizeRequestBodyAndDispatch(StreamsMap::iterator it, std::string_view body) {
   // A longer body was already rejected while received.
-  assert(streamReq.bodyBuffer.size() <= streamReq.declaredBodyLength);
-  if (streamReq.declaredBodyLength != StreamRequest::kUnknownBodyLength &&
-      streamReq.bodyBuffer.size() != streamReq.declaredBodyLength) {
-    rejectMalformedRequest(streamId, "request body shorter than its content-length");
+  const std::size_t declaredBodyLength = it->second.request->declaredBodyLength;
+  assert(body.size() <= declaredBodyLength);
+  if (declaredBodyLength != StreamRequest::kUnknownBodyLength && body.size() != declaredBodyLength) {
+    rejectMalformedRequest(it->first, "request body shorter than its content-length");
     return;
   }
 
-  // Set body on HttpRequestView, applying any request-body decompression.
-  req._body = streamReq.bodyBuffer;
+  // Nothing is awaited from the client anymore.
+  StreamRequestPtr request = extractRequest(it);
+  StreamRequest& streamReq = *request;
+  HttpRequestView& req = streamReq.request;
 
-  if (!req._body.empty()) {
+  // Set body on HttpRequestView, applying any request-body decompression.
+  req._body = body;
+
+  if (!body.empty()) {
     const auto res = HttpCodec::MaybeDecompressRequestBody(_pCtx->decompressionState, _pCtx->config.decompression, req,
                                                            streamReq.bodyBuffer, _pCtx->sharedBuffers.buf);
     if (res.message != nullptr) {
@@ -592,8 +592,7 @@ void Http2ProtocolHandler::finalizeRequestBodyAndDispatch(StreamsMap::iterator i
         // Lists the decoded codings, as the HTTP/1 error does (RFC 9110 §12.5.3).
         resp.headerAddLine(http::AcceptEncoding, internal::kSupportedAcceptEncoding);
       }
-      onRequestCompleted(req, sendInMemoryResponse(req, std::move(resp)));
-      releaseStreamAfterResponse(it);
+      answerInMemory(request, std::move(resp));
       return;
     }
   }
@@ -601,11 +600,13 @@ void Http2ProtocolHandler::finalizeRequestBodyAndDispatch(StreamsMap::iterator i
   // The whole body is received: let the handlers read it with body() as well as with readBody() / readBodyAsync().
   req.installAggregatedBodyBridge(streamReq.bodyContext);
 
-  dispatchRequest(it);
+  dispatchRequest(request);
 }
 
-void Http2ProtocolHandler::onTrailersReceived(StreamsMap::iterator it, DecodedHeaders& trailers, bool endStream) {
-  const uint32_t streamId = it->first;
+void Http2ProtocolHandler::onTrailersReceived(uint32_t streamId, DecodedHeaders& trailers, bool endStream) {
+  // A stream on which the client still sends its request is open, thus waits for it, or for the rest of its response.
+  const auto it = _streams.find(streamId);
+  assert(it != _streams.end());
   StreamState& state = it->second;
 
   // Trailers are only meaningful for a stream still aggregating a normal request. A reset closes the stream:
@@ -643,7 +644,7 @@ void Http2ProtocolHandler::onTrailersReceived(StreamsMap::iterator it, DecodedHe
   // Trailers count toward the request head-size budget, combined with the initial headers.
   req._headSpanSize += trailers.namesAndValuesSize;
 
-  finalizeRequestBodyAndDispatch(it);
+  finalizeRequestBodyAndDispatch(it, streamReq.bodyBuffer);
 }
 
 void Http2ProtocolHandler::onStreamClosed(uint32_t streamId) {
@@ -691,6 +692,9 @@ void Http2ProtocolHandler::onTransportClosing() {
     if (state.tunnelPending) {
       _tunnelBridge->abandonTunnel(streamId);
     }
+    if (PendingStreamingSend* pPendingStreamingSend = state.streamingSend(); pPendingStreamingSend != nullptr) {
+      retainSentBody(*pPendingStreamingSend);
+    }
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
     orphanAsyncTask(state);
 #endif
@@ -720,7 +724,7 @@ void Http2ProtocolHandler::onWindowUpdate(uint32_t streamId, [[maybe_unused]] ui
         _tunnelBridge->onTunnelWindowUpdate(upstreamFd);
       }
     }
-  } else {
+  } else if (!_tunnelUpstreams.empty()) {
     // Stream-level window update
     auto it = _streams.find(streamId);
     if (it != _streams.end() && it->second.tunnelUpstreamFd != kInvalidHandle) {
@@ -730,12 +734,18 @@ void Http2ProtocolHandler::onWindowUpdate(uint32_t streamId, [[maybe_unused]] ui
 }
 
 template <class PendingSend>
-void Http2ProtocolHandler::deferSend(uint32_t streamId, PendingSend&& pendingSend) {
+std::remove_cvref_t<PendingSend>& Http2ProtocolHandler::deferSend(uint32_t streamId, PendingSend&& pendingSend) {
+  // The stream waits for nothing else: its request is answered.
+  assert(!_streams.contains(streamId));
   StreamState& state = _streams[streamId];
-  assert(!state.hasPendingSend());
   auto pendingWork = _pendingWorkPool.allocateAndConstructPoolPtr(std::forward<PendingSend>(pendingSend));
   _pendingSends.push_back(streamId);
   state.pending = std::move(pendingWork);
+  // The rest of the response waits for the client (flow-control credit, or the reads of the output holding its first
+  // frames): the stream is closed once it is sent (flushPendingSends()).
+  state.deadline = streamIdleDeadline();
+  state.waitsForOutput = true;
+  return std::get<std::remove_cvref_t<PendingSend>>(*state.pending);
 }
 
 void Http2ProtocolHandler::releasePendingSend(uint32_t streamId, const StreamState& state) noexcept {
@@ -745,11 +755,17 @@ void Http2ProtocolHandler::releasePendingSend(uint32_t streamId, const StreamSta
   const auto idIt = std::ranges::find(_pendingSends, streamId);
   assert(idIt != _pendingSends.end());
   _pendingSends.erase(idIt);
-  if (const PendingStreamingSend* pending = state.streamingSend(); pending != nullptr) {
+  if (PendingStreamingSend* pending = state.streamingSend(); pending != nullptr) {
     const std::size_t retained = pending->body.size() + pending->trailersData.size();
     assert(retained <= _deferredOutputBytes);
     _deferredOutputBytes -= retained;
+    retainSentBody(*pending);
   }
+}
+
+void Http2ProtocolHandler::retainSentBody(PendingStreamingSend& pending) noexcept {
+  const std::span<const char> sentBody(pending.body.data() - pending.sentSize, pending.sentSize);
+  _connection.retainUntilWritten(std::move(pending.storage), std::as_bytes(sentBody));
 }
 
 Http2ProtocolHandler::StreamRequestPtr Http2ProtocolHandler::acquireRequest() {
@@ -772,37 +788,32 @@ void Http2ProtocolHandler::recycleRequest(StreamRequestPtr& pRequest) {
   _recycledRequests.push_back(std::move(pRequest));
 }
 
-void Http2ProtocolHandler::releaseStreamAfterResponse(StreamsMap::iterator it) {
-  assert(it != _streams.end());
-  recycleRequest(it->second.request);
-  if (it->second.pending) {
-    // The rest of the response waits for the client (flow-control credit, or the reads of the output holding its first
-    // frames): the stream is closed once it is sent (flushPendingSends()).
-    it->second.deadline = streamIdleDeadline();
-    it->second.waitsForOutput = true;
-  } else {
-    closeAnsweredStream(it);
+Http2Stream& Http2ProtocolHandler::streamOf(const HttpRequestView& request) {
+  Http2Stream* pStream = _connection.getStream(request.streamId());
+  assert(pStream != nullptr && "the stream of a request is known to the connection until answered");
+  return *pStream;
+}
+
+void Http2ProtocolHandler::releaseAnsweredRequest(StreamRequestPtr& request, Http2Stream& stream) {
+  recycleRequest(request);
+  // END_STREAM was sent with the last frame of the response, unless the rest of it is deferred.
+  assert(stream.canSend() == _streams.contains(stream.id()));
+  if (!stream.canSend()) {
+    closeAnsweredStream(stream);
   }
 }
 
-Http2ProtocolHandler::StreamsMap::iterator Http2ProtocolHandler::closeAnsweredStream(StreamsMap::iterator it) {
-  const uint32_t streamId = it->first;
-  // Sending END_STREAM transitions a half-closed-remote stream to Closed, but send-path closure is finalized
-  // explicitly so callbacks cannot invalidate protocol-handler iterators mid-send. Our state is released first: the
-  // stream-closed callback then finds nothing to erase, which keeps the returned iterator valid.
-  const StreamsMap::iterator nextIt = _streams.erase(it);
-  if (_connection.finalizeSendClosedStream(streamId)) [[likely]] {
-    return nextIt;
+void Http2ProtocolHandler::closeAnsweredStream(Http2Stream& stream) {
+  // Nothing is held for the stream anymore.
+  assert(!_streams.contains(stream.id()));
+  if (_connection.finalizeAnsweredStream(stream)) [[likely]] {
+    // It may be the last stream served after the GOAWAY of the connection (see onStreamClosed(), not called for it).
+    requestCloseIfGoAwayCompleted();
+    return;
   }
-
-  // The stream of a response is known to the connection until closed.
-  const Http2Stream* pStream = _connection.getStream(streamId);
-  assert(pStream != nullptr);
-  if (pStream->canReceive()) {
-    // The response is complete while the client still sends its request: ask it to stop, without error (RFC 9113 §8.1).
-    _connection.sendRstStream(streamId, ErrorCode::NoError);
-  }
-  return nextIt;
+  // The response is complete while the client still sends its request: ask it to stop, without error (RFC 9113 §8.1).
+  assert(stream.canReceive());
+  _connection.sendRstStream(stream.id(), ErrorCode::NoError);
 }
 
 std::size_t Http2ProtocolHandler::fileReadBudget(std::size_t nbFileSends) const noexcept {
@@ -818,33 +829,33 @@ std::size_t Http2ProtocolHandler::fileReadBudget(std::size_t nbFileSends) const 
   return std::max(room / nbFileSends, kMinFileRead);
 }
 
-ErrorCode Http2ProtocolHandler::sendFileBody(uint32_t streamId, FilePayload filePayload) {
+ErrorCode Http2ProtocolHandler::sendFileBody(Http2Stream& stream, FilePayload filePayload) {
   // A file body has no trailers (HttpResponse::trailerAddLine() requires an in-memory body, and the writer refuses them
   // after file()): its last DATA frame ends the stream.
   static constexpr bool kEndStreamAfterBody = true;
-  const ErrorCode err = sendPendingFileBody(streamId, filePayload, kEndStreamAfterBody, fileReadBudget(1));
+  const ErrorCode err = sendPendingFileBody(stream, filePayload, kEndStreamAfterBody, fileReadBudget(1));
   if (err == ErrorCode::NoError && filePayload.length != 0) {
-    deferSend(streamId, PendingFileSend{std::move(filePayload)});
+    deferSend(stream.id(), PendingFileSend{std::move(filePayload)});
   }
   return err;
 }
 
-ErrorCode Http2ProtocolHandler::sendPendingFileBody(uint32_t streamId, FilePayload& pending, bool endStreamAfterBody,
+ErrorCode Http2ProtocolHandler::sendPendingFileBody(Http2Stream& stream, FilePayload& pending, bool endStreamAfterBody,
                                                     std::size_t maxBytes) {
   // Largest read of the file: its bytes are sent in as many DATA frames as needed, sharing its allocation. Reading
   // frame by frame would cost a read syscall and an allocation per 16 KiB (the default maximum frame size).
-  static constexpr std::size_t kMaxReadSize = 256UL << 10U;  // 256 KiB
+  static constexpr std::size_t kMaxReadSize = ChunkBufferPool::kBufferCapacity;
+  // Smaller reads use buffers of their size, that malloc keeps.
+  static constexpr std::size_t kMinPooledReadSize = kMaxReadSize / 4U;
+  // Beyond this output, the reads that would leave more than half of a pooled buffer unused do as well: it would
+  // otherwise retain up to 4 times the bytes that it counts.
+  static constexpr std::size_t kMaxOutputForPartialBuffers = 2U * kMaxReadSize;
 
   // Its last DATA frame ends the stream: a file without bytes is answered by headers ending it.
   assert(pending.length != 0);
 
   while (pending.length != 0 && maxBytes != 0) {
-    Http2Stream* pStream = _connection.getStream(streamId);
-    // Stream cannot vanish during synchronous output buffer writes - only processInput
-    // (which is not re-entered) can close/reset streams.
-    assert(pStream != nullptr && "stream disappeared during synchronous file send loop");
-
-    const int32_t streamWin = pStream->sendWindow();
+    const int32_t streamWin = stream.sendWindow();
     const int32_t connWin = _connection.connectionSendWindow();
     if (streamWin <= 0 || connWin <= 0) {
       break;  // wait for WINDOW_UPDATE
@@ -856,22 +867,35 @@ ErrorCode Http2ProtocolHandler::sendPendingFileBody(uint32_t streamId, FilePaylo
     // All min() inputs are > 0: pending.length and maxBytes (loop condition), windowLimit (checked > 0).
     assert(chunkSize != 0 && "chunkSize cannot be 0 when all inputs are positive");
 
-    RawBytes buf(chunkSize);
+    // A small one is read directly in the output.
+    const bool isInline = chunkSize <= Http2Connection::kMaxInlineDataFrameCopySize;
+    RawBytes buf;
+    if (chunkSize >= kMaxReadSize / 2U ||
+        (chunkSize > kMinPooledReadSize && _connection.pendingOutputSize() < kMaxOutputForPartialBuffers)) {
+      buf = _pCtx->sharedBuffers.chunkBuffers.acquire();
+    } else if (!isInline) {
+      buf = RawBytes(chunkSize);
+    }
+    std::byte* pData = isInline ? _connection.nextInlineDataPayload(chunkSize) : buf.data();
 
-    const std::size_t readCount = pending.file.readAt(std::span<std::byte>(buf.data(), chunkSize), pending.offset);
+    const std::size_t readCount = pending.file.readAt(std::span<std::byte>(pData, chunkSize), pending.offset);
     if (readCount == 0 || readCount == File::kError) [[unlikely]] {
       log::error("HTTP/2 file payload short read at offset {}", pending.offset);
       return ErrorCode::InternalError;
     }
 
-    buf.setSize(readCount);
-
     const bool lastBodyChunk = (readCount >= pending.length);
     const bool endStream = lastBodyChunk && endStreamAfterBody;
 
-    // sendData cannot fail here: stream is valid (asserted above), flow control windows
-    // are sufficient (chunkSize bounded by both), and stream state allows sending.
-    [[maybe_unused]] const ErrorCode err = _connection.sendData(streamId, std::move(buf), 0UL, readCount, endStream);
+    // sendData cannot fail here: the flow control windows are sufficient (chunkSize bounded by both), and the stream
+    // state allows sending.
+    [[maybe_unused]] ErrorCode err;
+    if (isInline) {
+      err = _connection.sendData(stream, std::span<const std::byte>(pData, readCount), endStream);
+    } else {
+      buf.setSize(readCount);
+      err = _connection.sendData(stream, std::move(buf), 0UL, readCount, endStream);
+    }
     assert(err == ErrorCode::NoError && "sendData failed despite valid stream and sufficient flow control");
 
     pending.offset += readCount;
@@ -893,7 +917,7 @@ void Http2ProtocolHandler::onOutputWritten(std::size_t bytesWritten) {
   if (_connection.outputHoldsData()) {
     _lastDataWrite = _lastOutputWrite;
   }
-  _connection.onOutputWritten(bytesWritten);
+  _connection.onOutputWritten(bytesWritten, &_pCtx->sharedBuffers.chunkBuffers);
   // A streaming handler writing the output while it runs uses its own stream, the credit of the connection and the
   // limits of its output, which the pending sends of the others would change: they resume at the end of processInput(),
   // in which it runs.
@@ -915,8 +939,9 @@ void Http2ProtocolHandler::flushPendingSends() {
   for (decltype(_pendingSends)::size_type pos = 0; pos < _pendingSends.size();) {
     const uint32_t streamId = _pendingSends[pos];
     const auto it = _streams.find(streamId);
+    Http2Stream* pStream = _connection.getStream(streamId);
     // The streams closed or reset meanwhile forgot their pending send (see releasePendingSend()).
-    assert(it != _streams.end() && _connection.getStream(streamId) != nullptr);
+    assert(it != _streams.end() && pStream != nullptr);
     StreamState& state = it->second;
 
     bool sent = false;
@@ -928,7 +953,7 @@ void Http2ProtocolHandler::flushPendingSends() {
         // requires an in-memory body, which file() clears), so endStreamAfterBody is always true.
         constexpr bool endStreamAfterBody = true;
         const std::size_t lengthBefore = pFileSend->filePayload.length;
-        const ErrorCode err = sendPendingFileBody(streamId, pFileSend->filePayload, endStreamAfterBody, fileReadShare);
+        const ErrorCode err = sendPendingFileBody(*pStream, pFileSend->filePayload, endStreamAfterBody, fileReadShare);
         if (err != ErrorCode::NoError) [[unlikely]] {
           _pendingSends.erase(_pendingSends.begin() + pos);
           _streams.erase(it);
@@ -942,7 +967,7 @@ void Http2ProtocolHandler::flushPendingSends() {
         const std::size_t sizeBefore = pending.body.size();
         // Its trailers never wait without body: they are sent with its end.
         assert(sizeBefore != 0);
-        sent = sendPendingStreamingBody(streamId, pending);
+        sent = sendPendingStreamingBody(*pStream, pending);
         progressed = pending.body.size() != sizeBefore;
       }
     }
@@ -955,7 +980,7 @@ void Http2ProtocolHandler::flushPendingSends() {
       }
       state.waitsForOutput = progressed;
       if (creditUsed && nextFirstPos == nbPendingSends && _connection.connectionSendWindow() <= 0 &&
-          _connection.getStream(streamId)->sendWindow() > 0) {
+          pStream->sendWindow() > 0) {
         nextFirstPos = pos;
       }
       creditUsed = creditUsed || progressed;
@@ -965,17 +990,13 @@ void Http2ProtocolHandler::flushPendingSends() {
 
     creditUsed = true;
     _pendingSends.erase(_pendingSends.begin() + pos);
-    state.pending.reset();
 
-    // Every call site that leaves a pending send (dispatchRequest, onAsyncTaskCompleted, handleStreamingRequest)
-    // immediately follows up with releaseStreamAfterResponse(it), so it->second.hasRequest() is impossible.
-    // CONNECT tunnels never have a pending send: tunnel bytes flow through injectTunnelData() → _connection.sendData()
-    // directly, bypassing the deferred-send machinery entirely.
+    // The stream waited for nothing else (see deferSend()). CONNECT tunnels never have a pending send: tunnel bytes
+    // flow through injectTunnelData() → _connection.sendData() directly, bypassing the deferred-send machinery
+    // entirely.
     assert(!state.hasRequest() && state.tunnelUpstreamFd == kInvalidHandle);
-
-    // The deferred body completed outside frame processing (from onOutputWritten): the stream has no other active
-    // state, finalize its connection-level lifecycle (active-stream accounting + retention).
-    closeAnsweredStream(it);
+    _streams.erase(it);
+    closeAnsweredStream(*pStream);
   }
   // No stream is forgotten once the credit of the connection is used up, thus after the position found.
   if (nextFirstPos != nbPendingSends) {
@@ -983,14 +1004,10 @@ void Http2ProtocolHandler::flushPendingSends() {
   }
 }
 
-bool Http2ProtocolHandler::sendPendingStreamingBody(uint32_t streamId, PendingStreamingSend& pending) {
+bool Http2ProtocolHandler::sendPendingStreamingBody(Http2Stream& stream, PendingStreamingSend& pending) {
   // Try to send buffered body data.
   while (!pending.body.empty()) {
-    // Stream cannot vanish during synchronous output buffer writes.
-    Http2Stream* pStream = _connection.getStream(streamId);
-    assert(pStream != nullptr && "stream disappeared during synchronous streaming send loop");
-
-    const int32_t streamWin = pStream->sendWindow();
+    const int32_t streamWin = stream.sendWindow();
     const int32_t connWin = _connection.connectionSendWindow();
     if (streamWin <= 0 || connWin <= 0) {
       // Flow control still blocked - wait for WINDOW_UPDATE.
@@ -1009,15 +1026,13 @@ bool Http2ProtocolHandler::sendPendingStreamingBody(uint32_t streamId, PendingSt
 
     // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage)
     const auto chunk = std::as_bytes(std::span<const char>(pending.body.data(), chunkSize));
-    [[maybe_unused]] ErrorCode err;
-    if (lastBodyChunk) {
-      // The DATA frames of the last chunk take over the storage (the body bytes do not move), the previous ones copy
-      // their chunk, the storage having to outlive them.
-      err = _connection.sendData(streamId, std::move(pending.storage), chunk, endStream);
-    } else {
-      err = _connection.sendData(streamId, chunk, endStream);
-    }
+    // The DATA frames of the last chunk take over the storage (the body bytes do not move). The previous ones only
+    // refer to their chunk: they are written before the next flush of the pending sends, or take the storage over if
+    // the stream ends meanwhile (see retainSentBody()).
+    [[maybe_unused]] const ErrorCode err =
+        _connection.sendData(stream, lastBodyChunk ? std::move(pending.storage) : HttpMessageData{}, chunk, endStream);
     pending.body.remove_prefix(chunkSize);
+    pending.sentSize += chunkSize;
     assert(chunkSize <= _deferredOutputBytes);
     _deferredOutputBytes -= chunkSize;
     // sendData cannot fail: stream is valid and chunkSize is bounded by both flow-control windows.
@@ -1028,10 +1043,9 @@ bool Http2ProtocolHandler::sendPendingStreamingBody(uint32_t streamId, PendingSt
   if (!pending.trailersData.empty()) {
     const std::size_t trailersSize = pending.trailersData.size();
     HeadersView tv(std::string_view{pending.trailersData.data(), pending.trailersData.size()});
-    // sendHeaders cannot fail: stream is valid (asserted) and in correct state
-    // (we just successfully sent DATA on it).
+    // sendHeaders cannot fail: DATA was just sent on the stream.
     [[maybe_unused]] const ErrorCode sendErr =
-        _connection.sendHeaders(streamId, http::StatusCode{}, tv, /*endStream=*/true);
+        _connection.sendHeaders(stream, http::StatusCode{}, tv, /*endStream=*/true);
     assert(sendErr == ErrorCode::NoError && "sendHeaders failed for trailers on a valid stream");
     assert(trailersSize <= _deferredOutputBytes);
     _deferredOutputBytes -= trailersSize;
@@ -1039,16 +1053,17 @@ bool Http2ProtocolHandler::sendPendingStreamingBody(uint32_t streamId, PendingSt
   return true;
 }
 
-void Http2ProtocolHandler::handleStreamingRequest(StreamsMap::iterator it, const Router::RoutingResult& routingResult) {
+void Http2ProtocolHandler::handleStreamingRequest(StreamRequestPtr& request,
+                                                  const Router::RoutingResult& routingResult) {
   static constexpr bool kStreaming = true;
-  const uint32_t streamId = it->first;
-  StreamState& state = it->second;
-  HttpRequestView& request = state.request->request;
-  const bool isHeadMethod = request.method() == http::Method::HEAD;
+  HttpRequestView& req = request->request;
+  Http2Stream& stream = streamOf(req);
+  const uint32_t streamId = stream.id();
+  const bool isHeadMethod = req.method() == http::Method::HEAD;
 
   // Create H2 transport and writer
   const RequestPipeline requestPipeline = _pCtx->requestPipeline();
-  Http2WriterTransport transport(*_pCtx, _fd, _connection, streamId, requestPipeline, routingResult,
+  Http2WriterTransport transport(*_pCtx, _fd, _connection, stream, requestPipeline, routingResult,
                                  _deferredOutputBytes);
 
   HttpMessage::Options opts;
@@ -1064,13 +1079,13 @@ void Http2ProtocolHandler::handleStreamingRequest(StreamsMap::iterator it, const
   opts.setPrepared();
 
   // Negotiate compression has been done in onHeadersDecoded.
-  HttpResponseWriter writer(transport, request, request.responsePossibleEncoding(), _pCtx->config.compression,
+  HttpResponseWriter writer(transport, req, req.responsePossibleEncoding(), _pCtx->config.compression,
                             _pCtx->compressionState, _pCtx->config.globalHeaders.fullStringWithLastSep(), opts);
 
   bool handlerThrew = false;
   _streamingHandlerRuns = true;
   try {
-    (*routingResult.streamingHandler())(request, writer);
+    (*routingResult.streamingHandler())(req, writer);
   } catch (const std::exception& ex) {
     handlerThrew = true;
     log::error("HTTP/2 streaming handler exception on stream {}: {}", streamId, ex.what());
@@ -1085,34 +1100,34 @@ void Http2ProtocolHandler::handleStreamingRequest(StreamsMap::iterator it, const
   if (handlerThrew) {
     if (writer.headersPending()) {
       // Nothing was sent: answer like for any handler throwing.
-      HttpResponse response = request.makeResponse(http::StatusCodeInternalServerError);
-      requestPipeline.applyResponseMiddleware(request, response, routingResult.postMiddlewareRange(), kStreaming);
-      finalizeAndSendResponse(it, std::move(response), routingResult.corsPolicy());
+      HttpResponse response = req.makeResponse(http::StatusCodeInternalServerError);
+      requestPipeline.applyResponseMiddleware(req, response, routingResult.postMiddlewareRange(), kStreaming);
+      finalizeAndSendResponse(request, std::move(response), routingResult.corsPolicy());
       return;
     }
     // Part of the response was sent.
-    resetIncompleteStreamingResponse(it, ErrorCode::InternalError);
+    resetIncompleteStreamingResponse(request, ErrorCode::InternalError);
     return;
   }
 
   if (transport.overflowed()) {
     log::warn("HTTP/2 streaming response exceeded pending-output limit on stream {}", streamId);
     _pCtx->telemetry.counterAdd("aeronet.http2.responses.rejected_outbound_limit");
-    resetIncompleteStreamingResponse(it, ErrorCode::EnhanceYourCalm);
+    resetIncompleteStreamingResponse(request, ErrorCode::EnhanceYourCalm);
     return;
   }
   if (writer.failed()) {
     // A compression or send error, a body not matching its declared length: as when the handler throws after the head.
-    resetIncompleteStreamingResponse(it, ErrorCode::InternalError);
+    resetIncompleteStreamingResponse(request, ErrorCode::InternalError);
     return;
   }
 
   // Transfer any pending data from the transport to the stream's deferred-send state.
   if (transport.hasPendingFile()) {
-    const ErrorCode err = sendFileBody(streamId, transport.extractPendingFile());
+    const ErrorCode err = sendFileBody(stream, transport.extractPendingFile());
     if (err != ErrorCode::NoError) [[unlikely]] {
       // The file failed at its start, as for a buffered response.
-      resetIncompleteStreamingResponse(it, err);
+      resetIncompleteStreamingResponse(request, err);
       return;
     }
   } else if (transport.hasPendingData()) {
@@ -1120,47 +1135,35 @@ void Http2ProtocolHandler::handleStreamingRequest(StreamsMap::iterator it, const
     // Moving the buffer below does not move its bytes.
     const std::string_view pendingBody = pendingBuffer;
     RawChars pendingTrailers = transport.extractPendingTrailers();
-    _deferredOutputBytes += pendingBody.size() + pendingTrailers.size();
+    const std::size_t deferredSize = pendingBody.size() + pendingTrailers.size();
     deferSend(streamId, PendingStreamingSend{
                             .storage = HttpMessageData(std::move(pendingBuffer)),
                             .body = pendingBody,
                             .trailersData = std::move(pendingTrailers),
                         });
+    _deferredOutputBytes += deferredSize;
   }
 
   // The status sent, set by the handler or changed by the response middleware.
-  onRequestCompleted(request, writer.status());
-  releaseStreamAfterResponse(it);
+  onRequestCompleted(req, writer.status());
+  releaseAnsweredRequest(request, stream);
 }
 
-void Http2ProtocolHandler::resetIncompleteStreamingResponse(StreamsMap::iterator it, ErrorCode errorCode) {
-  const uint32_t streamId = it->first;
+void Http2ProtocolHandler::resetIncompleteStreamingResponse(StreamRequestPtr& request, ErrorCode errorCode) {
+  const uint32_t streamId = request->request.streamId();
   // Recorded as a server error whatever its head, like a buffered response failing to be sent.
-  onRequestCompleted(it->second.request->request, http::StatusCodeInternalServerError);
-  _streams.erase(it);
+  onRequestCompleted(request->request, http::StatusCodeInternalServerError);
+  recycleRequest(request);
   _connection.sendRstStream(streamId, errorCode);
 }
 
-void Http2ProtocolHandler::dispatchRequest(StreamsMap::iterator it) {
-  const uint32_t streamId = it->first;
-  HttpRequestView& req = it->second.request->request;
+void Http2ProtocolHandler::dispatchRequest(StreamRequestPtr& request) {
+  HttpRequestView& req = request->request;
 
   // CONNECT requests establish a per-stream TCP tunnel (RFC 7540 §8.3).
   // Handle separately from normal request/response dispatch.
   if (req.method() == http::Method::CONNECT) {
-    handleConnectRequest(streamId, req);
-    it = _streams.find(streamId);
-    if (it->second.tunnelUpstreamFd != kInvalidHandle) {
-      // A successful CONNECT remains active until both sides of the tunnel close. A client with nothing to send ended
-      // its side with its HEADERS: the upstream gets the end of its input, and may still answer.
-      recycleRequest(it->second.request);
-      if (tunnelClientEnded(streamId)) {
-        _tunnelBridge->shutdownTunnelWrite(it->second.tunnelUpstreamFd);
-      }
-    } else if (!it->second.tunnelPending) {
-      releaseStreamAfterResponse(it);
-    }
-    // A pending CONNECT keeps its request until onTunnelResolved().
+    handleConnectRequest(request);
     return;
   }
 
@@ -1168,52 +1171,43 @@ void Http2ProtocolHandler::dispatchRequest(StreamsMap::iterator it) {
   assert(!req.path().empty() && "path should have been validated in onHeadersDecoded");
 
   const Router::RoutingResult routingResult = _pCtx->router.match(req.method(), req.path());
-  if (answerBeforeHandler(it, routingResult, req._body.size())) {
+  if (answerBeforeHandler(request, routingResult, req._body.size())) {
     return;
   }
 
-  // Arm per-route request deadline for sweep enforcement (async/streaming handlers). The client is no longer waited
-  // for: this also ends the idle time of a request body.
-  const std::chrono::milliseconds requestTimeout = routingResult.pathConfig().requestTimeout;
-  it->second.deadline = DeadlineAfter(req.reqStart(), requestTimeout);
-
   if (HttpResponse response = RequestPipeline::CallRequestHandler(req, routingResult); !response.empty()) {
-    sendPipelineResponse(it, routingResult, std::move(response));
+    sendPipelineResponse(request, routingResult, std::move(response));
     return;
   }
 
   if (routingResult.streamingHandler() != nullptr) {
-    handleStreamingRequest(it, routingResult);
+    handleStreamingRequest(request, routingResult);
     return;
   }
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
-  startAsyncHandler(it, routingResult);
+  startAsyncHandler(request, routingResult);
 #endif
 }
 
-bool Http2ProtocolHandler::answerBeforeHandler(StreamsMap::iterator it, const Router::RoutingResult& routingResult,
+bool Http2ProtocolHandler::answerBeforeHandler(StreamRequestPtr& request, const Router::RoutingResult& routingResult,
                                                std::size_t bodySize) {
-  StreamRequest& streamReq = *it->second.request;
-  HttpRequestView& req = streamReq.request;
+  HttpRequestView& req = request->request;
 
   // Check path-specific HTTP/2 config
   if (routingResult.pathConfig().http2Enable == PathEntryConfig::Http2Enable::Disable) {
-    onRequestCompleted(req, sendInMemoryResponse(req, req.makeResponse(http::StatusCodeNotFound)));
-    releaseStreamAfterResponse(it);
+    answerInMemory(request, req.makeResponse(http::StatusCodeNotFound));
     return true;
   }
 
   // Per-route request head size limit (already clamped against the global one, see Router::clampConfigs())
   if (req.headSpanSize() > routingResult.pathConfig().maxHeaderBytes) {
-    onRequestCompleted(req, sendInMemoryResponse(req, req.makeResponse(http::StatusCodeRequestHeaderFieldsTooLarge)));
-    releaseStreamAfterResponse(it);
+    answerInMemory(request, req.makeResponse(http::StatusCodeRequestHeaderFieldsTooLarge));
     return true;
   }
 
   // Per-route body size limit (already clamped against the global one, see Router::clampConfigs())
   if (bodySize > routingResult.pathConfig().maxBodyBytes) {
-    onRequestCompleted(req, sendInMemoryResponse(req, req.makeResponse(http::StatusCodePayloadTooLarge)));
-    releaseStreamAfterResponse(it);
+    answerInMemory(request, req.makeResponse(http::StatusCodePayloadTooLarge));
     return true;
   }
 
@@ -1224,97 +1218,98 @@ bool Http2ProtocolHandler::answerBeforeHandler(StreamsMap::iterator it, const Ro
     static constexpr SpecialMethodConfig kConfig{};
     HttpResponse result = ProcessSpecialMethods(req, _pCtx->router, kConfig, routingResult.corsPolicy(), {});
     if (!result.empty()) {
-      finalizeAndSendResponse(it, std::move(result), routingResult.corsPolicy());
+      finalizeAndSendResponse(request, std::move(result), routingResult.corsPolicy());
       return true;
     }
     // Not handled (e.g., not a preflight), fall through to normal processing
   }
 
-  if (streamReq.requestMiddlewareRan) {
+  if (request->requestMiddlewareRan) {
     // It ran before 100 Continue was sent. The parameters of the request point to its route, matched again since, which
     // a router update may have changed meanwhile: it is also checked again below.
     req.finalizeBeforeHandlerCall(routingResult.pathParams());
   } else if (HttpResponse shortCircuit = _pCtx->requestPipeline().runRequestMiddleware(
                  req, routingResult, routingResult.streamingHandler() != nullptr);
              !shortCircuit.empty()) {
-    sendPipelineResponse(it, routingResult, std::move(shortCircuit));
+    sendPipelineResponse(request, routingResult, std::move(shortCircuit));
     return true;
   }
   if (RequestPipeline::IsAnsweredWithoutHandler(req, routingResult)) {
-    sendPipelineResponse(it, routingResult, RequestPipeline::AnswerWithoutHandler(req, routingResult));
+    sendPipelineResponse(request, routingResult, RequestPipeline::AnswerWithoutHandler(req, routingResult));
     return true;
   }
   return false;
 }
 
-void Http2ProtocolHandler::sendPipelineResponse(StreamsMap::iterator it, const Router::RoutingResult& routingResult,
+void Http2ProtocolHandler::sendPipelineResponse(StreamRequestPtr& request, const Router::RoutingResult& routingResult,
                                                 HttpResponse&& response) {
   const bool streaming = routingResult.streamingHandler() != nullptr;
-  _pCtx->requestPipeline().applyResponseMiddleware(it->second.request->request, response,
-                                                   routingResult.postMiddlewareRange(), streaming);
-  finalizeAndSendResponse(it, std::move(response), routingResult.corsPolicy());
+  _pCtx->requestPipeline().applyResponseMiddleware(request->request, response, routingResult.postMiddlewareRange(),
+                                                   streaming);
+  finalizeAndSendResponse(request, std::move(response), routingResult.corsPolicy());
 }
 
-void Http2ProtocolHandler::finalizeAndSendResponse(StreamsMap::iterator it, HttpResponse&& response,
+void Http2ProtocolHandler::finalizeAndSendResponse(StreamRequestPtr& request, HttpResponse&& response,
                                                    const CorsPolicy* pCorsPolicy) {
-  const uint32_t streamId = it->first;
-  HttpRequestView& req = it->second.request->request;
+  HttpRequestView& req = request->request;
   if (pCorsPolicy != nullptr) {
     (void)pCorsPolicy->applyToResponse(req, response);
   }
   req.prefinalizeHttpResponse(response, _pCtx->telemetry);
   response.finalizeHeadersAndBody();
 
-  const auto [err, status] = sendResponse(req, std::move(response), pCorsPolicy);
-  onRequestCompleted(req, err == ErrorCode::NoError ? status : http::StatusCodeInternalServerError);
+  Http2Stream& stream = streamOf(req);
+  const auto [err, status] = sendResponse(stream, req, std::move(response), pCorsPolicy);
   if (err == ErrorCode::NoError) [[likely]] {
-    releaseStreamAfterResponse(it);
+    onRequestCompleted(req, status);
+    releaseAnsweredRequest(request, stream);
   } else {
-    log::warn("HTTP/2 failed to send response on stream {}: {}", streamId, ErrorCodeName(err));
-
-    _streams.erase(it);
-    _connection.sendRstStream(streamId, err);
+    log::warn("HTTP/2 failed to send response on stream {}: {}", stream.id(), ErrorCodeName(err));
+    onRequestCompleted(req, http::StatusCodeInternalServerError);
+    recycleRequest(request);
+    _connection.sendRstStream(stream.id(), err);
   }
 }
 
-void Http2ProtocolHandler::answerHttpsRedirect(StreamsMap::iterator it) {
-  HttpRequestView& request = it->second.request->request;
+void Http2ProtocolHandler::answerHttpsRedirect(StreamRequestPtr& request) {
+  HttpRequestView& req = request->request;
 
   // Like for HTTP/1.1: bypasses routing, the request middleware and the body.
   RawChars& urlBuf = _pCtx->sharedBuffers.buf;
   HttpResponse response = ::aeronet::internal::HttpResponseAccess::MakeUnallocated();
-  if (http::BuildHttpsRedirectUrl(urlBuf, request, _pCtx->config.httpsRedirect.targetPort)) {
+  if (http::BuildHttpsRedirectUrl(urlBuf, req, _pCtx->config.httpsRedirect.targetPort)) {
     response = HttpResponse(_pCtx->config.httpsRedirect.statusCode);
     response.location(std::string_view(urlBuf));
   } else {
     // No (or empty) :authority and Host header: an absolute https URL cannot be constructed.
-    response = request.makeResponse(http::StatusCodeBadRequest, "Missing Host header for HTTPS redirect");
+    response = req.makeResponse(http::StatusCodeBadRequest, "Missing Host header for HTTPS redirect");
   }
-  onRequestCompleted(request, sendInMemoryResponse(request, std::move(response)));
-  releaseStreamAfterResponse(it);
+  answerInMemory(request, std::move(response));
 }
 
 // ============================
 // CONNECT tunnel methods
 // ============================
 
-void Http2ProtocolHandler::handleConnectRequest(uint32_t streamId, HttpRequestView& request) {
+void Http2ProtocolHandler::handleConnectRequest(StreamRequestPtr& request) {
+  HttpRequestView& req = request->request;
+  const uint32_t streamId = req.streamId();
   const auto refuse = [this, &request](http::StatusCode statusCode, std::string_view reason) {
-    onRequestCompleted(request, sendInMemoryResponse(request, request.makeResponse(statusCode, reason)));
+    answerInMemory(request, request->request.makeResponse(statusCode, reason));
   };
   // Per RFC 7540 §8.3, CONNECT uses :authority as the target (host:port).
   // authority-form requires a numeric port (RFC 9110 §9.3.6 / RFC 3986 port = *DIGIT). Reject anything
   // else (non-numeric or > 65535) up front with 400 instead of handing it to the resolver.
-  const ConnectTarget target(request.authority());
+  const ConnectTarget target(req.authority());
   if (target.invalid()) {
-    log::warn("HTTP/2 CONNECT stream {} malformed target: {}", streamId, request.authority());
+    log::warn("HTTP/2 CONNECT stream {} malformed target: {}", streamId, req.authority());
     refuse(http::StatusCodeBadRequest, "Malformed CONNECT target");
     return;
   }
 
   // CONNECT is disabled unless the target is explicitly allowlisted or unrestricted access was requested with "*".
   if (!_pCtx->config.connectTargetAllowed(target.host)) {
-    log::info("HTTP/2 CONNECT stream {} target {} not in allowlist", streamId, request.authority());
+    log::info("HTTP/2 CONNECT stream {} target {} not in allowlist", streamId, req.authority());
     refuse(http::StatusCodeForbidden, "CONNECT target not allowed");
     return;
   }
@@ -1327,40 +1322,50 @@ void Http2ProtocolHandler::handleConnectRequest(uint32_t streamId, HttpRequestVi
   const auto setup = _tunnelBridge->setupTunnel(streamId, target.host, target.port);
   switch (setup.status) {
     case ITunnelBridge::TunnelSetup::Status::Established:
-      establishTunnel(streamId, setup.upstreamFd);
-      log::debug("HTTP/2 CONNECT tunnel established on stream {} → {}", streamId, request.authority());
+      // It remains active until both sides of the tunnel close.
+      establishTunnel(_streams[streamId], req, setup.upstreamFd);
+      recycleRequest(request);
+      // A client with nothing to send ended its side with its HEADERS: the upstream gets the end of its input, and may
+      // still answer.
+      if (tunnelClientEnded(streamId)) {
+        _tunnelBridge->shutdownTunnelWrite(setup.upstreamFd);
+      }
       break;
-    case ITunnelBridge::TunnelSetup::Status::Pending:
+    case ITunnelBridge::TunnelSetup::Status::Pending: {
       // The server calls onTunnelResolved() once the target host name is resolved and connected. Until then, the client
       // may only send the credit it has left.
-      _streams[streamId].tunnelPending = true;
+      StreamState& state = _streams[streamId];
+      state.request = std::move(request);
+      state.tunnelPending = true;
       _connection.holdStreamRecvWindow(streamId);
       break;
+    }
     case ITunnelBridge::TunnelSetup::Status::Overloaded:
       log::warn("HTTP/2 CONNECT stream {} refused: too many targets being resolved", streamId);
       refuse(http::StatusCodeServiceUnavailable, "Too many CONNECT targets being resolved");
       break;
     default:
       assert(setup.status == ITunnelBridge::TunnelSetup::Status::Failed);
-      log::warn("HTTP/2 CONNECT stream {} failed to connect to {}", streamId, request.authority());
+      log::warn("HTTP/2 CONNECT stream {} failed to connect to {}", streamId, req.authority());
       refuse(http::StatusCodeBadGateway, "Unable to connect to CONNECT target");
       break;
   }
 }
 
-void Http2ProtocolHandler::establishTunnel(uint32_t streamId, NativeHandle upstreamFd) {
+void Http2ProtocolHandler::establishTunnel(StreamState& state, HttpRequestView& request, NativeHandle upstreamFd) {
+  const uint32_t streamId = request.streamId();
   // Send 200 headers WITHOUT END_STREAM - the stream stays open for bidirectional DATA.
   [[maybe_unused]] ErrorCode err =
       _connection.sendHeaders(streamId, http::StatusCodeOK, HeadersView{}, /*endStream=*/false);
   assert(err == ErrorCode::NoError && "sendHeaders cannot fail for a just-opened CONNECT stream");
 
   // Track the tunnel mapping in the unified stream state.
-  StreamState& state = _streams[streamId];
   state.tunnelUpstreamFd = upstreamFd;
   _tunnelUpstreams[upstreamFd] = streamId;
 
   // Recorded once answered, as over HTTP/1.1, not when its tunnel closes.
-  onRequestCompleted(state.request->request, http::StatusCodeOK);
+  onRequestCompleted(request, http::StatusCodeOK);
+  log::debug("HTTP/2 CONNECT tunnel established on stream {} → {}", streamId, request.authority());
 }
 
 bool Http2ProtocolHandler::isTunnelPending(uint32_t streamId) const noexcept {
@@ -1373,17 +1378,14 @@ void Http2ProtocolHandler::onTunnelResolved(uint32_t streamId, NativeHandle upst
     failPendingTunnel(streamId, http::StatusCodeBadGateway, "Unable to connect to CONNECT target");
     return;
   }
-  auto it = _streams.find(streamId);
+  const auto it = _streams.find(streamId);
   assert(it != _streams.end() && it->second.tunnelPending);
-  it->second.tunnelPending = false;
-
-  establishTunnel(streamId, upstreamFd);
-  log::debug("HTTP/2 CONNECT tunnel established on stream {} → {}", streamId, it->second.request->request.authority());
+  StreamState& state = it->second;
+  state.tunnelPending = false;
+  establishTunnel(state, state.request->request, upstreamFd);
 
   // Forward what the client sent while the target was resolved, then drop the request. A failed write closes the
   // upstream, and the stream with it if the client ended its side: whether it did is known before.
-  it = _streams.find(streamId);
-  StreamState& state = it->second;
   const RawChars earlyData = std::move(state.request->bodyBuffer);
   const bool clientEnded = tunnelClientEnded(streamId);
   recycleRequest(state.request);
@@ -1410,10 +1412,8 @@ bool Http2ProtocolHandler::tunnelClientEnded(uint32_t streamId) {
 void Http2ProtocolHandler::failPendingTunnel(uint32_t streamId, http::StatusCode statusCode, std::string_view reason) {
   const auto it = _streams.find(streamId);
   assert(it != _streams.end() && it->second.tunnelPending);
-  it->second.tunnelPending = false;
-  HttpRequestView& req = it->second.request->request;
-  onRequestCompleted(req, sendInMemoryResponse(req, req.makeResponse(statusCode, reason)));
-  releaseStreamAfterResponse(_streams.find(streamId));
+  StreamRequestPtr request = extractRequest(it);
+  answerInMemory(request, request->request.makeResponse(statusCode, reason));
 }
 
 void Http2ProtocolHandler::onTunnelUpstreamDrained(NativeHandle upstreamFd) {
@@ -1467,18 +1467,16 @@ Http2ProtocolHandler::TunnelUpstreamsMap Http2ProtocolHandler::drainTunnelUpstre
   return ret;
 }
 
-bool Http2ProtocolHandler::responseExceedsPendingLimits(uint32_t streamId, const HttpResponse& response,
-                                                        bool isHeadMethod) {
+bool Http2ProtocolHandler::responseExceedsPendingLimits(const Http2Stream& stream, const HttpResponse& response,
+                                                        bool isHeadMethod) const {
   const bool hasFile = !isHeadMethod && response.hasBodyFile();
   const std::string_view body = !isHeadMethod && !hasFile ? response.bodyInMemory() : std::string_view{};
   const std::string_view trailers = !isHeadMethod ? response.trailersFlatView() : std::string_view{};
 
   std::size_t deferredBodySize = 0;
   if (!body.empty()) {
-    Http2Stream* pStream = _connection.getStream(streamId);
-    assert(pStream != nullptr);
     const auto windowLimit =
-        static_cast<std::size_t>(std::max(std::min(pStream->sendWindow(), _connection.connectionSendWindow()), 0));
+        static_cast<std::size_t>(std::max(std::min(stream.sendWindow(), _connection.connectionSendWindow()), 0));
     deferredBodySize = body.size() - std::min(body.size(), windowLimit);
     const std::size_t deferredTrailersSize = deferredBodySize != 0 ? trailers.size() : 0;
     const auto streamLimit = _connection.localSettings().maxStreamPendingBytes;
@@ -1526,15 +1524,15 @@ bool Http2ProtocolHandler::responseExceedsPendingLimits(uint32_t streamId, const
   return !trailers.empty() && (!consumeBudget(trailers.size()) || !consumeBudget(FrameHeader::kSize));
 }
 
-Http2ProtocolHandler::SendResult Http2ProtocolHandler::sendResponse(HttpRequestView& request, HttpResponse&& response,
+Http2ProtocolHandler::SendResult Http2ProtocolHandler::sendResponse(Http2Stream& stream, HttpRequestView& request,
+                                                                    HttpResponse&& response,
                                                                     const CorsPolicy* pCorsPolicy) {
   const bool isHeadMethod = request.method() == http::Method::HEAD;
-  const uint32_t streamId = request.streamId();
-  if (responseExceedsPendingLimits(streamId, response, isHeadMethod)) {
+  if (responseExceedsPendingLimits(stream, response, isHeadMethod)) {
     log::warn(
         "Rejecting HTTP/2 response on stream {} at pending-output limit: response={} retained={} "
         "connection-limit={} stream-limit={}",
-        streamId, response.bodyInMemory().size(), retainedOutboundBytes(), _pCtx->config.maxOutboundBufferBytes,
+        stream.id(), response.bodyInMemory().size(), retainedOutboundBytes(), _pCtx->config.maxOutboundBufferBytes,
         _connection.localSettings().maxStreamPendingBytes);
     _pCtx->telemetry.counterAdd("aeronet.http2.responses.rejected_outbound_limit");
 
@@ -1548,9 +1546,6 @@ Http2ProtocolHandler::SendResult Http2ProtocolHandler::sendResponse(HttpRequestV
 
   const http::StatusCode status = response.status();
   FilePayload* pFilePayload = response.filePayloadPtr();
-
-  // Finalize Date header
-  CopyCRLFDateHeader(_pCtx->dateHeader.current(), response._data.data() + response.dateHeaderStartPos());
 
   const ConcatenatedHeaders* pGlobalHeaders =
       response._opts.isPrepared() ? nullptr : &_pCtx->config.http2GlobalHeaders();
@@ -1571,9 +1566,10 @@ Http2ProtocolHandler::SendResult Http2ProtocolHandler::sendResponse(HttpRequestV
   const bool endStreamOnHeaders = !hasBody && !hasTrailers;
   const bool endStreamOnData = hasBody && !hasTrailers;
 
-  // Send HEADERS frame (response headers)
-  ErrorCode err = _connection.sendHeaders(streamId, response.status(), HeadersView(response.headersFlatViewWithDate()),
-                                          endStreamOnHeaders, pGlobalHeaders);
+  // Send HEADERS frame (response headers). The Date header is encoded from its cache: its room in the response, that an
+  // HTTP/1.1 response writes it to, is not used.
+  ErrorCode err = _connection.sendHeaders(stream, response.status(), response.headers(), endStreamOnHeaders,
+                                          pGlobalHeaders, {_pCtx->dateHeader.current(), RFC7231DateStrLen});
   assert(err == ErrorCode::NoError && "sendHeaders cannot fail for a valid open stream");
 
   // Send DATA frame(s) with body if present.
@@ -1581,137 +1577,126 @@ Http2ProtocolHandler::SendResult Http2ProtocolHandler::sendResponse(HttpRequestV
   if (hasBody) {
     if (hasFile) {
       assert(endStreamOnData && "file + trailers is not supported by the HttpResponse API");
-      return {sendFileBody(streamId, std::move(*pFilePayload)), status};
+      return {sendFileBody(stream, std::move(*pFilePayload)), status};
     }
     // The body is sent from the storage of the response (its buffer, or its captured body), handed over to the
     // connection output or to a pending send without copying it: moving the storage does not move the body bytes.
     HttpMessageData storage = response.releaseMessageData();
-    Http2Stream* pStream = _connection.getStream(streamId);
-    assert(pStream != nullptr && "stream vanished between sendHeaders and the body send");
     const auto windowLimit =
-        static_cast<std::size_t>(std::max(std::min(pStream->sendWindow(), _connection.connectionSendWindow()), 0));
+        static_cast<std::size_t>(std::max(std::min(stream.sendWindow(), _connection.connectionSendWindow()), 0));
     if (bodyView.size() <= windowLimit) {
       // Note: sendData() already handles splitting into multiple frames based on peer's maxFrameSize.
-      err = _connection.sendData(streamId, std::move(storage), std::as_bytes(std::span<const char>(bodyView)),
+      err = _connection.sendData(stream, std::move(storage), std::as_bytes(std::span<const char>(bodyView)),
                                  endStreamOnData);
       if (err == ErrorCode::NoError && hasTrailers) {
         // sendData() copies a small body into the batched output buffer, leaving the storage here, and otherwise
         // hands it over to the output: either way, the trailers stay alive while encoded.
-        err = _connection.sendHeaders(streamId, http::StatusCode{}, trailersView, true);
+        err = _connection.sendHeaders(stream, http::StatusCode{}, trailersView, true);
       }
       return {err, status};
     }
     // A body exceeding the flow-control windows (e.g. any response larger than the peer's
     // SETTINGS_INITIAL_WINDOW_SIZE, 65535 by default) cannot be sent in one go: send what they allow now and keep the
     // remainder (plus any trailers) as a pending streaming send, flushed as WINDOW_UPDATEs arrive.
-    PendingStreamingSend pendingSend{.storage = std::move(storage), .body = bodyView, .trailersData = {}};
+    RawChars trailersData;
     if (hasTrailers) {
-      pendingSend.trailersData.assign(trailersFlatView);
+      trailersData.assign(trailersFlatView);
     }
-    _deferredOutputBytes += bodyView.size() + pendingSend.trailersData.size();
-    [[maybe_unused]] const bool sent = sendPendingStreamingBody(streamId, pendingSend);
+    const std::size_t deferredSize = bodyView.size() + trailersData.size();
+    PendingStreamingSend& pendingSend = deferSend(stream.id(), PendingStreamingSend{
+                                                                   .storage = std::move(storage),
+                                                                   .body = bodyView,
+                                                                   .trailersData = std::move(trailersData),
+                                                               });
+    _deferredOutputBytes += deferredSize;
+    [[maybe_unused]] const bool sent = sendPendingStreamingBody(stream, pendingSend);
     assert(!sent && "a body exceeding the flow-control windows cannot be sent at once");
-    deferSend(streamId, std::move(pendingSend));
     return {ErrorCode::NoError, status};  // trailers (if any) ride with the pending send
   }
 
   // Send trailers as a HEADERS frame with END_STREAM (RFC 9113 §8.1)
   if (hasTrailers && !hasFile) {
     // END_STREAM must be set on trailers
-    err = _connection.sendHeaders(streamId, http::StatusCode{}, trailersView, true);
+    err = _connection.sendHeaders(stream, http::StatusCode{}, trailersView, true);
   }
 
   return {err, status};
 }
 
-http::StatusCode Http2ProtocolHandler::sendInMemoryResponse(HttpRequestView& request, HttpResponse&& response) {
-  const SendResult sent = sendResponse(request, std::move(response), nullptr);
+http::StatusCode Http2ProtocolHandler::sendInMemoryResponse(Http2Stream& stream, HttpRequestView& request,
+                                                            HttpResponse&& response) {
+  const SendResult sent = sendResponse(stream, request, std::move(response), nullptr);
   assert(sent.err == ErrorCode::NoError && "only reading a file payload can fail");
   return sent.status;
 }
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 
-void Http2ProtocolHandler::startAsyncHandler(StreamsMap::iterator it, const Router::RoutingResult& routingResult) {
-  const uint32_t streamId = it->first;
-  StreamState& state = it->second;
+void Http2ProtocolHandler::startAsyncHandler(StreamRequestPtr& request, const Router::RoutingResult& routingResult) {
+  // The body of the request may be read from the input, which does not outlive a suspension of the coroutine.
+  StreamRequest& streamReq = *request;
+  HttpRequestView& req = streamReq.request;
+  if (!req._body.empty() && req._body.data() != streamReq.bodyBuffer.data()) {
+    streamReq.bodyBuffer.assign(req._body);
+    req._body = streamReq.bodyBuffer;
+    streamReq.bodyContext.body = streamReq.bodyBuffer;
+  }
 
-  // Prepare the pending task entry, which owns the request while the coroutine runs (its address does not change).
-  auto pendingPtr = _pendingWorkPool.allocateAndConstructPoolPtr(PendingAsyncTask{});
-  PendingAsyncTask& pendingRef = std::get<PendingAsyncTask>(*pendingPtr);
-  assert(state.hasRequest());
-  pendingRef.streamRequest = std::move(state.request);
-  HttpRequestView& req = pendingRef.streamRequest->request;
+  // Prepare the pending task entry, which owns the request while the coroutine runs (its address does not change). The
+  // stream waits for it from now on: once its deferred work is started, nothing can fail before it is kept.
+  const auto it = _streams.try_emplace(req.streamId()).first;
+  StreamState& state = it->second;
+  state.pending = _pendingWorkPool.allocateAndConstructPoolPtr(PendingAsyncTask{});
+  PendingAsyncTask& pendingTask = *state.asyncTask();
+  pendingTask.streamRequest = std::move(request);
+  // Per-route request deadline, enforced by the sweep.
+  state.deadline = DeadlineAfter(req.reqStart(), routingResult.pathConfig().requestTimeout);
 
   // The path parameter names are owned by the router, which may be updated while the coroutine is suspended.
-  req.pinPathParamKeys(pendingRef.pathParamKeys);
-
-  // Store in the variant
-  state.pending = std::move(pendingPtr);
+  req.pinPathParamKeys(pendingTask.pathParamKeys);
 
   auto requestTask = RequestPipeline::CallAsyncHandler(*routingResult.sharedAsyncRequestHandler(), req);
   if (!requestTask.valid()) {
-    // pendingRef is dangling once the pending task is released: use the restored request.
-    HttpRequestView& restoredReq = ReleaseAsyncTask(state);
-    HttpResponse response = restoredReq.makeResponse(http::StatusCodeInternalServerError, "Async handler inactive");
-    _pCtx->requestPipeline().applyResponseMiddleware(restoredReq, response, routingResult.postMiddlewareRange(), false);
-    finalizeAndSendResponse(it, std::move(response), routingResult.corsPolicy());
+    request = releaseAsyncTask(it);
+    HttpResponse response = req.makeResponse(http::StatusCodeInternalServerError, "Async handler inactive");
+    _pCtx->requestPipeline().applyResponseMiddleware(req, response, routingResult.postMiddlewareRange(), false);
+    finalizeAndSendResponse(request, std::move(response), routingResult.corsPolicy());
     return;
   }
 
-  pendingRef.task.start(std::move(requestTask), routingResult.sharedAsyncRequestHandler(), routingResult.corsPolicy(),
-                        routingResult.postMiddlewareRange(),
-                        _pCtx->asyncResumePoster(_fd, _pConnectionState->generation), *_pCtx->threadPool);
-  pendingRef.task.bind(req);
+  pendingTask.task.start(std::move(requestTask), routingResult.sharedAsyncRequestHandler(), routingResult.corsPolicy(),
+                         routingResult.postMiddlewareRange(),
+                         _pCtx->asyncResumePoster(_fd, _pConnectionState->generation), *_pCtx->threadPool);
+  pendingTask.task.bind(req);
 
   // Run the coroutine (it starts suspended due to initial_suspend = suspend_always) until it completes or suspends to
   // wait for deferred work. It is then resumed by resumeAsyncTaskByHandle() when the work completes.
-  if (!pendingRef.task.run()) {
-    log::debug("HTTP/2 async handler suspended on stream {}", streamId);
+  if (!pendingTask.task.run()) {
+    log::debug("HTTP/2 async handler suspended on stream {}", req.streamId());
     // Completes later: the router may be updated meanwhile.
-    pendingRef.task.routeMayHaveChanged = true;
+    pendingTask.task.routeMayHaveChanged = true;
     return;
   }
 
-  onAsyncTaskCompleted(streamId);
+  onAsyncTaskCompleted(it);
 }
 
-void Http2ProtocolHandler::resumeAsyncTask(uint32_t streamId) {
-  auto it = _streams.find(streamId);
-  // Only called from resumeAsyncTaskByHandle which just found the entry - cannot be absent.
-  PendingAsyncTask* pAsync = it->second.asyncTask();
-  assert(it != _streams.end() && pAsync != nullptr);
+void Http2ProtocolHandler::onAsyncTaskCompleted(StreamsMap::iterator it) {
+  PendingAsyncTask& asyncTask = *it->second.asyncTask();
+  HttpRequestView& req = asyncTask.streamRequest->request;
+  HttpResponse resp = asyncTask.task.takeResponse(req);
+  const CorsPolicy* pCorsPolicy = asyncTask.task.applyResponseMiddleware(_pCtx->requestPipeline(), req, resp);
 
-  if (pAsync->task.run()) {
-    onAsyncTaskCompleted(streamId);
-  }
+  StreamRequestPtr request = releaseAsyncTask(it);
+  finalizeAndSendResponse(request, std::move(resp), pCorsPolicy);
 }
 
-void Http2ProtocolHandler::onAsyncTaskCompleted(uint32_t streamId) {
-  auto it = _streams.find(streamId);
-  assert(it != _streams.end());
-  // Called from startAsyncHandler (just inserted) or resumeAsyncTask (just found) - cannot be absent.
-  PendingAsyncTask* pAsync = it->second.asyncTask();
-  assert(pAsync != nullptr);
-
-  HttpRequestView& req = pAsync->streamRequest->request;
-  HttpResponse resp = pAsync->task.takeResponse(req);
-  const CorsPolicy* pCorsPolicy = pAsync->task.applyResponseMiddleware(_pCtx->requestPipeline(), req, resp);
-
-  // Move the request back to the stream and free the pending variant, so that the response can store a deferred send.
-  ReleaseAsyncTask(it->second);
-  finalizeAndSendResponse(it, std::move(resp), pCorsPolicy);
-}
-
-HttpRequestView& Http2ProtocolHandler::ReleaseAsyncTask(StreamState& state) noexcept {
-  PendingAsyncTask* pAsync = state.asyncTask();
-  assert(pAsync != nullptr);
-  state.request = std::move(pAsync->streamRequest);
-  HttpRequestView& req = state.request->request;
+Http2ProtocolHandler::StreamRequestPtr Http2ProtocolHandler::releaseAsyncTask(StreamsMap::iterator it) {
+  StreamRequestPtr request = std::move(it->second.asyncTask()->streamRequest);
   // Their names were copied to the task, released below.
-  req._pathParams.clear();
-  state.pending.reset();
-  return req;
+  request->request._pathParams.clear();
+  _streams.erase(it);
+  return request;
 }
 
 void Http2ProtocolHandler::orphanAsyncTask(StreamState& state) {
@@ -1728,7 +1713,9 @@ bool Http2ProtocolHandler::resumeAsyncTaskByHandle(std::coroutine_handle<> handl
     return pAsync != nullptr && pAsync->task.runs(handle);
   });
   if (pAsyncIt != _streams.end()) {
-    resumeAsyncTask(pAsyncIt->first);
+    if (pAsyncIt->second.asyncTask()->task.run()) {
+      onAsyncTaskCompleted(pAsyncIt);
+    }
     return true;
   }
 
@@ -1836,14 +1823,14 @@ bool Http2ProtocolHandler::onSweep(std::chrono::steady_clock::time_point now, bo
       continue;
     }
     const uint32_t streamId = it->first;
+    Http2Stream* pStream = _connection.getStream(streamId);
+    assert(pStream != nullptr);  // a stream waiting for something is open
     if (streamState.hasPendingSend()) {
       // A response whose frames wait in the output progresses as the client reads it. So does a response with credit of
       // its own: it waits for the output (a flush only starts once it is written) or for its turn with the credit of
       // the connection, used by the other streams. The wait of both restarts from the last write of DATA, whatever its
       // stream: a slow but steady reader keeps them, even when the output read ahead of the socket (see
       // fileReadBudget()), or the turns of the others, take longer than streamIdleTimeout.
-      const Http2Stream* pStream = _connection.getStream(streamId);
-      assert(pStream != nullptr);  // a stream with a pending send is open (see flushPendingSends())
       if (streamState.waitsForOutput || pStream->sendWindow() > 0) {
         streamState.deadline = DeadlineAfter(_lastDataWrite, _pCtx->config.http2.streamIdleTimeout);
         if (now <= streamState.deadline) {
@@ -1874,20 +1861,17 @@ bool Http2ProtocolHandler::onSweep(std::chrono::steady_clock::time_point now, bo
     } else {
       log::debug("HTTP/2 stream {} timed out (per-route request deadline exceeded)", streamId);
     }
-    HttpResponse response = request.makeResponse(http::StatusCodeRequestTimeout);
-
+    // The 408 has no body: it does not wait for flow-control credit, thus is never deferred in _streams, and it ends
+    // the stream (a request body still received is then stopped with a NO_ERROR reset, see closeAnsweredStream()).
+    onRequestCompleted(request,
+                       sendInMemoryResponse(*pStream, request, request.makeResponse(http::StatusCodeRequestTimeout)));
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
-    // The deferred work of the task may still be running, using its coroutine frame and its request: keep them out of
-    // the stream before answering, so that nothing the response stores in the stream can destroy them.
+    // The deferred work of the task may still be running, using its coroutine frame and its request.
     orphanAsyncTask(streamState);
 #endif
-    const http::StatusCode status = sendInMemoryResponse(request, std::move(response));
-    // The 408 has no body: it does not wait for flow-control credit, and it ends the stream (a request body still
-    // received is then stopped with a NO_ERROR reset, see closeAnsweredStream()).
-    assert(!streamState.hasPendingSend());
-    onRequestCompleted(request, status);
-
-    it = closeAnsweredStream(it);
+    recycleRequest(streamState.request);
+    it = _streams.erase(it);
+    closeAnsweredStream(*pStream);
   }
 
   _connection.reclaimOutputBufferMemory();

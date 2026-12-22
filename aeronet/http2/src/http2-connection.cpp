@@ -6,14 +6,17 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <new>
 #include <span>
 #include <string_view>
 #include <utility>
 
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/chunk-buffer-pool.hpp"
 #include "aeronet/compiler-config.hpp"
 #include "aeronet/concatenated-headers.hpp"
 #include "aeronet/endian.hpp"
+#include "aeronet/hpack.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-headers-view.hpp"
 #include "aeronet/http-message-data.hpp"
@@ -32,7 +35,6 @@
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/reserved-headers.hpp"
-#include "aeronet/simple-charconv.hpp"
 #include "aeronet/sv-buffer.hpp"
 #include "aeronet/timedef.hpp"
 #include "aeronet/tracing/tracer.hpp"
@@ -84,10 +86,6 @@ constexpr bool IsResetForAnErrorOfThePeer(ErrorCode errorCode) noexcept {
 constexpr uint32_t kMinMaxFrameSize = 16384;     // Minimum allowed SETTINGS_MAX_FRAME_SIZE
 constexpr uint32_t kMaxMaxFrameSize = 16777215;  // Maximum allowed SETTINGS_MAX_FRAME_SIZE
 
-// Copying a small body beside its frame header lets one transport write cover a batch of
-// responses. Larger bodies keep their owned allocation and gather-write without a copy.
-constexpr uint32_t kMaxInlineDataFrameCopySize = 1024;
-
 // Minimum number of written blocks at the front of the output queue before they are erased (see onOutputWritten()).
 constexpr uint32_t kMinWrittenOutputBlocksToCompact = 16;
 
@@ -95,7 +93,7 @@ constexpr uint32_t kMinWrittenOutputBlocksToCompact = 16;
 // pending (see onOutputWritten()).
 constexpr std::size_t kMinWrittenOutputBufferBytesToCompact = 16UL * 1024;
 
-static_assert(kMaxInlineDataFrameCopySize <= kMinMaxFrameSize);
+static_assert(Http2Connection::kMaxInlineDataFrameCopySize <= kMinMaxFrameSize);
 
 // The first pending output bytes that cannot change anymore once a write was tried: when the socket would block,
 // OpenSSL keeps the record it encrypted, of at most 2^14 bytes (RFC 8446 §5.1), and reports its bytes as written by the
@@ -300,7 +298,25 @@ void Http2Connection::OutputBlock::consume(std::size_t bytesWritten) noexcept {
   }
 }
 
-void Http2Connection::OutputBlock::release() noexcept {
+bool Http2Connection::OutputBlock::copyPayload(std::size_t maxSize) noexcept {
+  assert(_kind == Kind::Data);
+  if (_payloadSize >= maxSize) {
+    return false;
+  }
+  try {
+    RawBytes copy(_pPayload, _payloadSize);
+    _pPayload = copy.data();
+    _owner = OwnerOf(std::move(copy));
+  } catch (const std::bad_alloc&) {
+    return false;
+  }
+  return true;
+}
+
+void Http2Connection::OutputBlock::release(ChunkBufferPool* pChunkBufferPool) noexcept {
+  if (pChunkBufferPool != nullptr) {
+    pChunkBufferPool->recycle(RawBytes(_owner.releaseBuffer()));
+  }
   _owner = {};
   _continuationHeaders = {};
 }
@@ -406,14 +422,14 @@ void Http2Connection::recordPriority(Http2Stream& stream, uint32_t streamDepende
       streamDependency = 0;
       break;
     }
-    const auto it = _streams.find(ancestorId);
-    if (it == _streams.end()) {
+    Http2Stream* pAncestor = _streams.find(ancestorId);
+    if (pAncestor == nullptr) {
       break;  // ancestor not tracked (idle or forgotten): the chain ends here
     }
     if (pNewParent == nullptr) {
-      pNewParent = &it->second;
+      pNewParent = pAncestor;
     }
-    ancestorId = it->second.streamDependency();
+    ancestorId = pAncestor->streamDependency();
   }
   stream.setPriority(streamDependency, weightMinusOne, exclusive);
 }
@@ -513,7 +529,7 @@ void Http2Connection::getPendingOutputFragments(StringViewBuffer& fragments) con
   fragments.setEnd(pSv);
 }
 
-void Http2Connection::onOutputWritten(std::size_t bytesWritten) {
+void Http2Connection::onOutputWritten(std::size_t bytesWritten, ChunkBufferPool* pChunkBufferPool) {
   assert(bytesWritten <= pendingOutputSize());
 
   _controlBlockIndex = kNoOutputBlock;
@@ -533,7 +549,7 @@ void Http2Connection::onOutputWritten(std::size_t bytesWritten) {
     _outputBlocksSize -= consumed;
     bytesWritten -= consumed;
     if (block.empty()) {
-      block.release();
+      block.release(pChunkBufferPool);
       ++_outputBlockReadPos;
     }
   }
@@ -764,32 +780,26 @@ void Http2Connection::sendClientPreface() {
 // Stream management
 // ============================
 
-Http2Stream* Http2Connection::getStream(uint32_t streamId) noexcept {
-  auto iter = _streams.find(streamId);
-  if (iter != _streams.end()) {
-    return &iter->second;
-  }
-  return nullptr;
-}
+Http2Stream* Http2Connection::getStream(uint32_t streamId) noexcept { return _streams.find(streamId); }
 
-void Http2Connection::closeStream(StreamsMap::iterator it, ErrorCode errorCode) {
-  assert(it->second.isClosed());
+void Http2Connection::closeStream(Http2Stream& stream, ErrorCode errorCode, bool notifySink) {
+  assert(stream.isClosed());
 
-  if (!it->second.markClosedNotified()) {
+  if (!stream.markClosedNotified()) {
     return;
   }
 
-  const uint32_t streamId = it->first;
+  const uint32_t streamId = stream.id();
 
   log::debug("Stream {} is now closed with error code {}", streamId, static_cast<uint32_t>(errorCode));
   if (errorCode != ErrorCode::NoError) {
-    it->second.setErrorCode(errorCode);
+    stream.setErrorCode(errorCode);
   }
   assert(_activeStreamCount != 0);
   --_activeStreamCount;
   recordStreamClosed(streamId, errorCode);
 
-  if (_pSink != nullptr) {
+  if (notifySink && _pSink != nullptr) {
     _pSink->onStreamClosed(streamId);
   }
 
@@ -810,9 +820,9 @@ void Http2Connection::pruneClosedStreams() {
   // while a frame was processed.
   const auto pruneEnd = _closedStreamsFifo.end() - kClosedStreamsMaxRetained;
   for (auto pos = _closedStreamsFifo.begin(); pos != pruneEnd; ++pos) {
-    const auto it = _streams.find(*pos);
-    assert(it != _streams.end() && it->second.isClosed());
-    _streams.erase(it);
+    Http2Stream* pStream = _streams.find(*pos);
+    assert(pStream != nullptr && pStream->isClosed());
+    _streams.erase(*pStream);
   }
   _closedStreamsFifo.erase(_closedStreamsFifo.begin(), pruneEnd);
 }
@@ -837,29 +847,26 @@ void Http2Connection::recordSkippedStreamIds(uint32_t streamId) {
 // Frame sending
 // ============================
 
-ErrorCode Http2Connection::prepareSendHeaders(uint32_t streamId, bool endStream) {
-  auto [it, inserted] =
-      _streams.try_emplace(streamId, streamId, _peerSettings.initialWindowSize, newStreamRecvWindow(streamId));
-  if (inserted) {
-    // Created new stream. A stream once closed, then forgotten, is never opened again (RFC 9113 §5.1.1): a response is
-    // sent on a stream of the peer that is still known.
-    assert(streamId > (isPeerStream(streamId) ? _lastPeerStreamId : _lastLocalStreamId));
-    if (!canCreateStreams()) {
-      _streams.erase(it);
-      return ErrorCode::RefusedStream;
-    }
-
-    ++_activeStreamCount;
-    recordStreamOpened(true);
-    if (!isPeerStream(streamId)) {
-      _lastLocalStreamId = std::max(_lastLocalStreamId, streamId);
-      _priorityFrameCount = 0;
-    }
+Http2Stream* Http2Connection::findOrOpenStream(uint32_t streamId) {
+  if (Http2Stream* pStream = _streams.find(streamId); pStream != nullptr) {
+    return pStream;
   }
-  Http2Stream* pStream = &it->second;
+  // A stream once closed, then forgotten, is never opened again (RFC 9113 §5.1.1): a response is sent on a stream of
+  // the peer that is still known.
+  assert(streamId > (isPeerStream(streamId) ? _lastPeerStreamId : _lastLocalStreamId));
+  if (!canCreateStreams()) {
+    return nullptr;
+  }
 
-  // Transition stream state
-  return pStream->onSendHeaders(endStream);
+  // Counted once open, which takes memory.
+  Http2Stream& stream = _streams.open(streamId, _peerSettings.initialWindowSize, newStreamRecvWindow(streamId));
+  ++_activeStreamCount;
+  recordStreamOpened(true);
+  if (!isPeerStream(streamId)) {
+    _lastLocalStreamId = std::max(_lastLocalStreamId, streamId);
+    _priorityFrameCount = 0;
+  }
+  return &stream;
 }
 
 namespace {
@@ -883,7 +890,11 @@ uint64_t EncodeRegularField(HpackEncoder& encoder, RawBytes& output, std::string
 ErrorCode Http2Connection::sendRequestHeaders(uint32_t streamId, http::Method method, bool isTlsRequest,
                                               std::string_view target, std::string_view authority,
                                               HeadersView headersView, bool endStream, std::string_view cookies) {
-  const ErrorCode err = prepareSendHeaders(streamId, endStream);
+  Http2Stream* pStream = findOrOpenStream(streamId);
+  if (pStream == nullptr) {
+    return ErrorCode::RefusedStream;
+  }
+  const ErrorCode err = pStream->onSendHeaders(endStream);
   if (err != ErrorCode::NoError) {
     return err;
   }
@@ -931,24 +942,35 @@ ErrorCode Http2Connection::sendRequestHeaders(uint32_t streamId, http::Method me
 }
 
 ErrorCode Http2Connection::sendHeaders(uint32_t streamId, http::StatusCode statusCode, HeadersView headersView,
-                                       bool endStream, const ConcatenatedHeaders* pGlobalHeaders) {
-  const ErrorCode err = prepareSendHeaders(streamId, endStream);
+                                       bool endStream, const ConcatenatedHeaders* pGlobalHeaders,
+                                       std::string_view date) {
+  Http2Stream* pStream = findOrOpenStream(streamId);
+  if (pStream == nullptr) {
+    return ErrorCode::RefusedStream;
+  }
+  return sendHeaders(*pStream, statusCode, headersView, endStream, pGlobalHeaders, date);
+}
+
+ErrorCode Http2Connection::sendHeaders(Http2Stream& stream, http::StatusCode statusCode, HeadersView headersView,
+                                       bool endStream, const ConcatenatedHeaders* pGlobalHeaders,
+                                       std::string_view date) {
+  const ErrorCode err = stream.onSendHeaders(endStream);
   if (err != ErrorCode::NoError) {
     return err;
   }
 
   const std::size_t blockPos = beginHeaderBlock(
-      headersView.size() + (pGlobalHeaders != nullptr ? pGlobalHeaders->fullSizeWithLastSep() : 0), 4UL);
+      headersView.size() + date.size() + (pGlobalHeaders != nullptr ? pGlobalHeaders->fullSizeWithLastSep() : 0), 4UL);
 
   assert(statusCode == 0 || (statusCode >= 100 && statusCode <= 999));
 
   uint64_t headerListSize = 0;
   if (statusCode >= 100) {
     // Encode :status pseudo-header first if present
-    char statusBuf[3];
-    writeStatusCode(statusBuf, statusCode);
-    const std::string_view statusStr(statusBuf, sizeof(statusBuf));
-    headerListSize += _hpackEncoder.encode(_outputBuffer, http::PseudoHeaderStatus, statusStr);
+    headerListSize += _hpackEncoder.encodeStatus(_outputBuffer, statusCode);
+  }
+  if (!date.empty()) {
+    headerListSize += _hpackEncoder.encodeDate(_outputBuffer, date);
   }
 
   for (const auto [name, value] : headersView) {
@@ -973,23 +995,19 @@ ErrorCode Http2Connection::sendHeaders(uint32_t streamId, http::StatusCode statu
     }
   }
 
-  finishHeaderBlock(streamId, endStream, blockPos, headerListSize);
+  finishHeaderBlock(stream.id(), endStream, blockPos, headerListSize);
 
   return ErrorCode::NoError;
 }
 
-ErrorCode Http2Connection::prepareSendData(uint32_t streamId, std::size_t dataSize, bool endStream) {
-  Http2Stream* pStream = getStream(streamId);
-  if (pStream == nullptr) [[unlikely]] {
-    return ErrorCode::ProtocolError;
-  }
-  if (!pStream->canSend()) {
+ErrorCode Http2Connection::prepareSendData(Http2Stream& stream, std::size_t dataSize, bool endStream) {
+  if (!stream.canSend()) {
     return ErrorCode::StreamClosed;
   }
   if (std::cmp_less(_connectionSendWindow, dataSize)) {
     return ErrorCode::FlowControlError;
   }
-  if (!pStream->consumeSendWindow(dataSize)) {
+  if (!stream.consumeSendWindow(dataSize)) {
     return ErrorCode::FlowControlError;
   }
 
@@ -997,7 +1015,7 @@ ErrorCode Http2Connection::prepareSendData(uint32_t streamId, std::size_t dataSi
   _outputHoldsData = _outputHoldsData || dataSize != 0;
 
   // canSend() above ensures the stream is Open or HalfClosedRemote, which are exactly the states onSendData() handles.
-  const ErrorCode err = pStream->onSendData(endStream);
+  const ErrorCode err = stream.onSendData(endStream);
   assert(err == ErrorCode::NoError);
 
   recordFrame(true, FrameType::Data, dataSize,
@@ -1007,26 +1025,46 @@ ErrorCode Http2Connection::prepareSendData(uint32_t streamId, std::size_t dataSi
 }
 
 ErrorCode Http2Connection::sendData(uint32_t streamId, std::span<const std::byte> data, bool endStream) {
-  const ErrorCode err = prepareSendData(streamId, data.size(), endStream);
+  Http2Stream* pStream = _streams.find(streamId);
+  return pStream == nullptr ? ErrorCode::ProtocolError : sendData(*pStream, data, endStream);
+}
+
+ErrorCode Http2Connection::sendData(uint32_t streamId, HttpMessageData&& owner, std::span<const std::byte> data,
+                                    bool endStream) {
+  Http2Stream* pStream = _streams.find(streamId);
+  return pStream == nullptr ? ErrorCode::ProtocolError : sendData(*pStream, std::move(owner), data, endStream);
+}
+
+ErrorCode Http2Connection::sendData(uint32_t streamId, RawBytes&& owner, std::size_t dataOffset, std::size_t dataSize,
+                                    bool endStream) {
+  Http2Stream* pStream = _streams.find(streamId);
+  return pStream == nullptr ? ErrorCode::ProtocolError
+                            : sendData(*pStream, std::move(owner), dataOffset, dataSize, endStream);
+}
+
+ErrorCode Http2Connection::sendData(Http2Stream& stream, std::span<const std::byte> data, bool endStream) {
+  const ErrorCode err = prepareSendData(stream, data.size(), endStream);
   if (err != ErrorCode::NoError) {
     return err;
   }
 
   if (data.size() <= kMaxInlineDataFrameCopySize) {
     std::byte* pData =
-        PrepareDataFrameGetStartPtr(_outputBuffer, streamId, static_cast<uint32_t>(data.size()), endStream);
-    Copy(data.data(), data.size(), pData);
+        PrepareDataFrameGetStartPtr(_outputBuffer, stream.id(), static_cast<uint32_t>(data.size()), endStream);
+    if (pData != data.data()) {
+      Copy(data.data(), data.size(), pData);
+    }
   } else {
     RawBytes copy(data);
     const std::span<const std::byte> copiedData(copy.data(), copy.size());
-    queueDataBlock(OwnerOf(std::move(copy)), copiedData, streamId, endStream);
+    queueDataBlock(OwnerOf(std::move(copy)), copiedData, stream.id(), endStream);
   }
   return ErrorCode::NoError;
 }
 
-ErrorCode Http2Connection::sendData(uint32_t streamId, HttpMessageData&& owner, std::span<const std::byte> data,
+ErrorCode Http2Connection::sendData(Http2Stream& stream, HttpMessageData&& owner, std::span<const std::byte> data,
                                     bool endStream) {
-  const ErrorCode err = prepareSendData(streamId, data.size(), endStream);
+  const ErrorCode err = prepareSendData(stream, data.size(), endStream);
   if (err != ErrorCode::NoError) {
     return err;
   }
@@ -1034,25 +1072,49 @@ ErrorCode Http2Connection::sendData(uint32_t streamId, HttpMessageData&& owner, 
   assert(!data.empty());
   if (data.size() <= kMaxInlineDataFrameCopySize) {
     std::byte* pData =
-        PrepareDataFrameGetStartPtr(_outputBuffer, streamId, static_cast<uint32_t>(data.size()), endStream);
+        PrepareDataFrameGetStartPtr(_outputBuffer, stream.id(), static_cast<uint32_t>(data.size()), endStream);
     Copy(data.data(), data.size(), pData);
   } else {
-    queueDataBlock(std::move(owner), data, streamId, endStream);
+    queueDataBlock(std::move(owner), data, stream.id(), endStream);
   }
   return ErrorCode::NoError;
 }
 
-ErrorCode Http2Connection::sendData(uint32_t streamId, RawBytes&& owner, std::size_t dataOffset, std::size_t dataSize,
+ErrorCode Http2Connection::sendData(Http2Stream& stream, RawBytes&& owner, std::size_t dataOffset, std::size_t dataSize,
                                     bool endStream) {
   assert(dataOffset <= owner.size());
   assert(dataSize <= owner.size() - dataOffset);
   const std::span<const std::byte> data(owner.data() + dataOffset, dataSize);
-  return sendData(streamId, OwnerOf(std::move(owner)), data, endStream);
+  return sendData(stream, OwnerOf(std::move(owner)), data, endStream);
+}
+
+std::byte* Http2Connection::nextInlineDataPayload(std::size_t dataSize) {
+  assert(dataSize <= kMaxInlineDataFrameCopySize);
+  _outputBuffer.ensureAvailableCapacityExponential(FrameHeader::kSize + dataSize);
+  return _outputBuffer.data() + _outputBuffer.size() + FrameHeader::kSize;
+}
+
+void Http2Connection::retainUntilWritten(HttpMessageData&& owner, std::span<const std::byte> sentData) noexcept {
+  // Only the frames count toward the limits of the output: a client resetting its streams without reading could
+  // otherwise make it retain far more memory, in bodies of which it only gets the first bytes.
+  const std::size_t maxCopySize = owner.retainedSize() / 2U;
+  // The last block of this memory is released after the other ones.
+  for (auto blockIndex = _outputBlocks.size(); blockIndex != _outputBlockReadPos; --blockIndex) {
+    OutputBlock& block = _outputBlocks[blockIndex - 1U];
+    if (block.isPayloadIn(sentData) && !block.copyPayload(maxCopySize)) {
+      block.setOwner(std::move(owner));
+      return;
+    }
+  }
 }
 
 [[nodiscard]] std::pair<std::byte*, ErrorCode> Http2Connection::sendDataInline(uint32_t streamId, std::size_t dataSize,
                                                                                bool endStream) {
-  const ErrorCode err = prepareSendData(streamId, dataSize, endStream);
+  Http2Stream* pStream = _streams.find(streamId);
+  if (pStream == nullptr) [[unlikely]] {
+    return {nullptr, ErrorCode::ProtocolError};
+  }
+  const ErrorCode err = prepareSendData(*pStream, dataSize, endStream);
   if (err != ErrorCode::NoError) {
     return {nullptr, err};
   }
@@ -1064,12 +1126,12 @@ ErrorCode Http2Connection::sendData(uint32_t streamId, RawBytes&& owner, std::si
 void Http2Connection::sendRstStream(uint32_t streamId, ErrorCode errorCode) {
   // A stream is reset while it is known: once closed, then forgotten, no frame other than PRIORITY can be sent on it
   // (RFC 9113 §5.1).
-  const auto it = _streams.find(streamId);
-  assert(it != _streams.end());
-  if (it->second.isClosed()) [[unlikely]] {
+  Http2Stream* pStream = _streams.find(streamId);
+  assert(pStream != nullptr);
+  if (pStream->isClosed()) [[unlikely]] {
     // Closed through the send path (END_STREAM sent while half-closed remote), or reset already: nothing to reset, and
     // the sink is told only once that the stream closed.
-    closeStream(it);
+    closeStream(*pStream);
     return;
   }
 
@@ -1079,9 +1141,9 @@ void Http2Connection::sendRstStream(uint32_t streamId, ErrorCode errorCode) {
     ++_nbPeerStreamsReset;
   }
 
-  it->second.onSendRstStream();
-  it->second.setErrorCode(errorCode);
-  closeStream(it, errorCode);
+  pStream->onSendRstStream();
+  pStream->setErrorCode(errorCode);
+  closeStream(*pStream, errorCode);
   if (_pSink != nullptr) {
     _pSink->onStreamReset(streamId, errorCode, /*byPeer=*/false);
   }
@@ -1127,11 +1189,19 @@ uint32_t Http2Connection::newStreamRecvWindow(uint32_t streamId) const noexcept 
 }
 
 bool Http2Connection::finalizeSendClosedStream(uint32_t streamId) {
-  const auto it = _streams.find(streamId);
-  if (it == _streams.end() || !it->second.isClosed()) {
+  Http2Stream* pStream = _streams.find(streamId);
+  if (pStream == nullptr || !pStream->isClosed()) {
     return false;
   }
-  closeStream(it);
+  closeStream(*pStream);
+  return true;
+}
+
+bool Http2Connection::finalizeAnsweredStream(Http2Stream& stream) {
+  if (!stream.isClosed()) {
+    return false;
+  }
+  closeStream(stream, ErrorCode::NoError, /*notifySink=*/false);
   return true;
 }
 
@@ -1308,8 +1378,8 @@ Http2Connection::ProcessResult Http2Connection::handleDataFrame(FrameHeader head
   }
   _connectionRecvWindow -= payloadSize;
 
-  const auto it = _streams.find(streamId);
-  if (it == _streams.end()) {
+  Http2Stream* pStream = _streams.find(streamId);
+  if (pStream == nullptr) {
     // RFC 9113 §5.1: DATA on an idle stream is a connection error.
     if (isIdleStream(streamId)) [[unlikely]] {
       return connectionError(ErrorCode::ProtocolError, ErrorMsg::DATAOnIdleStream);
@@ -1319,9 +1389,10 @@ Http2Connection::ProcessResult Http2Connection::handleDataFrame(FrameHeader head
     return ProcessResult{ProcessResult::Action::Continue};
   }
 
-  if (!it->second.canReceive()) {
+  Http2Stream& stream = *pStream;
+  if (!stream.canReceive()) {
     replenishConnectionRecvWindow();
-    if (it->second.isClosed()) {
+    if (stream.isClosed()) {
       // Sent before the peer received our RST_STREAM, or after the stream closed: ignored, no frame other than PRIORITY
       // being sent on a closed stream (RFC 9113 §5.1).
       return ProcessResult{ProcessResult::Action::Continue};
@@ -1329,28 +1400,27 @@ Http2Connection::ProcessResult Http2Connection::handleDataFrame(FrameHeader head
     return streamError(streamId, ErrorCode::StreamClosed, ErrorMsg::DATAOnClosedStream);
   }
 
-  if (!it->second.consumeRecvWindow(static_cast<uint32_t>(payloadSize))) {
+  if (!stream.consumeRecvWindow(static_cast<uint32_t>(payloadSize))) {
     replenishConnectionRecvWindow();  // The discarded frame still consumed connection-level credit.
     return streamError(streamId, ErrorCode::FlowControlError, ErrorMsg::StreamFlowControlExceeded);
   }
 
   // canReceive() above already ensures the stream is Open or HalfClosedLocal,
   // which are exactly the states onRecvData() handles — so this cannot fail.
-  [[maybe_unused]] ErrorCode err = it->second.onRecvData(endStream);
+  [[maybe_unused]] ErrorCode err = stream.onRecvData(endStream);
   assert(err == ErrorCode::NoError);
 
   // Invoke callback
   if (_pSink != nullptr) {
     _pSink->onData(streamId, frame.data, endStream);
-    // The streams the callback closed are pruned after the frame: 'it' is still valid.
-    assert(it == _streams.find(streamId));
+    // The streams the callback closed are pruned after the frame: 'stream' is still valid.
+    assert(&stream == _streams.find(streamId));
 
     // Replenish a receive window only after half its configured credit has been consumed. Restoring the
     // full credit at once keeps large transfers moving while avoiding two tiny WINDOW_UPDATE frames for
     // every DATA frame. A stream-level update is useless after END_STREAM, or for a stream whose window is held or
     // that the callback reset, but connection-level credit is retained for later streams on the same connection.
     if (payloadSize > 0) {
-      Http2Stream& stream = it->second;
       if (!endStream && !stream.recvWindowHeld()) {
         replenishStreamRecvWindow(stream);
       }
@@ -1359,8 +1429,8 @@ Http2Connection::ProcessResult Http2Connection::handleDataFrame(FrameHeader head
     }
   }
 
-  if (endStream && it->second.isClosed()) {
-    closeStream(it);
+  if (endStream && stream.isClosed()) {
+    closeStream(stream);
   }
 
   return ProcessResult{ProcessResult::Action::Continue};
@@ -1422,14 +1492,12 @@ Http2Connection::ProcessResult Http2Connection::handleHeadersFrame(FrameHeader h
   }
 
   // Get or create stream
-  auto [it, inserted] =
-      _streams.try_emplace(streamId, streamId, _peerSettings.initialWindowSize, newStreamRecvWindow(streamId));
-  if (inserted) {
+  Http2Stream* pStream = _streams.find(streamId);
+  if (pStream == nullptr) {
     // Only a client opens streams with HEADERS (a server would push them, which is disabled), with odd and increasing
     // ids, and not after the GOAWAY of this endpoint.
     if (!_isServer || !isPeerStream(streamId) || streamId <= _lastPeerStreamId || _state == ConnectionState::GoAwaySent)
         [[unlikely]] {
-      _streams.erase(it);
       return handleHeadersOnUnknownStream(header, frame);
     }
 
@@ -1437,23 +1505,23 @@ Http2Connection::ProcessResult Http2Connection::handleHeadersFrame(FrameHeader h
     // frames and those made by a handler outside frame processing (see Http2Config::maxResetStreams).
     if (_nbPeerStreamsReset >= _localSettings.maxResetStreams && 2U * _nbPeerStreamsReset > _nbPeerStreamsOpened)
         [[unlikely]] {
-      _streams.erase(it);
       return connectionError(ErrorCode::EnhanceYourCalm, ErrorMsg::TooManyResetStreams);
     }
+    pStream = &_streams.open(streamId, _peerSettings.initialWindowSize, newStreamRecvWindow(streamId));
     admitPeerStream(streamId);
-    assert(it == _streams.find(streamId));
+    assert(pStream == _streams.find(streamId));
   }
 
   // Handle priority if present
   if (header.hasFlag(FrameFlags::HeadersPriority)) {
     if (streamDependency != streamId) [[likely]] {
-      recordPriority(it->second, streamDependency, frame.weightMinusOne, frame.exclusive);
-    } else if (!it->second.isClosed()) {
+      recordPriority(*pStream, streamDependency, frame.weightMinusOne, frame.exclusive);
+    } else if (!pStream->isClosed()) {
       // A stream cannot depend on itself: a stream error (RFC 7540 §5.3.1), on the stream that this frame opened if
       // needed, a RST_STREAM being forbidden on an idle one (RFC 9113 §6.4). As for a refused stream, its field block
       // is decoded below, which keeps the HPACK dynamic table in sync (§4.3).
       sendRstStream(streamId, ErrorCode::ProtocolError);
-      assert(it == _streams.find(streamId));
+      assert(pStream == _streams.find(streamId));
     }
   }
 
@@ -1462,7 +1530,7 @@ Http2Connection::ProcessResult Http2Connection::handleHeadersFrame(FrameHeader h
   if (!header.hasFlag(FrameFlags::HeadersEndHeaders)) {
     return startFieldBlock(streamId, headerBlockFragment, endStream);
   }
-  return processFieldBlock(it, headerBlockFragment, endStream);
+  return processFieldBlock(*pStream, headerBlockFragment, endStream);
 }
 
 Http2Connection::ProcessResult Http2Connection::handleHeadersOnUnknownStream(FrameHeader header,
@@ -1554,26 +1622,26 @@ Http2Connection::ProcessResult Http2Connection::handleRstStreamFrame(FrameHeader
     return connectionError(ErrorCode::FrameSizeError, ErrorMsg::InvalidRST_STREAMFrame);
   }
 
-  auto it = _streams.find(streamId);
-  if (it == _streams.end()) {
+  Http2Stream* pStream = _streams.find(streamId);
+  if (pStream == nullptr) {
     // RFC 9113 §6.4: a RST_STREAM on an idle stream is a connection error. On a closed stream, it is ignored.
     if (isIdleStream(streamId)) [[unlikely]] {
       return connectionError(ErrorCode::ProtocolError, ErrorMsg::RST_STREAMOnIdleStream);
     }
     return ProcessResult{ProcessResult::Action::Continue};
   }
-  if (it->second.isClosed()) {
+  if (pStream->isClosed()) {
     // Reset by this endpoint, or closed by the END_STREAM of both: the RST_STREAM the peer sent meanwhile is ignored
     // (RFC 9113 §5.1). The closing of a stream closed through the send path is notified, without a reset.
-    closeStream(it);
+    closeStream(*pStream);
     return ProcessResult{ProcessResult::Action::Continue};
   }
   if (isPeerStream(streamId)) {
     ++_nbPeerStreamsReset;
   }
-  it->second.onRecvRstStream();
-  it->second.setErrorCode(frame.errorCode);
-  closeStream(it, frame.errorCode);
+  pStream->onRecvRstStream();
+  pStream->setErrorCode(frame.errorCode);
+  closeStream(*pStream, frame.errorCode);
   if (_pSink != nullptr) {
     _pSink->onStreamReset(streamId, frame.errorCode, /*byPeer=*/true);
   }
@@ -1625,9 +1693,9 @@ Http2Connection::ProcessResult Http2Connection::handleSettingsAck(std::span<cons
 
   if (!std::exchange(_settingsAcked, true) && _localSettings.initialWindowSize < kDefaultInitialWindowSize) {
     const uint32_t reduction = kDefaultInitialWindowSize - _localSettings.initialWindowSize;
-    for (auto& [id, stream] : _streams) {
-      if (!isPeerStream(id)) {
-        continue;  // Started from the configured window (see newStreamRecvWindow())
+    _streams.forEach([this, reduction](Http2Stream& stream) {
+      if (!isPeerStream(stream.id())) {
+        return;  // Started from the configured window (see newStreamRecvWindow())
       }
       // As the peer did on receiving the SETTINGS (RFC 9113 §6.9.2). The window of a stream it already sent more than
       // the new size on is negative: without credit from us, it could not send anything anymore.
@@ -1635,7 +1703,7 @@ Http2Connection::ProcessResult Http2Connection::handleSettingsAck(std::span<cons
       if (!stream.recvWindowHeld()) {
         replenishStreamRecvWindow(stream);
       }
-    }
+    });
   }
 
   return ProcessResult{ProcessResult::Action::Continue};
@@ -1699,16 +1767,16 @@ Http2Connection::ProcessResult Http2Connection::applyPeerSettingsEntries(std::sp
 }
 
 Http2Connection::ProcessResult Http2Connection::applyPeerInitialWindowSize(uint32_t initialWindowSize) {
-  for (auto& [id, stream] : _streams) {
+  ErrorCode err = ErrorCode::NoError;
+  _streams.forEach([initialWindowSize, &err](Http2Stream& stream) {
     // A closed stream, retained for its late frames, has no window anymore (RFC 9113 §6.9.2): whatever credit the peer
     // granted on it cannot overflow.
-    if (stream.isClosed()) {
-      continue;
+    if (err == ErrorCode::NoError && !stream.isClosed()) {
+      err = stream.updateInitialWindowSize(initialWindowSize);
     }
-    const ErrorCode err = stream.updateInitialWindowSize(initialWindowSize);
-    if (err != ErrorCode::NoError) {
-      return connectionError(err, ErrorMsg::WindowSizeUpdateOverflow);
-    }
+  });
+  if (err != ErrorCode::NoError) {
+    return connectionError(err, ErrorMsg::WindowSizeUpdateOverflow);
   }
   _peerSettings.initialWindowSize = initialWindowSize;
   return ProcessResult{ProcessResult::Action::Continue};
@@ -1840,10 +1908,10 @@ Http2Connection::ProcessResult Http2Connection::handleContinuationFrame(FrameHea
 
   // An unknown stream when its HEADERS frame was ignored (see handleHeadersOnUnknownStream()), or when it was reset and
   // pruned meanwhile: its field block is only decoded.
-  const auto it = _streams.find(streamId);
+  Http2Stream* pStream = _streams.find(streamId);
   const std::span<const std::byte> headerBlock(_headerBlockBuffer);
-  const ProcessResult res =
-      it == _streams.end() ? discardFieldBlock(headerBlock) : processFieldBlock(it, headerBlock, _headerBlockEndStream);
+  const ProcessResult res = pStream == nullptr ? discardFieldBlock(headerBlock)
+                                               : processFieldBlock(*pStream, headerBlock, _headerBlockEndStream);
   _headerBlockBuffer.clear();
   return res;
 }
@@ -1911,15 +1979,15 @@ Http2Connection::ProcessResult Http2Connection::discardFieldBlock(std::span<cons
   return ProcessResult{ProcessResult::Action::Continue};
 }
 
-Http2Connection::ProcessResult Http2Connection::processFieldBlock(StreamsMap::iterator it,
+Http2Connection::ProcessResult Http2Connection::processFieldBlock(Http2Stream& stream,
                                                                   std::span<const std::byte> headerBlock,
                                                                   bool endStream) {
-  if (it->second.isClosed()) {
+  if (stream.isClosed()) {
     return discardFieldBlock(headerBlock);
   }
 
-  const uint32_t streamId = it->first;
-  const ErrorCode err = it->second.onRecvHeaders(endStream);
+  const uint32_t streamId = stream.id();
+  const ErrorCode err = stream.onRecvHeaders(endStream);
   if (err != ErrorCode::NoError) [[unlikely]] {
     // A field block the stream cannot accept is decoded all the same: the peer encoded it with the HPACK dynamic table
     // of the connection, which its next field blocks refer to (RFC 9113 §4.3).
@@ -1935,11 +2003,11 @@ Http2Connection::ProcessResult Http2Connection::processFieldBlock(StreamsMap::it
     if (decodeErr == ErrorCode::CompressionError) {
       return connectionError(decodeErr, ErrorMsg::HPACKDecodingFailed);
     }
-    if (it->second.isClosed()) {
+    if (stream.isClosed()) {
       // The END_STREAM of this rejected field block closed the stream (a response to a complete request, or trailers
       // after a complete response): no RST_STREAM can be sent on it anymore (RFC 9113 §5.1), but the sink learns that
       // the message failed, as if it was reset. The reset below then sends nothing.
-      closeStream(it, decodeErr);
+      closeStream(stream, decodeErr);
       if (_pSink != nullptr) {
         _pSink->onStreamReset(streamId, decodeErr, /*byPeer=*/false);
       }
@@ -1953,9 +2021,9 @@ Http2Connection::ProcessResult Http2Connection::processFieldBlock(StreamsMap::it
   }
 
   // The sink may have closed streams (this one with its response, for instance): they are pruned after the frame.
-  assert(it == _streams.find(streamId));
-  if (endStream && it->second.isClosed()) {
-    closeStream(it);
+  assert(&stream == _streams.find(streamId));
+  if (endStream && stream.isClosed()) {
+    closeStream(stream);
   }
 
   return ProcessResult{ProcessResult::Action::Continue};

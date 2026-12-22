@@ -7,8 +7,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <iterator>
 #include <limits>
 #include <memory>
+#include <new>
 #include <random>
 #include <span>
 #include <string>
@@ -19,9 +22,11 @@
 #include "aeronet/hpack-model.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-header-view.hpp"
+#include "aeronet/http-status-code.hpp"
 #include "aeronet/is-header-whitespace.hpp"
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/sv-to-sv-map.hpp"
+#include "aeronet/sys-test-support.hpp"
 #include "aeronet/time-constants.hpp"
 #include "aeronet/timedef.hpp"
 #include "aeronet/timestring.hpp"
@@ -40,6 +45,9 @@ struct HpackEncoderTestAccess {
     const auto nameHash = CityHash{}(name);
     encoder._dynamicIndex[HpackEncoder::dynamicNameHash(nameHash)] = encoder._newestDynamicSerial - tableIdx;
   }
+
+  // The index in the dynamic table where encodeDate() looks for the date first.
+  static uint32_t dateIndex(const HpackEncoder& encoder) { return encoder._nbAdded - encoder._dateMemo; }
 };
 
 namespace {
@@ -162,6 +170,133 @@ TEST(HpackDynamicTable, AddWithTheNameOfTheEvictedEntry) {
     EXPECT_EQ(table[1].name(), "x-newer");
     EXPECT_EQ(table.currentSizeBytes(), 139U + 8U + valueSize + 32U);
   }
+}
+
+// Same entries as a list of strings, whatever the sizes of the entries (empty names and values included), the changes
+// of the size of the table and the names taken from its entries, evicted by the addition or not: the strings are kept
+// in a circular buffer, which must not grow beyond twice the size of the table.
+TEST(HpackDynamicTable, SameAsReference) {
+  std::mt19937 rng(42);  // NOLINT(bugprone-random-generator-seed)
+  const auto randomString = [&rng](std::size_t maxSize) {
+    std::string str(rng() % (maxSize + 1U), '\0');
+    std::ranges::generate(str, [&rng] { return static_cast<char>('a' + (rng() % 26U)); });
+    return str;
+  };
+  for (const std::size_t maxStringSize : {0U, 3U, 40U, 300U}) {
+    std::deque<std::pair<std::string, std::string>> reference;
+    std::size_t referenceSize = 0;
+    uint32_t maxSize = 1000;
+    const auto evictUntil = [&reference, &referenceSize](std::size_t size) {
+      while (referenceSize > size) {
+        referenceSize -= reference.back().first.size() + reference.back().second.size() + 32U;
+        reference.pop_back();
+      }
+    };
+
+    HpackDynamicTable table(maxSize);
+    for (int step = 0; step < 3000; ++step) {
+      if (rng() % 100U == 0) {
+        maxSize = rng() % 3U == 0 ? 0U : static_cast<uint32_t>(rng() % 5000U);
+        table.setMaxSize(maxSize);
+        evictUntil(maxSize);
+      } else if (rng() % 500U == 0) {
+        table.clear();
+        evictUntil(0);
+      } else {
+        const std::string value = randomString(maxStringSize);
+        const bool nameOfAnEntry = !reference.empty() && rng() % 2U == 0;
+        const auto entryIdx = nameOfAnEntry ? static_cast<uint32_t>(rng() % reference.size()) : 0U;
+        std::string name = nameOfAnEntry ? reference[entryIdx].first : randomString(maxStringSize);
+        const std::size_t entrySize = name.size() + value.size() + 32U;
+        const bool added = table.add(nameOfAnEntry ? table[entryIdx].name() : std::string_view(name), value);
+        ASSERT_EQ(added, entrySize <= maxSize);
+        evictUntil(added ? maxSize - entrySize : 0U);
+        if (added) {
+          reference.emplace_front(std::move(name), value);
+          referenceSize += entrySize;
+        }
+      }
+
+      ASSERT_EQ(table.entryCount(), reference.size());
+      ASSERT_EQ(table.currentSizeBytes(), referenceSize);
+      ASSERT_LE(table.stringsCapacity(), 4U * maxSize);
+      for (uint32_t idx = 0; idx < table.entryCount(); ++idx) {
+        ASSERT_EQ(table[idx].name(), reference[idx].first);
+        ASSERT_EQ(table[idx].value(), reference[idx].second);
+        // A null view would mean that the field is absent (see DecodedHeaders::field()).
+        ASSERT_NE(table[idx].value().data(), nullptr);
+      }
+    }
+  }
+}
+
+// Once full, the table reuses its memory.
+TEST(HpackDynamicTable, FullTableDoesNotAllocate) {
+  HpackDynamicTable table(4096);
+  const auto add = [&table](std::size_t idx) {
+    ASSERT_TRUE(table.add("x-name-" + std::to_string(idx % 7U), std::string(idx % 50U, 'v')));
+  };
+  std::size_t idx = 0;
+  for (; idx < 1000; ++idx) {
+    add(idx);
+  }
+  const std::size_t capacity = table.stringsCapacity();
+  for (; idx < 10000; ++idx) {
+    add(idx);
+    ASSERT_EQ(table.stringsCapacity(), capacity);
+  }
+}
+
+// The memory of a table that the peer, or the configuration, reduces is released.
+TEST(HpackDynamicTable, SetMaxSizeReleasesMemory) {
+  HpackDynamicTable table(1U << 16U);
+  EXPECT_EQ(table.stringsCapacity(), 0U);
+  for (std::size_t idx = 0; idx < 1000; ++idx) {
+    ASSERT_TRUE(table.add("x-name", std::string(100, static_cast<char>('a' + (idx % 26U)))));
+  }
+  EXPECT_GT(table.stringsCapacity(), 40000U);
+
+  table.setMaxSize(1000);
+  EXPECT_LE(table.stringsCapacity(), 2000U);
+  ASSERT_EQ(table.entryCount(), 7U);
+  for (uint32_t idx = 0; idx < table.entryCount(); ++idx) {
+    EXPECT_EQ(table[idx].name(), "x-name");
+    EXPECT_EQ(table[idx].value(), std::string(100, static_cast<char>('a' + ((999U - idx) % 26U))));
+  }
+
+  table.setMaxSize(0);
+  EXPECT_EQ(table.stringsCapacity(), 0U);
+
+#if AERONET_WANT_MALLOC_OVERRIDES
+  // The array of the entries as well: the next entry allocates it, after the buffer of its strings.
+  table.setMaxSize(1000);
+  test::FailNextMalloc(1, 1);
+  EXPECT_THROW(table.add("x-name", "value"), std::bad_alloc);
+  test::ResetToSysMalloc();
+  EXPECT_TRUE(table.add("x-name", "value"));
+  EXPECT_EQ(table[0].value(), "value");
+#endif
+}
+
+// A header block may start with many size updates, each a bit smaller: they do not move the strings each time.
+TEST(HpackDynamicTable, SlightReductionsOfMaxSizeKeepTheMemory) {
+  static constexpr uint32_t kMaxSize = 1U << 16U;
+  HpackDynamicTable table(kMaxSize);
+  for (int idx = 0; idx < 1000; ++idx) {
+    ASSERT_TRUE(table.add("x-name", std::string(100, 'v')));
+  }
+  std::size_t capacity = table.stringsCapacity();
+  uint32_t nbMoves = 0;
+  for (uint32_t maxSize = kMaxSize; maxSize >= 1000U; --maxSize) {
+    table.setMaxSize(maxSize);
+    ASSERT_LE(table.stringsCapacity(), 4U * maxSize);
+    if (table.stringsCapacity() != capacity) {
+      capacity = table.stringsCapacity();
+      ++nbMoves;
+    }
+  }
+  EXPECT_GT(nbMoves, 0U);
+  EXPECT_LE(nbMoves, 6U);  // at least halved each time
 }
 
 TEST(HpackDynamicTable, SetMaxSize) {
@@ -1774,33 +1909,25 @@ TEST(HpackEncoder, LargeDynamicTableIndexResetsBelowActivationThreshold) {
   EXPECT_EQ(result.index, 62U);
 }
 
-TEST(HpackEncoder, CopiesAndMovesLargeDynamicTableIndex) {
+TEST(HpackEncoder, MovesLargeDynamicTableIndex) {
   HpackEncoder encoder(65536, 65536);
   RawBytes output;
   for (std::size_t idx = 0; idx < 140U; ++idx) {
     const auto suffix = std::to_string(idx);
-    encoder.encode(output, "x-copy-" + suffix, "value-" + suffix);
+    encoder.encode(output, "x-move-" + suffix, "value-" + suffix);
   }
 
-  HpackEncoder copied(encoder);
-  EXPECT_EQ(copied.findHeader("x-copy-0", "value-0").match, HpackLookupResult::Match::Full);
-
-  HpackEncoder copyAssigned(4096, 4096);
-  copyAssigned = encoder;
-  EXPECT_EQ(copyAssigned.findHeader("x-copy-139", "value-139").index, 62U);
-
-  HpackEncoder moved(std::move(copied));
-  EXPECT_EQ(moved.findHeader("x-copy-0", "value-0").match, HpackLookupResult::Match::Full);
+  HpackEncoder moved(std::move(encoder));
+  EXPECT_EQ(moved.findHeader("x-move-0", "value-0").match, HpackLookupResult::Match::Full);
+  EXPECT_EQ(moved.findHeader("x-move-139", "value-139").index, 62U);
 
   HpackEncoder moveAssigned(4096, 4096);
-  moveAssigned = std::move(copyAssigned);
-  EXPECT_EQ(moveAssigned.findHeader("x-copy-139", "value-139").index, 62U);
+  moveAssigned = std::move(moved);
+  EXPECT_EQ(moveAssigned.findHeader("x-move-0", "value-0").match, HpackLookupResult::Match::Full);
+  EXPECT_EQ(moveAssigned.findHeader("x-move-139", "value-139").index, 62U);
 
-  HpackEncoder small(4096, 4096);
-  HpackEncoder smallCopy(small);
-  copyAssigned = small;
-  EXPECT_EQ(smallCopy.findHeader("x-copy-0", "value-0").match, HpackLookupResult::Match::None);
-  EXPECT_EQ(copyAssigned.findHeader("x-copy-0", "value-0").match, HpackLookupResult::Match::None);
+  moveAssigned = HpackEncoder(4096, 4096);
+  EXPECT_EQ(moveAssigned.findHeader("x-move-0", "value-0").match, HpackLookupResult::Match::None);
 }
 
 TEST(HpackEncoder, EncodeDynamicTableSizeUpdate) {
@@ -2693,6 +2820,94 @@ TEST(HpackDynamicTable, KeepsTheTagOfEachEntry) {
   EXPECT_EQ(table.tag(0), 63U);
 }
 
+// The fields that the server looks for in each request are recorded while decoding, however they are represented: their
+// value is the one that the map of the headers has.
+TEST(HpackDecoder, RecordedFieldsAreTheOnesOfTheHeaders) {
+  static constexpr struct {
+    RecordedField field;
+    std::string_view name;
+    std::string_view value;
+    std::string_view secondValue;  // of a repeated field, merged with the first one. Empty if it cannot be repeated
+    std::string_view mergedValue;
+  } kFields[]{
+      {RecordedField::AcceptEncoding, "accept-encoding", "gzip", "br", "gzip,br"},
+      {RecordedField::ContentLength, "content-length", "12", "", ""},
+      {RecordedField::Expect, "expect", "100-continue", "", ""},
+      {RecordedField::Host, "host", "example.com", "", ""},
+  };
+  static_assert(std::size(kFields) == kNbRecordedFields);
+
+  for (const auto& tested : kFields) {
+    HpackEncoder encoder(4096, 4096);
+    auto decoder = CreateHpackDecoder();
+    const auto expectField = [&](const RawBytes& block, std::string_view expectedValue) {
+      const auto result = decoder.decode(block);
+      ASSERT_TRUE(result.isSuccess()) << tested.name;
+      DecodedHeaders& decoded = result.decodedHeaders;
+      // Taken over, as the server does.
+      SvToSvMap headers;
+      headers.swap(decoded.headers);
+      ASSERT_TRUE(headers.contains(tested.name));
+      EXPECT_EQ(headers.at(tested.name), expectedValue);
+      for (const auto& [field, name, value, secondValue, mergedValue] : kFields) {
+        const bool present = field == tested.field;
+        EXPECT_EQ(decoded.hasField(field), present) << name;
+        EXPECT_EQ(decoded.field(field), present ? expectedValue : std::string_view{}) << name;
+      }
+    };
+
+    // Literal name, then name of the static table, then entry of the dynamic table.
+    vector<uint8_t> literalName{0x00};
+    AppendInteger(literalName, 0x00, 7, tested.name.size());
+    literalName.insert(literalName.end(), tested.name.begin(), tested.name.end());
+    AppendInteger(literalName, 0x00, 7, tested.value.size());
+    literalName.insert(literalName.end(), tested.value.begin(), tested.value.end());
+    RawBytes block(AsBytes(literalName));
+    expectField(block, tested.value);
+    for (int round = 0; round < 2; ++round) {
+      block.clear();
+      encoder.encode(block, "x-before", "1");
+      encoder.encode(block, tested.name, tested.value, HpackEncoder::IndexingMode::Indexed);
+      encoder.encode(block, "x-after", "2");
+      expectField(block, tested.value);
+    }
+    EXPECT_LE(block.size(), 3U);
+
+    // Present, but empty.
+    for (int round = 0; round < 2; ++round) {
+      block.clear();
+      encoder.encode(block, tested.name, "", HpackEncoder::IndexingMode::Indexed);
+      expectField(block, "");
+    }
+
+    // Repeated, both ways round for the empty value.
+    if (!tested.secondValue.empty()) {
+      block.clear();
+      encoder.encode(block, tested.name, tested.value);
+      encoder.encode(block, "x-between", "1");
+      encoder.encode(block, tested.name, tested.secondValue);
+      expectField(block, tested.mergedValue);
+
+      block.clear();
+      encoder.encode(block, tested.name, "");
+      encoder.encode(block, tested.name, tested.value);
+      expectField(block, tested.value);
+
+      block.clear();
+      encoder.encode(block, tested.name, tested.value);
+      encoder.encode(block, tested.name, "");
+      expectField(block, tested.value);
+    }
+
+    // A block without it does not keep the one of the previous block.
+    block.clear();
+    encoder.encode(block, "x-before", "1");
+    const auto result = decoder.decode(block);
+    ASSERT_TRUE(result.isSuccess());
+    EXPECT_FALSE(result.decodedHeaders.hasField(tested.field));
+  }
+}
+
 // A block referencing the fields of the dynamic table decodes like the block that added them.
 TEST(HpackDecoder, IndexedFieldsDecodeLikeTheirLiterals) {
   static constexpr http::HeaderView kFields[]{
@@ -3115,6 +3330,90 @@ TEST(HpackEncoder, EvictedFieldsAreNotFoundAgain) {
   EXPECT_EQ(encoder.findHeader("x-a", "1").index, 62U);
   const http::HeaderView last[]{{"x-a", "1"}};
   ExpectDecodesTo(decoder, block, last);
+}
+
+// The shortcuts of the encoder for the fields of each response write the same bytes as a field like any other, table
+// size updates included.
+TEST(HpackEncoder, StatusIsEncodedLikeAnyOtherField) {
+  for (const uint32_t tableSize : {0U, 100U, 4096U}) {
+    HpackEncoder encoder(tableSize, 4096);
+    HpackEncoder reference(tableSize, 4096);
+    for (http::StatusCode status = 100; status < 1000; ++status) {
+      if (status % 100 == 0) {
+        encoder.setMaxDynamicTableSize(tableSize / 2U);
+        reference.setMaxDynamicTableSize(tableSize / 2U);
+        encoder.setMaxDynamicTableSize(tableSize);
+        reference.setMaxDynamicTableSize(tableSize);
+      }
+      RawBytes block;
+      RawBytes referenceBlock;
+      const uint64_t listSize = encoder.encodeStatus(block, status);
+      EXPECT_EQ(listSize, reference.encode(referenceBlock, ":status", std::to_string(status)));
+      EXPECT_EQ(listSize, std::string_view(":status200").size() + 32U);
+      ASSERT_TRUE(std::ranges::equal(block, referenceBlock)) << status;
+    }
+  }
+}
+
+TEST(HpackEncoder, DateIsEncodedLikeAnyOtherField) {
+  std::mt19937 rng(7);  // NOLINT(bugprone-random-generator-seed)
+  for (const uint32_t tableSize : {0U, 60U, 100U, 300U, 4096U}) {
+    HpackEncoder encoder(tableSize, 4096);
+    HpackEncoder reference(tableSize, 4096);
+    HpackDecoder decoder(4096, std::numeric_limits<uint32_t>::max(), true);
+    std::string date = "Tue, 22 Dec 2026 12:00:00 GMT";
+    for (int message = 0; message < 2000; ++message) {
+      if (rng() % 5U == 0) {
+        date[24] = static_cast<char>('0' + (rng() % 10U));
+        date[25] = static_cast<char>('0' + (rng() % 10U));
+      }
+      if (rng() % 100U == 0) {
+        const uint32_t newSize = rng() % 2U == 0 ? tableSize : tableSize / 2U;
+        encoder.setMaxDynamicTableSize(newSize);
+        reference.setMaxDynamicTableSize(newSize);
+      }
+      RawBytes block;
+      RawBytes referenceBlock;
+      // Other fields, which evict the date from the small tables.
+      const std::string value = std::to_string(rng() % 20U);
+      const bool before = rng() % 2U == 0;
+      if (before) {
+        encoder.encode(block, "x-other", value);
+        reference.encode(referenceBlock, "x-other", value);
+      }
+      EXPECT_EQ(encoder.encodeDate(block, date), reference.encode(referenceBlock, "date", date));
+      if (!before) {
+        encoder.encode(block, "x-other", value);
+        reference.encode(referenceBlock, "x-other", value);
+      }
+      ASSERT_TRUE(std::ranges::equal(block, referenceBlock)) << tableSize << ' ' << message;
+      const auto result = decoder.decode(block);
+      ASSERT_TRUE(result.isSuccess());
+      EXPECT_EQ(result.decodedHeaders.headers.at("date"), date);
+    }
+  }
+}
+
+// The entry of the date is still found without lookup after a change of the table size that keeps it.
+TEST(HpackEncoder, DateEntryIsStillKnownAfterATableSizeUpdate) {
+  static constexpr std::string_view kDate = "Tue, 22 Dec 2026 12:00:00 GMT";
+  HpackEncoder encoder(4096, 4096);
+  RawBytes block;
+  encoder.encodeDate(block, kDate);
+  encoder.encode(block, "x-other", "value");
+  EXPECT_EQ(HpackEncoderTestAccess::dateIndex(encoder), 1U);
+
+  encoder.setMaxDynamicTableSize(2048);
+  encoder.encodeDate(block, kDate);
+  EXPECT_EQ(HpackEncoderTestAccess::dateIndex(encoder), 1U);
+
+  // Added again once evicted.
+  encoder.setMaxDynamicTableSize(0);
+  encoder.setMaxDynamicTableSize(2048);
+  encoder.encode(block, "x-other", "value");
+  encoder.encodeDate(block, kDate);
+  EXPECT_EQ(HpackEncoderTestAccess::dateIndex(encoder), 0U);
+  EXPECT_EQ(encoder.dynamicTable()[0].value(), kDate);
 }
 
 // Random messages from a few fields, through tables of several sizes: the decoder gets what was encoded, whichever
@@ -3676,8 +3975,8 @@ TEST(HpackAudit, IndexesAtTheBoundaryOfTheStaticAndDynamicTables) {
 // this empties: the decoded field keeps it.
 TEST(HpackAudit, EntryLargerThanTheTableEmptiesItWithoutError) {
   HpackDecoder decoder(100, std::numeric_limits<uint32_t>::max(), true);
-  static constexpr uint8_t small[]{0x40, 0x03, 'x', '-', 'a', 0x01, 'b'};
-  ASSERT_TRUE(decoder.decode(AsBytes(small)).isSuccess());
+  static constexpr uint8_t smallEntry[]{0x40, 0x03, 'x', '-', 'a', 0x01, 'b'};
+  ASSERT_TRUE(decoder.decode(AsBytes(smallEntry)).isSuccess());
   ASSERT_EQ(decoder.dynamicTable().entryCount(), 1U);
   EXPECT_EQ(decoder.dynamicTable().currentSizeBytes(), 36U);
 
@@ -3868,11 +4167,11 @@ TEST(HpackAudit, HeaderListSizeCountsEachFieldAsReceived) {
   // Beyond the limit, the block is still decoded for its effects on the dynamic table, and its encoding errors stay
   // compression errors.
   static constexpr uint8_t withEntry[]{0x82, 0x90, 0x90, 0x40, 0x01, 'x', 0x01, 'v'};
-  HpackDecoder small(4096, 50, true);
-  EXPECT_EQ(small.decode(AsBytes(withEntry)).error, AuditError::HeaderListTooLarge);
-  EXPECT_EQ(small.dynamicTable().entryCount(), 1U);
+  HpackDecoder smallDecoder(4096, 50, true);
+  EXPECT_EQ(smallDecoder.decode(AsBytes(withEntry)).error, AuditError::HeaderListTooLarge);
+  EXPECT_EQ(smallDecoder.dynamicTable().entryCount(), 1U);
   static constexpr uint8_t withBadIndex[]{0x82, 0x90, 0x90, 0xC0};
-  const auto badIndex = small.decode(AsBytes(withBadIndex));
+  const auto badIndex = smallDecoder.decode(AsBytes(withBadIndex));
   EXPECT_EQ(badIndex.error, AuditError::IndexOutOfBoundsInIndexedHeaderField);
   EXPECT_TRUE(badIndex.isCompressionError());
 }

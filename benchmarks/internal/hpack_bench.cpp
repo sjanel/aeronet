@@ -290,7 +290,7 @@ class IndexedDynamicTable {
     return true;
   }
 
-  [[nodiscard]] const http::Header& operator[](std::size_t index) const noexcept {
+  [[nodiscard]] const HpackDynamicTable::Entry& operator[](std::size_t index) const noexcept {
     return _table[static_cast<uint32_t>(index)];
   }
 
