@@ -2975,7 +2975,7 @@ TEST_F(HttpCorsIntegration, StreamingResponseCarriesCorsHeaders) {
   ASSERT_NE(varyIt, parsed.headers.end());
   EXPECT_TRUE(varyIt->second.contains(http::Origin));
 
-  EXPECT_EQ(parsed.plainBody, "chunk-one");
+  EXPECT_EQ(parsed.body, "chunk-one");
 }
 
 TEST_F(HttpCorsIntegration, StreamingVaryHeaderAppendsOrigin) {

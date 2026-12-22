@@ -142,6 +142,25 @@ std::string TlsGetLarge() {
 }
 }  // namespace
 
+// The test client must find the end of a response in its Content-Length also when it is the last header, instead of
+// waiting for the server to close the connection.
+TEST(HttpTlsKeepAlive, ResponseEndingWithContentLengthHeader) {
+  static constexpr auto kIdleTimeout = 20s;
+  test::TlsTestServer server({}, [](HttpServerConfig& cfg) { cfg.withKeepAliveTimeout(kIdleTimeout); });
+  server.setDefault([](const HttpRequestView&) { return HttpResponse(http::StatusCodeOK); });
+
+  test::TlsClient client(server.port());
+  ASSERT_TRUE(client.handshakeOk());
+  const auto start = std::chrono::steady_clock::now();
+  for (int nbRequests = 0; nbRequests < 2; ++nbRequests) {
+    ASSERT_TRUE(client.writeAll("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    const std::string raw = client.readAll();
+    EXPECT_TRUE(raw.starts_with("HTTP/1.1 200")) << raw;
+    EXPECT_TRUE(raw.ends_with("\r\ncontent-length: 0\r\n\r\n")) << raw;
+  }
+  EXPECT_LT(std::chrono::steady_clock::now() - start, kIdleTimeout / 2);
+}
+
 TEST(HttpTlsNegative, LargeResponseFragmentation) {
   ts.setDefault([](const HttpRequestView& req) { return req.makeResponse().body(std::string(300000, 'A')); });
   std::string resp = TlsGetLarge();

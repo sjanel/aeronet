@@ -114,7 +114,7 @@ class TlsHttp2Client {
   /// @return True if successful
   bool resetStream(uint32_t streamId);
 
-  /// Wait for data on a tunnel stream.
+  /// Wait for data on a tunnel stream, or for its end. The data already received is taken even with a zero timeout.
   /// @param streamId Stream ID
   /// @param out Output buffer to fill with received data
   /// @param timeout Maximum time to wait
@@ -157,9 +157,9 @@ class TlsHttp2Client {
   bool flushConnectionOutput();
 
  public:
-  /// Read and process HTTP/2 frames.
-  /// @param timeout Maximum time to wait for response
-  /// @return True if successful, false on timeout or error
+  /// Read and process the next HTTP/2 frames, waiting for them for 100 ms at most once the connection is open.
+  /// @param timeout Maximum time to wait
+  /// @return Whether the connection is open
   bool processFrames(std::chrono::milliseconds timeout = std::chrono::milliseconds{5000});
 
  private:
@@ -174,6 +174,17 @@ class TlsHttp2Client {
   /// Send the HEADERS of a request on a new stream.
   uint32_t sendRequestHeaders(std::string_view method, std::string_view path,
                               const std::vector<std::pair<std::string, std::string>>& headers, bool endStream);
+
+  /// Queue bytes received from the server, for processPendingInput().
+  void queueInput(std::string_view data);
+
+  /// Read once from the server and process the frames received, waiting for them until 'deadline' or 100 ms at most.
+  void receiveFrames(std::chrono::steady_clock::time_point deadline);
+
+  /// Read and process frames until 'done()' is true. After 'deadline', only what the server already sent is read, once.
+  /// @return The last value of 'done()'
+  template <class Done>
+  bool pumpFramesUntil(std::chrono::steady_clock::time_point deadline, Done done);
 
   /// Process all data currently in _pendingInput through the HTTP/2 layer,
   /// sending any resulting output frames (SETTINGS ACK, WINDOW_UPDATE, etc.).

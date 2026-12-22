@@ -383,7 +383,7 @@ TEST(HttpCompression, StreamingBrotliLargeIncompressibleEnd) {
   });
   const auto resp = test::simpleGet(localTs.port(), "/sbr-large", {{"Accept-Encoding", "br"}});
   EXPECT_EQ(resp.statusCode, http::StatusCodeOK);
-  const RawChars decompressed = test::Decompress(Encoding::br, resp.plainBody);
+  const RawChars decompressed = test::Decompress(Encoding::br, resp.body);
   EXPECT_EQ(std::string_view(decompressed), std::string_view(payload));
 }
 
@@ -420,14 +420,14 @@ TEST(HttpCompression, StreamingContentTypeAllowList) {
   const auto it = resp.headers.find(http::ContentEncoding.get());
   ASSERT_NE(it, resp.headers.end());
   EXPECT_EQ(it->second, acceptEncoding);
-  EXPECT_EQ(std::string_view(test::Decompress(encoding, resp.plainBody)), expected);
+  EXPECT_EQ(std::string_view(test::Decompress(encoding, resp.body)), expected);
 
   // Not listed: the buffered part then the next ones are sent as is, once each.
   resp = test::simpleGet(localTs.port(), "/imag", {{"Accept-Encoding", acceptEncoding}});
   EXPECT_EQ(resp.statusCode, http::StatusCodeOK);
   EXPECT_FALSE(resp.headers.contains(http::ContentEncoding.get()));
   EXPECT_FALSE(resp.headers.contains(http::Vary.get()));
-  EXPECT_EQ(resp.plainBody, expected);
+  EXPECT_EQ(resp.body, expected);
 }
 
 TEST(HttpCompression, BelowThresholdIdentity) {
@@ -464,9 +464,7 @@ TEST(HttpCompression, UserProvidedIdentityPreventsActivation) {
   auto it = resp.headers.find(http::ContentEncoding.get());
   ASSERT_NE(it, resp.headers.end());
   EXPECT_EQ(it->second, "identity");
-  // Streaming identity may use chunked transfer, so body size can exceed raw payload due to framing; just ensure
-  // we did not apply brotli (which would eliminate long runs of 'Y').
-  EXPECT_TRUE(resp.body.contains(std::string(32, 'Y')));
+  EXPECT_EQ(resp.body, payload);  // brotli not applied
 }
 
 TEST(HttpCompression, QValuesInfluenceSelection) {
@@ -722,7 +720,7 @@ TEST(HttpCompression, StreamingGzipActivatedOverThreshold) {
   if (it != resp.headers.end()) {
     EXPECT_EQ(it->second, "gzip");
   }
-  EXPECT_TRUE(resp.body.contains("\x1f\x8b") || HasGzipMagic(resp.body));
+  EXPECT_TRUE(HasGzipMagic(resp.body));
 }
 
 TEST(HttpCompression, StreamingDeflateActivatedOverThreshold) {
@@ -746,7 +744,7 @@ TEST(HttpCompression, StreamingDeflateActivatedOverThreshold) {
       << "Content-Encoding header should be present after delayed header emission refactor";
   EXPECT_EQ(it->second, "deflate");
   // Minimal integrity check: compressed body should not be trivially equal to original repeated character sequence
-  EXPECT_NE(resp.body.size(), 128U);  // chunked framing + compression alters size
+  EXPECT_NE(resp.body.size(), 128U);  // compression alters size
 }
 
 TEST(HttpCompression, StreamingBelowThresholdIdentity) {
@@ -801,8 +799,7 @@ TEST(HttpCompression, StreamingUserProvidedContentEncodingIdentityPreventsActiva
   auto it = resp.headers.find(http::ContentEncoding.get());
   ASSERT_NE(it, resp.headers.end());
   EXPECT_EQ(it->second, "identity");
-  // Body should contain literal 'Z' sequences (chunked framing around them)
-  EXPECT_TRUE(resp.body.contains('Z'));
+  EXPECT_EQ(resp.body, big);
 }
 #endif  // defined(AERONET_ENABLE_BROTLI) || defined(AERONET_ENABLE_ZLIB)
 
@@ -930,10 +927,10 @@ TEST(HttpCompression, ZstdActivatesAfterThreshold) {
   auto it = resp.headers.find(http::ContentEncoding.get());
   ASSERT_NE(it, resp.headers.end());
   EXPECT_EQ(it->second, "zstd");
-  EXPECT_TRUE(test::HasZstdMagic(resp.plainBody));
+  EXPECT_TRUE(test::HasZstdMagic(resp.body));
   // Round-trip decompression via helper
   std::string original = chunk1 + chunk2;
-  auto decompressed = test::ZstdRoundTripDecompress(resp.plainBody, original.size());
+  auto decompressed = test::ZstdRoundTripDecompress(resp.body, original.size());
   EXPECT_EQ(decompressed, original);
 }
 
@@ -953,7 +950,7 @@ TEST(HttpCompression, ZstdBelowThresholdIdentity) {
   auto resp = test::simpleGet(ts.port(), "/zi", {{"Accept-Encoding", "zstd"}});
   auto it = resp.headers.find(http::ContentEncoding.get());
   EXPECT_TRUE(it == resp.headers.end());  // identity
-  EXPECT_TRUE(resp.plainBody == data) << "identity path should match input exactly";
+  EXPECT_TRUE(resp.body == data) << "identity path should match input exactly";
 }
 #endif
 
@@ -2331,7 +2328,7 @@ TEST(HttpCompressionAudit, TrailersWithCompressionAreFramedCorrectly) {
     EXPECT_TRUE(resp.headersRaw.contains("content-encoding: gzip")) << resp.headersRaw;
     EXPECT_TRUE(raw.ends_with("\r\n0\r\nx-checksum: abc\r\n\r\n"))
         << raw.substr(raw.size() - std::min<std::size_t>(raw.size(), 60));
-    const RawChars decompressed = test::Decompress(Encoding::gzip, resp.plainBody.empty() ? resp.body : resp.plainBody);
+    const RawChars decompressed = test::Decompress(Encoding::gzip, resp.body);
     EXPECT_EQ(std::string_view(decompressed.data(), decompressed.size()), payload);
 
     // HTTP/1.0: no chunked coding, the trailers are dropped and the length is the one of the bytes sent.

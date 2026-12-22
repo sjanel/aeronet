@@ -2,6 +2,7 @@
 
 #ifdef AERONET_POSIX
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>  // NOLINT(misc-include-cleaner) used by timeval
 #elifdef AERONET_WINDOWS
@@ -28,6 +29,7 @@
 #include "aeronet/base-fd.hpp"
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/errno-throw.hpp"
+#include "aeronet/event.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/log.hpp"
@@ -36,6 +38,8 @@
 #include "aeronet/simple-charconv.hpp"
 #include "aeronet/socket-ops.hpp"
 #include "aeronet/socket.hpp"
+#include "aeronet/string-equal-ignore-case.hpp"
+#include "aeronet/string-trim.hpp"
 #include "aeronet/system-error-message.hpp"
 #include "aeronet/system-error.hpp"
 #include "aeronet/time-constants.hpp"
@@ -72,7 +76,126 @@ auto BlockingRecv(NativeHandle fd, char* buf) {
   }
 }
 
+bool ParseHex(std::string_view hex, unsigned int& value) {
+  const char* const end = hex.data() + hex.size();
+  // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage)
+  const auto [ptr, ec] = std::from_chars(hex.data(), end, value, 16);
+  return ec == std::errc{} && ptr == end;
+}
+
+// The value of the first header 'name' (case-insensitive) of 'head', the start line and the header lines of a message,
+// with or without their final CRLF. Empty if there is none.
+std::string_view FindHeaderValue(std::string_view head, std::string_view name) {
+  for (std::size_t lineEnd = head.find(http::CRLF); lineEnd != std::string_view::npos;
+       lineEnd = head.find(http::CRLF)) {
+    head.remove_prefix(lineEnd + http::CRLF.size());
+    const std::string_view line = head.substr(0, head.find(http::CRLF));
+    const std::size_t colon = line.find(':');
+    if (colon != std::string_view::npos && CaseInsensitiveEqual(line.substr(0, colon), name)) {
+      return TrimOws(line.substr(colon + 1));
+    }
+  }
+  return {};
+}
+
+bool HasChunkedBody(std::string_view head) {
+  return toLower(std::string(FindHeaderValue(head, http::TransferEncoding))).contains(http::chunked);
+}
+
+// Calls 'onChunk' with the data of each chunk of 'body', a body in the chunked coding, stopping at the first truncated
+// or malformed one. Returns whether 'body' was received up to the end of its trailers.
+template <class OnChunk>
+bool ForEachChunk(std::string_view body, OnChunk onChunk) {
+  for (;;) {
+    const std::size_t lineEnd = body.find(http::CRLF);
+    if (lineEnd == std::string_view::npos) {
+      return false;
+    }
+    const std::string_view sizeLine = body.substr(0, lineEnd);
+    unsigned int size = 0;
+    if (!ParseHex(sizeLine.substr(0, sizeLine.find(';')), size)) {  // without the chunk extensions
+      return false;
+    }
+    if (size == 0) {
+      // An empty line ends the trailers. Without any, it directly follows the line of the last chunk.
+      return body.find(http::DoubleCRLF, lineEnd) != std::string_view::npos;
+    }
+    body.remove_prefix(lineEnd + http::CRLF.size());
+    if (size > body.size() || !body.substr(size).starts_with(http::CRLF)) {
+      return false;
+    }
+    onChunk(body.substr(0, size));
+    body.remove_prefix(size + http::CRLF.size());
+  }
+}
+
+// The data of the chunks of 'body', up to the first truncated or malformed one.
+std::string Dechunk(std::string_view body) {
+  std::string out;
+  ForEachChunk(body, [&out](std::string_view chunk) { out.append(chunk); });
+  return out;
+}
+
 }  // namespace
+
+EventBmp PollSocket(NativeHandle fd, EventBmp events, std::chrono::milliseconds timeout) {
+  for (const auto deadline = std::chrono::steady_clock::now() + timeout;;) {
+    const auto remaining =
+        std::max(0ms, std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()));
+#ifdef AERONET_WINDOWS
+    // Not WSAPoll(), which can miss the readiness of a non-blocking loopback socket.
+    fd_set readSet;
+    fd_set writeSet;
+    FD_ZERO(&readSet);
+    FD_ZERO(&writeSet);
+    FD_SET(fd, &readSet);
+    FD_SET(fd, &writeSet);
+    timeval tv{};
+    tv.tv_sec = static_cast<long>(remaining.count() / 1000);
+    tv.tv_usec = static_cast<long>((remaining.count() % 1000) * 1000);
+    const int nbReady = ::select(0, (events & EventIn) != 0 ? &readSet : nullptr,
+                                 (events & EventOut) != 0 ? &writeSet : nullptr, nullptr, &tv);
+    // The sets that were not given to select() still hold the socket.
+    const EventBmp ready =
+        ((FD_ISSET(fd, &readSet) != 0 ? EventIn : 0U) | (FD_ISSET(fd, &writeSet) != 0 ? EventOut : 0U)) & events;
+#else
+    // NOLINTBEGIN(misc-include-cleaner) header is <poll.h>, not <sys/poll.h>
+    static_assert(EventIn == POLLIN && EventOut == POLLOUT);
+    pollfd pfd{.fd = fd, .events = static_cast<short>(events), .revents = 0};
+    const int nbReady = ::poll(&pfd, 1, static_cast<int>(remaining.count()));
+    // NOLINTEND(misc-include-cleaner)
+    const EventBmp ready = static_cast<EventBmp>(pfd.revents) & events;
+#endif
+    if (nbReady == 0) {
+      return 0;
+    }
+    if (nbReady > 0) {
+      return ready != 0 ? ready : events;
+    }
+    if (const int err = LastSystemError(); err != error::kInterrupted) {
+      log::error("PollSocket failed on fd # {}: {} ({})", static_cast<int64_t>(fd), err, SystemErrorMessage(err));
+      return events;
+    }
+  }
+}
+
+bool IsHttp1ResponseComplete(std::string_view received) {
+  const std::size_t headEnd = received.find(http::DoubleCRLF);
+  if (headEnd == std::string_view::npos) {
+    return false;
+  }
+  const std::string_view head = received.substr(0, headEnd);
+  const std::string_view body = received.substr(headEnd + http::DoubleCRLF.size());
+  if (HasChunkedBody(head)) {
+    return ForEachChunk(body, [](std::string_view) {});
+  }
+  const std::string_view contentLength = FindHeaderValue(head, http::ContentLength);
+  const char* const end = contentLength.data() + contentLength.size();
+  std::size_t length = 0;
+  // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage)
+  const auto [ptr, ec] = std::from_chars(contentLength.data(), end, length);
+  return ec == std::errc{} && ptr == end && body.size() >= length;
+}
 
 void sendAll(NativeHandle fd, std::string_view data, std::chrono::milliseconds totalTimeout) {
   const char* cursor = data.data();
@@ -165,121 +288,31 @@ std::string RecvHead(NativeHandle fd) {
 std::string recvWithTimeout(NativeHandle fd, std::chrono::milliseconds totalTimeout,
                             std::size_t expectedReceivedBytes) {
   std::string out;
-  auto start = std::chrono::steady_clock::now();
-  auto maxTs = start + totalTimeout;
+  const auto start = std::chrono::steady_clock::now();
+  const auto deadline = start + totalTimeout;
 
-  while (std::chrono::steady_clock::now() < maxTs) {
-    const std::size_t oldSize = out.size();
-
-    if (out.capacity() < out.size() + kChunkSize) {
-      const auto desired = out.size() + kChunkSize;
-      const auto doubled = (out.capacity() > 0) ? (out.capacity() * 2UL) : desired;
-      out.reserve(std::max(doubled, desired));
+  for (auto now = start; now < deadline; now = std::chrono::steady_clock::now()) {
+    if (PollSocket(fd, EventIn, std::chrono::ceil<std::chrono::milliseconds>(deadline - now)) == 0) {
+      break;
     }
-
-#ifdef AERONET_WINDOWS
-    // On Windows there is no per-call MSG_DONTWAIT; use select() so recv never blocks.
-    {
-      fd_set readSet;
-      FD_ZERO(&readSet);  // NOLINT(readability-isolate-declaration)
-      FD_SET(fd, &readSet);
-      timeval tv{};
-      tv.tv_usec = 1000;  // 1 ms
-      if (::select(0, &readSet, nullptr, nullptr, &tv) <= 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    const auto nbReceived = RecvAppend(fd, out, kChunkSize);
+    if (nbReceived == 0) {
+      return out;  // end of the input: nothing more can arrive, whatever the bytes received so far
+    }
+    if (nbReceived < 0) {
+      const int err = LastSystemError();
+      if (IsTransientRecvError(err)) {
         continue;
       }
-    }
-#endif
-
-    bool again = false;
-    bool peerClosed = false;
-
-    out.resize_and_overwrite(oldSize + kChunkSize,
-                             [fd, oldSize, &again, &peerClosed](char* data, [[maybe_unused]] std::size_t newCap) {
-#ifdef AERONET_WINDOWS
-                               const auto recvBytes = ::recv(fd, data + oldSize, static_cast<int>(kChunkSize), 0);
-#else
-                               const auto recvBytes = ::recv(fd, data + oldSize, kChunkSize, MSG_DONTWAIT);
-#endif
-                               if (recvBytes == -1) {
-                                 const auto recvErr = LastSystemError();
-                                 if (recvErr == error::kWouldBlock) {
-                                   std::this_thread::sleep_for(std::chrono::milliseconds{1});
-                                   again = true;
-                                   return oldSize;
-                                 }
-                                 if (recvErr == error::kConnectionReset || recvErr == error::kConnectionAborted) {
-                                   peerClosed = true;
-                                   return oldSize;
-                                 }
-                                 ThrowSystemError("Error from non-blocking recv");
-                               }
-                               if (recvBytes == 0) {
-                                 // End of the input: nothing more can arrive, whatever the bytes received so far.
-                                 peerClosed = true;
-                               }
-                               return oldSize + static_cast<std::size_t>(recvBytes);
-                             });
-
-    if (peerClosed) {
-      return out;
-    }
-
-    if (again) {
-      continue;
-    }
-
-    auto headerEnd = out.find(http::DoubleCRLF);
-    if (headerEnd != std::string::npos) {
-      std::size_t bodyStart = headerEnd + http::DoubleCRLF.size();
-      std::string_view headers(out.data(), headerEnd);
-
-      auto tePos = headers.find("Transfer-Encoding: chunked");
-      if (tePos == std::string_view::npos) {
-        tePos = headers.find("transfer-encoding: chunked");
-      }
-      if (tePos != std::string_view::npos) {
-        if (out.size() >= bodyStart + 5) {
-          std::string_view body(out.data() + bodyStart, out.size() - bodyStart);
-          if (body.contains(http::EndChunk)) {
-            return out;
-          }
-        }
-      } else {
-        auto clPos = headers.find("Content-Length:");
-        if (clPos == std::string_view::npos) {
-          clPos = headers.find("content-length:");
-        }
-        if (clPos != std::string_view::npos) {
-          auto lineStart = clPos;
-          auto lineEnd = headers.find(http::CRLF, lineStart);
-          if (lineEnd == std::string_view::npos) {
-            // Content-Length is the last header line (e.g. an empty-body response ending in
-            // "content-length: 0\r\n\r\n"): its terminating CRLF is part of the DoubleCRLF that is excluded
-            // from `headers`, so the value runs to the end of `headers`.
-            lineEnd = headers.size();
-          }
-          auto colonPos = headers.find(':', lineStart);
-          if (colonPos != std::string_view::npos && colonPos < lineEnd) {
-            auto valueStart = colonPos + 1;
-            while (valueStart < lineEnd && headers[valueStart] == ' ') {
-              ++valueStart;
-            }
-            std::string_view lengthStr = headers.substr(valueStart, lineEnd - valueStart);
-            std::size_t contentLength = 0;
-            auto [ptr, ec] = std::from_chars(lengthStr.data(), lengthStr.data() + lengthStr.size(), contentLength);
-            if (ec == std::errc{} && out.size() >= bodyStart + contentLength) {
-              return out;
-            }
-          }
-        }
-      }
-      if (out.size() == oldSize) {
+      if (err == error::kConnectionReset || err == error::kConnectionAborted) {
         return out;
       }
+      ThrowSystemError("Error from recv in recvWithTimeout");
     }
-    if ((expectedReceivedBytes != 0 && out.size() >= expectedReceivedBytes)) {
+    if (IsHttp1ResponseComplete(out)) {
+      return out;
+    }
+    if (expectedReceivedBytes != 0 && out.size() >= expectedReceivedBytes) {
       log::info("recvWithTimeout received expected {} bytes", out.size());
       return out;
     }
@@ -449,120 +482,12 @@ std::string simpleGet(uint16_t port, std::string_view path) {
   return recvUntilClosed(cnx.fd());
 }
 
-namespace {
-std::string dechunk(std::string_view raw) {
-  std::string out;
-  size_t cursor = 0;
-  while (cursor < raw.size()) {
-    auto lineEnd = raw.find(http::CRLF, cursor);
-    if (lineEnd == std::string::npos) {
-      break;  // malformed
-    }
-    std::string_view sizeLine = raw.substr(cursor, lineEnd - cursor);
-    cursor = lineEnd + http::CRLF.size();
-    // size may include optional chunk extensions after ';'
-    auto sc = sizeLine.find(';');
-    if (sc != std::string::npos) {
-      sizeLine = sizeLine.substr(0, sc);
-    }
-    size_t sz = 0;
-    if (sizeLine.empty()) {
-      return {};  // malformed
-    }
-    // Use std::from_chars as a compact char->hex conversion (base 16) instead of a manual loop.
-    const char* first = sizeLine.data();
-    const char* last = first + sizeLine.size();
-    auto conv = std::from_chars(first, last, sz, 16);
-    if (conv.ec != std::errc() || conv.ptr != last) {
-      return {};  // malformed / invalid hex sequence
-    }
-    if (sz == 0) {
-      // Consume trailing CRLF after last chunk (and optional trailer headers which we ignore)
-      return out;
-    }
-    if (cursor + sz + 2 > raw.size()) {
-      return {};  // malformed
-    }
-    out.append(raw.substr(cursor, sz));
-    cursor += sz;
-    if (raw[cursor] != '\r' || raw[cursor + 1] != '\n') {
-      return {};  // malformed
-    }
-    cursor += http::CRLF.size();
-  }
-  return out;  // best effort
-}
-}  // namespace
-
-// Minimal GET request helper used across compression streaming tests. Parses headers into a map and returns body raw.
 ParsedResponse simpleGet(uint16_t port, std::string_view target,
                          vector<std::pair<std::string_view, std::string_view>> extraHeaders) {
   RequestOptions opt;
   opt.target = std::string(target);
   opt.headers = std::move(extraHeaders);
-  auto rawOpt = request(port, opt);
-  if (!rawOpt) {
-    throw std::runtime_error("request failed");
-  }
-  ParsedResponse out;
-  const std::string& raw = *rawOpt;
-  auto hEnd = raw.find(http::DoubleCRLF);
-  if (hEnd == std::string::npos) {
-    throw std::runtime_error("bad response");
-  }
-  out.headersRaw = raw.substr(0, hEnd + http::DoubleCRLF.size());
-  auto statusLineEnd = out.headersRaw.find(http::CRLF);
-  if (statusLineEnd != std::string::npos) {
-    auto firstSpace = out.headersRaw.find(' ');
-    if (firstSpace != std::string::npos) {
-      auto secondSpace = out.headersRaw.find(' ', firstSpace + 1);
-      auto codeStr = secondSpace == std::string::npos
-                         ? out.headersRaw.substr(firstSpace + 1, statusLineEnd - firstSpace - 1)
-                         : out.headersRaw.substr(firstSpace + 1, secondSpace - firstSpace - 1);
-      try {
-        out.statusCode = static_cast<http::StatusCode>(read3(codeStr.data()));
-      } catch (...) {
-        out.statusCode = -1;
-      }
-    }
-  }
-  size_t cursor = 0;
-  auto nextLine = [&](size_t& pos) {
-    auto le = out.headersRaw.find(http::CRLF, pos);
-    if (le == std::string::npos) {
-      return std::string_view{};
-    }
-    std::string_view line(out.headersRaw.data() + pos, le - pos);
-    pos = le + http::CRLF.size();
-    return line;
-  };
-  nextLine(cursor);
-  while (cursor < out.headersRaw.size()) {
-    auto line = nextLine(cursor);
-    if (line.empty()) {
-      break;
-    }
-    auto colon = line.find(':');
-    if (colon == std::string::npos) {
-      continue;
-    }
-    std::string key(line.substr(0, colon));
-    std::size_t vs = colon + 1;
-    while (vs < line.size() && line[vs] == ' ') {
-      ++vs;
-    }
-    std::string val(line.substr(vs));
-    out.headers.emplace(std::move(key), std::move(val));
-  }
-  out.body = raw.substr(hEnd + http::DoubleCRLF.size());
-  // Derive plainBody (dechunk if necessary)
-  auto te = out.headers.find(http::TransferEncoding.get());
-  if (te != out.headers.end() && te->second == "chunked") {
-    out.plainBody = dechunk(out.body);
-  } else {
-    out.plainBody = out.body;
-  }
-  return out;
+  return parseResponseOrThrow(requestOrThrow(port, opt));
 }
 
 #ifdef AERONET_LINUX
@@ -586,13 +511,6 @@ struct TcpSocketEntry {
   uint16_t remotePort;
   uint8_t state;
 };
-
-bool ParseHex(std::string_view hex, unsigned int& value) {
-  const char* const end = hex.data() + hex.size();
-  // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage)
-  const auto [ptr, ec] = std::from_chars(hex.data(), end, value, 16);
-  return ec == std::errc{} && ptr == end;
-}
 
 // The TCP sockets of the host, IPv4 then IPv6 (a dual-stack socket is listed in the second table, which does not exist
 // on a kernel without IPv6).
@@ -749,48 +667,13 @@ std::optional<ParsedResponse> parseResponse(std::string_view raw) {
     std::string_view value = line.substr(valueStart);
     pr.headers.insert_or_assign(std::string(key), std::string(value));
   }
-  pr.chunked = false;
-  auto teIt = pr.headers.find(http::TransferEncoding.get());
-  if (teIt != pr.headers.end() && toLower(teIt->second).contains("chunked")) {
-    pr.chunked = true;
+  const std::string_view body = raw.substr(headerEnd + http::DoubleCRLF.size());
+  pr.chunked = HasChunkedBody(raw.substr(0, headerEnd));
+  if (pr.chunked) {
+    pr.body = Dechunk(body);
+  } else {
+    pr.body = body;
   }
-  std::string_view bodyRaw = raw.substr(headerEnd + http::DoubleCRLF.size());
-  if (!pr.chunked) {
-    pr.body = std::move(bodyRaw);
-    pr.plainBody = pr.body;
-    return pr;
-  }
-  // De-chunk (simple algorithm; ignores trailers)
-  std::size_t bpos = 0;
-  while (bpos < bodyRaw.size()) {
-    std::size_t lineEnd = bodyRaw.find(http::CRLF, bpos);
-    if (lineEnd == std::string_view::npos) {
-      break;
-    }
-    std::string_view lenHex = bodyRaw.substr(bpos, lineEnd - bpos);
-    bpos = lineEnd + http::CRLF.size();
-    // lenHex may include chunk extensions (e.g. "4;ext=val"). Trim at first ';'.
-    auto semipos = lenHex.find(';');
-    std::string_view lenOnly = (semipos == std::string_view::npos) ? lenHex : lenHex.substr(0, semipos);
-    // Parse hex using std::from_chars for robustness (no locale, fast).
-    std::size_t chunkLen = 0;
-    auto fc = std::from_chars(lenOnly.data(), lenOnly.data() + lenOnly.size(), chunkLen, 16);
-    if (fc.ec != std::errc() || chunkLen == 0) {
-      // Either parse error or terminating 0 chunk -> stop dechunking
-      break;
-    }
-    if (bpos + chunkLen > bodyRaw.size()) {
-      break;  // malformed / truncated
-    }
-    pr.body.append(bodyRaw.data() + bpos, chunkLen);
-    bpos += chunkLen;
-    // expect CRLF
-    if (bpos + http::CRLF.size() > bodyRaw.size()) {
-      break;
-    }
-    bpos += http::CRLF.size();  // skip CRLF
-  }
-  pr.plainBody = pr.body;
   return pr;
 }
 
@@ -1062,42 +945,9 @@ EncodingAndBody extractContentEncodingAndBody(std::string_view raw) {
   std::string_view headers = raw.substr(0, sep);
   std::string_view body = raw.substr(sep + http::DoubleCRLF.size());
 
-  // Find Content-Encoding header (case-insensitive search for the header name)
-  // We'll do a simple search for "Content-Encoding:" / "content-encoding:" and then extract the value.
-  auto pos = headers.find("Content-Encoding:");
-  if (pos == std::string_view::npos) {
-    pos = headers.find("content-encoding:");
-  }
-  if (pos != std::string_view::npos) {
-    // Find line end
-    auto lineEnd = headers.find('\r', pos);
-    if (lineEnd == std::string_view::npos) {
-      lineEnd = headers.size();
-    }
-    auto valueStart = headers.find_first_not_of(" \t", pos + sizeof("Content-Encoding:") - 1);
-    if (valueStart != std::string_view::npos && valueStart < lineEnd) {
-      out.contentEncoding = headers.substr(valueStart, lineEnd - valueStart);
-    }
-  }
-
-  // De-chunk if needed (look for Transfer-Encoding: chunked header)
-  bool isChunked = false;
-  auto tePos = headers.find("Transfer-Encoding:");
-  if (tePos == std::string_view::npos) {
-    tePos = headers.find("transfer-encoding:");
-  }
-  if (tePos != std::string_view::npos) {
-    // crude check for "chunked" substring on the same header line
-    auto lineEnd = headers.find('\r', tePos);
-    std::string_view val =
-        (lineEnd == std::string_view::npos) ? headers.substr(tePos) : headers.substr(tePos, lineEnd - tePos);
-    if (val.contains("chunked") || val.contains("Chunked")) {
-      isChunked = true;
-    }
-  }
-
-  if (isChunked) {
-    out.body = dechunk(body);
+  out.contentEncoding = FindHeaderValue(headers, http::ContentEncoding);
+  if (HasChunkedBody(headers)) {
+    out.body = Dechunk(body);
   } else {
     out.body.assign(body);
   }

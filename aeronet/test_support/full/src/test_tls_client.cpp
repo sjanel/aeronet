@@ -12,10 +12,6 @@
 
 #ifdef AERONET_POSIX
 #include <fcntl.h>
-#include <poll.h>
-
-#include <type_traits>
-
 #elifdef AERONET_WINDOWS
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -23,16 +19,15 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <charconv>
 #include <cstddef>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <utility>
 
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/event.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-header.hpp"
 #include "aeronet/log.hpp"
@@ -90,8 +85,7 @@ bool TlsClient::writeAll(std::string_view data) {
   // that the function eventually returns false if the write truly cannot make
   // progress.
   using Clock = std::chrono::steady_clock;
-  auto wantWriteDeadline = Clock::now() + std::chrono::seconds(8);
-  int sockfd = -1;  // lazily set on first WANT_WRITE
+  const auto wantWriteDeadline = Clock::now() + std::chrono::seconds(8);
 
   while (remaining > 0) {
     int written = ::SSL_write(_ssl.get(), cursor, static_cast<int>(remaining));
@@ -116,8 +110,7 @@ bool TlsClient::writeAll(std::string_view data) {
       }
       if (::SSL_get_error(_ssl.get(), 0) == SSL_ERROR_WANT_READ) {
         // Nothing buffered in OpenSSL; wait for kernel socket to become readable.
-        // NOLINTNEXTLINE(misc-include-cleaner) header is <poll.h>, not <sys/poll.h>
-        if (!waitForSocketReady(POLLIN, std::chrono::seconds(30))) {
+        if (!waitForSslWant(SSL_ERROR_WANT_READ)) {
           return false;
         }
       }
@@ -125,15 +118,13 @@ bool TlsClient::writeAll(std::string_view data) {
       continue;
     }
     if (err == SSL_ERROR_WANT_WRITE) {
-      // SSL cannot flush to the socket yet. Poll for both POLLIN and POLLOUT:
+      // SSL cannot flush to the socket yet. Wait for both EventIn and EventOut:
       // if the peer is also blocked writing because our TCP receive buffer is
       // full, reading from the socket frees window and eventually unblocks our
       // send (breaking a bidirectional TCP deadlock).
       // SSL_read here is safe in TLS 1.3 — read/write paths are independent
       // and we always retry SSL_write with the same cursor/remaining below.
-      if (sockfd < 0) {
-        sockfd = ::SSL_get_fd(_ssl.get());
-      }
+      //
       // Eagerly drain all available incoming data before polling.  Draining
       // frees TCP receive-window space so the peer can flush its send buffer,
       // which in turn lets the peer read our blocked bytes and free our TCP
@@ -142,55 +133,24 @@ bool TlsClient::writeAll(std::string_view data) {
       }
       // Check the shared deadline AFTER draining so that as long as data
       // keeps flowing (drain succeeds) we don't give up prematurely.
-      auto deadlineMs = std::chrono::duration_cast<std::chrono::milliseconds>(wantWriteDeadline - Clock::now()).count();
-      if (deadlineMs <= 0) {
+      const auto timeLeft = std::chrono::ceil<std::chrono::milliseconds>(wantWriteDeadline - Clock::now());
+      if (timeLeft <= std::chrono::milliseconds{0}) {
         return false;
       }
       // Wait for readability OR writability with a short timeout.
       // On Windows loopback, select() may spuriously report write-readiness;
-      // we therefore do not exit the wait immediately on POLLOUT alone — we
+      // we therefore do not exit the wait immediately on EventOut alone - we
       // always at least drain readable bytes first to help the peer make
       // progress before we try the write again.
-      int pollMs = static_cast<int>(std::min(deadlineMs, static_cast<decltype(deadlineMs)>(100)));
-      bool readable = false;
-#ifdef AERONET_WINDOWS
-      fd_set readFds;
-      fd_set writeFds;
-      FD_ZERO(&readFds);
-      FD_ZERO(&writeFds);
-      FD_SET(static_cast<SOCKET>(sockfd), &readFds);
-      FD_SET(static_cast<SOCKET>(sockfd), &writeFds);
-      struct timeval tv{};
-      tv.tv_sec = pollMs / 1000;
-      tv.tv_usec = (pollMs % 1000) * 1000;
-      int sret = ::select(0, &readFds, &writeFds, nullptr, &tv);
-      if (sret < 0) {
-        return false;
-      }
-      if (sret > 0) {
-        readable = FD_ISSET(static_cast<SOCKET>(sockfd), &readFds) != 0;
-      }
-#else
-      struct pollfd wpfd{};  // NOLINT(misc-include-cleaner)
-      wpfd.fd = sockfd;
-      wpfd.events = POLLIN | POLLOUT;  // NOLINT(misc-include-cleaner)
-      // NOLINTNEXTLINE(misc-include-cleaner)
-      int wret = ::poll(&wpfd, 1, pollMs);
-      if (wret < 0) {
-        return false;
-      }
-      if (wret > 0) {
-        // NOLINTNEXTLINE(bugprone-signed-bitwise)
-        readable = (wpfd.revents & POLLIN) != 0;  // NOLINT(misc-include-cleaner)
-      }
-#endif
-      if (readable) {
+      const EventBmp ready =
+          PollSocket(_cnx.fd(), EventIn | EventOut, std::min(timeLeft, std::chrono::milliseconds{100}));
+      if ((ready & EventIn) != 0) {
         // Drain the newly arrived data to further free TCP receive window.
         while (SslReadAppend(_ssl.get(), _drainedDuringWrite) != 0) {
         }
       }
-      // Fall through to retry SSL_write regardless of whether select() reported
-      // POLLOUT.  On platforms where POLLOUT reporting is reliable this avoids
+      // Fall through to retry SSL_write regardless of whether PollSocket() reported
+      // EventOut.  On platforms where its reporting is reliable this avoids
       // an unnecessary extra 100 ms wait; on Windows loopback the retry is
       // harmless because another WANT_WRITE will simply bring us back here.
       continue;
@@ -215,9 +175,6 @@ std::string TlsClient::readAll() {
   // Keep this budget fairly large to tolerate slow CI workers while reading large TLS bodies.
   static constexpr int kMaxSyscallRetries = 50;
   int syscallRetries = 0;
-  std::size_t expectedTotalBytes = 0;
-  bool expectedTotalKnown = false;
-  bool chunkedResponse = false;
   out.reserve(kChunkSize);
 
   for (;;) {
@@ -240,61 +197,10 @@ std::string TlsClient::readAll() {
     if (readRet > 0) {
       syscallRetries = 0;  // Reset retry counter on successful read
 
-      // If we can determine full response boundaries from headers, return as soon as
-      // we have all bytes instead of waiting for connection close.
-      if (!expectedTotalKnown) {
-        const auto headerEnd = out.find(http::DoubleCRLF);
-        if (headerEnd != std::string::npos) {
-          const std::size_t bodyStart = headerEnd + http::DoubleCRLF.size();
-          std::string_view headers(out.data(), headerEnd);
-
-          auto tePos = headers.find("Transfer-Encoding: chunked");
-          if (tePos == std::string_view::npos) {
-            tePos = headers.find("transfer-encoding: chunked");
-          }
-          chunkedResponse = (tePos != std::string_view::npos);
-
-          if (!chunkedResponse) {
-            auto clPos = headers.find("Content-Length:");
-            if (clPos == std::string_view::npos) {
-              clPos = headers.find("content-length:");
-            }
-            if (clPos != std::string_view::npos) {
-              const auto lineEnd = headers.find(http::CRLF, clPos);
-              const auto colonPos = headers.find(':', clPos);
-              if (lineEnd != std::string_view::npos && colonPos != std::string_view::npos && colonPos < lineEnd) {
-                auto valueStart = colonPos + 1;
-                while (valueStart < lineEnd && headers[valueStart] == ' ') {
-                  ++valueStart;
-                }
-                std::size_t contentLength = 0;
-                const std::string_view lengthStr = headers.substr(valueStart, lineEnd - valueStart);
-                const auto [ptr, ec] =
-                    std::from_chars(lengthStr.data(), lengthStr.data() + lengthStr.size(), contentLength);
-                if (ec == std::errc{} && ptr == lengthStr.data() + lengthStr.size()) {
-                  expectedTotalBytes = bodyStart + contentLength;
-                  expectedTotalKnown = true;
-                }
-              }
-            }
-          }
-        }
-      }
-
-      if (expectedTotalKnown && out.size() >= expectedTotalBytes) {
+      // Return as soon as the whole response is received, instead of waiting for connection close.
+      if (IsHttp1ResponseComplete(out)) {
         return out;
       }
-      if (chunkedResponse) {
-        const auto headerEnd = out.find(http::DoubleCRLF);
-        if (headerEnd != std::string::npos) {
-          const std::size_t bodyStart = headerEnd + http::DoubleCRLF.size();
-          std::string_view body(out.data() + bodyStart, out.size() - bodyStart);
-          if (body.contains(http::EndChunk)) {
-            return out;
-          }
-        }
-      }
-
       continue;  // Successfully read data, try to read more
     }
 
@@ -304,17 +210,10 @@ std::string TlsClient::readAll() {
       // Clean SSL shutdown
       break;
     }
-    if (err == SSL_ERROR_WANT_READ) {
-      // SSL needs socket to be readable
-      if (!waitForSocketReady(POLLIN, std::chrono::seconds(30))) {
-        break;  // Timeout or error
-      }
-      continue;
-    }
-    if (err == SSL_ERROR_WANT_WRITE) {
-      // SSL needs to write before it can read (e.g., renegotiation)
-      if (!waitForSocketReady(POLLOUT, std::chrono::seconds(30))) {
-        break;  // Timeout or error
+    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+      // SSL_read may have to write first (e.g., renegotiation)
+      if (!waitForSslWant(err)) {
+        break;  // Timeout
       }
       continue;
     }
@@ -327,21 +226,8 @@ std::string TlsClient::readAll() {
       // (mirroring the server-side tls-transport.cpp::read() behaviour) before treating it
       // as a graceful EOF and returning the accumulated data.
       if (ERR_peek_error() == 0) {
-        if (expectedTotalKnown && out.size() >= expectedTotalBytes) {
-          break;
-        }
-        if (chunkedResponse) {
-          const auto headerEnd = out.find(http::DoubleCRLF);
-          if (headerEnd != std::string::npos) {
-            const std::size_t bodyStart = headerEnd + http::DoubleCRLF.size();
-            std::string_view body(out.data() + bodyStart, out.size() - bodyStart);
-            if (body.contains(http::EndChunk)) {
-              break;
-            }
-          }
-        }
-
-        if (++syscallRetries <= kMaxSyscallRetries && waitForSocketReady(POLLIN, std::chrono::milliseconds{100})) {
+        if (++syscallRetries <= kMaxSyscallRetries &&
+            PollSocket(_cnx.fd(), EventIn, std::chrono::milliseconds{100}) != 0) {
           continue;
         }
 
@@ -404,58 +290,8 @@ int TlsClient::fd() const noexcept {
   return ::SSL_get_fd(_ssl.get());
 }
 
-template <typename Duration>
-bool TlsClient::waitForSocketReady(short events, Duration timeout) {
-  int fd = ::SSL_get_fd(_ssl.get());
-  if (fd < 0) {
-    return false;
-  }
-
-  auto timeoutMs = std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count();
-
-#ifdef AERONET_WINDOWS
-  // Use select() instead of WSAPoll(): WSAPoll has a known Windows bug where
-  // POLLOUT (and occasionally POLLIN) is not reliably reported on non-blocking
-  // loopback sockets, causing spurious hangs.
-  fd_set readFds{};
-  fd_set writeFds{};
-  FD_ZERO(&readFds);
-  FD_ZERO(&writeFds);
-  bool wantRead = (events & POLLIN) != 0;
-  bool wantWrite = (events & POLLOUT) != 0;
-  if (wantRead) {
-    FD_SET(static_cast<SOCKET>(fd), &readFds);
-  }
-  if (wantWrite) {
-    FD_SET(static_cast<SOCKET>(fd), &writeFds);
-  }
-  struct timeval tv{};
-  tv.tv_sec = static_cast<long>(timeoutMs / 1000);
-  tv.tv_usec = static_cast<long>((timeoutMs % 1000) * 1000);
-  int ret = ::select(0, wantRead ? &readFds : nullptr, wantWrite ? &writeFds : nullptr, nullptr, &tv);
-  if (ret <= 0) {
-    return false;
-  }
-  bool readable = wantRead && (FD_ISSET(static_cast<SOCKET>(fd), &readFds) != 0);
-  bool writable = wantWrite && (FD_ISSET(static_cast<SOCKET>(fd), &writeFds) != 0);
-  return readable || writable;
-#else
-  // NOLINTNEXTLINE(misc-include-cleaner) header is <poll.h>, not <sys/poll.h>
-  struct pollfd pfd;
-  pfd.fd = fd;
-  pfd.events = events;
-  pfd.revents = 0;
-  // NOLINTNEXTLINE(misc-include-cleaner) header is <poll.h>, not <sys/poll.h>
-  int ret = ::poll(&pfd, 1, static_cast<int>(timeoutMs));
-  if (ret < 0) {
-    return false;
-  }
-  if (ret == 0) {
-    return false;
-  }
-  return (static_cast<std::make_unsigned_t<decltype(pfd.revents)> >(pfd.revents) &
-          static_cast<std::make_unsigned_t<decltype(events)> >(events)) != 0;
-#endif
+bool TlsClient::waitForSslWant(int sslError) const {
+  return PollSocket(_cnx.fd(), sslError == SSL_ERROR_WANT_READ ? EventIn : EventOut, std::chrono::seconds{30}) != 0;
 }
 
 // Convenience: perform a GET request and read entire response.
@@ -536,7 +372,6 @@ void TlsClient::init() {
     (void)::SSL_set_session(localSsl.get(), _opts.reuseSession);
   }
 
-  // Move ownership first so we can use waitForSocketReady
   _ctx = std::move(localCtx);
   _ssl = std::move(localSsl);
 
@@ -549,15 +384,8 @@ void TlsClient::init() {
     }
 
     int err = ::SSL_get_error(_ssl.get(), rc);
-    if (err == SSL_ERROR_WANT_READ) {
-      if (!waitForSocketReady(POLLIN, std::chrono::seconds(30))) {
-        _handshakeOk = false;
-        return;
-      }
-      continue;
-    }
-    if (err == SSL_ERROR_WANT_WRITE) {
-      if (!waitForSocketReady(POLLOUT, std::chrono::seconds(30))) {
+    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+      if (!waitForSslWant(err)) {
         _handshakeOk = false;
         return;
       }
