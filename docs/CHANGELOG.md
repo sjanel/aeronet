@@ -116,6 +116,7 @@ Found by the new fuzz tests, and by a review of their fixes.
 - **HTTP client: a cookie whose replacement fails to allocate stays as it was** in the cookie jar, instead of being left corrupted.
 - **A malformed duration string in a configuration file (`"5s` without its closing quote) reports the syntax error**, instead of an unrelated invalid duration, or of an assertion failure in Debug builds.
 - **A duration too large for 64 bits of milliseconds in a configuration file (`"99999999999999999999s"`, `"300000000y"`) is an error**: it was silently read as `0` or another duration, or failed an assertion in Debug builds. See [Configuration files](modules/json-and-config-files.md).
+- **A duration beyond 64 bits of milliseconds is dumped saturated in a configuration file**, instead of as another one (`-1s` for `std::chrono::seconds::max()`), and is an error as a JSON integer. See [Configuration files](modules/json-and-config-files.md).
 
 ### Performance
 

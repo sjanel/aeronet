@@ -22,7 +22,7 @@ router:
   trailingSlashPolicy: normalize
 ```
 
-Every field is optional: a missing field keeps its default value. An unknown field is an error, so a typo does not silently fall back to a default. Durations are written in human-readable form, such as `500ms`, `15s`, or `1h30m`, and are dumped in the same form, so that a dumped file reads back identically. A duration that does not fit in 64 bits of milliseconds is an error.
+Every field is optional: a missing field keeps its default value. An unknown field is an error, so a typo does not silently fall back to a default. Durations are written in human-readable form, such as `500ms`, `15s`, or `1h30m`, and are dumped in the same form, so that a dumped file reads back identically. A duration that does not fit in 64 bits of milliseconds is an error, and one set in C++ (`std::chrono::seconds::max()`) is dumped as the largest one that fits.
 
 Construct a server directly from the file, then register the handlers in code:
 

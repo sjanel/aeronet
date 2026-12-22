@@ -156,7 +156,7 @@ void HttpPayload::append(const char* data, std::size_t size) {
         } else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<T, RawChars>) {
           val.append(data, size);
         } else if constexpr (std::is_same_v<T, std::vector<char>> || std::is_same_v<T, std::vector<std::byte>>) {
-          const auto* buf = reinterpret_cast<const typename T::value_type*>(data);
+          const auto* buf = reinterpret_cast<const T::value_type*>(data);
           val.insert(val.end(), buf, buf + size);
         } else if constexpr (!std::is_same_v<T, FilePayload>) {
           RawChars rawChars = CopyWithRoom(AsImmutableView(val), size);
@@ -294,7 +294,7 @@ void HttpPayload::insert(std::size_t pos, std::string_view data) {
         } else if constexpr (std::is_same_v<T, std::string>) {
           val.insert(pos, data.data(), data.size());
         } else if constexpr (std::is_same_v<T, std::vector<char>> || std::is_same_v<T, std::vector<std::byte>>) {
-          const auto* buf = reinterpret_cast<const typename T::value_type*>(data.data());
+          const auto* buf = reinterpret_cast<const T::value_type*>(data.data());
           val.insert(val.begin() + static_cast<std::ptrdiff_t>(pos), buf, buf + data.size());
         } else if constexpr (std::is_same_v<T, RawChars>) {
           val.ensureAvailableCapacityExponential(data.size());

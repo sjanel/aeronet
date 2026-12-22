@@ -1,5 +1,7 @@
 #include "aeronet/url-decode.hpp"
 
+#include <cstdint>
+
 #include "aeronet/char-hexadecimal-converter.hpp"
 #include "aeronet/find-char.hpp"
 
@@ -9,8 +11,8 @@ namespace {
 
 // Returns the byte encoded by the two hexadecimal digits starting at 'digits', -1 if one of them is invalid.
 constexpr int DecodeHexPair(const char* digits) {
-  const int high = FromHexDigit(digits[0]);
-  const int low = FromHexDigit(digits[1]);
+  const int8_t high = FromHexDigit(digits[0]);
+  const int8_t low = FromHexDigit(digits[1]);
   return high < 0 || low < 0 ? -1 : (high * 16) + low;
 }
 

@@ -34,6 +34,7 @@ struct glz::meta<D> {
 namespace glz {
 
 // Read from a duration string ("5s", "1m30s"), or in JSON from an integer too, in the unit of the duration.
+// Error if it does not fit in milliseconds.
 template <uint32_t Format, aeronet::ChronoDuration D>
   requires(Format == JSON || Format == YAML)
 struct from<Format, D> {
@@ -45,8 +46,13 @@ struct from<Format, D> {
       if (it >= end || *it != '"') {
         typename D::rep count{};
         from<Format, typename D::rep>::template op<Opts>(count, ctx, it, end);
-        if (!bool(ctx.error)) {
-          value = D{count};
+        if (bool(ctx.error)) {
+          return;
+        }
+        if (const D dur{count}; aeronet::ClampToMilliseconds(dur) == dur) {
+          value = dur;
+        } else {
+          ctx.error = error_code::parse_error;
         }
         return;
       }
@@ -64,7 +70,7 @@ struct from<Format, D> {
   }
 };
 
-// Written as a duration string.
+// Written as a duration string, saturated to the range of milliseconds.
 template <uint32_t Format, aeronet::ChronoDuration D>
   requires(Format == JSON || Format == YAML)
 struct to<Format, D> {

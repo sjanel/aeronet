@@ -84,9 +84,11 @@ void ValidateTimeouts(const HttpServerConfig& config) {
   if (config.keepAliveTimeout > kMaxTimeoutMs) {
     throw std::invalid_argument("keepAliveTimeout exceeds maximum representable duration (~49.7 days)");
   }
-  PollTimeoutPolicy{.baseTimeout = config.pollInterval,
-                    .minFactor = config.pollIntervalMinFactor,
-                    .maxFactor = config.pollIntervalMaxFactor}
+  PollTimeoutPolicy{
+      .baseTimeout = config.pollInterval,
+      .minFactor = config.pollIntervalMinFactor,
+      .maxFactor = config.pollIntervalMaxFactor,
+  }
       .validate();
   // Not bounded: their deadlines saturate (see DeadlineAfter()), std::chrono::milliseconds::max() never expires.
   if (config.headerReadTimeout.count() <= 0) {

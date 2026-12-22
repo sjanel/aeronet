@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdint>
 #include <glaze/json/read.hpp>
 #include <glaze/json/write.hpp>
@@ -107,6 +108,39 @@ TYPED_TEST(GlazeDurationTest, OverflowingStringIsAParseError) {
     EXPECT_EQ(glz::read_json(value, str).ec, glz::error_code::parse_error) << str;
     EXPECT_EQ(glz::read<glz::opts{.format = glz::YAML}>(value, str).ec, glz::error_code::parse_error) << str;
     EXPECT_EQ(value, TypeParam{42}) << str;
+  }
+}
+
+TYPED_TEST(GlazeDurationTest, ExtremeDurationsSaturateToMilliseconds) {
+  static constexpr auto kMin = std::chrono::duration_cast<TypeParam>(std::chrono::milliseconds::min());
+  static constexpr auto kMax = std::chrono::duration_cast<TypeParam>(std::chrono::milliseconds::max());
+
+  for (const auto& [value, expected] : {std::array{TypeParam::max(), kMax}, std::array{TypeParam::min(), kMin}}) {
+    const auto json = glz::write_json(value);
+    ASSERT_TRUE(json);
+    TypeParam fromJson{};
+    EXPECT_FALSE(bool(glz::read_json(fromJson, json.value()))) << json.value();
+    EXPECT_EQ(fromJson, expected) << json.value();
+
+    const auto yaml = glz::write<glz::opts{.format = glz::YAML}>(value);
+    ASSERT_TRUE(yaml);
+    TypeParam fromYaml{};
+    EXPECT_FALSE(bool(glz::read<glz::opts{.format = glz::YAML}>(fromYaml, yaml.value()))) << yaml.value();
+    EXPECT_EQ(fromYaml, expected) << yaml.value();
+
+    TypeParam fromInteger{};
+    EXPECT_FALSE(bool(glz::read_json(fromInteger, std::to_string(expected.count())))) << expected.count();
+    EXPECT_EQ(fromInteger, expected);
+  }
+}
+
+TEST(GlazeAdaptersTest, JsonIntegerSecondsOverflowingMillisecondsIsAParseError) {
+  std::chrono::seconds value{42};
+
+  for (std::string_view json :
+       {"9223372036854776", "-9223372036854776", "9223372036854775807", "-9223372036854775808"}) {
+    EXPECT_EQ(glz::read_json(value, json).ec, glz::error_code::parse_error) << json;
+    EXPECT_EQ(value, std::chrono::seconds{42}) << json;
   }
 }
 
