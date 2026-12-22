@@ -22,7 +22,7 @@ router:
   trailingSlashPolicy: normalize
 ```
 
-Every field is optional: a missing field keeps its default value. An unknown field is an error, so a typo does not silently fall back to a default. Durations are written in human-readable form, such as `500ms`, `15s`, or `1h30m`, and are dumped in the same form, so that a dumped file reads back identically.
+Every field is optional: a missing field keeps its default value. An unknown field is an error, so a typo does not silently fall back to a default. Durations are written in human-readable form, such as `500ms`, `15s`, or `1h30m`, and are dumped in the same form, so that a dumped file reads back identically. A duration that does not fit in 64 bits of milliseconds is an error.
 
 Construct a server directly from the file, then register the handlers in code:
 
@@ -158,6 +158,7 @@ Serialization writes directly into the response buffer, without an intermediate 
 ## Tests
 
 - Configuration loading, dumping, durations, validation, and `bodyJson()` / `bodyYaml()`: [server-config-loader_test.cpp](../../aeronet/server/test/server-config-loader_test.cpp).
+- Duration strings: [duration-string_test.cpp](../../aeronet/tech/test/duration-string_test.cpp) and [glaze-adapters_test.cpp](../../aeronet/tech/test/glaze-adapters_test.cpp).
 - Client configuration loading and dumping, client file-path constructor: [client-config-loader_test.cpp](../../aeronet/client/test/client-config-loader_test.cpp).
 - Every field reads back what is written: `EveryScalarFieldRoundTrips` changes every boolean and number of the serialized default configuration and checks that it reads back identically, so it covers new fields without any test update; `NonDefaultConfigRoundTrips` does the same for strings, lists, enumerations, and durations ([server-config-loader_test.cpp](../../aeronet/server/test/server-config-loader_test.cpp), [client-config-loader_test.cpp](../../aeronet/client/test/client-config-loader_test.cpp), [static-file-config_test.cpp](../../aeronet/objects/test/static-file-config_test.cpp)).
 - Body parsing: [http-request-view_test.cpp](../../aeronet/http/test/http-request-view_test.cpp).

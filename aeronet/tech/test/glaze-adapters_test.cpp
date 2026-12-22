@@ -99,6 +99,17 @@ TYPED_TEST(GlazeDurationTest, JsonIntegerIsACountInTheUnitOfTheDuration) {
   }
 }
 
+TYPED_TEST(GlazeDurationTest, OverflowingStringIsAParseError) {
+  TypeParam value{42};
+
+  // an amount beyond 64 bits, and one beyond 64 bits once in milliseconds
+  for (std::string_view str : {R"("99999999999999999999s")", R"("300000000y")"}) {
+    EXPECT_EQ(glz::read_json(value, str).ec, glz::error_code::parse_error) << str;
+    EXPECT_EQ(glz::read<glz::opts{.format = glz::YAML}>(value, str).ec, glz::error_code::parse_error) << str;
+    EXPECT_EQ(value, TypeParam{42}) << str;
+  }
+}
+
 TYPED_TEST(GlazeDurationTest, MalformedStringReportsTheSyntaxError) {
   TypeParam value{42};
 

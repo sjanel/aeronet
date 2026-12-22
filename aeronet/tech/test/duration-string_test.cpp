@@ -55,6 +55,32 @@ TEST(ParseDuration, DurationThrowOnlyIntegral) { EXPECT_THROW(ParseDuration("2.5
 
 TEST(ParseDuration, InvalidNumber) { EXPECT_THROW(ParseDuration("hello"), std::invalid_argument); }
 
+TEST(ParseDuration, AmountOverflow) {
+  EXPECT_THROW(ParseDuration("99999999999999999999s"), std::invalid_argument);
+  EXPECT_THROW(ParseDuration("-99999999999999999999s"), std::invalid_argument);
+  EXPECT_THROW(ParseDuration("9223372036854775808ms"), std::invalid_argument);
+}
+
+TEST(ParseDuration, MillisecondsOverflow) {
+  // the amounts fit in 64 bits, but not their conversion to milliseconds
+  EXPECT_EQ(ParseDuration("292277024y"), std::chrono::years(292277024));
+  EXPECT_THROW(ParseDuration("292277025y"), std::invalid_argument);
+  EXPECT_THROW(ParseDuration("-292277025y"), std::invalid_argument);
+  EXPECT_THROW(ParseDuration("9223372036854775807y"), std::invalid_argument);
+
+  // nor their sum
+  EXPECT_THROW(ParseDuration("9223372036854775807ms1ms"), std::invalid_argument);
+  EXPECT_THROW(ParseDuration("292277024y292277024y"), std::invalid_argument);
+}
+
+TEST(ParseDuration, LargestDurationRoundTrips) {
+  static constexpr auto kMax = std::chrono::milliseconds::max();
+
+  EXPECT_EQ(ParseDuration("9223372036854775807ms"), kMax);
+  EXPECT_EQ(ParseDuration(DurationToString(kMax)), kMax);
+  EXPECT_EQ(ParseDuration(DurationToString(-kMax)), -kMax);
+}
+
 TEST(DurationString, ZeroDuration) {
   EXPECT_EQ(std::string_view(DurationToString(std::chrono::milliseconds(0))), "0ms");
 }

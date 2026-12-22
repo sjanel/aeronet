@@ -1,7 +1,6 @@
 #include "aeronet/duration-string.hpp"
 
 #include <algorithm>
-#include <cassert>
 #include <charconv>
 #include <cstdint>
 #include <cstring>
@@ -113,14 +112,13 @@ std::chrono::milliseconds ParseDuration(std::string_view durationStr) {
     while (beg < end && isdigit(*beg)) {
       ++beg;
     }
-    if (intFirst == beg) {
+
+    // Fails without any digit, or if the amount does not fit in 64 bits
+    int64_t timeAmount{};
+    if (std::from_chars(intFirst, beg, timeAmount).ec != std::errc()) {
       log::critical(kInvalidTimeDurationUnitMsg, durationStr);
       throw std::invalid_argument("Cannot parse time duration");
     }
-
-    int64_t timeAmount{};
-    [[maybe_unused]] const auto [ptr, err] = std::from_chars(intFirst, beg, timeAmount);
-    assert(err == std::errc() && ptr == beg);
 
     beg = AdvanceSpaces(beg, end);
     const auto unitFirst = beg;
@@ -132,7 +130,7 @@ std::chrono::milliseconds ParseDuration(std::string_view durationStr) {
              std::memcmp(unitFirst, durationUnitWithDuration.first.data(), static_cast<std::size_t>(beg - unitFirst)) ==
                  0;
     });
-    if (it == std::end(kDurationUnits)) {
+    if (it == std::end(kDurationUnits) || timeAmount > (std::chrono::milliseconds::max() - ret) / it->second) {
       log::critical(kInvalidTimeDurationUnitMsg, durationStr);
       throw std::invalid_argument("Cannot parse time duration");
     }

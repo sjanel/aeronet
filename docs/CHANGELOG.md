@@ -115,6 +115,7 @@ Found by the new fuzz tests, and by a review of their fixes.
 - **HTTP client: the cookie jar follows RFC 6265bis**: a `SameSite=None` cookie without `Secure` is refused, an empty last `Domain` attribute makes the cookie host-only, and an expired cookie not removed yet no longer prevents an `http` URL or a script from setting one of its name. `CookieJar` throws `std::invalid_argument` for the URLs that `HttpClient` refuses. See [Cookies](modules/http-client.md#cookies).
 - **HTTP client: a cookie whose replacement fails to allocate stays as it was** in the cookie jar, instead of being left corrupted.
 - **A malformed duration string in a configuration file (`"5s` without its closing quote) reports the syntax error**, instead of an unrelated invalid duration, or of an assertion failure in Debug builds.
+- **A duration too large for 64 bits of milliseconds in a configuration file (`"99999999999999999999s"`, `"300000000y"`) is an error**: it was silently read as `0` or another duration, or failed an assertion in Debug builds. See [Configuration files](modules/json-and-config-files.md).
 
 ### Performance
 
