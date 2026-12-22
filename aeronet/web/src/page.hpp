@@ -471,6 +471,19 @@ class Page {
   // until none is left.
   TaskEnd runDueTasks();
 
+  // Ends the task that just ran, then runs those due at once.
+  TaskEnd finishTask();
+
+  // Runs the scripts of the parser of 'kind', each one a task.
+  TaskEnd runScripts(ScriptQueue::Kind kind);
+
+  // Changes document.readyState and dispatches its event, a task.
+  TaskEnd changeReadyState(ReadyState readyState);
+
+  // Runs the timers, the virtual clock jumping to each one in turn, with the tasks due then: those due before
+  // 'refreshDelay' (see Refresh), all of them when negative.
+  TaskEnd drainTimers(int64_t refreshDelay);
+
   [[nodiscard]] Refresh findRefresh();
 
   [[nodiscard]] Outcome outcome(TaskEnd end) const noexcept { return {_stopReason, end == TaskEnd::Navigate}; }

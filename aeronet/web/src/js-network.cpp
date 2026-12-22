@@ -74,11 +74,11 @@ constexpr bool SendsOrigin(RequestMode mode, bool crossOrigin, http::Method meth
   return (crossOrigin && mode == RequestMode::Cors) || (method != http::Method::GET && method != http::Method::HEAD);
 }
 
-// Whether a request of 'mode' needs a CORS preflight (Fetch "main fetch"): of the cors mode, to another origin or
-// redirected through one, with a method or headers ('corsHeaders', the unsafe ones) that a form could not send.
-constexpr bool NeedsPreflight(RequestMode mode, bool crossOrigin, http::Method method,
-                              std::string_view corsHeaders) noexcept {
-  return mode == RequestMode::Cors && crossOrigin && (!IsCorsSafelistedMethod(method) || !corsHeaders.empty());
+// Whether 'request' needs a CORS preflight at its current URL (Fetch "main fetch"): of the cors mode, to another origin
+// or redirected through one, with a method or headers that a form could not send.
+bool NeedsPreflight(const RequestQueue::Request& request) noexcept {
+  return request.mode == RequestMode::Cors && request.crossOrigin &&
+         (!IsCorsSafelistedMethod(request.http.method()) || !request.corsHeaders.empty());
 }
 
 // Adds to 'http' the Origin 'origin' when 'sendsOrigin', and the Referer 'referrer' unless empty.
@@ -342,10 +342,96 @@ constexpr bool IsSimpleRange(std::string_view value) noexcept {
   return false;
 }
 
+// Whether fetch() accepts a request of 'method' (named 'methodName') to 'url' in 'mode'. Returns false, with a
+// TypeError thrown, for an unsupported method or URL, an unsafe method in the no-cors mode, another origin in the
+// same-origin mode, or a body with GET or HEAD.
+bool ValidateRequestPolicy(JSContext* pCtx, http::Method method, std::string_view methodName, std::string_view url,
+                           RequestMode mode, bool crossOrigin, bool hasBody) noexcept {
+  if (method == http::kMethodInvalid || method == http::Method::CONNECT || method == http::Method::TRACE) {
+    JS_ThrowTypeError(pCtx, "aeronet: the HTTP method '%.*s' is not supported", static_cast<int>(methodName.size()),
+                      methodName.data());
+    return false;
+  }
+  if (!IsHttpUrl(url) || !HttpRequest::IsValidUrl(url)) {
+    JS_ThrowTypeError(pCtx, "aeronet: only http and https URLs can be fetched, not '%.*s'",
+                      static_cast<int>(url.size()), url.data());
+    return false;
+  }
+  if (mode == RequestMode::NoCors && !IsCorsSafelistedMethod(method)) {
+    JS_ThrowTypeError(pCtx, "aeronet: the method '%.*s' is not allowed in the no-cors mode",
+                      static_cast<int>(methodName.size()), methodName.data());
+    return false;
+  }
+  if (mode == RequestMode::SameOrigin && crossOrigin) {
+    JS_ThrowTypeError(pCtx, "Failed to fetch '%.*s': its origin is not that of the document in the same-origin mode",
+                      static_cast<int>(url.size()), url.data());
+    return false;
+  }
+  // Refused by the Request constructor, dropped by XMLHttpRequest.send(), unless a page script replaced what the
+  // prelude reads the method from.
+  if (hasBody && (method == http::Method::GET || method == http::Method::HEAD)) {
+    JS_ThrowTypeError(pCtx, "aeronet: a %.*s request has no body", static_cast<int>(methodName.size()),
+                      methodName.data());
+    return false;
+  }
+  return true;
+}
+
+// Adds to 'request' the headers of 'lines' that a script can set, with an Accept by default, and their CORS-unsafe
+// names to its corsHeaders. The Content-Type is set to 'contentType' instead, for the body. Returns false, with a
+// TypeError thrown, for an invalid header, or an unsafe one in the no-cors mode.
+bool PopulateRequestHeaders(JSContext* pCtx, std::string_view lines, bool hasBody, RequestQueue::Request& request,
+                            std::string_view& contentType) {
+  bool accept = false;
+  std::string_view name;
+  std::string_view value;
+  HeaderLines headers(lines);
+  while (headers.next(name, value)) {
+    if (!http::IsValidLowerCaseHeaderName(name) || !http::IsValidHeaderValue(value)) {
+      JS_ThrowTypeError(pCtx, "aeronet: invalid header '%.*s: %.*s'", static_cast<int>(name.size()), name.data(),
+                        static_cast<int>(value.size()), value.data());
+      return false;
+    }
+
+    const LowerAsciiKey key(name);
+    if (IsForbiddenRequestHeader(key, value)) {
+      continue;  // set by the browser: ignored, as by the Headers of a request
+    }
+
+    // The values of a name are combined, each within 128 bytes when safelisted: the total of the safelisted values
+    // stays below 1024 bytes (Fetch "CORS-unsafe request-header names").
+    if (!IsCorsSafelistedRequestHeader(key, value)) {
+      request.corsHeaders.append(request.corsHeaders.empty() ? std::string_view{} : std::string_view(","));
+      request.corsHeaders.append(name);
+    }
+
+    accept = accept || key == http::Accept;
+
+    if (key == http::ContentType) {
+      if (hasBody && !IsValidContentType(value)) {
+        JS_ThrowTypeError(pCtx, "aeronet: unsupported Content-Type '%.*s'", static_cast<int>(value.size()),
+                          value.data());
+        return false;
+      }
+      contentType = value;
+    } else {
+      request.http.header(key, value);
+    }
+  }
+  if (request.mode == RequestMode::NoCors && !request.corsHeaders.empty()) {
+    JS_ThrowTypeError(pCtx, "aeronet: a no-cors request only takes CORS-safelisted headers, not '%.*s'",
+                      static_cast<int>(request.corsHeaders.size()), request.corsHeaders.data());
+    return false;
+  }
+  if (!accept) {
+    request.http.header(http::Accept, "*/*");
+  }
+  return true;
+}
+
 // The request of the arguments of request() or requestSync(), given to use(page, request, callback) whose result is
-// returned. JS_EXCEPTION, with a TypeError thrown, for a request that fetch() refuses: an unsupported method or URL, a
-// request to another origin in the same-origin mode, an unsafe one in the no-cors mode, a body with GET or HEAD, an
-// invalid header.
+// returned. JS_EXCEPTION, with a TypeError thrown, for a request that fetch() refuses (see ValidateRequestPolicy() and
+// PopulateRequestHeaders()).
 JSValue MakeRequest(JSContext* pCtx, JSValueConst* argv, RequestUse use, JSValueConst callback) {
   const JsString methodArg(pCtx, argv[kMethod]);
   if (methodArg.failed()) {
@@ -377,46 +463,23 @@ JSValue MakeRequest(JSContext* pCtx, JSValueConst* argv, RequestUse use, JSValue
     return JS_EXCEPTION;
   }
 
-  const http::Method method = http::ParseMethodStr(methodArg.view());
-  if (method == http::kMethodInvalid || method == http::Method::CONNECT || method == http::Method::TRACE) {
-    return JS_ThrowTypeError(pCtx, "aeronet: the HTTP method '%.*s' is not supported",
-                             static_cast<int>(methodArg.view().size()), methodArg.view().data());
-  }
   Page& page = Page::Of(pCtx);
   // In the buffer of the URL resolver, until the next resolution: none before the request copies it. Absolute, as
   // resolved by the prelude (Request, XMLHttpRequest.open()).
   const std::string_view url = WithoutFragment(page.resolveUrl(urlArg.view()));
-  if (!IsHttpUrl(url) || !HttpRequest::IsValidUrl(url)) {
-    return JS_ThrowTypeError(pCtx, "aeronet: only http and https URLs can be fetched, not '%.*s'",
-                             static_cast<int>(url.size()), url.data());
-  }
   const std::string_view origin = page.origin();
   const bool crossOrigin = !IsOfOrigin(url, origin);
+  const http::Method method = http::ParseMethodStr(methodArg.view());
   const auto requestMode = static_cast<RequestMode>(mode);
-  if (requestMode == RequestMode::NoCors && !IsCorsSafelistedMethod(method)) {
-    return JS_ThrowTypeError(pCtx, "aeronet: the method '%.*s' is not allowed in the no-cors mode",
-                             static_cast<int>(methodArg.view().size()), methodArg.view().data());
-  }
-
-  if (requestMode == RequestMode::SameOrigin && crossOrigin) {
-    return JS_ThrowTypeError(pCtx,
-                             "Failed to fetch '%.*s': its origin is not that of the document in the "
-                             "same-origin mode",
-                             static_cast<int>(url.size()), url.data());
-  }
-
   const std::string_view body = bodyBytes.view();
-  // Refused by the Request constructor, dropped by XMLHttpRequest.send(), unless a page script replaced what the
-  // prelude reads the method from.
-  if (!body.empty() && (method == http::Method::GET || method == http::Method::HEAD)) {
-    return JS_ThrowTypeError(pCtx, "aeronet: a %.*s request has no body", static_cast<int>(methodArg.view().size()),
-                             methodArg.view().data());
+  if (!ValidateRequestPolicy(pCtx, method, methodArg.view(), url, requestMode, crossOrigin, !body.empty())) {
+    return JS_EXCEPTION;
   }
+
   const std::string_view referrer = ReferrerOf(page.url(), origin, url);
   // The lines become headers of about their size, with room for Accept, Origin, Referer and the body headers: no
   // reallocation of the request.
   const std::size_t capacity = lines.view().size() + referrer.size() + origin.size() + kExtraHeadersSize + body.size();
-
   RequestQueue::Request request{
       page.session().http.makeRequest(capacity, method, url),
       {},
@@ -426,61 +489,25 @@ JSValue MakeRequest(JSContext* pCtx, JSValueConst* argv, RequestUse use, JSValue
       static_cast<RequestCredentials>(credentials),
       crossOrigin,
       false,
-      false,
   };
 
   std::string_view contentType;
-  bool accept = false;
-  std::string_view name;
-  std::string_view value;
-  HeaderLines headers(lines.view());
-  while (headers.next(name, value)) {
-    if (!http::IsValidLowerCaseHeaderName(name) || !http::IsValidHeaderValue(value)) {
-      return JS_ThrowTypeError(pCtx, "aeronet: invalid header '%.*s: %.*s'", static_cast<int>(name.size()), name.data(),
-                               static_cast<int>(value.size()), value.data());
-    }
-
-    LowerAsciiKey key(name);
-
-    if (IsForbiddenRequestHeader(key, value)) {
-      continue;  // set by the browser: ignored, as by the Headers of a request
-    }
-
-    // The values of a name are combined, each within 128 bytes when safelisted: the total of the safelisted values
-    // stays below 1024 bytes (Fetch "CORS-unsafe request-header names").
-    if (!IsCorsSafelistedRequestHeader(key, value)) {
-      request.corsHeaders.append(request.corsHeaders.empty() ? std::string_view{} : std::string_view(","));
-      request.corsHeaders.append(name);
-    }
-
-    accept = accept || key == http::Accept;
-
-    if (key == http::ContentType) {
-      if (!body.empty() && !IsValidContentType(value)) {
-        return JS_ThrowTypeError(pCtx, "aeronet: unsupported Content-Type '%.*s'", static_cast<int>(value.size()),
-                                 value.data());
-      }
-      contentType = value;
-    } else {
-      request.http.header(key, value);
-    }
+  if (!PopulateRequestHeaders(pCtx, lines.view(), !body.empty(), request, contentType)) {
+    return JS_EXCEPTION;
   }
-  if (requestMode == RequestMode::NoCors && !request.corsHeaders.empty()) {
-    return JS_ThrowTypeError(pCtx, "aeronet: a no-cors request only takes CORS-safelisted headers, not '%.*s'",
-                             static_cast<int>(request.corsHeaders.size()), request.corsHeaders.data());
-  }
-  request.preflight = NeedsPreflight(requestMode, crossOrigin, method, request.corsHeaders);
-  if (!accept) {
-    request.http.header(http::Accept, "*/*");
-  }
-
   AddOriginAndReferer(request.http, SendsOrigin(requestMode, crossOrigin, method), origin, referrer);
-
   if (!body.empty()) {
     request.http.body(body, contentType.empty() ? http::ContentTypeApplicationOctetStream : contentType);
   }
   return use(page, std::move(request), callback);
 }
+
+// Why the HTTP client returned the last response of a redirect chain.
+enum class RedirectStatus : uint8_t {
+  Final,      // not stopped by OnRedirect(): the response of the request
+  Preflight,  // stopped before a URL that needs a preflight: the chain continues after it
+  Refused,    // stopped by a network error
+};
 
 // The state of the redirect chain of a request of a script while it is sent (Fetch "HTTP-redirect fetch").
 struct RedirectChain {
@@ -489,14 +516,22 @@ struct RedirectChain {
     return taintedOrigin ? std::string_view("null") : pPage->origin();
   }
 
+  // Stops the chain with the network error of reason 'pReason'. Returns false, for OnRedirect().
+  bool refuse(const char* pReason) noexcept {
+    status = RedirectStatus::Refused;
+    error = pReason;
+    return false;
+  }
+
   Page* pPage;
   RequestQueue::Request* pRequest;
-  const char* error{};  // the reason of the network error that stopped the chain, null if none
+  const char* error{};  // when Refused
   uint32_t redirects{};
   // The address space of the server of the last response (PageRequestContext::pAddressSpace), that of the document
   // before the first one: the requests that continue the chain reach only this address space and the more public ones,
   // as the redirects that the HTTP client follows (unless WebClientConfig::allowLessPublicRedirects).
   AddressSpace serverAddressSpace;
+  RedirectStatus status;
   bool crossOriginUrl;   // the current URL is of another origin than the document
   bool crossSite{};      // a redirect changed the site
   bool taintedOrigin{};  // redirected from another origin to a third one: its Origin is "null"
@@ -536,23 +571,20 @@ bool OnRedirect(void* pData, HttpRequest& req, const HttpResponse& redirect, Htt
   // The HTTP client bounds the redirects of each call of requestUpdating(): those of a chain continued after a
   // preflight count all together.
   if (++chain.redirects > page.session().config.http.maxRedirects) {
-    chain.error = "too many redirects";
-    return false;
+    return chain.refuse("too many redirects");
   }
   request.redirected = true;
 
   if (request.mode == RequestMode::Cors && request.crossOrigin &&
       !CorsCheck(redirect, chain.requestOrigin(), request.credentials == RequestCredentials::Include)) {
-    chain.error = "the redirect of another origin does not allow the document to follow it (CORS)";
-    return false;
+    return chain.refuse("the redirect of another origin does not allow the document to follow it (CORS)");
   }
 
   // Valid until the next resolution.
   const std::string_view url = RequestUrl(page.urlResolver(), req, {});
   const bool crossOriginUrl = !IsOfOrigin(url, origin);
   if (crossOriginUrl && request.mode == RequestMode::SameOrigin) {
-    chain.error = "redirected to another origin in the same-origin mode";
-    return false;
+    return chain.refuse("redirected to another origin in the same-origin mode");
   }
 
   chain.taintedOrigin =
@@ -564,8 +596,11 @@ bool OnRedirect(void* pData, HttpRequest& req, const HttpResponse& redirect, Htt
   AddOriginAndReferer(req, SendsOrigin(request.mode, request.crossOrigin, req.method()), chain.requestOrigin(),
                       ReferrerOf(page.url(), origin, url));
   RemoveDroppedCorsHeaders(req, request.corsHeaders);
-  request.preflight = NeedsPreflight(request.mode, request.crossOrigin, req.method(), request.corsHeaders);
-  return !request.preflight;
+  if (NeedsPreflight(request)) {
+    chain.status = RedirectStatus::Preflight;
+    return false;
+  }
+  return true;
 }
 
 // A preflight is never redirected (Fetch "CORS-preflight fetch"): its redirect fails it, as not a success.
@@ -602,6 +637,24 @@ bool Preflight(Page& page, const RequestQueue::Request& request, std::string_vie
   const HttpClientResult allowed = session.http.requestUpdating(preflight, context);
   return allowed && PreflightAllows(*allowed, origin, request.credentials == RequestCredentials::Include, method,
                                     request.corsHeaders);
+}
+
+// The reason of the network error of 'response', the final response of the request of 'chain', null when the document
+// can have it: a redirect that was not followed, or a response of another origin refused by the CORS check.
+const char* ValidateFinalResponse(const RedirectChain& chain, const HttpResponse& response) noexcept {
+  const RequestQueue::Request& request = *chain.pRequest;
+  // A redirect that the HTTP client did not follow: beyond its maxRedirects, or from https to http.
+  if (chain.pPage->session().config.http.followRedirects && IsRedirectStatus(response.status()) &&
+      !response.headerValueOrEmpty(http::Location).empty()) {
+    return "the redirect was not followed (too many redirects, or from https to http)";
+  }
+  // The same-origin mode fails before a request to another origin (ValidateRequestPolicy() and OnRedirect()).
+  assert(!request.crossOrigin || request.mode != RequestMode::SameOrigin);
+  if (request.crossOrigin && request.mode == RequestMode::Cors &&
+      !CorsCheck(response, chain.requestOrigin(), request.credentials == RequestCredentials::Include)) {
+    return "the response of another origin does not allow the document to read it (CORS)";
+  }
+  return nullptr;
 }
 
 // The response of the scripts for 'response', the final response of 'request' sent by 'page' (see Fetch()): [status,
@@ -807,7 +860,6 @@ RequestQueue::Request ScriptRequest(Page& page, std::string_view url, RequestMod
       credentials,
       crossOrigin,
       false,
-      false,
   };
   request.http.header(http::Accept, "*/*");
   AddOriginAndReferer(request.http, SendsOrigin(mode, crossOrigin, http::Method::GET), origin, referrer);
@@ -820,6 +872,7 @@ FetchResult Fetch(Page& page, RequestQueue::Request& request) {
       .pPage = &page,
       .pRequest = &request,
       .serverAddressSpace = page.addressSpace(),
+      .status = NeedsPreflight(request) ? RedirectStatus::Preflight : RedirectStatus::Final,
       .crossOriginUrl = request.crossOrigin,
   };
   for (;;) {
@@ -828,11 +881,11 @@ FetchResult Fetch(Page& page, RequestQueue::Request& request) {
     assert(chain.serverAddressSpace >= page.addressSpace());
     const AddressSpace addressSpace =
         session.config.allowLessPublicRedirects ? page.addressSpace() : chain.serverAddressSpace;
-    if (request.preflight) {
+    if (chain.status == RedirectStatus::Preflight) {
       if (!Preflight(page, request, chain.requestOrigin(), addressSpace)) {
         return std::unexpected("the CORS preflight of the request to another origin failed");
       }
-      request.preflight = false;
+      chain.status = RedirectStatus::Final;
     }
     const PageRequestContext context{
         .documentUrl = page.url(),
@@ -851,26 +904,17 @@ FetchResult Fetch(Page& page, RequestQueue::Request& request) {
                  ErrcToStr(result.error()));
       return std::unexpected("Failed to fetch");
     }
-    if (chain.error != nullptr) {
+    if (chain.status == RedirectStatus::Refused) {
       return std::unexpected(chain.error);
     }
-    if (!request.preflight) {
+    if (chain.status == RedirectStatus::Final) {
       log::debug("[js {}] request {} {}{}: {}", page.url(), http::MethodToStr(request.http.method()),
                  request.http.originKey(), request.http.target(), result->status());
-      // A redirect that the HTTP client did not follow: beyond its maxRedirects, or from https to http.
-      if (session.config.http.followRedirects && IsRedirectStatus(result->status()) &&
-          !result->headerValueOrEmpty(http::Location).empty()) {
-        return std::unexpected("the redirect was not followed (too many redirects, or from https to http)");
-      }
-      // The same-origin mode fails before a request to another origin (MakeRequest() and OnRedirect()).
-      assert(!request.crossOrigin || request.mode != RequestMode::SameOrigin);
-      if (request.crossOrigin && request.mode == RequestMode::Cors &&
-          !CorsCheck(*result, chain.requestOrigin(), request.credentials == RequestCredentials::Include)) {
-        return std::unexpected("the response of another origin does not allow the document to read it (CORS)");
+      if (const char* error = ValidateFinalResponse(chain, *result); error != nullptr) {
+        return std::unexpected(error);
       }
       return std::move(*result);
     }
-    // Stopped by OnRedirect() before a URL that needs a preflight: continued after it.
   }
 }
 

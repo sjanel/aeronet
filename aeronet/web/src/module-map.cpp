@@ -26,7 +26,8 @@ std::string_view AssignTerminated(RawChars& buffer, std::string_view str) {
 
 }  // namespace
 
-ModuleMap::Compilation::Compilation(ModuleMap& map, std::string_view name) : _map(map) {
+ModuleMap::Compilation::Compilation(ModuleMap& map, std::string_view name)
+    : _map(map), _hookCalls(map._hookCalls), _failures(map._failures) {
   const uint32_t index = map._compilations;
   map._compiling.emplace_back(name, index, index, static_cast<uint32_t>(map._pending.size()));
   ++map._compilations;

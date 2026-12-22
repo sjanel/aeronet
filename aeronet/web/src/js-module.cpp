@@ -8,8 +8,10 @@
 
 #include <cassert>
 #include <cstdint>
+#include <expected>
 #include <span>
 #include <string_view>
+#include <utility>
 
 #include "aeronet/http-client.hpp"
 #include "aeronet/http-constants.hpp"
@@ -143,14 +145,18 @@ bool SetImportMeta(JSContext* pCtx, JSModuleDef* pModule, std::string_view url) 
 }
 
 // The module of 'code' (null-terminated at its size) named 'pName', compiled or read from the script cache, with its
-// imports resolved: the hooks run nested, within its ModuleMap::Compilation. JS_EXCEPTION, the exception pending, when
-// it does not compile, or when its resolution fails (memory exhaustion).
-JsValue CompileModule(Page& page, const char* pName, std::string_view code) {
+// imports resolved: the hooks run nested, within 'compilation'. JS_EXCEPTION, the exception pending and 'compilation'
+// aborted, when it does not compile, or when its resolution fails (memory exhaustion).
+JsValue CompileAndTrackModule(Page& page, ModuleMap::Compilation& compilation, const char* pName,
+                              std::string_view code) {
   JsValue module = page.compileScript(code, pName, true);
 
   // A compiled module is resolved already, one read from the cache is not.
   if (!JS_IsException(module.get()) && JS_ResolveModule(page.context(), module.get()) < 0) {
-    return {page.context(), JS_EXCEPTION};
+    module = JsValue(page.context(), JS_EXCEPTION);
+  }
+  if (JS_IsException(module.get())) {
+    compilation.aborted();
   }
   return module;
 }
@@ -165,45 +171,38 @@ struct Loaded {
 
 Loaded Failure(JSValue error, bool fetchFailure) noexcept { return {nullptr, error, fetchFailure, true}; }
 
-// Fetches the module named 'name' (its URL) with the credentials of the graph, then compiles it and loads its imports.
-Loaded FetchAndCompile(Page& page, const char* pName) {
-  JSContext* pCtx = page.context();
-  ModuleMap& modules = page.modules();
-  const std::string_view name(pName);
+// The code of a module, or the reason why it cannot be fetched.
+using ModuleCode = std::expected<std::string_view, const char*>;
 
-  // NormalizeModuleName() fails every import of a broken map.
-  assert(!modules.broken());
-  if (page.expired()) {
-    // Not remembered: a later evaluate() runs with another deadline.
-    ThrowInterrupted(pCtx);
-    return {nullptr, TakeError(pCtx), false, false};
-  }
+// Fetches the code of the module named 'name' (its URL) with the credentials of the graph, null-terminated at its size
+// in a buffer of the module map (see ModuleMap::setCode()).
+ModuleCode FetchModuleCode(Page& page, std::string_view name) {
+  ModuleMap& modules = page.modules();
 
   // The root of a module script is counted by the page.
-  const WebClientConfig& config = page.session().config;
-  if ((!modules.atRoot() || !modules.topLevel()) && !page.requests().admit(config.maxRequests)) {
-    return Failure(FetchError(page, name, "the scripts of the document exceed WebClientConfig::maxRequests"), true);
+  if ((!modules.atRoot() || !modules.topLevel()) && !page.requests().admit(page.session().config.maxRequests)) {
+    return std::unexpected("the scripts of the document exceed WebClientConfig::maxRequests");
   }
 
   const std::string_view url = WithoutFragment(name);
   if (!HttpRequest::IsValidUrl(url)) {
-    return Failure(FetchError(page, name, "the HTTP client does not support its URL"), true);
+    return std::unexpected("the HTTP client does not support its URL");
   }
 
   RequestQueue::Request request =
       ScriptRequest(page, url, RequestMode::Cors, modules.credentials(), modules.referrer());
   const FetchResult response = Fetch(page, request);
   if (!response) {
-    return Failure(FetchError(page, name, response.error()), true);
+    return std::unexpected(response.error());
   }
 
   if (response->status() < 200 || response->status() >= 300) {
-    return Failure(FetchError(page, name, "its response is not a success"), true);
+    return std::unexpected("its response is not a success");
   }
 
   const std::string_view contentType = response->headerValueOrEmpty(http::ContentType);
   if (!IsJavaScriptMimeType(TrimOws(contentType.substr(0, contentType.find(';'))))) {
-    return Failure(FetchError(page, name, "its Content-Type is not a JavaScript MIME type"), true);
+    return std::unexpected("its Content-Type is not a JavaScript MIME type");
   }
 
   // Its base URL, with the fragment of its name, which the requests drop.
@@ -217,9 +216,28 @@ Loaded FetchAndCompile(Page& page, const char* pName) {
   if (body.starts_with(kUtf8Bom)) {
     body.remove_prefix(kUtf8Bom.size());
   }
+  return modules.setCode(DecodeUtf8(body, page.textBuffer()));
+}
 
-  const std::string_view code = modules.setCode(DecodeUtf8(body, page.textBuffer()));
-  if (!page.admitScriptBytes(code.size())) {
+// Fetches the module named 'pName' (its URL), then compiles it and loads its imports.
+Loaded FetchAndCompile(Page& page, const char* pName) {
+  JSContext* pCtx = page.context();
+  ModuleMap& modules = page.modules();
+  const std::string_view name(pName);
+
+  // ResolveModuleTarget() fails every import of a broken map.
+  assert(!modules.broken());
+  if (page.expired()) {
+    // Not remembered: a later evaluate() runs with another deadline.
+    ThrowInterrupted(pCtx);
+    return {nullptr, TakeError(pCtx), false, false};
+  }
+
+  const ModuleCode code = FetchModuleCode(page, name);
+  if (!code) {
+    return Failure(FetchError(page, name, code.error()), true);
+  }
+  if (!page.admitScriptBytes(code->size())) {
     JS_ThrowRangeError(pCtx,
                        "aeronet: module '%s' not run: the scripts of the document exceed "
                        "WebClientConfig::maxScriptBytes",
@@ -227,23 +245,17 @@ Loaded FetchAndCompile(Page& page, const char* pName) {
     return Failure(TakeError(pCtx), false);
   }
 
-  const uint32_t hookCalls = modules.hookCalls();
-  const uint32_t failures = modules.failures();
   ModuleMap::Compilation compilation(modules, name);
-  const JsValue module = CompileModule(page, pName, code);
+  const JsValue module = CompileAndTrackModule(page, compilation, pName, *code);
   if (JS_IsException(module.get())) {
-    // A resolution started: it cannot fail but on memory exhaustion, which may leave freed modules in the graph.
-    if (modules.hookCalls() != hookCalls) {
-      modules.setBroken();
-    }
     // Not loaded: a later import compiles it again after the deadline or a memory exhaustion, not after an error of
     // its code.
     const JSValue error = TakeError(pCtx);
     return {nullptr, error, false, !JS_IsUncatchableError(error)};
   }
 
-  if (modules.failures() != failures) {
-    // An import failed: the module stays loaded, never evaluated, as its later imports fail too.
+  if (compilation.importFailed()) {
+    // The module stays loaded, never evaluated: its later imports fail too.
     return Failure(JS_DupValue(pCtx, modules.graphError()), modules.graphFetchFailed());
   }
 
@@ -259,13 +271,60 @@ Loaded FetchAndCompile(Page& page, const char* pName) {
   return {pModule, JS_UNDEFINED, false, false};
 }
 
+// The module that an import leads to, or the error of its failure.
+struct ModuleTarget {
+  std::string_view name;  // its URL, valid until the next resolution, empty on failure
+  JSValue error;          // owned, of a failure
+  bool fetchFailure;      // see ModuleMap::FailedModule
+};
+
+// Resolves the import 'specifier' of the module or script named 'baseName' against its base URL, and sets the referrer
+// of its request. Fails for a specifier that does not resolve, a URL that cannot be fetched or a module that failed.
+ModuleTarget ResolveModuleTarget(Page& page, std::string_view baseName, std::string_view specifier) {
+  JSContext* pCtx = page.context();
+  ModuleMap& modules = page.modules();
+  if (modules.broken()) {
+    return {{}, BrokenError(pCtx), true};
+  }
+
+  const std::string_view baseUrl = BaseUrlOf(page, baseName);
+  const std::string_view name = ResolveSpecifier(page.urlResolver(), baseUrl, specifier);
+  if (name.empty()) {
+    ThrowUnresolved(pCtx, specifier);
+    return {{}, TakeError(pCtx), false};
+  }
+  if (!IsHttpUrl(name)) {
+    return {{}, FetchError(page, name, "only http and https URLs can be fetched"), true};
+  }
+  if (const ModuleMap::FailedModule* pFailed = modules.failed(name)) {
+    const JSValue error = pFailed->stopped() ? StoppedError(pCtx, name) : JS_DupValue(pCtx, pFailed->error);
+    return {{}, error, pFailed->fetchFailure};
+  }
+
+  modules.imported(name);
+  // HTML "HostLoadImportedModule": the referrer is the base URL of the importing script, the document for the root of a
+  // module script (named after its own URL) and for the scripts that it did not fetch.
+  const bool fromDocument = (modules.atRoot() && modules.topLevel()) || !IsExternal(page, baseName);
+  modules.setReferrer(fromDocument ? page.url() : baseUrl);
+  return {name, JS_UNDEFINED, false};
+}
+
+// Records in the graph the failure of an import with 'error'. Returns true when the import resolves to
+// kFailedModuleName instead, false at the root of the graph, with 'error' thrown.
+bool FailAtRootOrStub(JSContext* pCtx, ModuleMap& modules, JsValue error, bool fetchFailure) noexcept {
+  modules.fail(JS_DupValue(pCtx, error.get()), fetchFailure);
+  if (!modules.atRoot()) {
+    return true;
+  }
+  JS_Throw(pCtx, error.release());
+  return false;
+}
+
 // The hooks run under QuickJS-ng, which takes no C++ exception: they are memory exhaustion of the C++ code (see
 // JsMethod), an out of memory error.
 
-// Normalizes the import 'pSpecifier' of the module or script named 'pBaseName' into the name of its module: its URL,
-// resolved against the base URL of 'pBaseName'. A specifier that does not resolve, a URL that cannot be fetched or a
-// module that failed fails: at the root of a graph, with its error thrown (null returned), else recorded in the graph,
-// the import resolved to kFailedModuleName.
+// Normalizes the import 'pSpecifier' of the module or script named 'pBaseName' into the name of its module: its URL
+// (see ResolveModuleTarget()). On failure, kFailedModuleName, or null with the error thrown at the root of a graph.
 char* NormalizeModuleName(JSContext* pCtx, const char* pBaseName, const char* pSpecifier, void* pPage) noexcept {
   Page& page = *static_cast<Page*>(pPage);
   ModuleMap& modules = page.modules();
@@ -275,37 +334,10 @@ char* NormalizeModuleName(JSContext* pCtx, const char* pBaseName, const char* pS
       // An import(): its graph is fetched with the credentials of a module script without crossorigin attribute.
       modules.beginGraph(RequestCredentials::SameOrigin);
     }
-    const std::string_view baseName(pBaseName);
-    const std::string_view specifier(pSpecifier);
-    std::string_view name;
-    JsValue error;
-    bool fetchFailure = true;
-    if (modules.broken()) {
-      error = JsValue(pCtx, BrokenError(pCtx));
-    } else {
-      const std::string_view baseUrl = BaseUrlOf(page, baseName);
-      name = ResolveSpecifier(page.urlResolver(), baseUrl, specifier);
-      if (name.empty()) {
-        ThrowUnresolved(pCtx, specifier);
-        error = JsValue(pCtx, TakeError(pCtx));
-        fetchFailure = false;
-      } else if (!IsHttpUrl(name)) {
-        error = JsValue(pCtx, FetchError(page, name, "only http and https URLs can be fetched"));
-      } else if (const ModuleMap::FailedModule* pFailed = modules.failed(name)) {
-        error = JsValue(pCtx, pFailed->stopped() ? StoppedError(pCtx, name) : JS_DupValue(pCtx, pFailed->error));
-        fetchFailure = pFailed->fetchFailure;
-      } else {
-        modules.imported(name);
-        // HTML "HostLoadImportedModule": the referrer is the base URL of the importing script, the document for the
-        // root of a module script (named after its own URL) and for the scripts that it did not fetch.
-        const bool fromDocument = (modules.atRoot() && modules.topLevel()) || !IsExternal(page, baseName);
-        modules.setReferrer(fromDocument ? page.url() : baseUrl);
-      }
-    }
-    if (error.context() != nullptr) {
-      modules.fail(JS_DupValue(pCtx, error.get()), fetchFailure);
-      if (modules.atRoot()) {
-        JS_Throw(pCtx, error.release());
+    const ModuleTarget target = ResolveModuleTarget(page, pBaseName, pSpecifier);
+    std::string_view name = target.name;
+    if (name.empty()) {
+      if (!FailAtRootOrStub(pCtx, modules, JsValue(pCtx, target.error), target.fetchFailure)) {
         return nullptr;
       }
       name = ModuleMap::kFailedModuleName;
@@ -340,15 +372,10 @@ JSModuleDef* LoadModule(JSContext* pCtx, const char* pName, void* pPage, JSValue
       modules.addFailed(pName, error.get(), loaded.fetchFailure);
     }
 
-    modules.fail(JS_DupValue(pCtx, error.get()), loaded.fetchFailure);
-
+    const bool stub = FailAtRootOrStub(pCtx, modules, std::move(error), loaded.fetchFailure);
     // The modules that reach this one through a cycle stay loaded too: they fail with it.
     modules.failPending();
-    if (modules.atRoot()) {
-      JS_Throw(pCtx, error.release());
-      return nullptr;
-    }
-    return JS_NewCModule(pCtx, ModuleMap::kFailedModuleName, &ThrowFailedModule);
+    return stub ? JS_NewCModule(pCtx, ModuleMap::kFailedModuleName, &ThrowFailedModule) : nullptr;
   } catch (...) {
     JS_ThrowOutOfMemory(pCtx);
     return nullptr;
@@ -522,28 +549,23 @@ ModuleRun RunInlineModule(Page& page, const char* name, std::string_view code, R
     return ModuleRun::FetchFailed;
   }
 
-  const uint32_t hookCalls = modules.hookCalls();
-  const uint32_t failures = modules.failures();
-
   JsValue module;
+  bool graphFailed = false;
   {
     const ModuleMap::ScriptGraph graph(modules, credentials);
     ModuleMap::Compilation compilation(modules, name);
-    module = CompileModule(page, name, code);
-    if (!JS_IsException(module.get()) && modules.failures() == failures) {
+    module = CompileAndTrackModule(page, compilation, name, code);
+    graphFailed = compilation.importFailed();
+    if (!graphFailed && !JS_IsException(module.get())) {
       compilation.loaded();
     }
   }
 
   if (JS_IsException(module.get())) {
-    if (modules.hookCalls() != hookCalls) {
-      modules.setBroken();
-    }
     page.reportPendingException("module script");
     return ModuleRun::Failed;
   }
 
-  const bool graphFailed = modules.failures() != failures;
   if (graphFailed) {
     // The modules that reach it through a cycle fail with it (but its own name is that of its document).
     modules.failPending();
