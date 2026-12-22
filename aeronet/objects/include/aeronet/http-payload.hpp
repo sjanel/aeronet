@@ -133,7 +133,7 @@ class HttpPayload {
 
   void append(std::string_view data) { append(data.data(), data.size()); }
 
-  void append(const HttpPayload& other);
+  void append(const HttpPayload& other) { append(other.view()); }
 
   // Appends the bytes that 'writer' writes in place, at the end of the payload, and returns their number.
   // 'writer' receives room for 'maxLen' bytes and must not write more. Growth is exponential.

@@ -42,6 +42,7 @@
 #endif
 
 #ifdef AERONET_ENABLE_OPENSSL
+#include "aeronet/duration-string.hpp"
 #include "aeronet/tls-config.hpp"
 #include "aeronet/tls-handshake-callback.hpp"
 #include "aeronet/tls-ticket-key-store.hpp"
@@ -520,12 +521,14 @@ void MultiHttpServer::ensureNextServersBuilt() {
   // This ensures all copied servers will have the shared store when their TLS contexts are built.
   const TLSConfig& tlsConfig = firstServer._ctx.config.tls;
   if (tlsConfig.sessionTickets.enabled && !firstServer._ctx.tls.sharedTicketKeyStore()) {
-    auto sharedTicketKeyStore =
-        std::make_shared<TlsTicketKeyStore>(tlsConfig.sessionTickets.lifetime, tlsConfig.sessionTickets.maxKeys);
+    auto sharedTicketKeyStore = std::make_shared<TlsTicketKeyStore>(
+        ClampToMilliseconds(tlsConfig.sessionTickets.lifetime), tlsConfig.sessionTickets.maxKeys);
     if (!tlsConfig.sessionTicketKeys().empty()) {
       sharedTicketKeyStore->loadStaticKeys(tlsConfig.sessionTicketKeys());
     }
     firstServer._ctx.tls.shareTicketKeyStore(std::move(sharedTicketKeyStore));
+    // Rebuilds its TLS context, that its constructor created with a key store of its own.
+    firstServer._ctx.tls.initContext();
   }
 #endif
 

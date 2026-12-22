@@ -315,6 +315,7 @@ class TLSConfig {
 
     bool enabled{false};
     std::uint32_t maxKeys{2};
+    // Rotation interval of the random keys and validity of the tickets. std::chrono::seconds::max() never rotates.
     std::chrono::seconds lifetime{std::chrono::hours{24}};
   } sessionTickets;
 

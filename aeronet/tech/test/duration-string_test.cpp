@@ -47,6 +47,14 @@ TEST(ParseDuration, Negative) {
 
 TEST(ParseDuration, NegativeInvalid) { EXPECT_THROW(ParseDuration("- "), std::invalid_argument); }
 
+TEST(ParseDuration, EmptyThrows) {
+  EXPECT_THROW(ParseDuration({}), std::invalid_argument);
+  EXPECT_THROW(ParseDuration("  "), std::invalid_argument);
+  // the '-' is after the end
+  EXPECT_THROW(ParseDuration(std::string_view("-5s", 0)), std::invalid_argument);
+  EXPECT_THROW(ParseDuration(std::string_view(" -5s", 1)), std::invalid_argument);
+}
+
 TEST(ParseDuration, DurationThrowInvalidTimeUnit1) { EXPECT_THROW(ParseDuration("13z"), std::invalid_argument); }
 
 TEST(ParseDuration, DurationThrowInvalidTimeUnit2) { EXPECT_THROW(ParseDuration("42"), std::invalid_argument); }
@@ -54,6 +62,37 @@ TEST(ParseDuration, DurationThrowInvalidTimeUnit2) { EXPECT_THROW(ParseDuration(
 TEST(ParseDuration, DurationThrowOnlyIntegral) { EXPECT_THROW(ParseDuration("2.5m"), std::invalid_argument); }
 
 TEST(ParseDuration, InvalidNumber) { EXPECT_THROW(ParseDuration("hello"), std::invalid_argument); }
+
+TEST(ParseDuration, AmountOverflow) {
+  EXPECT_THROW(ParseDuration("99999999999999999999s"), std::invalid_argument);
+  EXPECT_THROW(ParseDuration("-99999999999999999999s"), std::invalid_argument);
+  EXPECT_THROW(ParseDuration("9223372036854775808ms"), std::invalid_argument);
+  EXPECT_THROW(ParseDuration("-9223372036854775809ms"), std::invalid_argument);
+  EXPECT_THROW(ParseDuration("18446744073709551615ms"), std::invalid_argument);
+}
+
+TEST(ParseDuration, MillisecondsOverflow) {
+  // the amounts fit in 64 bits, but not their conversion to milliseconds
+  EXPECT_EQ(ParseDuration("292277024y"), std::chrono::years(292277024));
+  EXPECT_THROW(ParseDuration("292277025y"), std::invalid_argument);
+  EXPECT_THROW(ParseDuration("-292277025y"), std::invalid_argument);
+  EXPECT_THROW(ParseDuration("9223372036854775807y"), std::invalid_argument);
+
+  // nor their sum
+  EXPECT_THROW(ParseDuration("9223372036854775807ms1ms"), std::invalid_argument);
+  EXPECT_THROW(ParseDuration("292277024y292277024y"), std::invalid_argument);
+}
+
+TEST(ParseDuration, ExtremeMillisecondsRoundTrip) {
+  static constexpr auto kMin = std::chrono::milliseconds::min();
+  static constexpr auto kMax = std::chrono::milliseconds::max();
+
+  EXPECT_EQ(ParseDuration("9223372036854775807ms"), kMax);
+  EXPECT_EQ(ParseDuration("-9223372036854775808ms"), kMin);
+  for (const std::chrono::milliseconds dur : {kMax, -kMax, kMin}) {
+    EXPECT_EQ(ParseDuration(DurationToString(dur)), dur);
+  }
+}
 
 TEST(DurationString, ZeroDuration) {
   EXPECT_EQ(std::string_view(DurationToString(std::chrono::milliseconds(0))), "0ms");
@@ -99,6 +138,33 @@ TEST(DurationString, DurationLenSeveralUnits) {
   EXPECT_EQ(DurationLen(std::chrono::days(1) + std::chrono::hours(2)), 4);      // 1d2h
   EXPECT_EQ(DurationLen(std::chrono::years(1) + std::chrono::days(6)), 4);      // 1y6d
   EXPECT_EQ(DurationLen(std::chrono::years(1) + std::chrono::days(6), 1), 2);   // 1y6d
+}
+
+TEST(DurationString, ExtremeMilliseconds) {
+  static constexpr auto kMin = std::chrono::milliseconds::min();
+  static constexpr auto kMax = std::chrono::milliseconds::max();
+
+  EXPECT_EQ(std::string_view(DurationToString(kMax)), "292277024y7mon2w1d22h8m25s807ms");
+  EXPECT_EQ(std::string_view(DurationToString(kMin)), "-292277024y7mon2w1d22h8m25s808ms");
+  EXPECT_EQ(std::string_view(DurationToString(kMin, 1)), "-292277024y");
+
+  EXPECT_EQ(DurationLen(kMax), DurationToString(kMax).size());
+  EXPECT_EQ(DurationLen(kMin), DurationToString(kMin).size());
+  EXPECT_EQ(DurationLen(kMin, 1), 11);
+}
+
+TEST(DurationString, CoarserUnitsSaturate) {
+  static constexpr std::chrono::seconds kMaxSeconds{std::chrono::milliseconds::max().count() / 1000};
+
+  EXPECT_EQ(ParseDuration(DurationToString(kMaxSeconds)), kMaxSeconds);
+  EXPECT_EQ(ParseDuration(DurationToString(-kMaxSeconds)), -kMaxSeconds);
+  EXPECT_EQ(ParseDuration(DurationToString(kMaxSeconds + std::chrono::seconds{1})), kMaxSeconds);
+  EXPECT_EQ(ParseDuration(DurationToString(std::chrono::seconds::max())), kMaxSeconds);
+  EXPECT_EQ(ParseDuration(DurationToString(std::chrono::seconds::min())), -kMaxSeconds);
+  EXPECT_EQ(std::string_view(DurationToString(std::chrono::years::max())), "292277024y");
+
+  EXPECT_EQ(DurationLen(std::chrono::seconds::max()), DurationToString(std::chrono::seconds::max()).size());
+  EXPECT_EQ(DurationLen(std::chrono::seconds::min()), DurationToString(std::chrono::seconds::min()).size());
 }
 
 }  // namespace aeronet

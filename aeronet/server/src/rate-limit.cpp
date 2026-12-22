@@ -13,8 +13,10 @@
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/decimal-writer.hpp"
+#include "aeronet/duration-string.hpp"
 #include "aeronet/memory-utils-sv.hpp"
 #include "aeronet/ndigits.hpp"
+#include "aeronet/timedef.hpp"
 
 namespace aeronet {
 
@@ -42,6 +44,7 @@ InMemoryTokenBucketRateLimitStore::InMemoryTokenBucketRateLimitStore(uint8_t nbS
 void InMemoryTokenBucketRateLimitStore::evictToLimit(const RateLimitConfig& config,
                                                      std::chrono::steady_clock::time_point now,
                                                      std::size_t protectedShardIndex, std::string_view protectedKey) {
+  const std::chrono::milliseconds idleTtl = ClampToMilliseconds(config.idleTtl);
   std::scoped_lock evictionLock(_evictionLock);
 
   for (std::size_t shardIndex = 0; shardIndex < _nbShards && _size.load(std::memory_order_relaxed) > config.maxKeys;
@@ -51,7 +54,7 @@ void InMemoryTokenBucketRateLimitStore::evictToLimit(const RateLimitConfig& conf
     for (auto it = shard.buckets.begin();
          it != shard.buckets.end() && _size.load(std::memory_order_relaxed) > config.maxKeys;) {
       const bool protectedEntry = shardIndex == protectedShardIndex && it->first == protectedKey;
-      if (!protectedEntry && now - it->second.lastSeen >= config.idleTtl) {
+      if (!protectedEntry && now >= DeadlineAfter(it->second.lastSeen, idleTtl)) {
         it = shard.buckets.erase(it);
         _size.fetch_sub(1U, std::memory_order_relaxed);
       } else {

@@ -16,11 +16,33 @@
 
 #include "aeronet/file-payload.hpp"
 #include "aeronet/memory-utils-sv.hpp"
-#include "aeronet/memory-utils.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/string-view-size-only-sentinel.hpp"
 
 namespace aeronet {
+
+namespace {
+
+// Content of a representation that cannot grow: std::string_view, RawCharsSuffix, CharBuffer or BytesBuffer.
+template <class T>
+std::string_view AsImmutableView(const T& val) noexcept {
+  if constexpr (std::is_same_v<T, std::string_view>) {
+    return val;
+  } else if constexpr (requires { val.view(); }) {
+    return val.view();
+  } else {
+    return {reinterpret_cast<const char*>(val.first.get()), val.second};
+  }
+}
+
+// Copies 'content' into a RawChars with room for 'capa' more bytes.
+RawChars CopyWithRoom(std::string_view content, std::size_t capa) {
+  RawChars rawChars(content.size() + capa);
+  rawChars.unchecked_append(content);
+  return rawChars;
+}
+
+}  // namespace
 
 void HttpPayload::RawCharsSuffix::Free::operator()(char* ptr) const noexcept { std::free(ptr); }
 
@@ -35,19 +57,11 @@ HttpPayload::HttpPayload(const HttpPayload& rhs) {
   std::visit(
       [this](const auto& val) {
         using T = std::decay_t<decltype(val)>;
-        if constexpr (std::is_same_v<T, std::monostate> || std::is_same_v<T, FilePayload> ||
-                      std::is_same_v<T, std::string> || std::is_same_v<T, std::string_view> ||
-                      std::is_same_v<T, std::vector<char>> || std::is_same_v<T, std::vector<std::byte>> ||
-                      std::is_same_v<T, RawChars>) {
-          _data = val;
-        } else if constexpr (std::is_same_v<T, RawCharsSuffix>) {
-          _data = RawChars(val.view());
-        } else if constexpr (std::is_same_v<T, CharBuffer>) {
-          _data = RawChars(val.first.get(), val.second);
-        } else if constexpr (std::is_same_v<T, BytesBuffer>) {
-          _data = RawChars(reinterpret_cast<char*>(val.first.get()), val.second);
+        if constexpr (std::is_same_v<T, RawCharsSuffix> || std::is_same_v<T, CharBuffer> ||
+                      std::is_same_v<T, BytesBuffer>) {
+          _data = RawChars(AsImmutableView(val));
         } else {
-          static_assert(false, "Unhandled type in HttpPayload variant");
+          _data = val;
         }
       },
       rhs._data);
@@ -121,18 +135,12 @@ std::string_view HttpPayload::view() const noexcept {
           return val;
         } else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<T, RawChars>) {
           return val;
-        } else if constexpr (std::is_same_v<T, RawCharsSuffix>) {
-          return val.view();
-        } else if constexpr (std::is_same_v<T, std::vector<char>>) {
-          return std::string_view(val.data(), val.size());
-        } else if constexpr (std::is_same_v<T, std::vector<std::byte>>) {
-          return std::string_view(reinterpret_cast<const char*>(val.data()), val.size());
-        } else if constexpr (std::is_same_v<T, CharBuffer>) {
-          return std::string_view(val.first.get(), val.second);
-        } else if constexpr (std::is_same_v<T, BytesBuffer>) {
-          return std::string_view(reinterpret_cast<const char*>(val.first.get()), val.second);
-        } else {
+        } else if constexpr (std::is_same_v<T, std::vector<char>> || std::is_same_v<T, std::vector<std::byte>>) {
+          return {reinterpret_cast<const char*>(val.data()), val.size()};
+        } else if constexpr (std::is_same_v<T, std::monostate> || std::is_same_v<T, FilePayload>) {
           return {};
+        } else {
+          return AsImmutableView(val);
         }
       },
       _data);
@@ -147,92 +155,12 @@ void HttpPayload::append(const char* data, std::size_t size) {
           _data = RawChars(data, size);
         } else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<T, RawChars>) {
           val.append(data, size);
-        } else if constexpr (std::is_same_v<T, RawCharsSuffix>) {
-          RawChars rawChars(val.size + size);
-
-          char* pData = rawChars.data();
-          pData = Append(val.view(), pData);
-          pData = Append(data, size, pData);
-          rawChars.setEnd(pData);
-
-          _data = std::move(rawChars);
-        } else if constexpr (std::is_same_v<T, std::vector<char>>) {
-          val.insert(val.end(), data, data + size);
-        } else if constexpr (std::is_same_v<T, std::vector<std::byte>>) {
-          const std::byte* buf = reinterpret_cast<const std::byte*>(data);
+        } else if constexpr (std::is_same_v<T, std::vector<char>> || std::is_same_v<T, std::vector<std::byte>>) {
+          const auto* buf = reinterpret_cast<const T::value_type*>(data);
           val.insert(val.end(), buf, buf + size);
-        } else if constexpr (std::is_same_v<T, CharBuffer> || std::is_same_v<T, BytesBuffer>) {
-          // switch to RawChars to simplify appending
-          RawChars rawChars(val.second + size);
-
-          char* pData = rawChars.data();
-          pData = Append(reinterpret_cast<const char*>(val.first.get()), val.second, pData);
-          pData = Append(data, size, pData);
-          rawChars.setEnd(pData);
-
-          _data = std::move(rawChars);
-        } else if constexpr (std::is_same_v<T, std::string_view>) {
-          // switch to RawChars to simplify appending
-          RawChars rawChars(val.size() + size);
-
-          char* pData = rawChars.data();
-          pData = Append(val, pData);
-          pData = Append(data, size, pData);
-          rawChars.setEnd(pData);
-
-          _data = std::move(rawChars);
-        }
-      },
-      _data);
-}
-
-void HttpPayload::append(const HttpPayload& other) {
-  assert(!isFilePayload());
-  std::visit(
-      [&other, this](auto& val) {
-        using T = std::decay_t<decltype(val)>;
-        if constexpr (std::is_same_v<T, std::monostate>) {
-          _data = RawChars(other.view());
-        } else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<T, RawChars>) {
-          val.append(other.view());
-        } else if constexpr (std::is_same_v<T, RawCharsSuffix>) {
-          const std::string_view otherView = other.view();
-          RawChars rawChars(val.size + otherView.size());
-
-          char* pData = rawChars.data();
-          pData = Append(val.view(), pData);
-          pData = Append(otherView, pData);
-          rawChars.setEnd(pData);
-
-          _data = std::move(rawChars);
-        } else if constexpr (std::is_same_v<T, std::vector<char>>) {
-          const auto otherView = other.view();
-          val.insert(val.end(), otherView.data(), otherView.data() + otherView.size());
-        } else if constexpr (std::is_same_v<T, std::vector<std::byte>>) {
-          const auto otherView = other.view();
-          val.insert(val.end(), reinterpret_cast<const std::byte*>(otherView.data()),
-                     reinterpret_cast<const std::byte*>(otherView.data() + otherView.size()));
-        } else if constexpr (std::is_same_v<T, CharBuffer> || std::is_same_v<T, BytesBuffer>) {
-          // switch to RawChars to simplify appending
-          const auto otherView = other.view();
-          RawChars rawChars(val.second + otherView.size());
-
-          char* pData = rawChars.data();
-          pData = Append(reinterpret_cast<const char*>(val.first.get()), val.second, pData);
-          pData = Append(otherView, pData);
-          rawChars.setEnd(pData);
-
-          _data = std::move(rawChars);
-        } else if constexpr (std::is_same_v<T, std::string_view>) {
-          // switch to RawChars to simplify appending
-          const auto otherView = other.view();
-          RawChars rawChars(val.size() + otherView.size());
-
-          char* pData = rawChars.data();
-          pData = Append(val, pData);
-          pData = Append(otherView, pData);
-          rawChars.setEnd(pData);
-
+        } else if constexpr (!std::is_same_v<T, FilePayload>) {
+          RawChars rawChars = CopyWithRoom(AsImmutableView(val), size);
+          rawChars.unchecked_append(data, size);
           _data = std::move(rawChars);
         }
       },
@@ -300,81 +228,54 @@ std::size_t HttpPayload::append(std::size_t maxLen, WriterRef writer) {
   return written;
 }
 
-void HttpPayload::ensureAvailableCapacity(std::size_t capa) {
-  assert(!isFilePayload());
+namespace {
+
+template <bool Exponential, class Variant>
+void EnsureAvailableCapacity(Variant& data, std::size_t capa) {
   std::visit(
-      [this, capa](auto& val) -> void {
+      [&data, capa](auto& val) -> void {
         using T = std::decay_t<decltype(val)>;
         if constexpr (std::is_same_v<T, std::monostate>) {
-          _data = RawChars(capa);
+          data = RawChars(capa);
+        } else if constexpr (std::is_same_v<T, RawChars>) {
+          if constexpr (Exponential) {
+            val.ensureAvailableCapacityExponential(capa);
+          } else {
+            val.ensureAvailableCapacity(capa);
+          }
         } else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<T, std::vector<char>> ||
                              std::is_same_v<T, std::vector<std::byte>>) {
-          val.reserve(val.size() + capa);
-        } else if constexpr (std::is_same_v<T, RawChars>) {
-          val.ensureAvailableCapacity(capa);
-        } else if constexpr (std::is_same_v<T, RawCharsSuffix>) {
-          RawChars body(val.size + capa);
-          body.unchecked_append(val.view());
-          _data = std::move(body);
-        } else if constexpr (std::is_same_v<T, CharBuffer> || std::is_same_v<T, BytesBuffer>) {
-          // Switch to RawChars to simplify growth.
-          const auto* beg = reinterpret_cast<const char*>(val.first.get());
-          RawChars buf(val.second + capa);
-          buf.unchecked_append(beg, val.second);
-          _data = std::move(buf);
-        } else if constexpr (std::is_same_v<T, std::string_view>) {
-          // switch to RawChars to simplify appending
-          RawChars rawChars(val.size() + capa);
-
-          rawChars.unchecked_append(val);
-
-          _data = std::move(rawChars);
+          if constexpr (Exponential) {
+#ifdef AERONET_ENABLE_ADDITIONAL_MEMORY_CHECKS
+            T newVal;
+            newVal.reserve(val.size() + capa);
+            newVal.insert(newVal.end(), val.begin(), val.end());
+            val.swap(newVal);
+#else
+            if (val.capacity() - val.size() < capa) {
+              val.reserve(std::max(val.size() + capa, val.capacity() * 2U));
+            }
+#endif
+          } else {
+            val.reserve(val.size() + capa);
+          }
+        } else if constexpr (!std::is_same_v<T, FilePayload>) {
+          data = CopyWithRoom(AsImmutableView(val), capa);
         }
       },
-      _data);
+      data);
+}
+
+}  // namespace
+
+void HttpPayload::ensureAvailableCapacity(std::size_t capa) {
+  assert(!isFilePayload());
+  EnsureAvailableCapacity<false>(_data, capa);
 }
 
 void HttpPayload::ensureAvailableCapacityExponential(std::size_t capa) {
   assert(!isFilePayload());
-  std::visit(
-      [this, capa](auto& val) -> void {
-        using T = std::decay_t<decltype(val)>;
-        if constexpr (std::is_same_v<T, std::monostate>) {
-          _data = RawChars(capa);
-        } else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<T, std::vector<char>> ||
-                             std::is_same_v<T, std::vector<std::byte>>) {
-#ifdef AERONET_ENABLE_ADDITIONAL_MEMORY_CHECKS
-          T newVal;
-          newVal.reserve(val.size() + capa);
-          newVal.insert(newVal.end(), val.begin(), val.end());
-          val.swap(newVal);
-#else
-          if (val.capacity() - val.size() < capa) {
-            val.reserve(std::max(val.size() + capa, val.capacity() * 2U));
-          }
-#endif
-        } else if constexpr (std::is_same_v<T, RawChars>) {
-          val.ensureAvailableCapacityExponential(capa);
-        } else if constexpr (std::is_same_v<T, RawCharsSuffix>) {
-          RawChars body(val.size + capa);
-          body.unchecked_append(val.view());
-          _data = std::move(body);
-        } else if constexpr (std::is_same_v<T, CharBuffer> || std::is_same_v<T, BytesBuffer>) {
-          // Switch to RawChars to simplify growth.
-          const auto* beg = reinterpret_cast<const char*>(val.first.get());
-          RawChars buf(val.second + capa);
-          buf.unchecked_append(beg, val.second);
-          _data = std::move(buf);
-        } else if constexpr (std::is_same_v<T, std::string_view>) {
-          // switch to RawChars to simplify appending
-          RawChars rawChars(val.size() + capa);
-
-          rawChars.unchecked_append(val);
-
-          _data = std::move(rawChars);
-        }
-      },
-      _data);
+  EnsureAvailableCapacity<true>(_data, capa);
 }
 
 // Inserts bytes at position 'pos'.
@@ -392,11 +293,9 @@ void HttpPayload::insert(std::size_t pos, std::string_view data) {
           _data = RawChars(data);
         } else if constexpr (std::is_same_v<T, std::string>) {
           val.insert(pos, data.data(), data.size());
-        } else if constexpr (std::is_same_v<T, std::vector<char>>) {
-          val.insert(val.begin() + static_cast<std::ptrdiff_t>(pos), data.begin(), data.end());
-        } else if constexpr (std::is_same_v<T, std::vector<std::byte>>) {
-          val.insert(val.begin() + static_cast<std::ptrdiff_t>(pos), reinterpret_cast<const std::byte*>(data.data()),
-                     reinterpret_cast<const std::byte*>(data.data() + data.size()));
+        } else if constexpr (std::is_same_v<T, std::vector<char>> || std::is_same_v<T, std::vector<std::byte>>) {
+          const auto* buf = reinterpret_cast<const T::value_type*>(data.data());
+          val.insert(val.begin() + static_cast<std::ptrdiff_t>(pos), buf, buf + data.size());
         } else if constexpr (std::is_same_v<T, RawChars>) {
           val.ensureAvailableCapacityExponential(data.size());
           const auto oldSize = val.size();
@@ -404,35 +303,12 @@ void HttpPayload::insert(std::size_t pos, std::string_view data) {
           char* base = val.data();
           std::memmove(base + pos + data.size(), base + pos, oldSize - pos);
           Copy(data, base + pos);
-        } else if constexpr (std::is_same_v<T, RawCharsSuffix>) {
-          RawChars body(val.size + data.size());
-          char* bodyEnd = body.data();
-          bodyEnd = Append(val.view().substr(0, pos), bodyEnd);
-          bodyEnd = Append(data, bodyEnd);
-          bodyEnd = Append(val.view().substr(pos), bodyEnd);
-          body.setEnd(bodyEnd);
-          _data = std::move(body);
-        } else if constexpr (std::is_same_v<T, CharBuffer> || std::is_same_v<T, BytesBuffer>) {
-          const auto* beg = reinterpret_cast<const char*>(val.first.get());
-          RawChars buf(val.second + data.size());
-          char* pEnd = buf.data();
-          pEnd = Append(beg, pos, pEnd);
-          pEnd = Append(data, pEnd);
-          pEnd = Append(beg + pos, val.second - pos, pEnd);
-          buf.setEnd(pEnd);
-          _data = std::move(buf);
-        } else if constexpr (std::is_same_v<T, std::string_view>) {
-          // switch to RawChars to simplify appending
-          RawChars buf(val.size() + data.size());
-          char* pEnd = buf.data();
-
-          pEnd = Append(val.data(), pos, pEnd);  // NOLINT(bugprone-suspicious-stringview-data-usage)
-          pEnd = Append(data, pEnd);
-          pEnd = Append(val.data() + pos, val.size() - pos, pEnd);
-
-          buf.setEnd(pEnd);
-
-          _data = std::move(buf);
+        } else if constexpr (!std::is_same_v<T, FilePayload>) {
+          const std::string_view content = AsImmutableView(val);
+          RawChars rawChars = CopyWithRoom(content.substr(0, pos), content.size() - pos + data.size());
+          rawChars.unchecked_append(data);
+          rawChars.unchecked_append(content.substr(pos));
+          _data = std::move(rawChars);
         }
       },
       _data);

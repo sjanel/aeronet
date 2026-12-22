@@ -37,9 +37,110 @@
 
 namespace aeronet {
 
-#ifdef AERONET_ENABLE_OPENSSL
 namespace {
 
+void ValidateSizes(const HttpServerConfig& config) {
+  if (config.minReadChunkBytes == 0) {
+    throw std::invalid_argument("minReadChunkBytes must be > 0");
+  }
+  if (config.maxPerEventReadBytes == 0) {
+    throw std::invalid_argument("maxPerEventReadBytes must be > 0");
+  }
+  if (config.minReadChunkBytes > config.maxPerEventReadBytes) {
+    throw std::invalid_argument("minReadChunkBytes cannot be greater than maxPerEventReadBytes");
+  }
+  if (config.maxAcceptBatchSize == 0) {
+    throw std::invalid_argument("maxAcceptBatchSize must be > 0");
+  }
+  if (std::cmp_greater(config.socketSendBufferBytes, std::numeric_limits<int>::max())) {
+    throw std::invalid_argument("socketSendBufferBytes must be <= INT_MAX");
+  }
+  if (config.zerocopyMode != ZerocopyMode::Disabled && config.zerocopyMinBytes == 0) {
+    throw std::invalid_argument("HttpServerConfig.zerocopyMinBytes cannot be zero");
+  }
+  if (std::cmp_less(config.maxHeaderBytes, 128)) {
+    throw std::invalid_argument("maxHeaderBytes must be >= 128");
+  }
+  if (config.maxBodyBytes == 0) {
+    throw std::invalid_argument("maxBodyBytes must be > 0");
+  }
+  if (std::cmp_less(config.maxOutboundBufferBytes, 1024)) {
+    throw std::invalid_argument("maxOutboundBufferBytes must be >= 1024");
+  }
+  if (std::cmp_less(config.maxZerocopyPendingBytes, 1024)) {
+    throw std::invalid_argument("maxZerocopyPendingBytes must be >= 1024");
+  }
+}
+
+void ValidateTimeouts(const HttpServerConfig& config) {
+  // Relative milliseconds in ConnectionState are stored as uint32_t. The maximum representable
+  // value (~49.7 days) is reserved as a sentinel, so configured durations must be strictly below it.
+  static constexpr auto kMaxTimeoutMs = std::chrono::milliseconds(std::numeric_limits<uint32_t>::max() - 1);
+
+  // Positive: the maintenance re-arms deadlines at now + keepAliveTimeout, which must come after now.
+  if (config.keepAliveTimeout.count() < 1) {
+    throw std::invalid_argument("keepAliveTimeout must be at least 1 ms");
+  }
+  if (config.keepAliveTimeout > kMaxTimeoutMs) {
+    throw std::invalid_argument("keepAliveTimeout exceeds maximum representable duration (~49.7 days)");
+  }
+  PollTimeoutPolicy{
+      .baseTimeout = config.pollInterval,
+      .minFactor = config.pollIntervalMinFactor,
+      .maxFactor = config.pollIntervalMaxFactor,
+  }
+      .validate();
+  // Not bounded: their deadlines saturate (see DeadlineAfter()), std::chrono::milliseconds::max() never expires.
+  if (config.headerReadTimeout.count() <= 0) {
+    throw std::invalid_argument("headerReadTimeout must be positive");
+  }
+  if (config.bodyReadTimeout.count() <= 0) {
+    throw std::invalid_argument("bodyReadTimeout must be positive");
+  }
+  if (config.lingeringCloseTimeout.count() < 0) {
+    throw std::invalid_argument("lingeringCloseTimeout must be non-negative");
+  }
+  if (config.lingeringCloseTimeout > kMaxTimeoutMs) {
+    throw std::invalid_argument("lingeringCloseTimeout exceeds maximum representable duration (~49.7 days)");
+  }
+}
+
+// Validates the global headers, and stores those that HTTP/2 responses can carry.
+void ValidateGlobalHeaders(HttpServerConfig& config) {
+  if (config.globalHeaders.nbConcatenatedStrings() > HttpServerConfig::kMaxGlobalHeaders) {
+    throw std::invalid_argument("too many global headers");
+  }
+  Validate(config.globalHeaders, HeaderType::Response);
+
+#ifdef AERONET_ENABLE_HTTP2
+  config._http2GlobalHeaders.clear();
+  for (const auto [name, value] : HeadersView(config.globalHeaders.fullStringWithLastSep())) {
+    if (!http::IsConnectionSpecificField(name, value)) {
+      config._http2GlobalHeaders.appendAsHttp1Header(name, value);
+    }
+  }
+#endif
+}
+
+void ValidateHttpsRedirect(const HttpServerConfig& config) {
+  if (!config.httpsRedirect.enabled()) {
+    return;
+  }
+  switch (config.httpsRedirect.statusCode) {
+    case http::StatusCodeMovedPermanently:
+      [[fallthrough]];
+    case http::StatusCodeFound:
+      [[fallthrough]];
+    case http::StatusCodeTemporaryRedirect:
+      [[fallthrough]];
+    case http::StatusCodePermanentRedirect:
+      break;
+    default:
+      throw std::invalid_argument("httpsRedirect.statusCode must be one of 301, 302, 307, 308");
+  }
+}
+
+#ifdef AERONET_ENABLE_OPENSSL
 // Validates the TLS configuration and its interactions with the rest of the configuration.
 void ValidateTls(HttpServerConfig& config) {
   config.tls.validate();
@@ -59,9 +160,9 @@ void ValidateTls(HttpServerConfig& config) {
     throw std::invalid_argument("TLS ALPN protocols offer \"h2\" but HTTP/2 is disabled");
   }
 }
+#endif
 
 }  // namespace
-#endif
 
 HttpServerConfig& HttpServerConfig::withNbThreads(uint32_t threads) {
   this->nbThreads = SafeCast<decltype(this->nbThreads)>(threads);
@@ -393,118 +494,25 @@ HttpServerConfig& HttpServerConfig::enableHttp2(bool on) {
 void HttpServerConfig::validate() {
   compression.validate();
   decompression.validate();
-
-  if (minReadChunkBytes == 0) {
-    throw std::invalid_argument("minReadChunkBytes must be > 0");
-  }
-
-  if (maxPerEventReadBytes == 0) {
-    throw std::invalid_argument("maxPerEventReadBytes must be > 0");
-  }
-
-  if (minReadChunkBytes > maxPerEventReadBytes) {
-    throw std::invalid_argument("minReadChunkBytes cannot be greater than maxPerEventReadBytes");
-  }
-
-  if (maxAcceptBatchSize == 0) {
-    throw std::invalid_argument("maxAcceptBatchSize must be > 0");
-  }
-
-  if (std::cmp_greater(socketSendBufferBytes, std::numeric_limits<int>::max())) {
-    throw std::invalid_argument("socketSendBufferBytes must be <= INT_MAX");
-  }
-
-  if (globalHeaders.nbConcatenatedStrings() > kMaxGlobalHeaders) {
-    throw std::invalid_argument("too many global headers");
-  }
-
-  Validate(globalHeaders, HeaderType::Response);
-
-#ifdef AERONET_ENABLE_HTTP2
-  _http2GlobalHeaders.clear();
-  for (const auto [name, value] : HeadersView(globalHeaders.fullStringWithLastSep())) {
-    if (!http::IsConnectionSpecificField(name, value)) {
-      _http2GlobalHeaders.appendAsHttp1Header(name, value);
-    }
-  }
-#endif
-
+  ValidateSizes(*this);
+  ValidateTimeouts(*this);
+  ValidateGlobalHeaders(*this);
   telemetry.validate();
 #ifdef AERONET_ENABLE_OPENSSL
   ValidateTls(*this);
 #endif
-
-  if (httpsRedirect.enabled()) {
-    switch (httpsRedirect.statusCode) {
-      case http::StatusCodeMovedPermanently:
-        [[fallthrough]];
-      case http::StatusCodeFound:
-        [[fallthrough]];
-      case http::StatusCodeTemporaryRedirect:
-        [[fallthrough]];
-      case http::StatusCodePermanentRedirect:
-        break;
-      default:
-        throw std::invalid_argument("httpsRedirect.statusCode must be one of 301, 302, 307, 308");
-    }
-  }
-
-  if (zerocopyMode != ZerocopyMode::Disabled && zerocopyMinBytes == 0) {
-    throw std::invalid_argument("HttpServerConfig.zerocopyMinBytes cannot be zero");
-  }
-
+  ValidateHttpsRedirect(*this);
   builtinProbes.validate();
   accessLog.validate();
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   threadPool.validate();
 #endif
-
   if (connectAllowlist.size() > 1U && connectAllowlist.contains("*")) {
     throw std::invalid_argument("CONNECT allow list cannot contain \"*\" with other hosts");
   }
-
 #ifdef AERONET_ENABLE_HTTP2
   http2.validate();
 #endif
-
-  // Validate some header/body limits
-  if (std::cmp_less(maxHeaderBytes, 128)) {
-    throw std::invalid_argument("maxHeaderBytes must be >= 128");
-  }
-  if (maxBodyBytes == 0) {
-    throw std::invalid_argument("maxBodyBytes must be > 0");
-  }
-  // Positive: the maintenance re-arms deadlines at now + keepAliveTimeout, which must come after now.
-  if (keepAliveTimeout.count() < 1) {
-    throw std::invalid_argument("keepAliveTimeout must be at least 1 ms");
-  }
-  // Relative milliseconds in ConnectionState are stored as uint32_t. The maximum representable
-  // value (~49.7 days) is reserved as a sentinel, so configured durations must be strictly below it.
-  static constexpr auto kMaxTimeoutMs = std::chrono::milliseconds(std::numeric_limits<uint32_t>::max() - 1);
-  if (keepAliveTimeout > kMaxTimeoutMs) {
-    throw std::invalid_argument("keepAliveTimeout exceeds maximum representable duration (~49.7 days)");
-  }
-  PollTimeoutPolicy{.baseTimeout = pollInterval, .minFactor = pollIntervalMinFactor, .maxFactor = pollIntervalMaxFactor}
-      .validate();
-  // Not bounded: their deadlines saturate (see DeadlineAfter()), std::chrono::milliseconds::max() never expires.
-  if (headerReadTimeout.count() <= 0) {
-    throw std::invalid_argument("headerReadTimeout must be positive");
-  }
-  if (bodyReadTimeout.count() <= 0) {
-    throw std::invalid_argument("bodyReadTimeout must be positive");
-  }
-  if (lingeringCloseTimeout.count() < 0) {
-    throw std::invalid_argument("lingeringCloseTimeout must be non-negative");
-  }
-  if (lingeringCloseTimeout > kMaxTimeoutMs) {
-    throw std::invalid_argument("lingeringCloseTimeout exceeds maximum representable duration (~49.7 days)");
-  }
-  if (std::cmp_less(maxOutboundBufferBytes, 1024)) {
-    throw std::invalid_argument("maxOutboundBufferBytes must be >= 1024");
-  }
-  if (std::cmp_less(maxZerocopyPendingBytes, 1024)) {
-    throw std::invalid_argument("maxZerocopyPendingBytes must be >= 1024");
-  }
 }
 
 }  // namespace aeronet

@@ -18,7 +18,7 @@ namespace aeronet {
 // and supports injecting deterministic key material from configuration.
 class TlsTicketKeyStore {
  public:
-  // A randomly generated key is replaced by a new one after 'lifetime' (sub-second in tests).
+  // A randomly generated key is replaced by a new one after 'lifetime' (sub-second in tests, never if it is max()).
   TlsTicketKeyStore(std::chrono::milliseconds lifetime, std::uint32_t maxKeys);
 
   // Replace internal key material with the provided static keys (first entry is primary).

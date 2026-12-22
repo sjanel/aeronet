@@ -41,11 +41,13 @@
 #include <system_error>
 #endif
 
+#include "aeronet/duration-string.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/memory-utils-sv.hpp"
 #include "aeronet/memory-utils.hpp"
 #include "aeronet/object-array-pool.hpp"
 #include "aeronet/raw-bytes.hpp"
+#include "aeronet/saturate-cast.hpp"
 #include "aeronet/string-equal-ignore-case.hpp"
 #include "aeronet/tls-config.hpp"
 #include "aeronet/tls-handshake-observer.hpp"
@@ -328,8 +330,9 @@ void ConfigureSessionResumption(SSL_CTX* ctx, const TLSConfig& cfg,
   }
   ::SSL_CTX_set_tlsext_ticket_key_evp_cb(ctx, &SessionTicketCallback);
   if (cfg.sessionTickets.lifetime.count() > 0) {
-    // Tickets older than their lifetime are not resumed (OpenSSL defaults to 2 hours).
-    ::SSL_CTX_set_timeout(ctx, static_cast<long>(cfg.sessionTickets.lifetime.count()));
+    // Tickets older than their lifetime are not resumed (OpenSSL defaults to 2 hours). Saturated to 68 years: long is
+    // 32 bits on Windows, and OpenSSL 3.2+ overflows from 584 years.
+    ::SSL_CTX_set_timeout(ctx, SaturateCast<std::int32_t>(cfg.sessionTickets.lifetime.count()));
   }
 }
 
@@ -516,7 +519,8 @@ TlsContext::TlsContext(const TLSConfig& cfg, std::shared_ptr<TlsTicketKeyStore> 
 
   if (cfg.sessionTickets.enabled) {
     if (!_ticketKeyStore) {
-      _ticketKeyStore = std::make_shared<TlsTicketKeyStore>(cfg.sessionTickets.lifetime, cfg.sessionTickets.maxKeys);
+      _ticketKeyStore = std::make_shared<TlsTicketKeyStore>(ClampToMilliseconds(cfg.sessionTickets.lifetime),
+                                                            cfg.sessionTickets.maxKeys);
     }
     if (!cfg.sessionTicketKeys().empty()) {
       _ticketKeyStore->loadStaticKeys(cfg.sessionTicketKeys());

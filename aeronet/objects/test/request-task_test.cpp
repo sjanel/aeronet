@@ -140,6 +140,30 @@ TEST(RequestTaskPromise, VoidExceptionPath) {
   EXPECT_THROW(task.runSynchronously(), std::runtime_error);
 }
 
+TEST(RequestTaskPromise, RunSynchronouslyResumesUntilTheEnd) {
+  auto alive = std::make_shared<std::atomic<int>>(1);
+  EXPECT_EQ(make_guarded_int(alive).runSynchronously(), 42);
+  EXPECT_EQ(alive->load(std::memory_order_relaxed), 0);
+
+  alive->store(1, std::memory_order_relaxed);
+  make_guarded_void(alive).runSynchronously();
+  EXPECT_EQ(alive->load(std::memory_order_relaxed), 0);
+}
+
+TEST(RequestTaskPromise, EmptyVoidTaskRunsNothing) {
+  RequestTask<void> task;
+  EXPECT_NO_THROW(task.runSynchronously());
+  EXPECT_FALSE(task.valid());
+}
+
+TEST(RequestTaskPromise, ResultIsMovedOut) {
+  auto makeTask = [] -> RequestTask<std::unique_ptr<int>> { co_return std::make_unique<int>(3); };
+  auto task = makeTask();
+  const std::unique_ptr<int> result = task.runSynchronously();
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(*result, 3);
+}
+
 TEST(RequestTaskExtras, MoveAssignmentAndRelease) {
   // create a suspended task
   auto t1 = make_int_ok();

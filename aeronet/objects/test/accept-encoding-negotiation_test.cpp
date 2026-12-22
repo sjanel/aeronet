@@ -720,6 +720,9 @@ TEST(AcceptEncodingNegotiationTest, AuditEdgeCases) {
       // unknown codings only: identity
       {"compress, x-gzip", Encoding::none, false},
       {"compress, identity;q=0", Encoding::none, true},
+      // the weight of an unknown coding or of an element without name is ignored, valid or not
+      {"compress;q=2, gzip;q=0.1", Encoding::gzip, false},
+      {"compress;q=x, ;q=0, ,", Encoding::none, false},
       // first q parameter wins, others ignored
       {"gzip;q=0.5;q=0, deflate;q=0.4", Encoding::gzip, false},
   };

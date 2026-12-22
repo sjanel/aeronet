@@ -613,7 +613,7 @@ void WebSocketConnection::notifyClose(websocket::CloseCode code, std::string_vie
     _stateDeadline = DeadlineAfter(now, _handler.config().closeTimeout);
   }
   const RetryConfig& retry = _pClient->_reconnect.retry;
-  if (now - _openedAt >= retry.maxDelay) {
+  if (now >= DeadlineAfter(_openedAt, retry.maxDelay)) {
     _attempt = 1;  // a stable connection: the attempts start again, from the handshake of this session
   }
   _reconnecting = !_closeRequested && _attempt < retry.maxAttempts;

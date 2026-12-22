@@ -20,6 +20,7 @@
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/memory-utils.hpp"
+#include "aeronet/timedef.hpp"
 #include "aeronet/tls-config.hpp"
 
 namespace aeronet {
@@ -154,7 +155,7 @@ TlsTicketKeyStore::KeyMaterial TlsTicketKeyStore::GenerateRandomKeyUnlocked() {
 
 void TlsTicketKeyStore::rotateIfNeededUnlocked() {
   if (_autoRotate && _lifetime.count() > 0 &&
-      (_keys.empty() || std::chrono::steady_clock::now() - _keys.front().created >= _lifetime)) {
+      (_keys.empty() || std::chrono::steady_clock::now() >= DeadlineAfter(_keys.front().created, _lifetime))) {
     _keys.emplace(_keys.begin(), GenerateRandomKeyUnlocked());
     if (_keys.size() > _maxKeys) {
       _keys.pop_back();

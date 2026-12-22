@@ -1,10 +1,12 @@
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdint>
 #include <glaze/json/read.hpp>
 #include <glaze/json/write.hpp>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "aeronet/chrono-lite.hpp"
@@ -61,6 +63,101 @@ TEST(GlazeAdaptersTest, YamlSecondsRejectInvalidDurationString) {
   auto error = glz::read<glz::opts{.format = glz::YAML}>(value, "invalid");
 
   EXPECT_TRUE(bool(error));
+}
+
+template <class D>
+class GlazeDurationTest : public ::testing::Test {};
+
+using ChronoDurations = ::testing::Types<std::chrono::milliseconds, std::chrono::seconds>;
+TYPED_TEST_SUITE(GlazeDurationTest, ChronoDurations);
+
+TYPED_TEST(GlazeDurationTest, RoundTripsAsDurationString) {
+  static constexpr TypeParam kValue = std::chrono::minutes{1} + std::chrono::seconds{30};
+
+  const auto json = glz::write_json(kValue);
+  ASSERT_TRUE(json);
+  EXPECT_EQ(json.value(), R"("1m30s")");
+  TypeParam fromJson{};
+  EXPECT_FALSE(bool(glz::read_json(fromJson, json.value())));
+  EXPECT_EQ(fromJson, kValue);
+
+  const auto yaml = glz::write<glz::opts{.format = glz::YAML}>(kValue);
+  ASSERT_TRUE(yaml);
+  TypeParam fromYaml{};
+  EXPECT_FALSE(bool(glz::read<glz::opts{.format = glz::YAML}>(fromYaml, yaml.value())));
+  EXPECT_EQ(fromYaml, kValue);
+}
+
+TYPED_TEST(GlazeDurationTest, JsonIntegerIsACountInTheUnitOfTheDuration) {
+  TypeParam value{};
+  EXPECT_FALSE(bool(glz::read_json(value, "42")));
+  EXPECT_EQ(value, TypeParam{42});
+
+  // neither an integer nor a string: the value is left untouched
+  for (std::string_view json : {"1.5", "null", "99999999999999999999", ""}) {
+    EXPECT_TRUE(bool(glz::read_json(value, json))) << json;
+    EXPECT_EQ(value, TypeParam{42}) << json;
+  }
+}
+
+TYPED_TEST(GlazeDurationTest, OverflowingStringIsAParseError) {
+  TypeParam value{42};
+
+  // an amount beyond 64 bits, and one beyond 64 bits once in milliseconds
+  for (std::string_view str : {R"("99999999999999999999s")", R"("300000000y")"}) {
+    EXPECT_EQ(glz::read_json(value, str).ec, glz::error_code::parse_error) << str;
+    EXPECT_EQ(glz::read<glz::opts{.format = glz::YAML}>(value, str).ec, glz::error_code::parse_error) << str;
+    EXPECT_EQ(value, TypeParam{42}) << str;
+  }
+}
+
+TYPED_TEST(GlazeDurationTest, ExtremeDurationsSaturateToMilliseconds) {
+  static constexpr auto kMin = std::chrono::duration_cast<TypeParam>(std::chrono::milliseconds::min());
+  static constexpr auto kMax = std::chrono::duration_cast<TypeParam>(std::chrono::milliseconds::max());
+
+  for (const auto& [value, expected] : {std::array{TypeParam::max(), kMax}, std::array{TypeParam::min(), kMin}}) {
+    const auto json = glz::write_json(value);
+    ASSERT_TRUE(json);
+    TypeParam fromJson{};
+    EXPECT_FALSE(bool(glz::read_json(fromJson, json.value()))) << json.value();
+    EXPECT_EQ(fromJson, expected) << json.value();
+
+    const auto yaml = glz::write<glz::opts{.format = glz::YAML}>(value);
+    ASSERT_TRUE(yaml);
+    TypeParam fromYaml{};
+    EXPECT_FALSE(bool(glz::read<glz::opts{.format = glz::YAML}>(fromYaml, yaml.value()))) << yaml.value();
+    EXPECT_EQ(fromYaml, expected) << yaml.value();
+
+    TypeParam fromInteger{};
+    EXPECT_FALSE(bool(glz::read_json(fromInteger, std::to_string(expected.count())))) << expected.count();
+    EXPECT_EQ(fromInteger, expected);
+  }
+}
+
+TEST(GlazeAdaptersTest, JsonIntegerSecondsOverflowingMillisecondsIsAParseError) {
+  std::chrono::seconds value{42};
+
+  for (std::string_view json :
+       {"9223372036854776", "-9223372036854776", "9223372036854775807", "-9223372036854775808"}) {
+    EXPECT_EQ(glz::read_json(value, json).ec, glz::error_code::parse_error) << json;
+    EXPECT_EQ(value, std::chrono::seconds{42}) << json;
+  }
+}
+
+TYPED_TEST(GlazeDurationTest, MalformedStringReportsTheSyntaxError) {
+  TypeParam value{42};
+
+  // unterminated string, invalid escape sequence
+  for (std::string_view json : {R"("5s)", R"("\q")"}) {
+    const auto error = glz::read_json(value, json);
+    EXPECT_TRUE(bool(error)) << json;
+    EXPECT_NE(error.ec, glz::error_code::parse_error) << json;
+  }
+  const auto error = glz::read<glz::opts{.format = glz::YAML}>(value, R"("5s)");
+  EXPECT_TRUE(bool(error));
+  EXPECT_NE(error.ec, glz::error_code::parse_error);
+
+  EXPECT_EQ(value, TypeParam{42});
 }
 
 TEST(GlazeAdaptersTest, ConcatenatedStrings32JsonRoundTripNonEmpty) {

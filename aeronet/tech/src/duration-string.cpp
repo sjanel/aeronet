@@ -1,7 +1,6 @@
 #include "aeronet/duration-string.hpp"
 
 #include <algorithm>
-#include <cassert>
 #include <charconv>
 #include <cstdint>
 #include <cstring>
@@ -9,7 +8,6 @@
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
-#include <type_traits>
 #include <utility>
 
 #include "aeronet/cctype.hpp"
@@ -23,7 +21,10 @@
 namespace aeronet {
 
 namespace {
-using UnitDuration = std::pair<std::string_view, std::chrono::milliseconds>;
+// Absolute value of a duration, unsigned to also hold the one of std::chrono::milliseconds::min().
+using AbsDuration = std::chrono::duration<uint64_t, std::chrono::milliseconds::period>;
+
+using UnitDuration = std::pair<std::string_view, AbsDuration>;
 
 constexpr UnitDuration kDurationUnits[]{
     {"y", std::chrono::years(1)},   {"mon", std::chrono::months(1)}, {"w", std::chrono::weeks(1)},
@@ -33,6 +34,11 @@ constexpr UnitDuration kDurationUnits[]{
 
 constexpr char kInvalidTimeDurationUnitMsg[] =
     "Cannot parse time duration '{}'. Accepted time units are 'y, mon, w, d, h, m (minutes), s and ms'";
+
+constexpr AbsDuration Abs(std::chrono::milliseconds dur) {
+  const auto count = static_cast<uint64_t>(dur.count());
+  return AbsDuration{dur.count() < 0 ? 0U - count : count};
+}
 
 constexpr auto AdvanceSpaces(const char* ptr, const char* end) {
   while (ptr < end && isspace(*ptr)) {
@@ -96,7 +102,7 @@ std::chrono::milliseconds ParseDuration(std::string_view durationStr) {
 
   beg = AdvanceSpaces(beg, end);
 
-  const bool isNegative = *beg == '-';
+  const bool isNegative = beg < end && *beg == '-';
   if (isNegative) {
     beg = AdvanceSpaces(++beg, end);
   }
@@ -106,21 +112,21 @@ std::chrono::milliseconds ParseDuration(std::string_view durationStr) {
     throw std::invalid_argument("Cannot parse time duration");
   }
 
-  std::chrono::milliseconds ret{};
+  const AbsDuration max = Abs(isNegative ? std::chrono::milliseconds::min() : std::chrono::milliseconds::max());
+  AbsDuration ret{};
   while (beg < end) {
     const auto intFirst = beg;
 
     while (beg < end && isdigit(*beg)) {
       ++beg;
     }
-    if (intFirst == beg) {
+
+    // Fails without any digit, or if the amount does not fit in 64 bits
+    uint64_t timeAmount{};
+    if (std::from_chars(intFirst, beg, timeAmount).ec != std::errc()) {
       log::critical(kInvalidTimeDurationUnitMsg, durationStr);
       throw std::invalid_argument("Cannot parse time duration");
     }
-
-    int64_t timeAmount{};
-    [[maybe_unused]] const auto [ptr, err] = std::from_chars(intFirst, beg, timeAmount);
-    assert(err == std::errc() && ptr == beg);
 
     beg = AdvanceSpaces(beg, end);
     const auto unitFirst = beg;
@@ -132,7 +138,7 @@ std::chrono::milliseconds ParseDuration(std::string_view durationStr) {
              std::memcmp(unitFirst, durationUnitWithDuration.first.data(), static_cast<std::size_t>(beg - unitFirst)) ==
                  0;
     });
-    if (it == std::end(kDurationUnits)) {
+    if (it == std::end(kDurationUnits) || timeAmount > (max - ret) / it->second) {
       log::critical(kInvalidTimeDurationUnitMsg, durationStr);
       throw std::invalid_argument("Cannot parse time duration");
     }
@@ -140,16 +146,14 @@ std::chrono::milliseconds ParseDuration(std::string_view durationStr) {
     beg = AdvanceSpaces(beg, end);
   }
 
-  return isNegative ? -ret : ret;
+  return std::chrono::milliseconds{static_cast<int64_t>(isNegative ? 0U - ret.count() : ret.count())};
 }
 
 namespace {
 
-bool AdjustWithUnit(UnitDuration unitDuration, std::chrono::milliseconds& dur, int& nbSignificantUnits,
-                    RawChars32& ret) {
+bool AdjustWithUnit(UnitDuration unitDuration, AbsDuration& dur, int& nbSignificantUnits, RawChars32& ret) {
   if (dur >= unitDuration.second) {
-    const auto countInThisDurationUnit = static_cast<std::make_unsigned_t<std::chrono::milliseconds::rep>>(
-        std::chrono::duration_cast<decltype(unitDuration.second)>(dur).count() / unitDuration.second.count());
+    const uint64_t countInThisDurationUnit = dur / unitDuration.second;
     const auto nDigitsCountInThisDurationUnit = ndigits(countInThisDurationUnit);
 
     ret.ensureAvailableCapacityExponential(nDigitsCountInThisDurationUnit + unitDuration.first.size());
@@ -176,11 +180,11 @@ RawChars32 DurationToString(std::chrono::milliseconds dur, int nbSignificantUnit
   } else {
     if (dur < std::chrono::milliseconds{0}) {
       ret.push_back('-');
-      dur = -dur;
     }
 
-    (void)std::ranges::find_if(kDurationUnits, [&dur, &nbSignificantUnits, &ret](const auto& unitDuration) {
-      return AdjustWithUnit(unitDuration, dur, nbSignificantUnits, ret);
+    AbsDuration absDur = Abs(dur);
+    (void)std::ranges::find_if(kDurationUnits, [&absDur, &nbSignificantUnits, &ret](const auto& unitDuration) {
+      return AdjustWithUnit(unitDuration, absDur, nbSignificantUnits, ret);
     });
   }
 
@@ -191,16 +195,15 @@ std::string_view::size_type DurationLen(std::chrono::milliseconds dur, int nbSig
   std::string_view::size_type ret = 0;
   if (dur < std::chrono::milliseconds{0}) {
     ret += 1;
-    dur = -dur;
   }
 
-  (void)std::ranges::find_if(kDurationUnits, [&dur, &nbSignificantUnits, &ret](const auto& unitDuration) {
-    if (dur >= unitDuration.second) {
-      const auto countInThisDurationUnit =
-          std::chrono::duration_cast<decltype(unitDuration.second)>(dur).count() / unitDuration.second.count();
+  AbsDuration absDur = Abs(dur);
+  (void)std::ranges::find_if(kDurationUnits, [&absDur, &nbSignificantUnits, &ret](const auto& unitDuration) {
+    if (absDur >= unitDuration.second) {
+      const uint64_t countInThisDurationUnit = absDur / unitDuration.second;
       ret += ndigits(countInThisDurationUnit);
       ret += unitDuration.first.size();
-      dur -= countInThisDurationUnit * unitDuration.second;
+      absDur -= countInThisDurationUnit * unitDuration.second;
       if (--nbSignificantUnits == 0) {
         return true;
       }
