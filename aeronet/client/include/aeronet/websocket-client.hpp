@@ -22,6 +22,7 @@
 #include "aeronet/retry-config.hpp"
 #include "aeronet/sv-buffer.hpp"
 #include "aeronet/timedef.hpp"
+#include "aeronet/transport-result.hpp"
 #include "aeronet/transport.hpp"
 #include "aeronet/upgraded-connection.hpp"
 #include "aeronet/vector.hpp"
@@ -248,6 +249,10 @@ class WebSocketConnection {
   // Whether the connection is in a session, open or draining.
   [[nodiscard]] bool inSession() const noexcept { return _state == State::Open || _state == State::Draining; }
 
+  // Whether the session has bytes to read (held by TLS, or left by the read budget), or a failure to report, without
+  // waiting for its socket.
+  [[nodiscard]] bool readsWithoutWaiting() const noexcept { return (_pendingInput && !_paused) || _writeFailed; }
+
   // Set the callbacks of the protocol handler, forwarding to those of the connection.
   void setHandlerCallbacks();
 
@@ -328,11 +333,12 @@ class WebSocketConnection {
   uint32_t _attempt{0};          // handshakes since the last stable connection
   websocket::WebSocketKey _key;  // of the handshake in progress
   State _state{State::Waiting};
+  // What the pending output waits for: the writability of the socket (WriteReady), which took no more bytes, or its
+  // readability (ReadReady), watched even paused, for TLS to read before it writes again. Never Error.
+  TransportHint _writeWait{TransportHint::None};
   bool _pendingInput{false};      // received bytes to process without waiting for the socket (TLS, read budget)
   bool _unprocessedInput{false};  // _in holds bytes not processed yet: received with the 101, or after kept messages
   bool _writeFailed{false};       // a send out of poll() failed: the next poll() ends the connection
-  bool _writeBlocked{false};      // the socket took no more bytes: the pending output waits for its writability
-  bool _writeWantsRead{false};    // TLS has to read before it writes again: the readability is watched, even paused
   bool _readWantsWrite{false};    // TLS has to write before it reads again: the read waits for the writability too
   bool _paused{false};            // messages wait for receive(): the socket is not read
   bool _reconnecting{false};      // the client connects again after the end of the session
@@ -508,8 +514,8 @@ class WebSocketClient {
   [[nodiscard]] SteadyClock::time_point connectSlot(const WebSocketConnection& cnx,
                                                     SteadyClock::time_point earliest) const noexcept;
 
-  // An attempt of 'cnx' starts now: record it for its host (minConnectInterval).
-  void recordConnectAttempt(const WebSocketConnection& cnx);
+  // An attempt of 'cnx' starts now: generate its key, and record it for its host (minConnectInterval).
+  void beginHandshake(WebSocketConnection& cnx);
 
   // Make 'cnx' wait for its next handshake for 'delay' at least.
   void scheduleHandshake(WebSocketConnection& cnx, std::chrono::milliseconds delay);
@@ -520,12 +526,22 @@ class WebSocketClient {
   // The handshake of 'cnx' made progress: watch its socket, or complete it.
   void handshakeStepped(WebSocketConnection& cnx);
 
+  // Check the response of the handshake of 'cnx', and start its session if the server switched to WebSocket. Returns
+  // why not otherwise, null once open: its socket is still to be watched (see updateInterest()).
+  const char* openSession(WebSocketConnection& cnx);
+
+  // The handshake of the open 'cnx' is over: release its memory, and its request too without reconnection.
+  void releaseHandshake(WebSocketConnection& cnx) const noexcept;
+
   // The handshake of 'cnx' got its response: open the connection, or fail.
   void handshakeDone(WebSocketConnection& cnx);
 
   // The handshake of 'cnx' failed with 'reason': onClose, then reconnection after 'retryDelay', unless negative (no
   // retry).
   void handshakeFailed(WebSocketConnection& cnx, std::string_view reason, std::chrono::milliseconds retryDelay);
+
+  // Stop watching the socket of 'cnx', and cancel the resolution of its host, if any.
+  void stopWaiting(WebSocketConnection& cnx);
 
   // Stop the handshake of 'cnx' in progress, if any, closing its socket.
   void abortHandshake(WebSocketConnection& cnx);
@@ -542,6 +558,13 @@ class WebSocketClient {
   // Whether a connection has bytes to read (or a failure to report) without waiting for its socket. Lowers 'deadline'
   // to the earliest deadline of the connections.
   [[nodiscard]] bool readsWithoutWaiting(SteadyClock::time_point now, SteadyClock::time_point& deadline) const noexcept;
+
+  // The socket of 'cnx' signaled 'eventBmp': advance its handshake, or write and read its session.
+  void dispatchEvent(WebSocketConnection& cnx, EventBmp eventBmp, SteadyClock::time_point now);
+
+  // What a poll() does for each connection, signaled or not: start or expire its handshake, read what does not wait for
+  // its socket, check its timeouts and write its queued frames.
+  void serviceConnection(WebSocketConnection& cnx, SteadyClock::time_point now);
 
   // The connection whose socket 'fd' is watched, null if none.
   [[nodiscard]] WebSocketConnection* find(NativeHandle fd) const noexcept;

@@ -119,7 +119,7 @@ Each internal micro-benchmark is its own executable named `aeronet-bench-interna
 | `http_bench1-response-parse`, `-response-streamer` | HTTP client | Client response parser, response streaming. |
 | `hpack_bench`, `-http2-frame`, `-http2-flow-control` | HTTP/2 | HPACK, frame codec, flow control. |
 | `http_bench2-request` | HTTP/2, HTTP server | Server side of a stream, from its HEADERS frame to its response: request head decoding, routing, response encoding. |
-| `websocket-mask_bench`, `-websocket-utf8` | WebSocket | WebSocket frame masking, UTF-8 validation of text messages. |
+| `websocket-mask_bench`, `-websocket-utf8`, `-websocket-handler` | WebSocket | WebSocket frame masking, UTF-8 validation of text messages, processing of received messages (single frame, fragmented, compressed). |
 | `decimal-writer_bench`, `-memory-utils`, `-raw-bytes-growth`, `-search-crlf`, `-string-equal-ignore-case` | none | Low-level helpers: number formatting, copies, buffer growth, CRLF search, case-insensitive comparison. |
 | `log_bench` | none | A logging call filtered out by the level and written (null sink), through `aeronet::log` and through spdlog directly. |
 | `transport-dispatch_bench` | none | Isolated virtual-versus-inline/erased transport benchmark for plain and TLS paths. |

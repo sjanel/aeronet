@@ -2,10 +2,13 @@
 
 #include <cstddef>
 #include <string_view>
+#include <utility>
 
 #include "aeronet/compiler-config.hpp"
+#include "aeronet/http-message.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/lower-ascii-key.hpp"
+#include "aeronet/raw-chars.hpp"
 
 namespace aeronet::internal {
 
@@ -27,6 +30,18 @@ class HttpResponseAccess {
   AERONET_ALWAYS_INLINE static void HeaderAddLocationUnchecked(HttpResponse& response, std::string_view location,
                                                                bool addSlash) {
     response.headerAddLocationUnchecked(location, addSlash);
+  }
+
+  // Moves 'buffer' into 'response', its bytes from 'bodyOffset' becoming the captured body.
+  static void SetCapturedBody(HttpResponse& response, std::string_view contentType, RawChars&& buffer,
+                              std::size_t bodyOffset) {
+    response.setBodyHeaders(contentType, buffer.size() - bodyOffset, HttpMessage::BodySetContext::Captured);
+    response.setBodyInternal({});
+    if (bodyOffset == 0) {
+      response.setCapturedPayload(std::move(buffer));
+    } else {
+      response.setCapturedPayload(std::move(buffer), bodyOffset);
+    }
   }
 };
 

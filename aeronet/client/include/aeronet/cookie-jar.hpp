@@ -26,6 +26,7 @@ enum class CookieSameSite : uint8_t { Default, None, Lax, Strict };
 namespace internal {
 
 class UpgradeHandshake;
+struct ParsedSetCookie;
 
 // How a request relates to the requests of its redirect chain (RFC 6265bis §5.2). HttpClient requests are navigations,
 // so SameSite=Lax cookies are still sent after a redirect to another site, but only with a safe method. The requests
@@ -163,6 +164,10 @@ class CookieJar {
 
     using trivially_relocatable = amc::is_trivially_relocatable<RawChars32>::type;
 
+    // Sets the cookie to 'parsed', whose domain and path are resolved, last accessed at 'access'. Unchanged if it
+    // throws.
+    void assign(const internal::ParsedSetCookie& parsed, uint64_t access);
+
     // An allocation per cookie, which its replacements reuse: an arena such as ObjectArrayPool cannot free the
     // replaced, deleted and evicted cookies one by one.
     RawChars32 data;  // name, value, domain and path, in a single allocation
@@ -191,9 +196,21 @@ class CookieJar {
     Script,             // document.cookie: HttpOnly refused
   };
 
+  // What replaceOrDeleteExisting() did.
+  enum class Existing : uint8_t {
+    None,      // no such cookie, or not anymore: the new one, unless it is expired, is still to be inserted
+    Replaced,  // the new cookie took the place of the existing one
+    Refused,   // the new cookie cannot replace, delete nor shadow an existing one
+  };
+
   // Stores the cookie of 'setCookieValue' received from 'url'. Returns false when it is refused.
   bool store(internal::CookieRequestUrl url, std::string_view setCookieValue, SysTimePoint now,
              Source source = Source::Response);
+
+  // Replaces the cookie of 'cookies' of the same name, domain and path as 'parsed', or removes it when one of the two
+  // is expired. 'secureUrl' and 'source' tell where 'parsed' comes from.
+  Existing replaceOrDeleteExisting(Cookies& cookies, const internal::ParsedSetCookie& parsed, bool secureUrl,
+                                   SysTimePoint now, Source source);
 
   // Appends to 'out' the cookie-pairs of a request to 'url' from 'jar', separated by "; ", without the HttpOnly ones
   // when kForScript is true (document.cookie), in a single resize_and_overwrite sized for every cookie of the domain.

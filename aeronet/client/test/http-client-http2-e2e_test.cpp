@@ -1068,7 +1068,11 @@ TEST(HttpClientHttp2TransportTest, DataOnAResponseWithoutContentIsAMalformedResp
   const std::string_view protocolErrorResetView(reinterpret_cast<const char*>(protocolErrorReset.data()),
                                                 protocolErrorReset.size());
 
-  static constexpr http::HeaderView kBodyFields[]{{"content-type", "text/html"}, {"content-length", "10"}};
+  static constexpr http::HeaderView kBodyFields[]{
+      {"content-type", "text/html"},
+      {"content-length", "10"},
+      {"content-encoding", "x-unknown"},
+  };
   struct Case {
     http::Method method;
     http::StatusCode status;
@@ -1107,6 +1111,9 @@ TEST(HttpClientHttp2TransportTest, DataOnAResponseWithoutContentIsAMalformedResp
                   withBodyFields ? std::optional<std::string_view>("text/html") : std::nullopt);
         EXPECT_EQ(result->headerValue(http::ContentLength),
                   withBodyFields ? std::optional<std::string_view>("10") : std::nullopt);
+        EXPECT_EQ(result->headerValue(http::ContentEncoding),
+                  withBodyFields ? std::optional<std::string_view>("x-unknown") : std::nullopt);
+        EXPECT_FALSE(result->headerValue(http::OriginalEncodingHeaderName));
         continue;
       }
       ASSERT_FALSE(result);
@@ -1116,6 +1123,83 @@ TEST(HttpClientHttp2TransportTest, DataOnAResponseWithoutContentIsAMalformedResp
       }
       EXPECT_EQ(transport.written().ends_with(protocolErrorResetView), !data.endsStream);
     }
+  }
+}
+
+// A buffered body that cannot be decoded fails the exchange but not the connection, its stream being complete. An empty
+// one has nothing to decode.
+TEST(HttpClientHttp2TransportTest, BufferedCodedBodyIsDecodedOrRejected) {
+  struct Case {
+    std::string_view coding;
+    std::string body;
+    HttpClientErrc expected;
+  };
+  vector<Case> cases{
+      {"x-unknown", "hello", HttpClientErrc::malformedResponse},
+      {"x-unknown", "", HttpClientErrc::noError},
+  };
+  for (const Encoding enc : test::SupportedEncodings()) {
+    const std::string_view coding = GetEncodingStr(enc);
+    cases.emplace_back(coding, std::string(std::string_view(test::Compress(enc, "hello"))), HttpClientErrc::noError);
+    cases.emplace_back(coding, "not a coded body", HttpClientErrc::malformedResponse);
+    cases.emplace_back(coding, std::string(std::string_view(test::Compress(enc, std::string(4096, 'a')))),
+                       HttpClientErrc::responseTooLarge);
+  }
+  HttpClientConfig config;
+  config.withHttpVersion(HttpVersionMode::Http2);
+  config.decompression.decoderChunkSize = 1024;
+  config.decompression.maxDecompressedBytes = 1024;
+  config.decompression.maxExpansionRatio = 100000;
+  HttpClient client(config);
+  for (const Case& testCase : cases) {
+    SCOPED_TRACE(testing::Message() << testCase.coding << " with " << testCase.body.size() << " bytes");
+    const http::HeaderView fields[]{{"content-type", "text/plain"}, {"content-encoding", testCase.coding}};
+    HttpRequest req = MakeFinalizedHttp2Request(client);
+    ScriptedHttp2Transport transport(
+        {.status = "200", .fields = fields, .data = testCase.body, .dataEndsStream = true});
+    internal::ClientConnection connection(config);
+    bool requestSent = false;
+
+    auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+
+    EXPECT_TRUE(connection.keepAlive());
+    EXPECT_EQ(result ? HttpClientErrc::noError : result.error(), testCase.expected);
+    if (!result) {
+      continue;
+    }
+    EXPECT_EQ(result->bodyInMemory(), testCase.body.empty() ? "" : "hello");
+    EXPECT_EQ(result->headerValueOrEmpty(http::ContentType), testCase.body.empty() ? "" : "text/plain");
+    EXPECT_FALSE(result->headerValue(http::ContentEncoding));
+    EXPECT_EQ(result->headerValueOrEmpty(http::OriginalEncodingHeaderName), testCase.coding);
+    EXPECT_EQ(result->headerValueOrEmpty(http::OriginalEncodedLengthHeaderName),
+              testCase.body.empty() ? std::string{} : std::to_string(testCase.body.size()));
+  }
+}
+
+// A server allowing no more stream (SETTINGS_MAX_CONCURRENT_STREAMS) fails the next request before any byte of it.
+TEST(HttpClientHttp2TransportTest, StreamThatCannotBeOpenedFailsTheRequestUnsent) {
+  static constexpr http2::SettingsEntry kNoStream{http2::SettingsParameter::MaxConcurrentStreams, 0};
+  RawBytes settings;
+  http2::WriteSettingsFrame(settings, std::span<const http2::SettingsEntry>(&kNoStream, 1));
+  HttpClientConfig config;
+  config.withHttpVersion(HttpVersionMode::Http2);
+  HttpClient client(config);
+  internal::ClientConnection connection(
+      config, std::string_view(reinterpret_cast<const char*>(settings.data()), settings.size()));
+  ScriptedHttp2Transport transport({.status = "200", .fields = {}, .data = "hello", .dataEndsStream = true});
+
+  // The settings are received after the first request is sent.
+  for (const bool canOpenStream : {true, false}) {
+    HttpRequest req = MakeFinalizedHttp2Request(client);
+    bool requestSent = false;
+
+    auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+
+    EXPECT_EQ(result ? HttpClientErrc::noError : result.error(),
+              canOpenStream ? HttpClientErrc::noError : HttpClientErrc::connectionClosed);
+    EXPECT_EQ(requestSent, canOpenStream);
+    EXPECT_EQ(connection.keepAlive(), canOpenStream);
+    EXPECT_FALSE(connection.closedUnanswered());
   }
 }
 
@@ -1653,6 +1737,7 @@ TEST(HttpClientHttp2E2ETest, PostFileBodyReadErrorFailsExchange) {
 
   ASSERT_FALSE(result);
   EXPECT_EQ(result.error(), HttpClientErrc::writeError);
+  EXPECT_FALSE(connection.closedUnanswered());  // not the server's doing: the request is not sent again
 }
 
 // A file truncated in the middle of a DATA frame makes readAt() return fewer bytes than the frame header (already
@@ -1692,6 +1777,7 @@ TEST(HttpClientHttp2E2ETest, PostFileBodyShortReadFailsWithoutSendingStaleBytes)
     EXPECT_EQ(result.error(), HttpClientErrc::writeError);
     EXPECT_TRUE(requestSent);
     EXPECT_FALSE(connection.keepAlive());
+    EXPECT_FALSE(connection.closedUnanswered());
     // Only file bytes went out, in full frames.
     const std::string dataPayload = ClientDataPayload(transport.written(), 1);
     EXPECT_EQ(dataPayload.size(), testCase.expectedDataBytes);

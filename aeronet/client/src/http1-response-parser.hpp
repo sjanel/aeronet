@@ -9,14 +9,9 @@
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/response-body-sink.hpp"
+#include "buffered-body.hpp"
 
 namespace aeronet {
-
-struct DecompressionConfig;
-struct DecompressionState;
-namespace internal {
-class ClientConnection;
-}  // namespace internal
 
 // Incremental, allocation-light HTTP/1.x response parser that populates an HttpResponse.
 //
@@ -51,18 +46,10 @@ class Http1ResponseParser {
   // buffer while writing into this one).
   explicit Http1ResponseParser(RawChars& bodyBuf) noexcept : _bodyBuf(bodyBuf) {}
 
-  // Optional automatic response-body decompression. When `state` is non-null and the response carries a
-  // Content-Encoding, the body is decoded at install time directly from the receive buffer into `out` (with `tmp` as
-  // ping-pong scratch for stacked encodings, nothing to decode for identity codings or an empty body), and the
-  // Content-Encoding header is replaced by x-aeronet-original-encoding, plus x-aeronet-original-encoded-length for a
-  // non-empty body (see HttpCodec::RecordOriginalEncoding()). All pointers are borrowed and must outlive the parse()
-  // call(s).
-  struct DecodeContext {
-    DecompressionState* pState{nullptr};
-    const DecompressionConfig* pConfig{nullptr};
-    RawChars* pOut{nullptr};
-    RawChars* pTmp{nullptr};
-  };
+  // Optional automatic response-body decompression. When `pState` is non-null and the response carries a
+  // Content-Encoding, the body is decoded at install time directly from the receive buffer (see DecodeBufferedBody()).
+  // All pointers are borrowed and must outlive the parse() call(s).
+  using DecodeContext = internal::BodyDecodeContext;
 
   // Install (or clear) the decompression context used by subsequent parse() calls.
   void setDecodeContext(const DecodeContext& decodeContext) noexcept { _decode = decodeContext; }
@@ -151,8 +138,6 @@ class Http1ResponseParser {
   [[nodiscard]] static EarlyResponse PeekEarlyResponse(std::string_view received) noexcept;
 
  private:
-  friend class internal::ClientConnection;
-
   enum class State : uint8_t {
     StatusLine,
     Headers,
@@ -207,19 +192,9 @@ class Http1ResponseParser {
     return partialLine.contains('\n') ? Status::Error : Status::Truncated;
   }
 
-  // Return candidate when body covers exactly its initialized bytes, otherwise nullptr.
-  static RawChars* WholeBufferOwner(std::string_view body, RawChars& candidate) noexcept {
-    return body.size() == candidate.size() && body.data() == candidate.data() ? &candidate : nullptr;
-  }
-
   // Append the lower-case 'codings' of a repeated Content-Encoding line to the Content-Encoding line of 'resp'.
   static void AppendContentCodings(HttpResponse& resp, std::string_view codings);
 
-  // Install body by rotating a suitably-sized owner allocation into the response. A missing or oversized
-  // owner falls back to a copy, retaining oversized scratch for later reuse. `body` may be the complete
-  // initialized owner or a suffix ending at owner->end().
-  static void InstallBodyStorage(HttpResponse& resp, std::string_view body, std::string_view contentType,
-                                 RawChars* owner);
   // Install the (de-framed) body into `resp` (or keep it for a sink, see bufferedBody()), applying automatic
   // decompression when configured. Returns Status::Complete on success, Status::Error if decompression failed, or
   // Status::TooLarge when it exceeded the decompression limits.

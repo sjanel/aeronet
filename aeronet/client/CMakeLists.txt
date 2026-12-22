@@ -69,6 +69,7 @@ AeronetAddUnitTest(
     test/cookie-jar_test.cpp
     LIBRARIES
     aeronet_client
+    aeronet_basic_test_support
 )
 
 AeronetAddUnitTest(

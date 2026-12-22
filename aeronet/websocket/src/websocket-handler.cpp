@@ -234,46 +234,47 @@ ProtocolProcessResult WebSocketHandler::processFrame(const FrameParseResult& fra
 }
 
 ProtocolProcessResult WebSocketHandler::handleDataFrame(const FrameHeader& header, std::span<const std::byte> payload) {
-  ProtocolProcessResult result;
-
   // A continuation frame must be in a fragmented message, a Text or Binary frame must not.
   if (const char* pErrorMessage = DataFrameSequenceError(header.opcode, _message.inProgress)) {
     return failConnection(CloseCode::ProtocolError, pErrorMessage);
   }
 
-  if (header.opcode != Opcode::Continuation) {
-    // Fast path: single complete non-fragmented non-compressed frame.
-    // Bypass the message reassembly buffer entirely — unmask the payload in-place
-    // and deliver directly to the callback without any extra allocation or copy.
-    // Safety: 'payload' is a view into the caller's TCP receive buffer (pState->inBuffer),
-    // which is mutable memory cast to const at the call site. Modifying it here is safe
-    // because the buffer will be consumed (erased) immediately after processInput returns.
-    // With permessage-deflate, RSV1 tells whether the message is compressed (only allowed when negotiated).
-    if (header.fin && !header.rsv1) {
-      assert(payload.size() <= _config.maxMessageSize);  // checked at the header (maxFramePayloadSize())
-      // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
-      const std::span<std::byte> mutablePayload(const_cast<std::byte*>(payload.data()), payload.size());
-      if (header.opcode == Opcode::Text) {
-        // A masked text message is unmasked in the same pass as its UTF-8 is validated.
-        const bool isValidUtf8 =
-            header.masked ? UnmaskAndValidateUtf8(mutablePayload, header.maskingKey) : IsValidUtf8(payload);
-        if (!isValidUtf8) {
-          return failConnection(CloseCode::InvalidPayloadData, "Invalid UTF-8 in text message");
-        }
-      } else if (header.masked) {
-        ApplyMask(mutablePayload, header.maskingKey);
-      }
+  // With permessage-deflate, RSV1 tells whether the message is compressed (only allowed when negotiated).
+  if (header.opcode == Opcode::Continuation || !header.fin || header.rsv1) {
+    return handleBufferedDataFrame(header, payload);
+  }
 
-      // Deliver the payload directly to the callback, without copying it through the message buffer.
-      if (_callbacks.onMessage) {
-        _callbacks.onMessage(payload, header.opcode == Opcode::Binary);
-      }
-
-      result.action = ProtocolProcessResult::Action::Continue;
-      return result;
+  // Fast path: single complete non-fragmented non-compressed frame.
+  // Bypass the message reassembly buffer entirely - unmask the payload in-place
+  // and deliver directly to the callback without any extra allocation or copy.
+  // Safety: 'payload' is a view into the caller's TCP receive buffer (pState->inBuffer),
+  // which is mutable memory cast to const at the call site. Modifying it here is safe
+  // because the buffer will be consumed (erased) immediately after processInput returns.
+  assert(payload.size() <= _config.maxMessageSize);  // checked at the header (maxFramePayloadSize())
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+  const std::span<std::byte> mutablePayload(const_cast<std::byte*>(payload.data()), payload.size());
+  if (header.opcode == Opcode::Text) {
+    // A masked text message is unmasked in the same pass as its UTF-8 is validated.
+    const bool isValidUtf8 =
+        header.masked ? UnmaskAndValidateUtf8(mutablePayload, header.maskingKey) : IsValidUtf8(payload);
+    if (!isValidUtf8) {
+      return failConnection(CloseCode::InvalidPayloadData, "Invalid UTF-8 in text message");
     }
+  } else if (header.masked) {
+    ApplyMask(mutablePayload, header.maskingKey);
+  }
 
-    // Fragmented or compressed message: start accumulating in message buffer
+  // Deliver the payload directly to the callback, without copying it through the message buffer.
+  if (_callbacks.onMessage) {
+    _callbacks.onMessage(payload, header.opcode == Opcode::Binary);
+  }
+  return {};
+}
+
+ProtocolProcessResult WebSocketHandler::handleBufferedDataFrame(const FrameHeader& header,
+                                                                std::span<const std::byte> payload) {
+  if (header.opcode != Opcode::Continuation) {
+    // Start accumulating the message
     _message.opcode = header.opcode;
     _message.inProgress = true;
     _message.buffer.clear();
@@ -313,14 +314,8 @@ ProtocolProcessResult WebSocketHandler::handleDataFrame(const FrameHeader& heade
     }
   }
 
-  // If FIN bit is set, message is complete
-  if (header.fin) {
-    return completeMessage();
-  }
-
-  // More fragments expected
-  result.action = ProtocolProcessResult::Action::Continue;
-  return result;
+  // Without FIN bit, more fragments are expected
+  return header.fin ? completeMessage() : ProtocolProcessResult{};
 }
 
 ProtocolProcessResult WebSocketHandler::handleControlFrame(const FrameHeader& header,

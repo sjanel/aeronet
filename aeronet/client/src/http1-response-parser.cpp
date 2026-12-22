@@ -8,15 +8,13 @@
 #include <span>
 #include <string_view>
 #include <system_error>
-#include <utility>
 
 #include "aeronet/chunk-size-line.hpp"
-#include "aeronet/http-codec.hpp"
+#include "aeronet/http-client-error.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-header-is-valid.hpp"
 #include "aeronet/http-header-value-reverse-tokens-iterator.hpp"
 #include "aeronet/http-message-common.hpp"
-#include "aeronet/http-message.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/http-version.hpp"
@@ -28,6 +26,7 @@
 #include "aeronet/string-trim.hpp"
 #include "aeronet/tolower-str.hpp"
 #include "aeronet/transfer-coding.hpp"
+#include "buffered-body.hpp"
 #include "status-line.hpp"
 
 namespace aeronet {
@@ -62,34 +61,6 @@ void Http1ResponseParser::AppendContentCodings(HttpResponse& resp, std::string_v
                                   stored.empty() ? std::string_view{} : kListSep);
 }
 
-void Http1ResponseParser::InstallBodyStorage(HttpResponse& resp, std::string_view body, std::string_view contentType,
-                                             RawChars* owner) {
-  if (owner == nullptr || body.empty()) {
-    resp.body(body, contentType);
-    return;
-  }
-
-  assert(body.data() >= owner->data());
-  const std::size_t bodyOffset = static_cast<std::size_t>(body.data() - owner->data());
-  assert(bodyOffset <= owner->size());
-  assert(body.size() == owner->size() - bodyOffset);
-  if (owner->capacity() - body.size() > body.size()) {
-    resp.body(body, contentType);
-    owner->clear();
-    return;
-  }
-
-  RawChars replacement(owner->capacity());
-  resp.setBodyHeaders(contentType, body.size(), HttpMessage::BodySetContext::Captured);
-  resp.setBodyInternal({});
-  if (bodyOffset == 0) {
-    resp.setCapturedPayload(std::move(*owner));
-  } else {
-    resp.setCapturedPayload(std::move(*owner), bodyOffset);
-  }
-  *owner = std::move(replacement);
-}
-
 void Http1ResponseParser::reset(bool headRequest, bool streamHead, bool upgradeRequest) noexcept {
   _bodyBuf.clear();
   _pos = 0;
@@ -116,56 +87,36 @@ Http1ResponseParser::Status Http1ResponseParser::installBody(HttpResponse& resp,
   if (_framing == Framing::None) {
     return Status::Complete;  // bodyless response (HEAD / 204 / 304 / 1xx)
   }
-  // Chunked bodies are reassembled in _bodyBuf; Length / UntilClose bodies are contiguous suffixes of the
-  // receive buffer. Either allocation can become the response's owner when it is suitably sized.
-  const std::string_view body =
-      _framing == Framing::Chunked ? std::string_view(_bodyBuf) : buffer.substr(_bodyStart, _pos - _bodyStart);
+  // Chunked bodies are reassembled in _bodyBuf; Length / UntilClose bodies are contiguous in the receive buffer. Either
+  // allocation can become the one of the response.
+  internal::BufferedBody body;
+  if (_framing == Framing::Chunked) {
+    body = {.data = _bodyBuf, .pOwner = &_bodyBuf};
+  } else {
+    body.data = buffer.substr(_bodyStart, _pos - _bodyStart);
+    if (_receiveBuf != nullptr && _pos == buffer.size()) {
+      // parse(RawChars&) parses its whole receive buffer: the body is a suffix of it when no bytes follow the response.
+      assert(buffer.data() == _receiveBuf->data() && buffer.size() == _receiveBuf->size());
+      body.pOwner = _receiveBuf;
+    }
+  }
 
-  // Automatic decompression: decode straight from `body` (receive buffer / de-framed chunks) into the
-  // borrowed scratch buffer and replace the now-stale Content-Encoding header by the x-aeronet-original-* ones (the
-  // body is not installed yet, so the head changes cheaply). No intermediate copy of the compressed body.
-  std::string_view decoded = body;
-  if (_decode.pState != nullptr) {
-    const std::string_view contentEncoding = resp.headerValueOrEmpty(http::ContentEncoding);
-    if (!contentEncoding.empty()) {
-      // An empty body has nothing to decode: it is delivered like a decoded one, without its coding.
-      if (!body.empty()) {
-        const auto res = HttpCodec::DecompressFullBody(*_decode.pState, *_decode.pConfig, contentEncoding, body,
-                                                       *_decode.pOut, *_decode.pTmp, decoded);
-        if (res.status != http::StatusCodeOK) {
-          return res.status == http::StatusCodePayloadTooLarge ? Status::TooLarge : Status::Error;
-        }
-      }
-      HttpCodec::RecordOriginalEncoding(resp, contentEncoding, body.size());
+  if (_decode.pState != nullptr && _headerFlags.hasContentEncoding) {
+    // Straight from the receive buffer / de-framed chunks, without intermediate copy of the compressed body.
+    const HttpClientErrc decodeErr = internal::DecodeBufferedBody(_decode, resp, body);
+    if (decodeErr != HttpClientErrc::noError) {
+      return decodeErr == HttpClientErrc::responseTooLarge ? Status::TooLarge : Status::Error;
     }
   }
 
   if (_streamHead) {
     // Response to a sink request received whole: it stays in the scratch buffers, from where HttpClient delivers it to
     // the sink once known to be the final response, without copy.
-    _bufferedBody = decoded;
+    _bufferedBody = body.data;
     return Status::Complete;
   }
 
-  // Transfer a suitably-sized scratch allocation into the response and preserve an equal-capacity empty replacement.
-  // If the scratch is over twice the body size, retain it and copy the small body instead of making both the response
-  // and client pin that high-water allocation. The common stable-size path keeps the same allocation count and retained
-  // capacity as before, but removes the large final memcpy.
-  RawChars* pOwner = nullptr;
-  if (decoded.data() != body.data()) {
-    // Decoded (an identity coding returns the body itself): DecompressFullBody leaves the whole result in pOut.
-    pOwner = _decode.pOut;
-    assert(WholeBufferOwner(decoded, *pOwner) == pOwner);
-  } else if (_framing == Framing::Chunked) {
-    pOwner = &_bodyBuf;
-  } else if (_receiveBuf != nullptr && _pos == buffer.size()) {
-    // parse(RawChars&) parses its whole receive buffer: the body is a suffix of it when no bytes follow the response.
-    assert(buffer.data() == _receiveBuf->data() && buffer.size() == _receiveBuf->size());
-    pOwner = _receiveBuf;
-  }
-  const std::string_view contentType =
-      _contentTypeLen == 0 ? http::ContentTypeApplicationOctetStream : buffer.substr(_contentTypeOff, _contentTypeLen);
-  InstallBodyStorage(resp, decoded, contentType, pOwner);
+  internal::InstallBufferedBody(resp, body, contentType(buffer));
   return Status::Complete;
 }
 

@@ -246,6 +246,7 @@ TEST(WebSocketDeflateTest, ParseDeflateOffer_InvalidOffersDeclined) {
   for (const std::string_view offer : {
            "permessage-deflate; foo",
            "permessage-deflate;",
+           "permessage-deflate; server_no_context_takeover;",
            "permessage-deflate; ; server_no_context_takeover",
            "permessage-deflate; server_no_context_takeover=1",
            "permessage-deflate; client_no_context_takeover=\"\"",
@@ -971,6 +972,9 @@ TEST(WebSocketDeflateTest, ParseDeflateResponse) {
       {"permessage-deflate; server_max_window_bits=\"12\"", true, 12, 13, false, false},
       {"permessage-deflate; client_max_window_bits=10", true, 15, 10, false, false},
       {"permessage-deflate; client_max_window_bits=15", true, 15, 13, false, false},
+      // A final ';' declines an offer, but does not fail the connection of a client.
+      {"permessage-deflate;", true, 15, 13, false, false},
+      {"permessage-deflate; server_no_context_takeover;", true, 15, 13, true, false},
       {
           "permessage-deflate; server_no_context_takeover; client_no_context_takeover; server_max_window_bits=8; "
           "client_max_window_bits=8",
@@ -982,6 +986,7 @@ TEST(WebSocketDeflateTest, ParseDeflateResponse) {
       },
       {"x-webkit-deflate-frame", false, 0, 0, false, false},
       {"permessage-deflate; unknown", false, 0, 0, false, false},
+      {"permessage-deflate; ; server_no_context_takeover", false, 0, 0, false, false},
       {"permessage-deflate; server_no_context_takeover=1", false, 0, 0, false, false},
       {"permessage-deflate; client_no_context_takeover; client_no_context_takeover", false, 0, 0, false, false},
       {"permessage-deflate; server_max_window_bits", false, 0, 0, false, false},

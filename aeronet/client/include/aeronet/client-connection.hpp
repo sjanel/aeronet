@@ -163,6 +163,9 @@ class ClientConnection {
                                                   const HttpRequest& req, SteadyClock::time_point ioDeadline,
                                                   bool& requestSent);
 
+  // Drives the stream of an HTTP/2 exchange (defined in http2-connection.cpp).
+  class Http2Exchange;
+
   std::unique_ptr<http2::internal::Http2ClientEngine> _h2;  // engaged iff _type == Type::Http2
 #endif
   Type _type{Type::Empty};

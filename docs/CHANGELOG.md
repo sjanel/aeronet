@@ -113,6 +113,7 @@ Found by the new fuzz tests, and by a review of their fixes.
 - **HTTP client: an IPv6 URL through a cleartext forward proxy is sent as `http://[::1]:8080/path`**: the brackets were missing, and the request was refused. `originKey()` has them too. See [Forward proxy](modules/http-client.md#forward-proxy).
 - **HTTP client: an `http` URL can no longer evict the `Secure` cookies of a domain by setting many cookies**: the non-secure cookies of a full domain are evicted first (RFC 6265bis §5.7). See [Cookies](modules/http-client.md#cookies).
 - **HTTP client: the cookie jar follows RFC 6265bis**: a `SameSite=None` cookie without `Secure` is refused, an empty last `Domain` attribute makes the cookie host-only, and an expired cookie not removed yet no longer prevents an `http` URL or a script from setting one of its name. `CookieJar` throws `std::invalid_argument` for the URLs that `HttpClient` refuses. See [Cookies](modules/http-client.md#cookies).
+- **HTTP client: a cookie whose replacement fails to allocate stays as it was** in the cookie jar, instead of being left corrupted.
 
 ### Performance
 

@@ -18,7 +18,6 @@
 #include "aeronet/ndigits.hpp"
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/string-equal-ignore-case.hpp"
-#include "aeronet/string-trim.hpp"
 #include "aeronet/vector.hpp"
 #include "aeronet/websocket-compress.hpp"
 #include "aeronet/websocket-deflate-context.hpp"
@@ -47,7 +46,7 @@ constexpr uint8_t DeflateWindowBits(DeflateNegotiatedParams params, bool isServe
   return std::max(isServerSide ? params.serverMaxWindowBits : params.clientMaxWindowBits, kMinDeflateWindowBits);
 }
 
-// Parse window bits value (8-15), a decimal integer without leading zeroes (RFC 7692 §7.1.2), 0 if invalid
+// Parse window bits value (8-15), a decimal integer without leading zeroes (RFC 7692 §7.1.2), 0 if invalid or empty
 [[nodiscard]] uint8_t ParseWindowBits(std::string_view value) {
   uint8_t bits = 0;
   const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), bits);
@@ -58,6 +57,80 @@ constexpr uint8_t DeflateWindowBits(DeflateNegotiatedParams params, bool isServe
 }
 
 constexpr std::string_view kSemicolonSpace = "; ";
+
+// Parses 'extension', the offer of a client (isOffer) or the response of a server. Returns empty parameters if it is
+// another extension, or if a parameter is unknown, repeated or has an invalid value (RFC 7692 §7).
+DeflateNegotiatedParams ParseDeflateParameters(std::string_view extension, const DeflateConfig& config, bool isOffer) {
+  DeflateNegotiatedParams params;
+  http::HeaderParametersIterator it(extension);
+  if (!CaseInsensitiveEqual(it.firstElement(), kPermessageDeflate)) {
+    return params;
+  }
+
+  if (isOffer) {
+    // The iterator skips the empty parameter after a final ';'. It declines an offer, but is tolerated in a response,
+    // where it would fail the connection.
+    if (extension.ends_with(';')) {
+      return params;
+    }
+    // The client window stays the default one (15) unless the client offers client_max_window_bits: the response must
+    // not include it otherwise (RFC 7692 §7.1.2.2).
+    params.serverMaxWindowBits = config.serverMaxWindowBits;
+    params.serverNoContextTakeover = config.serverNoContextTakeover;
+    params.clientNoContextTakeover = config.clientNoContextTakeover;
+  } else {
+    // Without parameter, both sides use a 32KB window at most, with context takeover: the client compresses with its
+    // configured window, never larger.
+    params.serverMaxWindowBits = ZStreamRAII::kMaxWindowBits;
+    params.clientMaxWindowBits = config.clientMaxWindowBits;
+  }
+
+  enum : uint8_t {
+    kSeenServerNoContextTakeover = 1U << 0U,
+    kSeenClientNoContextTakeover = 1U << 1U,
+    kSeenServerMaxWindowBits = 1U << 2U,
+    kSeenClientMaxWindowBits = 1U << 3U,
+  };
+  uint8_t seenParams = 0;
+  while (it.hasNext()) {
+    const http::HeaderParameter param = it.next();
+    uint8_t paramBit;
+    bool valid;
+    if (CaseInsensitiveEqual(param.name, kServerNoContextTakeover)) {
+      // Without value (RFC 7692 §7.1.1.1). The server may announce it even if it was not requested.
+      paramBit = kSeenServerNoContextTakeover;
+      valid = !param.hasValue();
+      params.serverNoContextTakeover = true;
+    } else if (CaseInsensitiveEqual(param.name, kClientNoContextTakeover)) {
+      // Without value (RFC 7692 §7.1.1.2). The server may require it even if it was not offered.
+      paramBit = kSeenClientNoContextTakeover;
+      valid = !param.hasValue();
+      params.clientNoContextTakeover = true;
+    } else if (CaseInsensitiveEqual(param.name, kServerMaxWindowBits)) {
+      // The largest window of the server, a value is required (RFC 7692 §7.1.2.1). The server may use a smaller one
+      // than offered, not a larger one.
+      paramBit = kSeenServerMaxWindowBits;
+      const uint8_t bits = ParseWindowBits(param.value);
+      valid = bits != 0 && (isOffer || bits <= config.serverMaxWindowBits);
+      params.serverMaxWindowBits = std::min(bits, config.serverMaxWindowBits);
+    } else if (CaseInsensitiveEqual(param.name, kClientMaxWindowBits)) {
+      // The largest window of the client (RFC 7692 §7.1.2.2). Without value in an offer, the client accepts any limit.
+      paramBit = kSeenClientMaxWindowBits;
+      const uint8_t bits = isOffer && !param.hasValue() ? config.clientMaxWindowBits : ParseWindowBits(param.value);
+      valid = bits != 0;
+      params.clientMaxWindowBits = std::min(bits, config.clientMaxWindowBits);
+    } else {
+      params.setEmpty();  // unknown parameter
+      return params;
+    }
+    if (!valid || (seenParams & paramBit) != 0) {
+      params.setEmpty();  // invalid value, or repeated parameter
+      return params;
+    }
+    seenParams |= paramBit;
+  }
+  return params;
+}
 
 }  // namespace
 
@@ -77,80 +150,7 @@ void DeflateConfig::validate() const {
 }
 
 DeflateNegotiatedParams ParseDeflateOffer(std::string_view extensionOffer, const DeflateConfig& serverConfig) {
-  DeflateNegotiatedParams params;
-  // First token should be the extension name
-  const auto semiPos = extensionOffer.find(';');
-  std::string_view extensionName = TrimOws(extensionOffer.substr(0, semiPos));
-
-  if (!CaseInsensitiveEqual(extensionName, kPermessageDeflate)) {
-    return params;
-  }
-
-  // The client window stays the default one (15) unless the client offers client_max_window_bits: the response must
-  // not include it otherwise (RFC 7692 section 7.1.2.2).
-  params.serverMaxWindowBits = serverConfig.serverMaxWindowBits;
-  params.serverNoContextTakeover = serverConfig.serverNoContextTakeover;
-  params.clientNoContextTakeover = serverConfig.clientNoContextTakeover;
-
-  if (semiPos == std::string_view::npos) {
-    return params;  // No parameters, use defaults
-  }
-
-  // Parse extension offer: "permessage-deflate; param1; param2=value; ...". The offer is declined when a parameter is
-  // unknown, has an invalid value or is repeated (RFC 7692 §7): the next offer of the client, if any, is considered.
-  enum : uint8_t {
-    kSeenServerNoContextTakeover = 1U << 0U,
-    kSeenClientNoContextTakeover = 1U << 1U,
-    kSeenServerMaxWindowBits = 1U << 2U,
-    kSeenClientMaxWindowBits = 1U << 3U,
-  };
-  uint8_t seenParams = 0;
-  // Tells whether the parameter was not seen yet, and records it.
-  const auto firstOccurrence = [&seenParams](uint8_t paramBit) {
-    const bool first = (seenParams & paramBit) == 0;
-    seenParams |= paramBit;
-    return first;
-  };
-
-  std::size_t pos = semiPos + 1;
-  for (;;) {
-    const auto nextSemi = extensionOffer.find(';', pos);
-    const auto paramEnd = (nextSemi == std::string_view::npos) ? extensionOffer.size() : nextSemi;
-    // A parameter without value (no '=') is valid in an extension offer (RFC 6455 §9.1).
-    const http::HeaderParameter param = http::ParseHeaderParameter(extensionOffer.substr(pos, paramEnd - pos));
-
-    bool valid = false;
-    if (CaseInsensitiveEqual(param.name, kServerNoContextTakeover)) {
-      // A parameter without value (RFC 7692 §7.1.1.1)
-      valid = !param.hasValue() && firstOccurrence(kSeenServerNoContextTakeover);
-      params.serverNoContextTakeover = true;
-    } else if (CaseInsensitiveEqual(param.name, kClientNoContextTakeover)) {
-      // A parameter without value (RFC 7692 §7.1.1.2)
-      valid = !param.hasValue() && firstOccurrence(kSeenClientNoContextTakeover);
-      params.clientNoContextTakeover = true;
-    } else if (CaseInsensitiveEqual(param.name, kServerMaxWindowBits)) {
-      // The largest window the server may use, a value is required in an offer (RFC 7692 §7.1.2.1)
-      const auto bits = param.hasValue() ? ParseWindowBits(param.value) : uint8_t{0};
-      valid = bits != 0 && firstOccurrence(kSeenServerMaxWindowBits);
-      // Server can accept client's request if it's <= our configured value
-      params.serverMaxWindowBits = std::min(bits, serverConfig.serverMaxWindowBits);
-    } else if (CaseInsensitiveEqual(param.name, kClientMaxWindowBits)) {
-      // The client accepts a limit on its window. A value, optional, tells the largest window it will use
-      // (RFC 7692 §7.1.2.2).
-      const auto bits = param.hasValue() ? ParseWindowBits(param.value) : serverConfig.clientMaxWindowBits;
-      valid = bits != 0 && firstOccurrence(kSeenClientMaxWindowBits);
-      params.clientMaxWindowBits = std::min(bits, serverConfig.clientMaxWindowBits);
-    }
-    if (!valid) {
-      params.setEmpty();  // unknown or repeated parameter, or invalid value
-      return params;
-    }
-    if (nextSemi == std::string_view::npos) {
-      break;
-    }
-    pos = nextSemi + 1;
-  }
-  return params;
+  return ParseDeflateParameters(extensionOffer, serverConfig, true);
 }
 
 std::size_t ComputeDeflateResponseSize(DeflateNegotiatedParams params, uint8_t nDigitsServerMaxWindowBits,
@@ -235,61 +235,7 @@ bool IsPermessageDeflate(std::string_view extension) {
 }
 
 DeflateNegotiatedParams ParseDeflateResponse(std::string_view extensionResponse, const DeflateConfig& config) {
-  DeflateNegotiatedParams params;
-  http::HeaderParametersIterator it(extensionResponse);
-  if (!CaseInsensitiveEqual(it.firstElement(), kPermessageDeflate)) {
-    return params;
-  }
-  // Without parameter, both sides use a 32KB window at most, with context takeover: the client compresses with its
-  // configured window, never larger.
-  params.serverMaxWindowBits = ZStreamRAII::kMaxWindowBits;
-  params.clientMaxWindowBits = config.clientMaxWindowBits;
-
-  enum : uint8_t {
-    kSeenServerNoContextTakeover = 1U << 0U,
-    kSeenClientNoContextTakeover = 1U << 1U,
-    kSeenServerMaxWindowBits = 1U << 2U,
-    kSeenClientMaxWindowBits = 1U << 3U,
-  };
-  uint8_t seenParams = 0;
-  while (it.hasNext()) {
-    const http::HeaderParameter param = it.next();
-    uint8_t paramBit;
-    bool valid;
-    if (CaseInsensitiveEqual(param.name, kServerNoContextTakeover)) {
-      // The server may announce it even if it was not requested (RFC 7692 §7.1.1.1).
-      paramBit = kSeenServerNoContextTakeover;
-      valid = !param.hasValue();
-      params.serverNoContextTakeover = true;
-    } else if (CaseInsensitiveEqual(param.name, kClientNoContextTakeover)) {
-      // The server may require it even if it was not offered (RFC 7692 §7.1.1.2).
-      paramBit = kSeenClientNoContextTakeover;
-      valid = !param.hasValue();
-      params.clientNoContextTakeover = true;
-    } else if (CaseInsensitiveEqual(param.name, kServerMaxWindowBits)) {
-      // The window of the server, at most the one requested (RFC 7692 §7.1.2.1): the decompression of the client uses
-      // it.
-      paramBit = kSeenServerMaxWindowBits;
-      const uint8_t bits = param.hasValue() ? ParseWindowBits(param.value) : uint8_t{0};
-      valid = bits != 0 && bits <= config.serverMaxWindowBits;
-      params.serverMaxWindowBits = bits;
-    } else if (CaseInsensitiveEqual(param.name, kClientMaxWindowBits)) {
-      // The largest window the client may use (RFC 7692 §7.1.2.2), a value is required in a response.
-      paramBit = kSeenClientMaxWindowBits;
-      const uint8_t bits = param.hasValue() ? ParseWindowBits(param.value) : uint8_t{0};
-      valid = bits != 0;
-      params.clientMaxWindowBits = std::min(bits, config.clientMaxWindowBits);
-    } else {
-      params.setEmpty();  // unknown parameter
-      return params;
-    }
-    if (!valid || (seenParams & paramBit) != 0) {
-      params.setEmpty();  // invalid value, or repeated parameter
-      return params;
-    }
-    seenParams |= paramBit;
-  }
-  return params;
+  return ParseDeflateParameters(extensionResponse, config, false);
 }
 
 struct SharedDeflateStreams::Impl {

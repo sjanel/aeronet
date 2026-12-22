@@ -8,6 +8,7 @@
 #include <string_view>
 
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/compiler-config.hpp"
 #include "aeronet/http-message-data.hpp"
 #include "aeronet/protocol-handler.hpp"
 #include "aeronet/raw-bytes.hpp"
@@ -269,6 +270,10 @@ class WebSocketHandler final : public IProtocolHandler {
 
   /// Handle a data frame (Text, Binary, Continuation).
   ProtocolProcessResult handleDataFrame(const FrameHeader& header, std::span<const std::byte> payload);
+
+  /// Handle a frame of a fragmented or compressed message: its payload is appended to the message buffer.
+  AERONET_NOINLINE ProtocolProcessResult handleBufferedDataFrame(const FrameHeader& header,
+                                                                 std::span<const std::byte> payload);
 
   /// Handle a control frame (Ping, Pong, Close).
   ProtocolProcessResult handleControlFrame(const FrameHeader& header, std::span<const std::byte> payload);
