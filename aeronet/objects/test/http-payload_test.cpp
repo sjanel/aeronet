@@ -600,6 +600,65 @@ TEST(HttpPayload, TruncateThrowsForRepresentationsNotGrowingInPlace) {
   }
 }
 
+TEST(HttpPayload, AppendEveryRepresentationToEveryRepresentation) {
+  for (PayloadKind kind : kPayloadKinds) {
+    for (PayloadKind otherKind : kPayloadKinds) {
+      SCOPED_TRACE(std::to_string(static_cast<int>(kind)) + " + " + std::to_string(static_cast<int>(otherKind)));
+      HttpPayload body = MakePayload(kind, InitialContent(kind));
+      const HttpPayload other = MakePayload(otherKind, InitialContent(otherKind));
+      std::string expected(InitialContent(kind));
+
+      // twice: the first one may switch the representation
+      for (int count = 0; count < 2; ++count) {
+        body.append(other);
+        expected += InitialContent(otherKind);
+        EXPECT_EQ(body.view(), expected);
+      }
+      EXPECT_EQ(other.view(), InitialContent(otherKind));
+    }
+  }
+}
+
+TEST(HttpPayload, InsertEveryRepresentationAtEveryPosition) {
+  for (PayloadKind kind : kPayloadKinds) {
+    for (std::size_t pos = 0; pos <= InitialContent(kind).size(); ++pos) {
+      SCOPED_TRACE(std::to_string(static_cast<int>(kind)) + " at " + std::to_string(pos));
+      HttpPayload body = MakePayload(kind, InitialContent(kind));
+      body.insert(pos, "<data>");
+      EXPECT_EQ(body.view(), std::string(InitialContent(kind)).insert(pos, "<data>"));
+    }
+  }
+}
+
+TEST(HttpPayload, EnsureAvailableCapacityKeepsContentOfEveryRepresentation) {
+  for (PayloadKind kind : kPayloadKinds) {
+    for (bool exponential : kExponential) {
+      SCOPED_TRACE(static_cast<int>(kind));
+      HttpPayload body = MakePayload(kind, InitialContent(kind));
+      EnsureAvailableCapacity(body, 1024, exponential);
+      EXPECT_EQ(body.view(), InitialContent(kind));
+
+      // The room is really there: filling it does not move the content.
+      const char* pData = body.data();
+      body.addSize(1024);
+      EXPECT_EQ(body.data(), pData);
+      EXPECT_EQ(body.view().substr(0, InitialContent(kind).size()), InitialContent(kind));
+    }
+  }
+}
+
+TEST(HttpPayload, CopyEveryRepresentation) {
+  for (PayloadKind kind : kPayloadKinds) {
+    SCOPED_TRACE(static_cast<int>(kind));
+    const HttpPayload body = MakePayload(kind, InitialContent(kind));
+    HttpPayload copy(body);
+    EXPECT_EQ(copy.empty(), body.empty());
+    copy.append("-copy");
+    EXPECT_EQ(copy.view(), std::string(InitialContent(kind)) + "-copy");
+    EXPECT_EQ(body.view(), InitialContent(kind));
+  }
+}
+
 TEST(HttpPayload, AppendFromWriterEveryRepresentation) {
   for (PayloadKind kind : kPayloadKinds) {
     SCOPED_TRACE(static_cast<int>(kind));
