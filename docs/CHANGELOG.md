@@ -118,6 +118,7 @@ Found by the new fuzz tests, and by a review of their fixes.
 
 - **`deferWork()` runs on a thread pool** instead of starting a thread per call: about 2 µs of event loop time per call instead of 10 to 15, and no allocation. 2.3 to 3.9 times more requests per second on a trivial deferred handler, 1.9 to 2.3 times with 1 ms of blocking on one core. Threads start on demand, are reused (`thread_local` values persist) and stop after `threadPool.idleThreadTimeout` (10 s) without work. Past `threadPool.maxQueuedTasks` waiting functions (no limit by default), `co_await` throws `std::system_error` (`std::errc::resource_unavailable_try_again`), to answer `503`. See [Performance](guides/async-handlers.md#performance).
 - **Hash maps of amc 2.9.0** instead of the vendored `bytell_hash_map`: about 5% less server CPU per HTTP/2 request and 11 to 14% per HTTP/1.1 request of 50 headers. An idle HTTP/2 connection takes 0.5 to 2.9 KB less memory, an idle HTTP/1.1 one up to 0.9 KB more after a request of 50 headers.
+- **HTTP/1.1 responses stored in a single buffer are encrypted in place** over user-space TLS, instead of being copied into a record first: about 7% less time to encrypt and write a response of 16 KB, no measurable change up to 4 KB. See [TLS record I/O](protocols/tls.md#tls-record-io).
 
 ### Others
 

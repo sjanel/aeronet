@@ -210,6 +210,11 @@ TransportResult TlsTransport::write(std::span<const std::string_view> buffers) {
     return result;
   }
 
+  // The last buffer with data is encrypted in place: do not take it for one followed by others, which may be copied.
+  while (!buffers.empty() && buffers.back().empty()) {
+    buffers = buffers.first(buffers.size() - 1);
+  }
+
   // OpenSSL encrypts the data of each SSL_write_ex call into its own records. A buffer that fills whole records, or the
   // last one, is encrypted in place. A smaller one is copied with the start of the following ones into a full record.
   // Retrying a write that would block rebuilds the same record from the same pending data (OpenSSL accepts its moving

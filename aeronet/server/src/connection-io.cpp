@@ -77,7 +77,10 @@ void NotifyWebSocketTransportClosing(IProtocolHandler& handler, NativeHandle fd)
 
 TransportResult ConnectionIo::writeMessage(ConnectionIt cnxIt, const HttpMessageData& data, bool& zerocopySent) {
   const std::string_view buffers[]{data.firstBuffer(), data.secondBuffer()};
-  return writeMessages(cnxIt, buffers, {data.remainingSize(), data.retainedSize(), 1}, zerocopySent);
+  // Most messages are a single buffer, their body being stored after their head.
+  const std::size_t nbBuffers = buffers[1].empty() ? 1 : 2;
+  return writeMessages(cnxIt, std::span<const std::string_view>(buffers, nbBuffers),
+                       {data.remainingSize(), data.retainedSize(), 1}, zerocopySent);
 }
 
 TransportResult ConnectionIo::writeMessages(ConnectionIt cnxIt, std::span<const std::string_view> buffers,
@@ -130,7 +133,8 @@ TransportResult ConnectionIo::writeMessages(ConnectionIt cnxIt, std::span<const 
     }
   }
 #endif
-  return state.transportWrite(buffers);
+  // A single buffer is written directly, without setting up a gather write.
+  return buffers.size() == 1 ? state.transportWrite(buffers.front()) : state.transportWrite(buffers);
 }
 
 #ifdef AERONET_LINUX
