@@ -449,6 +449,11 @@ Page::TaskEnd Page::endTask() {
   return TaskEnd::Continue;
 }
 
+Page::TaskEnd Page::finishTask() {
+  const TaskEnd end = endTask();
+  return end == TaskEnd::Continue ? runDueTasks() : end;
+}
+
 // The clock does not advance while the document loads, and a request takes no time on it: a 0 ms timer runs before the
 // response of a request made before it, as it would with any network.
 Page::TaskEnd Page::runDueTasks() {
@@ -845,6 +850,35 @@ Page::Refresh Page::findRefresh() {
   return refresh;
 }
 
+Page::TaskEnd Page::runScripts(ScriptQueue::Kind kind) {
+  for (ScriptQueue::ParserScript script = _scripts.next(kind); script.pScript != nullptr;
+       script = _scripts.next(kind)) {
+    runParserScript(script);
+    if (const TaskEnd end = finishTask(); end != TaskEnd::Continue) {
+      return end;
+    }
+  }
+  return TaskEnd::Continue;
+}
+
+Page::TaskEnd Page::changeReadyState(ReadyState readyState) {
+  _readyState = readyState;
+  dispatchEvent(_pDocumentNode, "readystatechange", false);
+  return finishTask();
+}
+
+Page::TaskEnd Page::drainTimers(int64_t refreshDelay) {
+  while (!_timers.empty() && (refreshDelay < 0 || _timers.nextDue() < refreshDelay)) {
+    if (!runNextTimer()) {
+      continue;
+    }
+    if (const TaskEnd end = finishTask(); end != TaskEnd::Continue) {
+      return end;
+    }
+  }
+  return TaskEnd::Continue;
+}
+
 Page::Outcome Page::run(std::string_view selector, LoadState until, SteadyClock::time_point deadline) {
   _engine.enter(deadline);
   _selector.watch(selector);
@@ -856,47 +890,30 @@ Page::Outcome Page::run(std::string_view selector, LoadState until, SteadyClock:
 
   _scripts.collect(_pDocumentNode->first_child, nullptr, url());
 
-  TaskEnd end = TaskEnd::Continue;
-
-  // Each step is a task, followed by the timers due at once.
-  const auto step = [this, &end](auto task) {
-    task();
-    end = endTask();
-    if (end == TaskEnd::Continue) {
-      end = runDueTasks();
-    }
-    return end == TaskEnd::Continue;
-  };
-
-  const auto runScripts = [&](ScriptQueue::Kind kind) {
-    for (ScriptQueue::ParserScript script = _scripts.next(kind); script.pScript != nullptr;
-         script = _scripts.next(kind)) {
-      if (!step([this, script] { runParserScript(script); })) {
-        return false;
-      }
-    }
-    return true;
-  };
-
-  const bool domContentLoaded = runScripts(ScriptQueue::Kind::Blocking) && step([this] {
-                                  _readyState = ReadyState::Interactive;
-                                  dispatchEvent(_pDocumentNode, "readystatechange", false);
-                                }) &&
-                                runScripts(ScriptQueue::Kind::Defer) &&
-                                step([this] { dispatchEvent(_pDocumentNode, "DOMContentLoaded", true); });
-  if (!domContentLoaded) {
+  TaskEnd end = runScripts(ScriptQueue::Kind::Blocking);
+  if (end == TaskEnd::Continue) {
+    end = changeReadyState(ReadyState::Interactive);
+  }
+  if (end == TaskEnd::Continue) {
+    end = runScripts(ScriptQueue::Kind::Defer);
+  }
+  if (end == TaskEnd::Continue) {
+    dispatchEvent(_pDocumentNode, "DOMContentLoaded", true);
+    end = finishTask();
+  }
+  if (end != TaskEnd::Continue || until == LoadState::DomContentLoaded) {
     return outcome(end);
   }
-  if (until == LoadState::DomContentLoaded) {
-    return outcome(TaskEnd::Stop);
-  }
 
-  const bool loaded = runScripts(ScriptQueue::Kind::Async) && step([this] {
-                        _readyState = ReadyState::Complete;
-                        dispatchEvent(_pDocumentNode, "readystatechange", false);
-                      }) &&
-                      step([this] { dispatchEvent(nullptr, "load", false); });
-  if (!loaded) {
+  end = runScripts(ScriptQueue::Kind::Async);
+  if (end == TaskEnd::Continue) {
+    end = changeReadyState(ReadyState::Complete);
+  }
+  if (end == TaskEnd::Continue) {
+    dispatchEvent(nullptr, "load", false);
+    end = finishTask();
+  }
+  if (end != TaskEnd::Continue) {
     return outcome(end);
   }
 
@@ -908,26 +925,13 @@ Page::Outcome Page::run(std::string_view selector, LoadState until, SteadyClock:
   if (until == LoadState::Load) {
     return outcome(TaskEnd::Stop);
   }
-  // The virtual clock jumps to each timer in turn, until the refresh of the document if any, with the tasks due then.
-  while (!_timers.empty() && (refresh.delay < 0 || _timers.nextDue() < refresh.delay)) {
-    if (!runNextTimer()) {
-      continue;
-    }
-    end = endTask();
-    if (end == TaskEnd::Continue) {
-      end = runDueTasks();
-    }
-    if (end != TaskEnd::Continue) {
-      return outcome(end);
-    }
-  }
 
-  if (refresh.delay > 0 && refresh.delay <= session().config.maxTimerDelay.count()) {
+  end = drainTimers(refresh.delay);
+  if (end == TaskEnd::Continue && refresh.delay > 0 && refresh.delay <= session().config.maxTimerDelay.count()) {
     _pendingNavigation = std::move(refresh.url);
     return outcome(TaskEnd::Navigate);
   }
-
-  return outcome(TaskEnd::Stop);
+  return outcome(end);
 }
 
 std::expected<std::string, std::string> Page::evaluate(std::string_view script, std::chrono::milliseconds timeout) {

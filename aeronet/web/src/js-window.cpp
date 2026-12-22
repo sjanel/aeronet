@@ -35,6 +35,26 @@ namespace aeronet::internal {
 
 namespace {
 
+// The text of 'atom', the name of the property given to an exotic hook of a class. A local object, like JsString.
+class AtomKey {
+ public:
+  AtomKey(JSContext* pCtx, JSAtom atom) noexcept
+      : _value(pCtx, JS_AtomToValue(pCtx, atom)), _text(pCtx, symbol() ? JS_EXCEPTION : _value.get()) {}
+
+  // A symbol has no text.
+  [[nodiscard]] bool symbol() const noexcept { return JS_IsSymbol(_value.get()); }
+
+  // Whether memory is exhausted, the exception pending. Not for a symbol.
+  [[nodiscard]] bool failed() const noexcept { return _text.failed(); }
+
+  // Not for a symbol, nor when failed().
+  [[nodiscard]] std::string_view view() const noexcept { return _text.view(); }
+
+ private:
+  JsValue _value;
+  JsString _text;
+};
+
 // --- Location ---
 
 JSValue GetHref(JSContext* pCtx, JSValueConst /*self*/) { return NewString(pCtx, Page::Of(pCtx).url()); }
@@ -155,6 +175,20 @@ StorageAreas::Area* StorageOf(JSContext* pCtx, JSValueConst self) {
   return &page.storage(*static_cast<StorageAreas*>(pAreas));
 }
 
+// The method 'Fn' of a Storage, called with its area.
+template <JSValue (*Fn)(JSContext*, StorageAreas::Area&, int, JSValueConst*)>
+JSValue StorageMethod(JSContext* pCtx, JSValueConst self, int argc, JSValueConst* argv) {
+  StorageAreas::Area* pArea = StorageOf(pCtx, self);
+  return pArea == nullptr ? JS_EXCEPTION : Fn(pCtx, *pArea, argc, argv);
+}
+
+// The getter 'Fn' of a Storage, called with its area.
+template <JSValue (*Fn)(JSContext*, const StorageAreas::Area&)>
+JSValue StorageGetter(JSContext* pCtx, JSValueConst self) {
+  const StorageAreas::Area* pArea = StorageOf(pCtx, self);
+  return pArea == nullptr ? JS_EXCEPTION : Fn(pCtx, *pArea);
+}
+
 using StorageItemIt = vector<StorageAreas::Item>::iterator;
 
 // The first item of 'area', sorted by key, whose key is not less than 'key'.
@@ -191,24 +225,16 @@ void EraseItem(StorageAreas::Area& area, StorageItemIt itemIt) {
   area.items.erase(itemIt);
 }
 
-JSValue GetItem(JSContext* pCtx, JSValueConst self, int argc, JSValueConst* argv) {
-  StorageAreas::Area* pArea = StorageOf(pCtx, self);
-  if (pArea == nullptr) {
-    return JS_EXCEPTION;
-  }
+JSValue GetItem(JSContext* pCtx, StorageAreas::Area& area, int argc, JSValueConst* argv) {
   const JsArgument key(pCtx, argc, argv, 0);
   if (key.failed()) {
     return JS_EXCEPTION;
   }
-  const auto itemIt = FindItem(*pArea, key.view());
-  return itemIt == pArea->items.end() ? JS_NULL : NewString(pCtx, itemIt->value());
+  const StorageItemIt itemIt = FindItem(area, key.view());
+  return itemIt == area.items.end() ? JS_NULL : NewString(pCtx, itemIt->value());
 }
 
-JSValue SetItem(JSContext* pCtx, JSValueConst self, int argc, JSValueConst* argv) {
-  StorageAreas::Area* pArea = StorageOf(pCtx, self);
-  if (pArea == nullptr) {
-    return JS_EXCEPTION;
-  }
+JSValue SetItem(JSContext* pCtx, StorageAreas::Area& area, int argc, JSValueConst* argv) {
   const JsArgument key(pCtx, argc, argv, 0);
   if (key.failed()) {
     return JS_EXCEPTION;
@@ -217,58 +243,48 @@ JSValue SetItem(JSContext* pCtx, JSValueConst self, int argc, JSValueConst* argv
   if (value.failed()) {
     return JS_EXCEPTION;
   }
-  return StoreItem(pCtx, *pArea, key.view(), value.view()) ? JS_UNDEFINED : JS_EXCEPTION;
+  return StoreItem(pCtx, area, key.view(), value.view()) ? JS_UNDEFINED : JS_EXCEPTION;
 }
 
-JSValue RemoveItem(JSContext* pCtx, JSValueConst self, int argc, JSValueConst* argv) {
-  StorageAreas::Area* pArea = StorageOf(pCtx, self);
-  if (pArea == nullptr) {
-    return JS_EXCEPTION;
-  }
+JSValue RemoveItem(JSContext* pCtx, StorageAreas::Area& area, int argc, JSValueConst* argv) {
   const JsArgument key(pCtx, argc, argv, 0);
   if (key.failed()) {
     return JS_EXCEPTION;
   }
-  const auto itemIt = FindItem(*pArea, key.view());
-  if (itemIt != pArea->items.end()) {
-    EraseItem(*pArea, itemIt);
+  const StorageItemIt itemIt = FindItem(area, key.view());
+  if (itemIt != area.items.end()) {
+    EraseItem(area, itemIt);
   }
   return JS_UNDEFINED;
 }
 
-JSValue Clear(JSContext* pCtx, JSValueConst self, int /*argc*/, JSValueConst* /*argv*/) {
-  StorageAreas::Area* pArea = StorageOf(pCtx, self);
-  if (pArea == nullptr) {
-    return JS_EXCEPTION;
-  }
-  pArea->items.clear();
-  pArea->bytes = 0;
+JSValue Clear(JSContext* /*pCtx*/, StorageAreas::Area& area, int /*argc*/, JSValueConst* /*argv*/) {
+  area.items.clear();
+  area.bytes = 0;
   return JS_UNDEFINED;
 }
 
-JSValue Key(JSContext* pCtx, JSValueConst self, int argc, JSValueConst* argv) {
-  const StorageAreas::Area* pArea = StorageOf(pCtx, self);
+JSValue Key(JSContext* pCtx, StorageAreas::Area& area, int argc, JSValueConst* argv) {
   int64_t index = 0;
-  if (pArea == nullptr || (argc > 0 && JS_ToInt64(pCtx, &index, argv[0]) < 0)) {
+  if (argc > 0 && JS_ToInt64(pCtx, &index, argv[0]) < 0) {
     return JS_EXCEPTION;
   }
-  return index >= 0 && std::cmp_less(index, pArea->items.size())
-             ? NewString(pCtx, pArea->items[static_cast<vector<StorageAreas::Item>::size_type>(index)].key())
+  return index >= 0 && std::cmp_less(index, area.items.size())
+             ? NewString(pCtx, area.items[static_cast<vector<StorageAreas::Item>::size_type>(index)].key())
              : JS_NULL;
 }
 
-JSValue GetStorageLength(JSContext* pCtx, JSValueConst self) {
-  const StorageAreas::Area* pArea = StorageOf(pCtx, self);
-  return pArea == nullptr ? JS_EXCEPTION : JS_NewInt64(pCtx, static_cast<int64_t>(pArea->items.size()));
+JSValue GetStorageLength(JSContext* pCtx, const StorageAreas::Area& area) {
+  return JS_NewInt64(pCtx, static_cast<int64_t>(area.items.size()));
 }
 
 const JSCFunctionListEntry kStorageFunctions[]{
-    JS_CGETSET_DEF("length", &JsGetter<GetStorageLength>, nullptr),
-    JS_CFUNC_DEF("getItem", 1, &JsMethod<GetItem>),
-    JS_CFUNC_DEF("setItem", 2, &JsMethod<SetItem>),
-    JS_CFUNC_DEF("removeItem", 1, &JsMethod<RemoveItem>),
-    JS_CFUNC_DEF("clear", 0, &JsMethod<Clear>),
-    JS_CFUNC_DEF("key", 1, &JsMethod<Key>),
+    JS_CGETSET_DEF("length", &JsGetter<StorageGetter<GetStorageLength>>, nullptr),
+    JS_CFUNC_DEF("getItem", 1, &JsMethod<StorageMethod<GetItem>>),
+    JS_CFUNC_DEF("setItem", 2, &JsMethod<StorageMethod<SetItem>>),
+    JS_CFUNC_DEF("removeItem", 1, &JsMethod<StorageMethod<RemoveItem>>),
+    JS_CFUNC_DEF("clear", 0, &JsMethod<StorageMethod<Clear>>),
+    JS_CFUNC_DEF("key", 1, &JsMethod<StorageMethod<Key>>),
 };
 
 // The items of a Storage are also its properties (WebIDL named properties): 'storage.name' reads, assigns and deletes
@@ -283,11 +299,10 @@ int HasPrototypeProperty(JSContext* pCtx, JSValueConst self, JSAtom atom) {
 // Whether the property 'atom' of the storage 'self' is an item of 'area': 1 with 'itemIt' set to it, 0 when not, -1 on
 // failure with the exception pending.
 int FindNamedItem(JSContext* pCtx, JSValueConst self, JSAtom atom, StorageAreas::Area& area, StorageItemIt& itemIt) {
-  const JsValue name(pCtx, JS_AtomToValue(pCtx, atom));
-  if (!JS_IsString(name.get())) {
-    return JS_IsException(name.get()) ? -1 : 0;  // a symbol
+  const AtomKey key(pCtx, atom);
+  if (key.symbol()) {
+    return 0;
   }
-  const JsString key(pCtx, name.get());
   if (key.failed()) {
     return -1;
   }
@@ -362,11 +377,12 @@ int DeleteStorageProperty(JSContext* pCtx, JSValueConst self, JSAtom atom) {
 // An assignment of a new or an existing item, and Object.defineProperty().
 int DefineStorageProperty(JSContext* pCtx, JSValueConst self, JSAtom atom, JSValueConst value, JSValueConst getter,
                           JSValueConst setter, int flags) {
-  const JsValue name(pCtx, JS_AtomToValue(pCtx, atom));
-  if (!JS_IsString(name.get())) {
-    return JS_IsException(name.get())
-               ? -1  // else a symbol
-               : JS_DefineProperty(pCtx, self, atom, value, getter, setter, flags + JS_PROP_NO_EXOTIC);
+  const AtomKey key(pCtx, atom);
+  if (key.symbol()) {
+    return JS_DefineProperty(pCtx, self, atom, value, getter, setter, flags + JS_PROP_NO_EXOTIC);
+  }
+  if (key.failed()) {
+    return -1;
   }
   // An item is a value: an accessor, or a descriptor without one, is refused.
   if ((static_cast<uint32_t>(flags) & static_cast<uint32_t>(JS_PROP_HAS_VALUE)) == 0U) {
@@ -374,10 +390,6 @@ int DefineStorageProperty(JSContext* pCtx, JSValueConst self, JSAtom atom, JSVal
       return 0;
     }
     JS_ThrowTypeError(pCtx, "A property of a Storage needs a value");
-    return -1;
-  }
-  const JsString key(pCtx, name.get());
-  if (key.failed()) {
     return -1;
   }
   const JsString text(pCtx, value);
@@ -696,18 +708,14 @@ JSValue LazyGlobalSetter(JSContext* pCtx, JSValueConst self, int argc, JSValueCo
 // checking it again (it would have it twice). An existence check ('in', pDesc null) creates nothing. Returns 1 when it
 // is one, 0 when not, -1 on failure with the exception pending.
 int GetLazyGlobal(JSContext* pCtx, JSPropertyDescriptor* pDesc, JSValueConst /*self*/, JSAtom atom) noexcept {
-  int index = -1;
-  {
-    const JsValue key(pCtx, JS_AtomToValue(pCtx, atom));
-    if (!JS_IsString(key.get())) {
-      return JS_IsException(key.get()) ? -1 : 0;  // a symbol, or an integer index
-    }
-    const JsString name(pCtx, key.get());  // not copied: atoms of ASCII names
-    if (name.failed()) {
-      return -1;
-    }
-    index = LazyGlobalIndex(name.view());
+  const AtomKey name(pCtx, atom);  // not copied: atoms of ASCII names
+  if (name.symbol()) {
+    return 0;
   }
+  if (name.failed()) {
+    return -1;
+  }
+  const int index = LazyGlobalIndex(name.view());
   if (index < 0) {
     return 0;
   }

@@ -64,8 +64,21 @@ class ModuleMap {
     // The module compiled and loaded without failure in its graph. Throws std::bad_alloc on memory exhaustion.
     void loaded();
 
+    // The module did not compile: the map is broken if a resolution started, as it can only fail on memory exhaustion,
+    // which may leave freed modules in the graph.
+    void aborted() noexcept {
+      if (_map._hookCalls != _hookCalls) {
+        _map._broken = true;
+      }
+    }
+
+    // Whether an import of the module, or of a module that it loaded, failed.
+    [[nodiscard]] bool importFailed() const noexcept { return _map._failures != _failures; }
+
    private:
     ModuleMap& _map;
+    uint32_t _hookCalls;  // those of the map when it started
+    uint32_t _failures;
   };
 
   // The load of the graph of a module script of the document (whose root request the page counts), its modules fetched
@@ -102,11 +115,9 @@ class ModuleMap {
 
   // Whether a resolution failed inside QuickJS-ng (memory exhaustion): no module loads any more.
   [[nodiscard]] bool broken() const noexcept { return _broken; }
-  void setBroken() noexcept { _broken = true; }
 
   // Counts a call of a hook: a compilation during which the count changed started a resolution.
   void countHookCall() noexcept { ++_hookCalls; }
-  [[nodiscard]] uint32_t hookCalls() const noexcept { return _hookCalls; }
 
   // Starts the load of the graph of an import(), whose modules are fetched with 'credentials' (see ScriptGraph for a
   // module script). Forgets the failures of the previous graph.
@@ -120,9 +131,6 @@ class ModuleMap {
   // Records a failure of the graph, its 'error' owned: a fetch failure wins over the other errors, else the first one
   // is kept.
   void fail(JSValue error, bool fetchFailure) noexcept;
-
-  // The number of failures recorded: a module whose imports added some failed.
-  [[nodiscard]] uint32_t failures() const noexcept { return _failures; }
 
   // The error of the graph (see fail()), undefined without failure.
   [[nodiscard]] JSValueConst graphError() const noexcept { return _graphError; }
@@ -197,7 +205,7 @@ class ModuleMap {
   JSContext* _pCtx;
   uint32_t _compilations{};  // of the graph
   uint32_t _hookCalls{};
-  uint32_t _failures{};
+  uint32_t _failures{};  // recorded by fail()
   RequestCredentials _credentials{RequestCredentials::SameOrigin};
   bool _graphFetchFailed{};
   bool _topLevel{};
