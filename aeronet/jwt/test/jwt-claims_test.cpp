@@ -188,4 +188,65 @@ TEST(JwtClaims, MalformedRegisteredClaimTypes) {
   EXPECT_EQ(err, JwtError::Malformed);
 }
 
+// Each registered claim is type checked, and an audience cannot hold a NUL byte.
+TEST(JwtClaims, MalformedRegisteredClaims) {
+  JwtVerifyOptions opts;
+  opts.clock = FixedNow();
+  for (const std::string_view claims :
+       {R"({"sub":[]})", R"({"jti":{}})", R"({"nbf":"1"})", R"({"iat":true})", R"({"exp":null})", R"({"aud":{}})",
+        R"({"aud":["one",null]})", R"({"aud":"a\u0000b"})", R"({"aud":["one","a\u0000b"]})"}) {
+    JwtError err = JwtError::None;
+    EXPECT_FALSE(Jwt::tryDecode(Sign(claims), Key(), opts, err).valid()) << claims;
+    EXPECT_EQ(err, JwtError::Malformed) << claims;
+  }
+}
+
+// The claims of a token that fails a validation are not returned: it must not be used by mistake.
+TEST(JwtClaims, FailedValidationReturnsNoClaims) {
+  JwtVerifyOptions opts;
+  opts.clock = FixedNow();
+  JwtError err = JwtError::None;
+  const DecodedJwt decoded = Jwt::tryDecode(
+      Sign(R"({"iss":"i","sub":"s","jti":"j","aud":"a","exp":1000,"nbf":500,"iat":500})"), Key(), opts, err);
+  EXPECT_EQ(err, JwtError::Expired);
+  EXPECT_FALSE(decoded.valid());
+  EXPECT_TRUE(decoded.type().empty());
+  EXPECT_TRUE(decoded.issuer().empty());
+  EXPECT_TRUE(decoded.subject().empty());
+  EXPECT_TRUE(decoded.jwtId().empty());
+  EXPECT_TRUE(decoded.audiences().empty());
+  EXPECT_TRUE(decoded.headerJson().empty());
+  EXPECT_EQ(decoded.expiresAt(), 0);
+  EXPECT_EQ(decoded.notBefore(), 0);
+  EXPECT_EQ(decoded.issuedAt(), 0);
+}
+
+// Every string of the header and of the claims at once, long and short: each accessor returns its own.
+TEST(JwtClaims, AllRegisteredClaims) {
+  const std::string subject(5000, 's');
+  JwtVerifyOptions opts;
+  opts.clock = FixedNow();
+  opts.issuer = "https://issuer.example";
+  opts.subject = subject;
+  opts.audience = "two";
+  opts.requireExpiration = true;
+  const std::string claims = R"({"jti":"id-1","aud":["one","two"],"iss":"https://issuer.example","sub":")" + subject +
+                             R"(","exp":2001,"nbf":2000,"iat":1999})";
+  JwtError err = JwtError::Malformed;
+  const DecodedJwt decoded = Jwt::tryDecode(Jwt::encode(claims, Key(), JwtAlgorithm::HS256, "key-1"), Key(), opts, err);
+  ASSERT_TRUE(decoded.valid()) << ToString(err);
+  EXPECT_EQ(err, JwtError::None);
+  EXPECT_EQ(decoded.algorithm(), JwtAlgorithm::HS256);
+  EXPECT_EQ(decoded.keyId(), "key-1");
+  EXPECT_EQ(decoded.type(), "JWT");
+  EXPECT_EQ(decoded.issuer(), "https://issuer.example");
+  EXPECT_EQ(decoded.subject(), subject);
+  EXPECT_EQ(decoded.jwtId(), "id-1");
+  EXPECT_EQ(decoded.audiences().size(), 2U);
+  EXPECT_EQ(decoded.expiresAt(), 2001);
+  EXPECT_EQ(decoded.notBefore(), 2000);
+  EXPECT_EQ(decoded.issuedAt(), 1999);
+  EXPECT_EQ(decoded.payloadJson(), claims);
+}
+
 }  // namespace aeronet

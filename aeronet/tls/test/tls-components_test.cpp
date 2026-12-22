@@ -2898,6 +2898,98 @@ TEST(TlsContextTest, SniNameWithTrailingDotSelectsItsRoute) {
 
 namespace {
 
+// 'cfg', with an "api.example.com" route serving the "server-a" certificate.
+TLSConfig WithSniRoute(TLSConfig cfg) {
+  const auto& serverA = CertKeyCache::Get().serverA;
+  cfg.withTlsSniCertificateMemory("api.example.com", serverA.first, serverA.second);
+  return cfg;
+}
+
+}  // namespace
+
+TEST(TlsContextTest, SniRouteHasTheSettingsOfTheDefaultContext) {
+  TLSConfig cfg = WithSniRoute(MakeTlsConfig({"h2", "http/1.1"}, false));
+  cfg.requestClientCert = true;
+  cfg.withTlsTrustedClientCert(CertKeyCache::Get().client.first);
+  cfg.withTlsMinVersion("TLS1.2").withTlsMaxVersion("TLS1.2");
+  cfg.withTlsSessionTickets(true).withTlsSessionTicketLifetime(std::chrono::minutes{30});
+  SslTestPair pair(std::move(cfg), {"http/1.1"});
+  ASSERT_EQ(::SSL_set_tlsext_host_name(pair.clientSsl.get(), "api.example.com"), 1);
+  ASSERT_TRUE(PerformHandshake(pair));
+  EXPECT_EQ(PeerCommonName(pair.clientSsl.get()), "server-a");
+
+  const unsigned char* alpn = nullptr;
+  unsigned int alpnSize = 0;
+  ::SSL_get0_alpn_selected(pair.clientSsl.get(), &alpn, &alpnSize);
+  EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(alpn), alpnSize), "http/1.1");
+
+  auto* defaultCtx = reinterpret_cast<SSL_CTX*>(pair.context.raw());
+  SSL_CTX* routeCtx = ::SSL_get_SSL_CTX(pair.serverSsl.get());
+  ASSERT_NE(routeCtx, defaultCtx);
+  EXPECT_EQ(::SSL_CTX_get_options(routeCtx), ::SSL_CTX_get_options(defaultCtx));
+  EXPECT_EQ(::SSL_CTX_get_min_proto_version(routeCtx), TLS1_2_VERSION);
+  EXPECT_EQ(::SSL_CTX_get_max_proto_version(routeCtx), TLS1_2_VERSION);
+  EXPECT_EQ(::SSL_CTX_get_verify_mode(routeCtx), ::SSL_CTX_get_verify_mode(defaultCtx));
+  EXPECT_EQ(sk_X509_NAME_num(::SSL_CTX_get_client_CA_list(routeCtx)), 1);
+  EXPECT_EQ(::SSL_CTX_get_session_cache_mode(routeCtx), SSL_SESS_CACHE_OFF);
+  EXPECT_EQ(::SSL_CTX_get_timeout(routeCtx), 1800);
+}
+
+TEST(TlsContextTest, SniRouteAppliesTheStrictAlpnMode) {
+  SslTestPair pair(WithSniRoute(MakeTlsConfig({"h2"}, true)), {"http/1.1"});
+  ASSERT_EQ(::SSL_set_tlsext_host_name(pair.clientSsl.get(), "api.example.com"), 1);
+  TlsHandshakeObserver observer;
+  ASSERT_EQ(SetTlsHandshakeObserver(pair.serverSsl.get(), &observer), 1);
+  EXPECT_FALSE(PerformHandshake(pair));
+  ::ERR_clear_error();
+  EXPECT_TRUE(observer.alpnStrictMismatch);
+}
+
+TEST(TlsContextTest, SniRouteCallsTheRevocationCallback) {
+  const auto& clientCert = CertKeyCache::Get().client;
+  for (const TlsRevocationStatus status : {TlsRevocationStatus::Good, TlsRevocationStatus::Revoked}) {
+    RevocationDecision decision{status};
+    TLSConfig cfg = WithSniRoute(MakeTlsConfig({}, false));
+    cfg.requireClientCert = true;
+    cfg.withTlsTrustedClientCert(clientCert.first).withTlsRevocationCallback(&DecideCertificateStatus, &decision);
+    SslTestPair pair(std::move(cfg), {});
+    ASSERT_EQ(::SSL_set_tlsext_host_name(pair.clientSsl.get(), "api.example.com"), 1);
+    InstallClientCertificate(pair, clientCert);
+
+    EXPECT_EQ(PerformHandshake(pair), status == TlsRevocationStatus::Good);
+    EXPECT_GT(decision.calls, 0);
+    ::ERR_clear_error();
+  }
+}
+
+#ifndef NDEBUG
+TEST(TlsContextTest, SniRouteLogsItsSessionKeys) {
+  test::ScopedTempDir tmpDir;
+  const std::filesystem::path keyLogPath = tmpDir.dirPath() / "tls.keys";
+  TLSConfig cfg = WithSniRoute(MakeTlsConfig({}, false));
+  cfg.withTlsKeyLogFile(keyLogPath.string());
+  SslTestPair pair(std::move(cfg), {});
+  ASSERT_EQ(::SSL_set_tlsext_host_name(pair.clientSsl.get(), "api.example.com"), 1);
+  ASSERT_TRUE(PerformHandshake(pair));
+  EXPECT_EQ(PeerCommonName(pair.clientSsl.get()), "server-a");
+
+  std::ifstream keyLog(keyLogPath);
+  const std::string contents{std::istreambuf_iterator<char>(keyLog), std::istreambuf_iterator<char>()};
+  EXPECT_TRUE(contents.contains("SERVER_HANDSHAKE_TRAFFIC_SECRET"));
+}
+#else
+TEST(TlsContextTest, KeyLogFileIsRejectedInReleaseBuilds) {
+  test::ScopedTempDir tmpDir;
+  const std::filesystem::path keyLogPath = tmpDir.dirPath() / "tls.keys";
+  TLSConfig cfg = MakeTlsConfig({}, false);
+  cfg.withTlsKeyLogFile(keyLogPath.string());
+  EXPECT_THROW(TlsContext{cfg}, std::invalid_argument);
+  EXPECT_FALSE(std::filesystem::exists(keyLogPath));
+}
+#endif
+
+namespace {
+
 // A default certificate for "localhost" with an "api.example.com" route, in strict SNI mode.
 TLSConfig MakeStrictSniConfig() {
   const auto& certificates = CertKeyCache::Get();

@@ -87,6 +87,20 @@ TEST(JwtDecodeErrors, UnknownHeaderParametersIgnored) {
   EXPECT_EQ(decoded.subject(), "s");
 }
 
+// A "kid" or "typ" that is not a string makes the token malformed, once its signature is verified only.
+TEST(JwtDecodeErrors, NonStringKidOrTyp) {
+  const JwtKey key = JwtKey::Hmac("secret");
+  for (const std::string_view header :
+       {R"({"alg":"HS256","kid":1})", R"({"alg":"HS256","typ":["JWT"]})", R"({"alg":"HS256","kid":{},"typ":null})"}) {
+    const std::string signingInput = B64Url(header) + "." + B64Url("{}");
+    EXPECT_EQ(DecodeErr(signingInput + "." + HmacSig("secret", signingInput), key, NoTemporal()), JwtError::Malformed)
+        << header;
+    EXPECT_EQ(DecodeErr(signingInput + "." + HmacSig("other", signingInput), key, NoTemporal()),
+              JwtError::InvalidSignature)
+        << header;
+  }
+}
+
 // A token has a single encoding (RFC 7515 §2): its signature padded, or with other unused bits in its last character,
 // does not verify.
 TEST(JwtDecodeErrors, OtherEncodingsOfTheSignatureRejected) {

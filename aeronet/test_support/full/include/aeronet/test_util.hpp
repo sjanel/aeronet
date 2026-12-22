@@ -11,6 +11,7 @@
 #include "aeronet/base-fd.hpp"
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/city-hash.hpp"
+#include "aeronet/event.hpp"
 #include "aeronet/hash-map.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/native-handle.hpp"
@@ -47,7 +48,6 @@ struct ParsedResponse {
   std::string headersRaw;  // raw header block including final CRLFCRLF (optional)
   HashMap<std::string, std::string, CityHash, std::equal_to<>> headers;  // case-sensitive keys (sufficient for tests)
   std::string body;                                                      // decoded body (if chunked, de-chunked)
-  std::string plainBody;  // de-chunked payload (available if Transfer-Encoding: chunked
 };
 
 // Result for content-encoding/body extraction helper used by compression tests.
@@ -72,6 +72,16 @@ struct RequestOptions {
   std::size_t maxResponseBytes{1UL << 20U};                       // 1 MiB safety cap
 };
 
+// Waits for 'timeout' at most until the socket 'fd' is ready for one of the awaited 'events' (EventIn, EventOut).
+// Returns the ones it is ready for, 0 on timeout. An error or a hang-up makes it ready for all of them: the next recv,
+// send or accept reports it.
+EventBmp PollSocket(NativeHandle fd, EventBmp events, std::chrono::milliseconds timeout);
+
+// Whether 'received' starts with a whole HTTP/1.1 response, as told by its Transfer-Encoding or Content-Length header.
+// Never true for a response without any of them (only the end of the connection ends it), nor for a response to HEAD
+// announcing the length of the body it does not have.
+bool IsHttp1ResponseComplete(std::string_view received);
+
 void sendAll(NativeHandle fd, std::string_view data, std::chrono::milliseconds totalTimeout = 500ms);
 
 // Whether the recv error 'err' only tells that no data arrived in time (receive timeout, or nothing to read on a
@@ -89,7 +99,7 @@ int64_t RecvAppend(NativeHandle fd, std::string& out, std::size_t maxBytes, int 
 std::string RecvHead(NativeHandle fd);
 
 // Reads until we have a complete HTTP response or timeout.
-// For chunked responses, continues reading until the terminating chunk (0\r\n\r\n).
+// For chunked responses, continues reading until the end of the trailers following the last chunk.
 // For responses with Content-Length, continues until body is complete.
 // For Connection: close responses, reads until peer closes or timeout.
 // Returns as soon as the peer closed (or reset) the connection, whatever the bytes received.
@@ -129,7 +139,7 @@ bool noBodyAfterHeaders(std::string_view raw);
 // the full raw HTTP response bytes. Not HTTP-complete (no redirects, TLS, etc.).
 std::string simpleGet(uint16_t port, std::string_view path);
 
-// Minimal GET request helper used across compression streaming tests. Parses headers into a map and returns body raw.
+// GET request helper used across compression streaming tests. Throws if the response cannot be parsed.
 ParsedResponse simpleGet(uint16_t port, std::string_view target,
                          vector<std::pair<std::string_view, std::string_view>> extraHeaders);
 

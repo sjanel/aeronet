@@ -102,11 +102,9 @@ class TlsClient {
   void loadClientCertKey(SSL_CTX* ctx);
   void loadTrustedServerCert(SSL_CTX* ctx);
 
-  // Wait for socket to be ready for reading or writing.
-  // events: POLLIN for readable, POLLOUT for writable
-  // Returns true if ready, false on timeout or error
-  template <typename Duration>
-  bool waitForSocketReady(short events, Duration timeout);
+  // Waits until the socket is ready for what an SSL call failed with 'sslError' needs: SSL_ERROR_WANT_READ or
+  // SSL_ERROR_WANT_WRITE. Returns false on timeout.
+  [[nodiscard]] bool waitForSslWant(int sslError) const;
 
   uint16_t _port;
   Options _opts;

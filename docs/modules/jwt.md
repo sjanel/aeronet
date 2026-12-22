@@ -133,7 +133,7 @@ Verification runs on the event-loop thread. RSA and ECDSA signatures cost much m
 
 ## Error model
 
-The module never throws. `JwtKey` factories return an invalid key, `Jwt::encode()` returns an empty string, and `tryDecode()` returns an invalid `DecodedJwt` and sets a `JwtError`. Every failure is also logged. `ToString(JwtError)` describes a reason.
+The module never throws. `JwtKey` factories return an invalid key, `Jwt::encode()` returns an empty string, and `tryDecode()` returns an invalid `DecodedJwt`, without any claim, and sets a `JwtError`. Every failure is also logged. `ToString(JwtError)` describes a reason.
 
 | `JwtError` | Cause |
 | --- | --- |

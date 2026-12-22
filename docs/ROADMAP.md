@@ -194,9 +194,6 @@ Goals: reduce duplicated code, split oversized multi-responsibility functions, a
 | --- | --- | --- |
 | `sys` | `socket-ops.cpp`, `event-fd.cpp`, `timer-fd.cpp` | ~34 LOC duplicated in `IsConnectionStale`/`IsPeerClosed` -> share `ProbeSocket(fd, staleOnReadableData)`; ~45 LOC duplicated non-Linux wakeup pipe/socket-pair -> compose `EventFd` in `TimerFd` or share wakeup-pair helpers. |
 | `sys` | `transport.hpp` (`OperationsFor`), `transport.cpp` (`socketWrite(span)`), `base-fd.cpp` (`close()`) | Extract static backend thunks from 91-LOC `OperationsFor`; isolate 5 `#ifdef` blocks in 102-LOC `socketWrite(span)` into inline `IoVec` helpers; move `while (true)` into POSIX branch of `BaseFd::close()` with early return and Windows `switch (_kind)`. |
-| `tls` | `tls-context.cpp` (`TlsContext::TlsContext()`) | 152 LOC (cog 54) + ~35 LOC duplicated between default and SNI `SSL_CTX`: extract `configureSslCtx()`, `attachOcspStaple()`, `attachKeyLogWriter()`, `initAlpn()`, `initTicketStore()`, `initSniRoutes()`. |
-| `jwt` | `jwt.cpp` (`Jwt::tryDecodeImpl()`) | 160 LOC (cyc 53, 23 returns): factor into TU-local `inline` helpers (`SplitCompactJws`, `ParseAndCheckHeader`, `ExtractClaims`, `ValidateRegisteredClaims`). |
-| `test_support` | `test_tls_http2_client.cpp`, `test_tls_client.cpp`, `test_util.cpp`, `test_echo_server.cpp` | ~210 LOC duplicated across 3 HTTP/2 frame-pumping loops + 9 `select`/`poll` blocks; `readAll` (151 LOC, depth 8) vs `recvWithTimeout` (128 LOC, depth 6) framing duplication with active final-header `Content-Length` bug in `test_tls_client.cpp`; ~83 LOC duplicated in `simpleGet`/`parseResponse`/`dechunk`; 174-LOC `StartEchoServer`. Extract `PollSocket()`, `pumpFramesUntil()`, `IsHttp1ResponseComplete()`, reuse `dechunk`, and split `StartEchoServer`. |
 
 ### Medium priority
 

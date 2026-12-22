@@ -106,6 +106,26 @@ class TlsContext {
 
   static SessionIdContext ComputeSessionIdContext(const TLSConfig& cfg);
 
+  class KeyLogWriter;
+
+  // Returns null when no key log file is configured.
+  static std::unique_ptr<KeyLogWriter> MakeKeyLogWriter(const TLSConfig& cfg);
+
+  // The default context and those of the SNI routes are set up by the same two steps.
+  // First, what only depends on the configuration: options, protocol versions, client verification, and the certificate
+  // and key of 'source' ('cfg' itself for the default context, or one of its SNI certificates).
+  template <class CertificateSource>
+  void configureSslCtx(ssl_ctx_st* ctx, const TLSConfig& cfg, const CertificateSource& source);
+
+  // Then, the callbacks using the state of this object, which must be initialized: OCSP staple, key log, ALPN, tickets.
+  // OpenSSL keeps the pointer 'pOcspResponse' unless the response is empty: it must outlive 'ctx'.
+  void attachSharedState(ssl_ctx_st* ctx, const TLSConfig& cfg, const SessionIdContext& sessionIdContext,
+                         std::span<const std::byte>* pOcspResponse);
+
+  void initAlpn(const TLSConfig& cfg);
+  void initTicketKeyStore(const TLSConfig& cfg);
+  void initSniRoutes(const TLSConfig& cfg, const SessionIdContext& sessionIdContext);
+
   static int SelectSniRoute(ssl_st* ssl, int* alert, void* arg);
   static int SelectAlpn(ssl_st* ssl, const unsigned char** out, unsigned char* outlen, const unsigned char* in,
                         unsigned int inlen, void* arg);
@@ -121,8 +141,6 @@ class TlsContext {
     TlsRevocationCallback callback{nullptr};
     void* userContext{nullptr};
   };
-
-  class KeyLogWriter;
 
   // Callback arguments are declared before the contexts so they outlive every SSL_CTX during normal destruction and
   // constructor unwinding. TlsContext is non-movable, which keeps their addresses stable.

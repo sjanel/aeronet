@@ -3,7 +3,6 @@
 #ifdef AERONET_POSIX
 #include <netdb.h>
 #include <netinet/in.h>
-#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #elifdef AERONET_WINDOWS
@@ -12,7 +11,6 @@
 #endif
 
 #include <atomic>
-#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -26,6 +24,7 @@
 #include "aeronet/base-fd.hpp"
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/errno-throw.hpp"
+#include "aeronet/event.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/socket-ops.hpp"
@@ -94,8 +93,13 @@ EchoServer::~EchoServer() {
 
 namespace {
 
-EchoServer StartEchoServer(int family) {
-  // Bind to the loopback address of the family (127.0.0.1 or ::1), on an ephemeral port.
+struct LoopbackListener {
+  BaseFd socket;
+  uint16_t port;
+};
+
+// Listens on an ephemeral port of the loopback address of 'family' (127.0.0.1 or ::1).
+LoopbackListener ListenOnLoopback(int family) {
 #ifdef AERONET_WINDOWS
   EnsureWinsockInitialized();
 #endif
@@ -129,144 +133,77 @@ EchoServer StartEchoServer(int family) {
   const uint16_t port = ntohs(family == AF_INET6 ? reinterpret_cast<const sockaddr_in6&>(addr).sin6_port
                                                  : reinterpret_cast<const sockaddr_in&>(addr).sin_port);
 
-  // Set a timeout on the listening socket so accept() doesn't block indefinitely.
-  // This allows the echo thread to check the stop flag periodically.
+  // So that accept() does not block if the connection reported by PollSocket() is gone.
   setRecvTimeout(listenSock.fd(), kStopCheckPeriod);
 
+  return {std::move(listenSock), port};
+}
+
+// Waits for the client of the echo server. Returns an invalid descriptor if the server stops or fails before it comes.
+BaseFd AcceptClient(NativeHandle listenFd, const std::atomic<bool>& stopFlag) {
+  while (!stopFlag.load(std::memory_order_acquire)) {
+    if (PollSocket(listenFd, EventIn, kStopCheckPeriod) == 0) {
+      continue;
+    }
+    BaseFd client(::accept(listenFd, nullptr, nullptr));
+    if (client) {
+      return client;
+    }
+    // A connection may be reset before it is accepted (seen on macOS and Windows under load): wait for another one.
+    const int err = LastSystemError();
+    if (err != error::kConnectionAborted && !IsTransientRecvError(err)) {
+      log::error("Echo server accept failed with error {}", err);
+      break;
+    }
+  }
+  return BaseFd{};
+}
+
+// Sends back what the peer of 'fd' sends, until it closes the connection, stays idle for kMaxIdle or the server stops.
+void Echo(NativeHandle fd, const std::atomic<bool>& stopFlag) {
+  // macOS: a send to a peer that closed (the tunnel under test) must fail with EPIPE, not kill the test process.
+  SetNoSigPipe(fd);
+  // To look at the stop flag meanwhile.
+  setRecvTimeout(fd, kStopCheckPeriod);
+  setSendTimeout(fd, kStopCheckPeriod);
+  auto idleDeadline = std::chrono::steady_clock::now() + kMaxIdle;
+  char buf[16384];
+
+  for (;;) {
+    const auto recvBytes = ::recv(fd, buf, static_cast<int>(sizeof(buf)), 0);
+    if (recvBytes > 0) {
+      if (!EchoBack(fd, std::string_view(buf, static_cast<std::size_t>(recvBytes)), stopFlag)) {
+        return;
+      }
+      // The time spent waiting for the peer to take the echo is not idle time either.
+      idleDeadline = std::chrono::steady_clock::now() + kMaxIdle;
+      continue;
+    }
+    if (recvBytes == 0 || !IsTransientRecvError(LastSystemError())) {
+      return;  // closed or reset by the peer
+    }
+    if (stopFlag.load(std::memory_order_acquire) || std::chrono::steady_clock::now() >= idleDeadline) {
+      return;
+    }
+  }
+}
+
+EchoServer StartEchoServer(int family) {
+  LoopbackListener listener = ListenOnLoopback(family);
   auto stopFlag = std::make_shared<std::atomic<bool>>(false);
 
-  std::thread echoThread([fd = listenSock.fd(), stopFlag] {
+  std::thread echoThread([listenFd = listener.socket.fd(), stopFlag] {
     try {
-      BaseFd clientFd;
-      while (true) {
-        if (stopFlag->load(std::memory_order_acquire)) {
-          return;
-        }
-
-        bool readable = false;
-#ifdef AERONET_WINDOWS
-        fd_set readSet;
-        FD_ZERO(&readSet);
-        FD_SET(static_cast<SOCKET>(fd), &readSet);
-        timeval tv{};
-        tv.tv_sec = 0;
-        tv.tv_usec = static_cast<decltype(tv.tv_usec)>(std::chrono::microseconds{kStopCheckPeriod}.count());
-        int ret = ::select(0, &readSet, nullptr, nullptr, &tv);
-        if (ret > 0) {
-          readable = true;
-        } else if (ret == 0) {
-          continue;
-        } else {
-          log::debug("Echo server select() error: {}", LastSystemError());
-          return;
-        }
-#else
-        struct pollfd pfd{};  // NOLINT(misc-include-cleaner)
-        pfd.fd = fd;
-        pfd.events = POLLIN;  // NOLINT(misc-include-cleaner)
-        // NOLINTNEXTLINE(misc-include-cleaner)
-        int ret = ::poll(&pfd, 1, static_cast<int>(kStopCheckPeriod.count()));
-        if (ret > 0) {
-          readable = true;
-        } else if (ret == 0) {
-          continue;
-        } else {
-          auto err = LastSystemError();
-          if (err == error::kInterrupted) {
-            continue;
-          }
-          if (err == EBADF || err == EINVAL) {
-            return;
-          }
-          return;
-        }
-#endif
-
-        if (!readable) {
-          continue;
-        }
-
-        clientFd = BaseFd(::accept(fd, nullptr, nullptr));
-        if (clientFd.fd() != kInvalidHandle) {
-          break;
-        }
-        const auto err = LastSystemError();
-        if (stopFlag->load(std::memory_order_acquire)) {
-          return;
-        }
-#ifdef AERONET_POSIX
-        // EBADF / EINVAL: socket was closed before accept (normal shutdown).
-        if (err == EBADF || err == EINVAL) {
-          return;
-        }
-#elifdef AERONET_WINDOWS
-        // On Windows, closesocket() on the listen socket while accept() is blocked wakes
-        // accept() with WSAEINTR (interrupted), WSAEINVAL (invalid socket), or WSAENOTSOCK
-        // (socket already closed). Treat all of these as a clean server shutdown.
-        if (err == WSAEINTR || err == WSAEINVAL || err == WSAENOTSOCK) {
-          return;
-        }
-#endif
-        // ECONNABORTED: connection was reset before accept
-        // (can occur on macOS/Windows under load or during test teardown).
-        if (err == error::kConnectionAborted || err == error::kWouldBlock || err == error::kTimedOut) {
-          continue;
-        }
-        return;  // unexpected error — exit gracefully instead of throwing
-      }
-      // macOS: a send to a peer that closed (the tunnel under test) must fail with EPIPE, not kill the test process.
-      SetNoSigPipe(clientFd.fd());
-      // Break out after a bounded idle period with no traffic, looking at the stop flag meanwhile.
-      setRecvTimeout(clientFd.fd(), kStopCheckPeriod);
-      setSendTimeout(clientFd.fd(), kStopCheckPeriod);
-      auto idleDeadline = std::chrono::steady_clock::now() + kMaxIdle;
-      char buf[16384];
-
-      while (true) {
-        const auto recvBytes = ::recv(clientFd.fd(), buf, static_cast<int>(sizeof(buf)), 0);
-        if (recvBytes == -1) {
-          const auto err = LastSystemError();
-#ifdef AERONET_WINDOWS
-          if (err == error::kTimedOut) {
-            if (stopFlag->load(std::memory_order_acquire) || std::chrono::steady_clock::now() >= idleDeadline) {
-              break;
-            }
-            continue;
-          }
-          if (err == error::kConnectionReset || err == WSAENOTCONN) {
-            break;
-          }
-#else
-          if (err == error::kInterrupted) {
-            continue;
-          }
-          if (err == error::kTimedOut || err == error::kWouldBlock) {
-            if (stopFlag->load(std::memory_order_acquire) || std::chrono::steady_clock::now() >= idleDeadline) {
-              break;
-            }
-            continue;
-          }
-          if (err == error::kConnectionReset || err == ENOTCONN || err == EBADF) {
-            break;
-          }
-#endif
-          break;  // unexpected error — exit gracefully instead of throwing
-        }
-        if (recvBytes == 0) {
-          break;
-        }
-        if (!EchoBack(clientFd.fd(), std::string_view(buf, static_cast<std::size_t>(recvBytes)), *stopFlag)) {
-          break;
-        }
-        // The time spent waiting for the peer to take the echo is not idle time either.
-        idleDeadline = std::chrono::steady_clock::now() + kMaxIdle;
+      const BaseFd client = AcceptClient(listenFd, *stopFlag);
+      if (client) {
+        Echo(client.fd(), *stopFlag);
       }
     } catch (const std::exception& ex) {
       log::error("Exception in echo server thread: {}", ex.what());
     }
   });
 
-  return EchoServer{std::move(listenSock), port, stopFlag, std::move(echoThread)};
+  return EchoServer{std::move(listener.socket), listener.port, std::move(stopFlag), std::move(echoThread)};
 }
 
 }  // namespace

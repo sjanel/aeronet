@@ -2,13 +2,6 @@
 
 #include <openssl/ssl.h>
 
-#ifdef AERONET_POSIX
-#include <poll.h>
-#elifdef AERONET_WINDOWS
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#endif
-
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
@@ -22,6 +15,7 @@
 #include <vector>
 
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/event.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-headers-view.hpp"
 #include "aeronet/http-helpers.hpp"
@@ -35,9 +29,16 @@
 #include "aeronet/socket-ops.hpp"
 #include "aeronet/string-equal-ignore-case.hpp"
 #include "aeronet/sv-to-sv-map.hpp"
+#include "aeronet/test_tls_client.hpp"
+#include "aeronet/test_util.hpp"
 #include "aeronet/toupperlower.hpp"
 
 namespace aeronet::test {
+
+namespace {
+// The longest wait for the socket at once: processFrames() returns if the server sends nothing for that long.
+constexpr std::chrono::milliseconds kMaxPollTime{100};
+}  // namespace
 
 std::string_view TlsHttp2Client::Response::header(std::string_view name) const noexcept {
   for (const auto& [hdrName, hdrValue] : headers) {
@@ -226,11 +227,8 @@ bool TlsHttp2Client::writeAll(std::span<const std::byte> data) {
   // Reclaim any bytes that TlsClient::writeAll SSL_read'd while waiting for
   // POLLOUT (TCP deadlock prevention) and queue them for HTTP/2 processing.
   auto& drained = _tlsClient.drainedDuringWrite();
-  if (!drained.empty()) {
-    _pendingInput.insert(_pendingInput.end(), reinterpret_cast<const std::byte*>(drained.data()),
-                         reinterpret_cast<const std::byte*>(drained.data() + drained.size()));
-    drained.clear();
-  }
+  queueInput(drained);
+  drained.clear();
   return ok;
 }
 
@@ -246,216 +244,49 @@ bool TlsHttp2Client::flushConnectionOutput() {
   return true;
 }
 
-bool TlsHttp2Client::processFrames(std::chrono::milliseconds timeout) {
-  auto deadline = std::chrono::steady_clock::now() + timeout;
+void TlsHttp2Client::queueInput(std::string_view data) {
+  const auto bytes = std::as_bytes(std::span<const char>(data));
+  _pendingInput.insert(_pendingInput.end(), bytes.begin(), bytes.end());
+}
 
-  // Allow at least one iteration even with a zero timeout so callers can
-  // drain already-buffered TLS data without paying a 1ms poll penalty.
-  bool firstIteration = true;
-
-  while (firstIteration || std::chrono::steady_clock::now() < deadline) {
-    firstIteration = false;
-
-    // Try to read data from TLS connection
-    char buffer[16384]{};
-    int fd = _tlsClient.fd();
-
-    // Skip the poll when SSL or our own buffer already has data to process;
-    // but always attempt a non-blocking readSome so an incomplete frame in
-    // _pendingInput can be completed with fresh socket bytes.
-    bool sslHasPending = (::SSL_pending(_tlsClient.sslHandle()) > 0);
-    bool hasPendingInput = (_pendingInput.size() > _pendingOffset);
-
-    if (!sslHasPending && !hasPendingInput) {
-      auto remainingMs =
-          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
-      int pollMs = (remainingMs <= 0)
-                       ? 0
-                       : std::max(1, static_cast<int>(std::min(remainingMs, static_cast<decltype(remainingMs)>(100))));
-      int ret = 0;
-#ifdef AERONET_WINDOWS
-      // select() is used instead of WSAPoll() — WSAPoll has a bug on Windows
-      // where it can fail to report readability on non-blocking loopback sockets.
-      fd_set rfds{};
-      FD_ZERO(&rfds);
-      FD_SET(static_cast<SOCKET>(fd), &rfds);
-      struct timeval tv{};
-      tv.tv_sec = pollMs / 1000;
-      tv.tv_usec = (pollMs % 1000) * 1000;
-      ret = ::select(0, &rfds, nullptr, nullptr, &tv);
-#else
-      struct pollfd pfd{};  // NOLINT(misc-include-cleaner)
-      pfd.fd = fd;
-      pfd.events = POLLIN;  // NOLINT(misc-include-cleaner)
-      // NOLINTNEXTLINE(misc-include-cleaner)
-      ret = ::poll(&pfd, 1, pollMs);
-#endif
-      if (ret < 0) {
-        return false;
-      }
-      if (ret == 0) {
-        // Timeout - check if we have what we need
-        if (_http2Connection->state() == http2::ConnectionState::Open) {
-          return true;
-        }
-        continue;
-      }
-    }
-
-    // Non-blocking read — always attempt even when hasPendingInput is true,
-    // so that an incomplete frame in _pendingInput can be completed with
-    // fresh socket bytes.
-    {
-      auto data = _tlsClient.readSome(buffer);
-      if (!data.empty()) {
-        _pendingInput.insert(_pendingInput.end(), reinterpret_cast<const std::byte*>(data.data()),
-                             reinterpret_cast<const std::byte*>(data.data() + data.size()));
-      } else if (hasPendingInput) {
-        // Incomplete frame and no bytes available without blocking — wait.
-        auto remainingMs =
-            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
-        int pollMs =
-            (remainingMs <= 0)
-                ? 0
-                : std::max(1, static_cast<int>(std::min(remainingMs, static_cast<decltype(remainingMs)>(100))));
-#ifdef AERONET_WINDOWS
-        fd_set rfds2{};
-        FD_ZERO(&rfds2);
-        FD_SET(static_cast<SOCKET>(fd), &rfds2);
-        struct timeval tv2{};
-        tv2.tv_sec = pollMs / 1000;
-        tv2.tv_usec = (pollMs % 1000) * 1000;
-        int ret2 = ::select(0, &rfds2, nullptr, nullptr, &tv2);
-#else
-        struct pollfd pfd2{};
-        pfd2.fd = fd;
-        pfd2.events = POLLIN;
-        int ret2 = ::poll(&pfd2, 1, pollMs);
-#endif
-        if (ret2 <= 0) {
-          continue;
-        }
-        data = _tlsClient.readSome(buffer);
-        if (!data.empty()) {
-          _pendingInput.insert(_pendingInput.end(), reinterpret_cast<const std::byte*>(data.data()),
-                               reinterpret_cast<const std::byte*>(data.data() + data.size()));
-        }
-      }
-    }
-    if (_pendingInput.size() <= _pendingOffset) {
-      continue;  // Nothing to process
-    }
-
-    processPendingInput();
-
-    // Check if we've completed handshake
-    if (_http2Connection->state() == http2::ConnectionState::Open) {
-      return true;
+void TlsHttp2Client::receiveFrames(std::chrono::steady_clock::time_point deadline) {
+  // The socket does not tell about the bytes that OpenSSL already took from it.
+  if (::SSL_pending(_tlsClient.sslHandle()) == 0) {
+    const auto timeLeft = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+    if (PollSocket(_tlsClient.fd(), EventIn, std::clamp(timeLeft, std::chrono::milliseconds{0}, kMaxPollTime)) == 0) {
+      return;
     }
   }
+  char buffer[16384]{};
+  queueInput(_tlsClient.readSome(buffer));
+  processPendingInput();
+}
 
-  return _http2Connection->state() == http2::ConnectionState::Open;
+template <class Done>
+bool TlsHttp2Client::pumpFramesUntil(std::chrono::steady_clock::time_point deadline, Done done) {
+  // The frames received by writeAll(). Only the beginning of a frame can then be left, waiting for the socket.
+  processPendingInput();
+  while (!done()) {
+    const bool lastRead = std::chrono::steady_clock::now() >= deadline;
+    receiveFrames(deadline);
+    if (lastRead) {
+      return done();
+    }
+  }
+  return true;
+}
+
+bool TlsHttp2Client::processFrames(std::chrono::milliseconds timeout) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  receiveFrames(deadline);  // at least once: the connection may be open already
+  return pumpFramesUntil(deadline, [this] { return _http2Connection->state() == http2::ConnectionState::Open; });
 }
 
 bool TlsHttp2Client::waitForResponse(uint32_t streamId, std::chrono::milliseconds timeout, bool waitForComplete) {
-  auto deadline = std::chrono::steady_clock::now() + timeout;
-
-  while (std::chrono::steady_clock::now() < deadline) {
-    auto iter = _streamResponses.find(streamId);
-    if (iter != _streamResponses.end()) {
-      if (waitForComplete && iter->second.complete) {
-        return true;
-      }
-      if (!waitForComplete && iter->second.headersReceived) {
-        return true;
-      }
-    }
-
-    // Read and process more frames
-    char buffer[16384]{};
-    int fd = _tlsClient.fd();
-
-    // Process any data already queued (e.g. drained during a prior writeAll
-    // WANT_WRITE) before blocking on the socket.
-    bool sslHasPending = (::SSL_pending(_tlsClient.sslHandle()) > 0);
-    bool hasPendingInput = (_pendingInput.size() > _pendingOffset);
-
-    if (!sslHasPending && !hasPendingInput) {
-      auto remainingMs =
-          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
-      int pollMs = std::max(1, static_cast<int>(std::min(remainingMs, static_cast<decltype(remainingMs)>(100))));
-      int ret = 0;
-#ifdef AERONET_WINDOWS
-      // select() instead of WSAPoll() — WSAPoll has a bug on Windows where it
-      // can fail to report readability on non-blocking loopback sockets.
-      fd_set rfds{};
-      FD_ZERO(&rfds);
-      FD_SET(static_cast<SOCKET>(fd), &rfds);
-      struct timeval tv{};
-      tv.tv_sec = pollMs / 1000;
-      tv.tv_usec = (pollMs % 1000) * 1000;
-      ret = ::select(0, &rfds, nullptr, nullptr, &tv);
-#else
-      struct pollfd pfd{};
-      pfd.fd = fd;
-      pfd.events = POLLIN;
-      ret = ::poll(&pfd, 1, pollMs);
-#endif
-      if (ret <= 0) {
-        continue;
-      }
-    }
-
-    // Always attempt a non-blocking read, even when hasPendingInput is true.
-    // An incomplete HTTP/2 frame may be sitting in _pendingInput waiting for
-    // more bytes; skipping readSome would spin forever consuming 0 bytes.
-    {
-      auto data = _tlsClient.readSome(buffer);
-      if (!data.empty()) {
-        _pendingInput.insert(_pendingInput.end(), reinterpret_cast<const std::byte*>(data.data()),
-                             reinterpret_cast<const std::byte*>(data.data() + data.size()));
-      } else if (hasPendingInput) {
-        // Incomplete frame in buffer but no bytes available without blocking.
-        // Wait for the socket to become readable before retrying.
-        auto remainingMs =
-            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
-        if (remainingMs <= 0) {
-          break;
-        }
-        int pollMs = std::max(1, static_cast<int>(std::min(remainingMs, static_cast<decltype(remainingMs)>(100))));
-#ifdef AERONET_WINDOWS
-        fd_set rfds{};
-        FD_ZERO(&rfds);
-        FD_SET(static_cast<SOCKET>(fd), &rfds);
-        struct timeval tv{};
-        tv.tv_sec = pollMs / 1000;
-        tv.tv_usec = (pollMs % 1000) * 1000;
-        int ret = ::select(0, &rfds, nullptr, nullptr, &tv);
-#else
-        struct pollfd pfd{};
-        pfd.fd = fd;
-        pfd.events = POLLIN;
-        int ret = ::poll(&pfd, 1, pollMs);
-#endif
-        if (ret <= 0) {
-          continue;
-        }
-        data = _tlsClient.readSome(buffer);
-        if (!data.empty()) {
-          _pendingInput.insert(_pendingInput.end(), reinterpret_cast<const std::byte*>(data.data()),
-                               reinterpret_cast<const std::byte*>(data.data() + data.size()));
-        }
-      }
-    }
-
-    processPendingInput();
-  }
-
-  auto iter = _streamResponses.find(streamId);
-  if (iter == _streamResponses.end()) {
-    return false;
-  }
-  return waitForComplete ? iter->second.complete : iter->second.headersReceived;
+  return pumpFramesUntil(std::chrono::steady_clock::now() + timeout, [this, streamId, waitForComplete] {
+    const auto iter = _streamResponses.find(streamId);
+    return iter != _streamResponses.end() && (waitForComplete ? iter->second.complete : iter->second.headersReceived);
+  });
 }
 
 uint32_t TlsHttp2Client::sendRequest(std::string_view method, std::string_view path,
@@ -644,109 +475,15 @@ bool TlsHttp2Client::sendTunnelData(uint32_t streamId, std::span<const std::byte
 }
 
 void TlsHttp2Client::receiveTunnelData(RawChars& out, uint32_t streamId, std::chrono::milliseconds timeout) {
-  auto deadline = std::chrono::steady_clock::now() + timeout;
-
-  char buffer[32UL << 10U]{};
-  bool firstIteration = true;
-
-  while (true) {
-    // Consume any body already parsed by the H2 layer.
-    {
-      auto iter = _streamResponses.find(streamId);
-      if (iter != _streamResponses.end() && !iter->second.response.body.empty()) {
-        auto& body = iter->second.response.body;
-        out.append(body.data(), body.size());
-        body.clear();
-        return;
-      }
-      if (iter != _streamResponses.end() && iter->second.complete) {
-        return;
-      }
-    }
-
-    int fd = _tlsClient.fd();
-    bool sslHasPending = (::SSL_pending(_tlsClient.sslHandle()) > 0);
-    bool hasPendingInput = (_pendingInput.size() > _pendingOffset);
-
-    // If there's no data immediately available, check whether we have time left.
-    if (!sslHasPending && !hasPendingInput) {
-      auto nowMs = std::chrono::steady_clock::now();
-      bool timeExpired = !firstIteration && (nowMs >= deadline);
-
-      auto remainingMs = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - nowMs).count();
-      // Always do at least one poll (even with 0ms) so we flush any socket bytes.
-      int pollMs = timeExpired
-                       ? 0
-                       : std::max(1, static_cast<int>(std::min(remainingMs, static_cast<decltype(remainingMs)>(100))));
-      int ret = 0;
-#ifdef AERONET_WINDOWS
-      // select() instead of WSAPoll() — WSAPoll has a bug on Windows where it
-      // can fail to report readability on non-blocking loopback sockets.
-      fd_set rfds{};
-      FD_ZERO(&rfds);
-      FD_SET(static_cast<SOCKET>(fd), &rfds);
-      struct timeval tv{};
-      tv.tv_sec = pollMs / 1000;
-      tv.tv_usec = (pollMs % 1000) * 1000;
-      ret = ::select(0, &rfds, nullptr, nullptr, &tv);
-#else
-      struct pollfd pfd{};  // NOLINT(misc-include-cleaner)
-      pfd.fd = fd;
-      pfd.events = POLLIN;  // NOLINT(misc-include-cleaner)
-      // NOLINTNEXTLINE(misc-include-cleaner)
-      ret = ::poll(&pfd, 1, pollMs);
-#endif
-      firstIteration = false;
-      if (ret <= 0) {
-        // Nothing available right now; stop if deadline reached, else retry.
-        if (timeExpired) {
-          return;
-        }
-        continue;
-      }
-    } else if (!firstIteration && std::chrono::steady_clock::now() >= deadline) {
-      return;  // buffered bytes that never complete a frame must not keep the loop spinning
-    } else {
-      firstIteration = false;
-    }
-
-    // Read whatever is available right now (non-blocking).
-    {
-      auto data = _tlsClient.readSome(buffer);
-      if (!data.empty()) {
-        _pendingInput.insert(_pendingInput.end(), reinterpret_cast<const std::byte*>(data.data()),
-                             reinterpret_cast<const std::byte*>(data.data() + data.size()));
-      } else if (!sslHasPending && _pendingInput.size() > _pendingOffset) {
-        // hasPendingInput was true but readSome produced nothing — we have a
-        // partial H2 frame and need more socket bytes to complete it.  Poll
-        // briefly so we don't spin at 100% CPU while waiting for the server to
-        // send the rest of the frame.  Honour the deadline to avoid hanging.
-        auto remainingMs =
-            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
-        if (remainingMs <= 0) {
-          return;
-        }
-        int pollMs = std::max(1, static_cast<int>(std::min(remainingMs, static_cast<decltype(remainingMs)>(100))));
-#ifdef AERONET_WINDOWS
-        // select() instead of WSAPoll() — see above.
-        fd_set rfds{};
-        FD_ZERO(&rfds);
-        FD_SET(static_cast<SOCKET>(fd), &rfds);
-        struct timeval tv{};
-        tv.tv_sec = pollMs / 1000;
-        tv.tv_usec = (pollMs % 1000) * 1000;
-        ::select(0, &rfds, nullptr, nullptr, &tv);
-#else
-        struct pollfd pfd{};  // NOLINT(misc-include-cleaner)
-        pfd.fd = fd;
-        pfd.events = POLLIN;  // NOLINT(misc-include-cleaner)
-        // NOLINTNEXTLINE(misc-include-cleaner)
-        ::poll(&pfd, 1, pollMs);
-#endif
-      }
-    }
-
-    processPendingInput();
+  pumpFramesUntil(std::chrono::steady_clock::now() + timeout, [this, streamId] {
+    const auto iter = _streamResponses.find(streamId);
+    return iter != _streamResponses.end() && (iter->second.complete || !iter->second.response.body.empty());
+  });
+  const auto iter = _streamResponses.find(streamId);
+  if (iter != _streamResponses.end()) {
+    std::string& body = iter->second.response.body;
+    out.append(body);
+    body.clear();
   }
 }
 

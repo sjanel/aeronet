@@ -43,3 +43,11 @@ if(AERONET_ENABLE_HTTP_SERVER)
     # Server test fixtures.
     target_link_libraries(aeronet_test_support PUBLIC aeronet_server)
 endif()
+
+
+AeronetAddUnitTest(
+    test-util_test
+    test/test-util_test.cpp
+    LIBRARIES
+    aeronet_test_support
+)
