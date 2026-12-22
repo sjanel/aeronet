@@ -25,6 +25,7 @@ namespace aeronet {
 
 namespace {
 
+// The members of a JOSE header that the decoder reads, as raw JSON values (empty when absent).
 struct JwtJoseHeader {
   glz::raw_json_view alg;
   glz::raw_json_view typ;
@@ -46,18 +47,14 @@ namespace aeronet {
 
 namespace {
 
-enum class JsonStringState : std::uint8_t { Absent, String, PresentNonString };
-
-[[nodiscard]] JsonStringState ReadOptionalJsonString(const glz::raw_json_view& raw, std::string& out) {
-  if (raw.str.empty()) {
+// Read an optional string member (absent leaves `out` empty). Returns false, with `out` empty, when present but not a
+// string.
+[[nodiscard]] bool ReadOptionalJsonString(const glz::raw_json_view& raw, std::string& out) {
+  if (!raw.str.empty() && glz::read<glz::opts{.null_terminated = false}>(out, raw.str)) {
     out.clear();
-    return JsonStringState::Absent;
+    return false;
   }
-  if (glz::read<glz::opts{.null_terminated = false}>(out, raw.str)) {
-    out.clear();
-    return JsonStringState::PresentNonString;
-  }
-  return JsonStringState::String;
+  return true;
 }
 
 // Append base64url(src) to dst (single resize, no intermediate allocation, and resize_and_overwrite
@@ -158,18 +155,97 @@ template <class Buf>
   return true;
 }
 
-// Read an optional string member into part `idx` of a StaticConcatenatedStrings (absent leaves the
-// part empty). Returns false (malformed) when present but not a string.
-template <class ClaimStore>
-[[nodiscard]] bool ReadClaim(const glz::generic& obj, std::string_view key, ClaimStore& claims, std::uint32_t idx) {
-  if (!obj.contains(key)) {
-    return true;
-  }
-  const auto& node = obj.at(key);
-  if (!node.is_string()) {
+// The segments of a compact JWS serialization, as views into the token.
+struct CompactJws {
+  std::string_view header;
+  std::string_view payload;
+  std::string_view signature;
+  std::string_view signingInput;  // "header.payload"
+};
+
+// Split `token` into its segments. Returns false unless there are exactly three of them (a JWE, unsupported, has five).
+[[nodiscard]] inline bool SplitCompactJws(std::string_view token, CompactJws& jws) {
+  const auto firstDot = token.find('.');
+  if (firstDot == std::string_view::npos) {
     return false;
   }
-  claims.set(idx, node.get_string());
+  const auto secondDot = token.find('.', firstDot + 1);
+  if (secondDot == std::string_view::npos || token.find('.', secondDot + 1) != std::string_view::npos) {
+    return false;
+  }
+  jws.header = token.substr(0, firstDot);
+  jws.payload = token.substr(firstDot + 1, secondDot - firstDot - 1);
+  jws.signature = token.substr(secondDot + 1);
+  jws.signingInput = token.substr(0, secondDot);
+  return true;
+}
+
+// A decoded JOSE header.
+struct ParsedHeader {
+  RawChars32 json;
+  std::string kid;  // empty when absent or not a string
+  std::string typ;  // empty when absent or not a string
+  JwtAlgorithm alg{};
+  // False when "kid" or "typ" is not a string: the token is malformed, which is only reported once its signature is
+  // verified (a KeyMismatch or an InvalidSignature comes first).
+  bool wellTyped{};
+};
+
+// Decode the JOSE header and check that its algorithm is supported and allowed.
+[[nodiscard]] inline JwtError ParseAndCheckHeader(std::string_view headerB64, JwtAlgorithmSet allowedAlgorithms,
+                                                  ParsedHeader& header) {
+  JwtJoseHeader members;
+  // Our decoded buffers are not null-terminated, so tell glaze to honour the end pointer strictly
+  // (the default assumes a '\0' sentinel and would over-read, e.g. on a trailing bare number).
+  // The header parameters not understood are ignored (RFC 7515 §4), unless named by "crit".
+  if (!DecodeSegment(headerB64, header.json) ||
+      glz::read<glz::opts{.null_terminated = false, .error_on_unknown_keys = false}>(members, header.json)) {
+    return JwtError::Malformed;
+  }
+  if (!members.crit.str.empty()) {
+    // We implement no header-parameter extensions, so any "crit" we cannot satisfy → reject.
+    return JwtError::Malformed;
+  }
+  std::string algName;
+  if (!ReadOptionalJsonString(members.alg, algName) || !FromString(algName, header.alg)) {
+    return JwtError::UnsupportedAlg;  // absent, not a string, unknown or the unsecured "none"
+  }
+  if (!allowedAlgorithms.empty() && !allowedAlgorithms.contains(header.alg)) {
+    return JwtError::AlgNotAllowed;
+  }
+  header.wellTyped = ReadOptionalJsonString(members.kid, header.kid) && ReadOptionalJsonString(members.typ, header.typ);
+  return JwtError::None;
+}
+
+// The registered claims of a payload (RFC 7519 §4.1): an absent one is empty, or 0 for a NumericDate.
+// The string views point into the parsed payload.
+struct RegisteredClaims {
+  std::string_view issuer;
+  std::string_view subject;
+  std::string_view jwtId;
+  DecodedJwt::Audiences audiences;
+  int64_t exp{};
+  int64_t nbf{};
+  int64_t iat{};
+};
+
+// The value of the member `key` of a JSON object, nullptr when absent.
+[[nodiscard]] const glz::generic* FindMember(const glz::generic& obj, std::string_view key) {
+  const auto& members = obj.get_object();
+  const auto it = members.find(key);
+  return it == members.end() ? nullptr : &it->second;
+}
+
+// Read an optional string member (absent leaves `out` empty). Returns false (malformed) when present but not a string.
+[[nodiscard]] bool ReadString(const glz::generic& obj, std::string_view key, std::string_view& out) {
+  const glz::generic* pNode = FindMember(obj, key);
+  if (pNode == nullptr) {
+    return true;
+  }
+  if (!pNode->is_string()) {
+    return false;
+  }
+  out = pNode->get_string();
   return true;
 }
 
@@ -179,14 +255,14 @@ constexpr double kMaxNumericDate = 9007199254740992.0;
 // Read an optional NumericDate (seconds since epoch, truncated; absent leaves `out` at 0), saturated at
 // +-kMaxNumericDate. Present-but-not-a-number is malformed.
 [[nodiscard]] bool ReadTime(const glz::generic& obj, std::string_view key, int64_t& out) {
-  if (!obj.contains(key)) {
+  const glz::generic* pNode = FindMember(obj, key);
+  if (pNode == nullptr) {
     return true;
   }
-  const auto& node = obj.at(key);
-  if (!node.is_number()) {
+  if (!pNode->is_number()) {
     return false;
   }
-  const double value = std::clamp(node.get<double>(), -kMaxNumericDate, kMaxNumericDate);
+  const double value = std::clamp(pNode->get<double>(), -kMaxNumericDate, kMaxNumericDate);
   out = static_cast<int64_t>(value);
   return true;
 }
@@ -199,6 +275,63 @@ constexpr double kMaxNumericDate = 9007199254740992.0;
   }
   aud.append(value);
   return true;
+}
+
+// Read the optional "aud" member, a string or an array of strings. Returns false when malformed.
+[[nodiscard]] bool ReadAudiences(const glz::generic& obj, DecodedJwt::Audiences& aud) {
+  const glz::generic* pNode = FindMember(obj, "aud");
+  if (pNode == nullptr) {
+    return true;
+  }
+  if (pNode->is_string()) {
+    return AppendAudience(aud, pNode->get_string());
+  }
+  if (!pNode->is_array()) {
+    return false;
+  }
+  for (const auto& el : pNode->get_array()) {
+    if (!el.is_string() || !AppendAudience(aud, el.get_string())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Read the registered claims of `payload`, a JSON object that must outlive `claims`. Returns false when one of them is
+// malformed.
+[[nodiscard]] inline bool ExtractClaims(const glz::generic& payload, RegisteredClaims& claims) {
+  return ReadString(payload, "iss", claims.issuer) && ReadString(payload, "sub", claims.subject) &&
+         ReadString(payload, "jti", claims.jwtId) && ReadTime(payload, "exp", claims.exp) &&
+         ReadTime(payload, "nbf", claims.nbf) && ReadTime(payload, "iat", claims.iat) &&
+         ReadAudiences(payload, claims.audiences);
+}
+
+// Apply the checks that `options` enables.
+[[nodiscard]] inline JwtError ValidateRegisteredClaims(const RegisteredClaims& claims,
+                                                       const JwtVerifyOptions& options) {
+  const auto nowTp = options.clock.time_since_epoch().count() == 0 ? std::chrono::system_clock::now() : options.clock;
+  const auto nowSecs = std::chrono::duration_cast<std::chrono::seconds>(nowTp.time_since_epoch()).count();
+  const auto leeway = options.leeway.count();
+
+  if (options.requireExpiration && claims.exp == 0) {
+    return JwtError::MissingExpiration;
+  }
+  if (options.validateExpiration && claims.exp != 0 && nowSecs > claims.exp + leeway) {
+    return JwtError::Expired;
+  }
+  if (options.validateNotBefore && claims.nbf != 0 && nowSecs + leeway < claims.nbf) {
+    return JwtError::NotYetValid;
+  }
+  if (!options.issuer.empty() && claims.issuer != options.issuer) {
+    return JwtError::IssuerMismatch;
+  }
+  if (!options.subject.empty() && claims.subject != options.subject) {
+    return JwtError::SubjectMismatch;
+  }
+  if (!options.audience.empty() && !claims.audiences.contains(options.audience)) {
+    return JwtError::AudienceMismatch;
+  }
+  return JwtError::None;
 }
 
 }  // namespace
@@ -262,162 +395,63 @@ DecodedJwt Jwt::tryDecode(std::string_view token, const JwtKey& key, const JwtVe
 
 DecodedJwt Jwt::tryDecodeImpl(std::string_view token, KeyResolver resolveKey, const void* ctx,
                               const JwtVerifyOptions& options, JwtError& err) {
-  // On failure `out._payloadJson` is left empty, which is exactly what valid() tests, so a
-  // partially-populated `out` still reports valid() == false.
+  // Only filled once every check has passed: on failure it is returned empty, so that valid() is false.
   DecodedJwt out;
 
-  // Split the compact serialization into exactly three segments.
-  const auto firstDot = token.find('.');
-  if (firstDot == std::string_view::npos) {
+  CompactJws jws;
+  if (!SplitCompactJws(token, jws)) {
     err = JwtError::Malformed;
     return out;
   }
-  const auto secondDot = token.find('.', firstDot + 1);
-  if (secondDot == std::string_view::npos || token.find('.', secondDot + 1) != std::string_view::npos) {
-    err = JwtError::Malformed;  // missing signature segment, or a 5-part JWE (unsupported)
-    return out;
-  }
-  const std::string_view headerB64 = token.substr(0, firstDot);
-  const std::string_view payloadB64 = token.substr(firstDot + 1, secondDot - firstDot - 1);
-  const std::string_view signatureB64 = token.substr(secondDot + 1);
-  const std::string_view signingInput = token.substr(0, secondDot);
 
-  // --- header ---
-  RawChars32 headerJson;
-  JwtJoseHeader headerDoc;
-  // Our decoded buffers are not null-terminated, so tell glaze to honour the end pointer strictly
-  // (the default assumes a '\0' sentinel and would over-read, e.g. on a trailing bare number).
-  // The header parameters not understood are ignored (RFC 7515 §4), unless named by "crit".
-  if (!DecodeSegment(headerB64, headerJson) ||
-      glz::read<glz::opts{.null_terminated = false, .error_on_unknown_keys = false}>(headerDoc, headerJson)) {
-    err = JwtError::Malformed;
+  ParsedHeader header;
+  err = ParseAndCheckHeader(jws.header, options.allowedAlgorithms, header);
+  if (err != JwtError::None) {
     return out;
   }
-  if (!headerDoc.crit.str.empty()) {
-    // We implement no header-parameter extensions, so any "crit" we cannot satisfy → reject.
-    err = JwtError::Malformed;
-    return out;
-  }
-  if (headerDoc.alg.str.empty()) {
-    err = JwtError::UnsupportedAlg;
-    return out;
-  }
-  std::string algName;
-  if (glz::read<glz::opts{.null_terminated = false}>(algName, headerDoc.alg.str)) {
-    err = JwtError::UnsupportedAlg;
-    return out;
-  }
-  JwtAlgorithm alg{};
-  if (!FromString(algName, alg)) {
-    err = JwtError::UnsupportedAlg;  // unknown algorithm or the unsecured "none"
-    return out;
-  }
-  if (!options.allowedAlgorithms.empty() && !options.allowedAlgorithms.contains(alg)) {
-    err = JwtError::AlgNotAllowed;
-    return out;
-  }
-  // Select the verifying key now that the algorithm is known: peek the JOSE header "kid" (absent →
-  // empty view) and let the resolver pick. nullptr / an invalid / wrong-family key all → KeyMismatch.
-  std::string kidValue;
-  const auto kidState = ReadOptionalJsonString(headerDoc.kid, kidValue);
-  const std::string_view resolverKid =
-      kidState == JsonStringState::String ? std::string_view(kidValue) : std::string_view{};
-  const JwtKey* pKey = resolveKey(resolverKid, ctx);
-  if (pKey == nullptr || !pKey->valid() || !pKey->matchesFamily(alg)) {
+
+  // Select the verifying key now that the algorithm is known, from the JOSE header "kid" (absent → empty).
+  // nullptr / an invalid / wrong-family key all → KeyMismatch.
+  const JwtKey* pKey = resolveKey(header.kid, ctx);
+  if (pKey == nullptr || !pKey->valid() || !pKey->matchesFamily(header.alg)) {
     err = JwtError::KeyMismatch;
     return out;
   }
 
-  // --- signature (verified before any claim is trusted) ---
+  // The signature is verified before any claim is parsed.
   RawChars signature;
-  if (!DecodeSegment(signatureB64, signature)) {
+  if (!DecodeSegment(jws.signature, signature)) {
     err = JwtError::Malformed;
     return out;
   }
-  if (!pKey->verify(alg, signingInput, signature)) {
+  if (!pKey->verify(header.alg, jws.signingInput, signature)) {
     err = JwtError::InvalidSignature;
     return out;
   }
 
-  // --- claims ---
   RawChars32 payloadJson;
-  glz::generic claims;
-  if (!DecodeSegment(payloadB64, payloadJson) || glz::read<glz::opts{.null_terminated = false}>(claims, payloadJson) ||
-      !claims.is_object()) {
+  glz::generic payload;
+  RegisteredClaims claims;
+  if (!header.wellTyped || !DecodeSegment(jws.payload, payloadJson) ||
+      glz::read<glz::opts{.null_terminated = false}>(payload, payloadJson) || !payload.is_object() ||
+      !ExtractClaims(payload, claims)) {
     err = JwtError::Malformed;
     return out;
   }
-
-  out._alg = alg;
-  std::string typValue;
-  const auto typState = ReadOptionalJsonString(headerDoc.typ, typValue);
-  if (kidState == JsonStringState::PresentNonString || typState == JsonStringState::PresentNonString ||
-      !ReadClaim(claims, "iss", out._claims, DecodedJwt::kIssuer) ||
-      !ReadClaim(claims, "sub", out._claims, DecodedJwt::kSubject) ||
-      !ReadClaim(claims, "jti", out._claims, DecodedJwt::kJwtId) || !ReadTime(claims, "exp", out._exp) ||
-      !ReadTime(claims, "nbf", out._nbf) || !ReadTime(claims, "iat", out._iat)) {
-    err = JwtError::Malformed;
-    return out;
-  }
-  if (kidState == JsonStringState::String) {
-    out._claims.set(DecodedJwt::kKeyId, kidValue);
-  }
-  if (typState == JsonStringState::String) {
-    out._claims.set(DecodedJwt::kType, typValue);
-  }
-  if (claims.contains("aud")) {
-    const auto& aud = claims.at("aud");
-    if (aud.is_string()) {
-      if (!AppendAudience(out._aud, aud.get_string())) {
-        err = JwtError::Malformed;
-        return out;
-      }
-    } else if (aud.is_array()) {
-      for (const auto& el : aud.get_array()) {
-        if (!el.is_string() || !AppendAudience(out._aud, el.get_string())) {
-          err = JwtError::Malformed;
-          return out;
-        }
-      }
-    } else {
-      err = JwtError::Malformed;
-      return out;
-    }
-  }
-
-  // --- registered-claim validation ---
-  const auto nowTp = options.clock.time_since_epoch().count() == 0 ? std::chrono::system_clock::now() : options.clock;
-  const auto nowSecs = std::chrono::duration_cast<std::chrono::seconds>(nowTp.time_since_epoch()).count();
-  const auto leeway = options.leeway.count();
-
-  if (options.requireExpiration && out._exp == 0) {
-    err = JwtError::MissingExpiration;
-    return out;
-  }
-  if (options.validateExpiration && out._exp != 0 && nowSecs > out._exp + leeway) {
-    err = JwtError::Expired;
-    return out;
-  }
-  if (options.validateNotBefore && out._nbf != 0 && nowSecs + leeway < out._nbf) {
-    err = JwtError::NotYetValid;
-    return out;
-  }
-  if (!options.issuer.empty() && out._claims[DecodedJwt::kIssuer] != options.issuer) {
-    err = JwtError::IssuerMismatch;
-    return out;
-  }
-  if (!options.subject.empty() && out._claims[DecodedJwt::kSubject] != options.subject) {
-    err = JwtError::SubjectMismatch;
-    return out;
-  }
-  if (!options.audience.empty() && !out.hasAudience(options.audience)) {
-    err = JwtError::AudienceMismatch;
+  err = ValidateRegisteredClaims(claims, options);
+  if (err != JwtError::None) {
     return out;
   }
 
-  out._headerJson = std::move(headerJson);
+  // A single allocation, in the order of the DecodedJwt indices: kKeyId, kType, kIssuer, kSubject, kJwtId.
+  out._claims = {header.kid, header.typ, claims.issuer, claims.subject, claims.jwtId};
+  out._aud = std::move(claims.audiences);
+  out._headerJson = std::move(header.json);
   out._payloadJson = std::move(payloadJson);
-  err = JwtError::None;
+  out._exp = claims.exp;
+  out._nbf = claims.nbf;
+  out._iat = claims.iat;
+  out._alg = header.alg;
   return out;
 }
 

@@ -138,6 +138,31 @@ GeneralNamesPtr SubjectAltNames(const X509* pCert) {
   return names;
 }
 
+// The DNS name held by 'pName', empty for the other kinds of names (IP address, e-mail).
+std::string_view DnsName(const GENERAL_NAME* pName) {
+  int type = 0;
+  const auto* pValue = static_cast<const ASN1_STRING*>(::GENERAL_NAME_get0_value(pName, &type));
+  if (type != GEN_DNS) {
+    return {};
+  }
+  return {reinterpret_cast<const char*>(::ASN1_STRING_get0_data(pValue)), Asn1StringSize(pValue)};
+}
+
+// Copies 'str' into 'charStorage'. The returned view is valid as long as the pool.
+std::string_view StoreString(ObjectArrayPool<char>& charStorage, std::string_view str) {
+  char* pStr = charStorage.allocateAndDefaultConstruct(str.size());
+  Copy(str, pStr);
+  return {pStr, str.size()};
+}
+
+SSL_CTX* NewServerSslCtx() {
+  SSL_CTX* ctx = ::SSL_CTX_new(::TLS_server_method());
+  if (ctx == nullptr) {
+    throw std::bad_alloc();
+  }
+  return ctx;
+}
+
 // Fails the handshake of a server name refused by the strict SNI mode, flagging it on the TLS handshake observer of
 // 'ssl' for the server to count it.
 int RejectServerName(SSL* ssl, int* alert, int alertDescription) noexcept {
@@ -148,16 +173,25 @@ int RejectServerName(SSL* ssl, int* alert, int alertDescription) noexcept {
   return SSL_TLSEXT_ERR_ALERT_FATAL;
 }
 
-void LoadCertificateAndKey(SSL_CTX* ctx, std::string_view certPem, std::string_view keyPem, const char* certFilePath,
-                           const char* keyFilePath) {
-  if (!certPem.empty() && !keyPem.empty()) {
-    UseCertificateChainPem(ctx, certPem, keyPem);
-  } else {
-    if (certFilePath == nullptr || keyFilePath == nullptr) {
-      throw std::runtime_error("Certificate or key file path missing");
-    }
-    UseCertificateChainFiles(ctx, certFilePath, keyFilePath);
+// Whether 'source' (a TLSConfig or one of its SniCertificate) holds its certificate and key in memory: they take
+// precedence over its files.
+template <class CertificateSource>
+bool HasPemPair(const CertificateSource& source) {
+  return !source.certPem().empty() && !source.keyPem().empty();
+}
+
+template <class CertificateSource>
+void LoadCertificateAndKey(SSL_CTX* ctx, const CertificateSource& source) {
+  if (HasPemPair(source)) {
+    UseCertificateChainPem(ctx, source.certPem(), source.keyPem());
+    return;
   }
+  const char* certFile = source.certFileCstr();
+  const char* keyFile = source.keyFileCstr();
+  if (certFile == nullptr || keyFile == nullptr) {
+    throw std::runtime_error("Certificate or key file path missing");
+  }
+  UseCertificateChainFiles(ctx, certFile, keyFile);
 }
 
 void ConfigureContextOptions(SSL_CTX* ctx, const TLSConfig& cfg) {
@@ -445,9 +479,7 @@ class TlsContext::KeyLogWriter {
   std::mutex _mutex;
 };
 
-void TlsContext::CtxDel::operator()(ssl_ctx_st* ctxPtr) const noexcept {
-  ::SSL_CTX_free(reinterpret_cast<SSL_CTX*>(ctxPtr));
-}
+void TlsContext::CtxDel::operator()(ssl_ctx_st* ctxPtr) const noexcept { ::SSL_CTX_free(ctxPtr); }
 
 TlsContext::~TlsContext() {
   // Destroy every SSL_CTX while callback arguments owned by this object are still alive.
@@ -462,147 +494,23 @@ TlsContext::~TlsContext() {
 TlsContext::TlsContext(const TLSConfig& cfg, std::shared_ptr<TlsTicketKeyStore> ticketKeyStore) try
     : _revocationData{cfg.revocationCallback, cfg.revocationUserContext},
       _ticketKeyStore(std::move(ticketKeyStore)),
-      _ctx(::SSL_CTX_new(TLS_server_method())) {
-  if (!_ctx) {
-    throw std::bad_alloc();
-  }
-
+      _ctx(NewServerSslCtx()) {
   // Before reading any of them, so that a file changed during the build is seen as changed by changedInputFile().
   recordInputFiles(cfg);
 
-  auto* ctx = reinterpret_cast<SSL_CTX*>(_ctx.get());
-  ConfigureContextOptions(ctx, cfg);
-  ConfigureTlsProtocolBounds(ctx, cfg.minVersion, cfg.maxVersion);
-  LoadCertificateAndKey(ctx, cfg.certPem(), cfg.keyPem(), cfg.certFileCstr(), cfg.keyFileCstr());
-  ConfigureClientVerification(ctx, cfg, &_revocationData, &TlsContext::VerifyPeerCertificate);
+  SSL_CTX* ctx = _ctx.get();
+  configureSslCtx(ctx, cfg, cfg);
 
   const SessionIdContext sessionIdContext = ComputeSessionIdContext(cfg);
 
   _ocspResponse = LoadOcspResponse(_sniRoutes.charStorage, cfg.ocspResponseFile());
-  if (!_ocspResponse.empty() && (::SSL_CTX_set_tlsext_status_arg(ctx, &_ocspResponse) != 1 ||
-                                 ::SSL_CTX_set_tlsext_status_cb(ctx, &TlsContext::StapleOcspResponse) != 1)) {
-    throw std::runtime_error("Failed to configure the default TLS OCSP staple");
-  }
+  _keyLogWriter = MakeKeyLogWriter(cfg);
+  initAlpn(cfg);
+  // Once the main certificate is known to be valid: it replaces the static keys of a store shared with other contexts.
+  initTicketKeyStore(cfg);
+  attachSharedState(ctx, cfg, sessionIdContext, &_ocspResponse);
 
-  if (!cfg.keyLogFile().empty()) {
-#ifdef NDEBUG
-    throw std::invalid_argument("TLS key logging is available only in debug builds");
-#else
-    _keyLogWriter = std::make_unique<KeyLogWriter>(cfg.keyLogFile());
-    if (::SSL_CTX_set_ex_data(ctx, KeyLogWriterIndex(), _keyLogWriter.get()) != 1) {
-      throw std::runtime_error("Failed to attach the TLS key log writer");
-    }
-    ::SSL_CTX_set_keylog_callback(ctx, &TlsContext::LogSessionKeys);
-#endif
-  }
-
-  const TLSConfig::StringViewRange alpnProtocols = cfg.alpnProtocols();
-  const std::size_t wireLen = std::ranges::fold_left(
-      alpnProtocols, std::size_t{0}, [](std::size_t sum, std::string_view proto) { return sum + 1UL + proto.size(); });
-  if (wireLen != 0) {
-    _alpnData = AlpnData{RawBytes32{wireLen}, cfg.alpnMustMatch};
-
-    std::byte* pAlpnWire = _alpnData.wire.data();
-    for (const auto& proto : alpnProtocols) {
-      *pAlpnWire++ = static_cast<std::byte>(proto.size());
-      pAlpnWire = Append(reinterpret_cast<const std::byte*>(proto.data()), proto.size(), pAlpnWire);
-    }
-    _alpnData.wire.setEnd(pAlpnWire);
-
-    ::SSL_CTX_set_alpn_select_cb(ctx, &TlsContext::SelectAlpn, &_alpnData);
-    if (cfg.alpnMustMatch) {
-      // OpenSSL only calls SelectAlpn when the client offers protocols: reject a ClientHello without any.
-      // Called with the default context only, before the SNI routing.
-      ::SSL_CTX_set_client_hello_cb(ctx, &TlsContext::RequireAlpnOffer, nullptr);
-    }
-  }
-
-  if (cfg.sessionTickets.enabled) {
-    if (!_ticketKeyStore) {
-      _ticketKeyStore = std::make_shared<TlsTicketKeyStore>(ClampToMilliseconds(cfg.sessionTickets.lifetime),
-                                                            cfg.sessionTickets.maxKeys);
-    }
-    if (!cfg.sessionTicketKeys().empty()) {
-      _ticketKeyStore->loadStaticKeys(cfg.sessionTicketKeys());
-    }
-  }
-  ConfigureSessionResumption(ctx, cfg, _ticketKeyStore, sessionIdContext.data);
-
-  const auto& sniCerts = cfg.sniCertificates();
-  // In strict mode, the DNS names of the default certificate follow the routes, as routes without context.
-  GeneralNamesPtr defaultCertNames;
-  int nbDefaultCertNames = 0;
-  if (cfg.sniMustMatch) {
-    defaultCertNames = SubjectAltNames(::SSL_CTX_get0_certificate(ctx));
-    nbDefaultCertNames = defaultCertNames ? sk_GENERAL_NAME_num(defaultCertNames.get()) : 0;
-  }
-  if (!sniCerts.empty() || nbDefaultCertNames != 0) {
-    // Keep _sniRoutes.charStorage: it already holds the default OCSP response and the input file paths.
-    _sniRoutes.routes = std::make_unique<SniRoute[]>(sniCerts.size() + static_cast<std::size_t>(nbDefaultCertNames));
-    SniRoute* pRoute = _sniRoutes.routes.get();
-    for (const auto& entry : sniCerts) {
-      CtxPtr routeCtx{reinterpret_cast<ssl_ctx_st*>(::SSL_CTX_new(::TLS_server_method()))};
-      if (!routeCtx) {
-        throw std::bad_alloc();
-      }
-      auto* routeRaw = reinterpret_cast<SSL_CTX*>(routeCtx.get());
-      ConfigureContextOptions(routeRaw, cfg);
-      ConfigureTlsProtocolBounds(routeRaw, cfg.minVersion, cfg.maxVersion);
-      if (entry.certPem().empty()) {
-        LoadCertificateAndKey(routeRaw, std::string_view{}, std::string_view{}, entry.certFileCstr(),
-                              entry.keyFileCstr());
-      } else {
-        LoadCertificateAndKey(routeRaw, entry.certPem(), entry.keyPem(), nullptr, nullptr);
-      }
-      ConfigureClientVerification(routeRaw, cfg, &_revocationData, &TlsContext::VerifyPeerCertificate);
-      if (wireLen != 0) {
-        ::SSL_CTX_set_alpn_select_cb(routeRaw, &TlsContext::SelectAlpn, &_alpnData);
-      }
-      ConfigureSessionResumption(routeRaw, cfg, _ticketKeyStore, sessionIdContext.data);
-
-      char* pPattern = _sniRoutes.charStorage.allocateAndDefaultConstruct(entry.pattern().size());
-      Copy(entry.pattern(), pPattern);
-
-      const auto ocspResponse = LoadOcspResponse(_sniRoutes.charStorage, entry.ocspResponseFile());
-
-      *pRoute = SniRoute(std::string_view(pPattern, entry.pattern().size()), entry.isWildcard, std::move(routeCtx),
-                         ocspResponse);
-      routeRaw = reinterpret_cast<SSL_CTX*>(pRoute->ctx.get());
-      if (!pRoute->ocspResponse.empty() &&
-          (::SSL_CTX_set_tlsext_status_arg(routeRaw, &pRoute->ocspResponse) != 1 ||
-           ::SSL_CTX_set_tlsext_status_cb(routeRaw, &TlsContext::StapleOcspResponse) != 1)) {
-        throw std::runtime_error("Failed to configure an SNI TLS OCSP staple for: " + std::string(entry.pattern()));
-      }
-      if (_keyLogWriter) {
-        if (::SSL_CTX_set_ex_data(routeRaw, KeyLogWriterIndex(), _keyLogWriter.get()) != 1) {
-          throw std::runtime_error("Failed to attach the SNI TLS key log writer for: " + std::string(entry.pattern()));
-        }
-        ::SSL_CTX_set_keylog_callback(routeRaw, &TlsContext::LogSessionKeys);
-      }
-      ++pRoute;
-    }
-    // The other kinds of names (IP address, e-mail) never match a server name.
-    for (int pos = 0; pos < nbDefaultCertNames; ++pos) {
-      int type = 0;
-      const auto* pValue = static_cast<const ASN1_STRING*>(
-          ::GENERAL_NAME_get0_value(sk_GENERAL_NAME_value(defaultCertNames.get(), pos), &type));
-      const std::size_t nameSize = type == GEN_DNS ? Asn1StringSize(pValue) : 0;
-      if (nameSize == 0) {
-        continue;
-      }
-      char* pName = _sniRoutes.charStorage.allocateAndDefaultConstruct(nameSize);
-      Copy(std::string_view(reinterpret_cast<const char*>(::ASN1_STRING_get0_data(pValue)), nameSize), pName);
-      pRoute->pattern = std::string_view(pName, nameSize);
-      pRoute->wildcard = IsWildcardDnsName(pRoute->pattern);
-      ++pRoute;
-    }
-    _sniRoutes.nbRoutes = static_cast<std::size_t>(pRoute - _sniRoutes.routes.get());
-  }
-  if (!sniCerts.empty() || cfg.sniMustMatch) {
-    _sniRoutes.mustMatch = cfg.sniMustMatch;
-    ::SSL_CTX_set_tlsext_servername_arg(ctx, &_sniRoutes);
-    ::SSL_CTX_set_tlsext_servername_callback(ctx, &TlsContext::SelectSniRoute);
-  }
+  initSniRoutes(cfg, sessionIdContext);
 
   const auto opts = ::SSL_CTX_get_options(ctx);
   const bool ktlsAllowed = (opts & SSL_OP_ENABLE_KTLS) != 0;
@@ -613,6 +521,120 @@ TlsContext::TlsContext(const TLSConfig& cfg, std::shared_ptr<TlsTicketKeyStore> 
   log::debug(" - compression: {}", compressionAllowed ? "enabled" : "disabled");
 } catch (...) {
   ::ERR_clear_error();
+}
+
+template <class CertificateSource>
+void TlsContext::configureSslCtx(SSL_CTX* ctx, const TLSConfig& cfg, const CertificateSource& source) {
+  ConfigureContextOptions(ctx, cfg);
+  ConfigureTlsProtocolBounds(ctx, cfg.minVersion, cfg.maxVersion);
+  LoadCertificateAndKey(ctx, source);
+  ConfigureClientVerification(ctx, cfg, &_revocationData, &TlsContext::VerifyPeerCertificate);
+}
+
+void TlsContext::attachSharedState(SSL_CTX* ctx, const TLSConfig& cfg, const SessionIdContext& sessionIdContext,
+                                   std::span<const std::byte>* pOcspResponse) {
+  if (!pOcspResponse->empty() && (::SSL_CTX_set_tlsext_status_arg(ctx, pOcspResponse) != 1 ||
+                                  ::SSL_CTX_set_tlsext_status_cb(ctx, &TlsContext::StapleOcspResponse) != 1)) {
+    throw std::runtime_error("Failed to configure the TLS OCSP staple");
+  }
+  if (_keyLogWriter) {
+    if (::SSL_CTX_set_ex_data(ctx, KeyLogWriterIndex(), _keyLogWriter.get()) != 1) {
+      throw std::runtime_error("Failed to attach the TLS key log writer");
+    }
+    ::SSL_CTX_set_keylog_callback(ctx, &TlsContext::LogSessionKeys);
+  }
+  if (!_alpnData.wire.empty()) {
+    ::SSL_CTX_set_alpn_select_cb(ctx, &TlsContext::SelectAlpn, &_alpnData);
+  }
+  ConfigureSessionResumption(ctx, cfg, _ticketKeyStore, sessionIdContext.data);
+}
+
+std::unique_ptr<TlsContext::KeyLogWriter> TlsContext::MakeKeyLogWriter(const TLSConfig& cfg) {
+  if (cfg.keyLogFile().empty()) {
+    return {};
+  }
+#ifdef NDEBUG
+  throw std::invalid_argument("TLS key logging is available only in debug builds");
+#else
+  return std::make_unique<KeyLogWriter>(cfg.keyLogFile());
+#endif
+}
+
+void TlsContext::initAlpn(const TLSConfig& cfg) {
+  const TLSConfig::StringViewRange alpnProtocols = cfg.alpnProtocols();
+  const std::size_t wireLen = std::ranges::fold_left(
+      alpnProtocols, std::size_t{0}, [](std::size_t sum, std::string_view proto) { return sum + 1UL + proto.size(); });
+  if (wireLen == 0) {
+    return;
+  }
+  _alpnData = AlpnData{RawBytes32{wireLen}, cfg.alpnMustMatch};
+
+  std::byte* pAlpnWire = _alpnData.wire.data();
+  for (const auto& proto : alpnProtocols) {
+    *pAlpnWire++ = static_cast<std::byte>(proto.size());
+    pAlpnWire = Append(reinterpret_cast<const std::byte*>(proto.data()), proto.size(), pAlpnWire);
+  }
+  _alpnData.wire.setEnd(pAlpnWire);
+
+  if (cfg.alpnMustMatch) {
+    // OpenSSL only calls SelectAlpn when the client offers protocols: reject a ClientHello without any.
+    // Called with the default context only, before the SNI routing.
+    ::SSL_CTX_set_client_hello_cb(_ctx.get(), &TlsContext::RequireAlpnOffer, nullptr);
+  }
+}
+
+void TlsContext::initTicketKeyStore(const TLSConfig& cfg) {
+  if (!cfg.sessionTickets.enabled) {
+    return;
+  }
+  if (!_ticketKeyStore) {
+    _ticketKeyStore = std::make_shared<TlsTicketKeyStore>(ClampToMilliseconds(cfg.sessionTickets.lifetime),
+                                                          cfg.sessionTickets.maxKeys);
+  }
+  if (!cfg.sessionTicketKeys().empty()) {
+    _ticketKeyStore->loadStaticKeys(cfg.sessionTicketKeys());
+  }
+}
+
+void TlsContext::initSniRoutes(const TLSConfig& cfg, const SessionIdContext& sessionIdContext) {
+  const std::span<const TLSConfig::SniCertificate> sniCerts = cfg.sniCertificates();
+  if (sniCerts.empty() && !cfg.sniMustMatch) {
+    return;
+  }
+
+  // In strict mode, the DNS names of the default certificate follow the routes, as routes without context.
+  GeneralNamesPtr defaultCertNames;
+  int nbDefaultCertNames = 0;
+  if (cfg.sniMustMatch) {
+    defaultCertNames = SubjectAltNames(::SSL_CTX_get0_certificate(_ctx.get()));
+    nbDefaultCertNames = defaultCertNames ? sk_GENERAL_NAME_num(defaultCertNames.get()) : 0;
+  }
+
+  // Keep _sniRoutes.charStorage: it already holds the default OCSP response and the input file paths.
+  _sniRoutes.routes = std::make_unique<SniRoute[]>(sniCerts.size() + static_cast<std::size_t>(nbDefaultCertNames));
+  SniRoute* pRoute = _sniRoutes.routes.get();
+  for (const TLSConfig::SniCertificate& entry : sniCerts) {
+    pRoute->pattern = StoreString(_sniRoutes.charStorage, entry.pattern());
+    pRoute->wildcard = entry.isWildcard;
+    pRoute->ctx.reset(NewServerSslCtx());
+    configureSslCtx(pRoute->ctx.get(), cfg, entry);
+    pRoute->ocspResponse = LoadOcspResponse(_sniRoutes.charStorage, entry.ocspResponseFile());
+    attachSharedState(pRoute->ctx.get(), cfg, sessionIdContext, &pRoute->ocspResponse);
+    ++pRoute;
+  }
+  for (int pos = 0; pos < nbDefaultCertNames; ++pos) {
+    const std::string_view dnsName = DnsName(sk_GENERAL_NAME_value(defaultCertNames.get(), pos));
+    if (!dnsName.empty()) {
+      pRoute->pattern = StoreString(_sniRoutes.charStorage, dnsName);
+      pRoute->wildcard = IsWildcardDnsName(dnsName);
+      ++pRoute;
+    }
+  }
+  _sniRoutes.nbRoutes = static_cast<std::size_t>(pRoute - _sniRoutes.routes.get());
+  _sniRoutes.mustMatch = cfg.sniMustMatch;
+
+  ::SSL_CTX_set_tlsext_servername_arg(_ctx.get(), &_sniRoutes);
+  ::SSL_CTX_set_tlsext_servername_callback(_ctx.get(), &TlsContext::SelectSniRoute);
 }
 
 TlsContext::FileStamp TlsContext::StampFile(const char* path) noexcept {
@@ -708,20 +730,19 @@ TlsContext::SessionIdContext TlsContext::ComputeSessionIdContext(const TLSConfig
 }
 
 void TlsContext::recordInputFiles(const TLSConfig& cfg) {
-  // Same conditions as the loads of the constructor: an in-memory PEM pair takes precedence over files.
   const auto forEachInputFile = [&cfg](auto&& callback) {
-    if (cfg.certPem().empty() || cfg.keyPem().empty()) {
-      callback(cfg.certFile());
-      callback(cfg.keyFile());
-    }
-    callback(cfg.ocspResponseFile());
-    callback(cfg.crlFile());
-    for (const auto& entry : cfg.sniCertificates()) {
-      if (entry.certPem().empty()) {
-        callback(entry.certFile());
-        callback(entry.keyFile());
+    // Same condition as LoadCertificateAndKey().
+    const auto forEachFileOf = [&callback](const auto& source) {
+      if (!HasPemPair(source)) {
+        callback(source.certFile());
+        callback(source.keyFile());
       }
-      callback(entry.ocspResponseFile());
+      callback(source.ocspResponseFile());
+    };
+    forEachFileOf(cfg);
+    callback(cfg.crlFile());
+    for (const TLSConfig::SniCertificate& entry : cfg.sniCertificates()) {
+      forEachFileOf(entry);
     }
   };
 
