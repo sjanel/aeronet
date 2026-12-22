@@ -10,6 +10,11 @@
 // depend on the size of the batch either, and one suspending on deferred work (a thread per request). With a compressed
 // body received with its head, the connection of the suspended handler takes over the buffer of the decompression
 // (shared by the connections), that the next compressed request grows again.
+//
+// Responses made with HttpRequestView::makeResponse() for bodies of several sizes, one at a time or pipelined: the
+// buffers of the sent responses are reused.
+//
+// Streamed responses of several chunks of a given size, with and without a declared length.
 #include <benchmark/benchmark.h>
 
 #include <atomic>
@@ -26,6 +31,7 @@
 
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request-view.hpp"
+#include "aeronet/http-response-writer.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/single-http-server.hpp"
@@ -57,6 +63,9 @@ using namespace std::chrono_literals;
 constexpr std::string_view kGet = "GET /pipelined HTTP/1.1\r\nHost: localhost\r\nUser-Agent: bench\r\n\r\n";
 constexpr std::string_view kPost =
     "POST /pipelined HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\r\n0123456789abcdef";
+constexpr std::string_view kBodyGet = "GET /body HTTP/1.1\r\nHost: localhost\r\nUser-Agent: bench\r\n\r\n";
+constexpr std::string_view kChunkedGet = "GET /chunked HTTP/1.1\r\nHost: localhost\r\nUser-Agent: bench\r\n\r\n";
+constexpr std::string_view kFixedGet = "GET /fixed HTTP/1.1\r\nHost: localhost\r\nUser-Agent: bench\r\n\r\n";
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 constexpr std::string_view kAsyncGet = "GET /async HTTP/1.1\r\nHost: localhost\r\nUser-Agent: bench\r\n\r\n";
 constexpr std::string_view kDeferredGet = "GET /deferred HTTP/1.1\r\nHost: localhost\r\nUser-Agent: bench\r\n\r\n";
@@ -76,6 +85,23 @@ class PipelineFixture : public benchmark::Fixture {
     }
     server = std::make_unique<SingleHttpServer>(std::move(config));
     server->router().setDefault([](const HttpRequestView&) { return HttpResponse("OK"); });
+    server->router().setPath(http::Method::GET, "/body", [this](const HttpRequestView& req) {
+      return req.makeResponse(std::string_view(responseBody));
+    });
+    const auto writeChunks = [this](HttpResponseWriter& writer) {
+      for (std::size_t chunkPos = 0; chunkPos < kNbStreamedChunks; ++chunkPos) {
+        writer.writeBody(responseBody);
+      }
+      writer.end();
+    };
+    server->router().setPath(
+        http::Method::GET, "/chunked",
+        [writeChunks](const HttpRequestView&, HttpResponseWriter& writer) { writeChunks(writer); });
+    server->router().setPath(http::Method::GET, "/fixed",
+                             [this, writeChunks](const HttpRequestView&, HttpResponseWriter& writer) {
+                               writer.contentLength(kNbStreamedChunks * responseBody.size());
+                               writeChunks(writer);
+                             });
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
     server->router().setPath(http::Method::GET, "/async",
                              [](HttpRequestView&) -> RequestTask<HttpResponse> { co_return HttpResponse("OK"); });
@@ -105,6 +131,8 @@ class PipelineFixture : public benchmark::Fixture {
   }
 
  protected:
+  static constexpr std::size_t kNbStreamedChunks = 8;
+
   // Receives exactly nbBytes (the responses all have the same size). Returns false on error or timeout.
   [[nodiscard]] bool recvExactly(std::size_t nbBytes) {
     while (nbBytes != 0) {
@@ -193,6 +221,7 @@ class PipelineFixture : public benchmark::Fixture {
   std::atomic<bool> stopFlag{false};
   std::jthread loopThread;
   std::unique_ptr<test::ClientConnection> client;
+  std::string responseBody;
   std::string recvBuffer;
 };
 
@@ -237,6 +266,26 @@ BENCHMARK_DEFINE_F(PipelineFixture, PipelinedPostWithBody)(benchmark::State& sta
 BENCHMARK_REGISTER_F(PipelineFixture, PipelinedPostWithBody)
     ->ArgsProduct({{1, 8, 64, 512, 4096}, {1}})
     ->ArgNames({"batch", "nodelay"})
+    ->UseRealTime();
+
+// Argument 2: the size of the body of the responses.
+BENCHMARK_DEFINE_F(PipelineFixture, MakeResponseBody)(benchmark::State& state) {
+  responseBody.assign(static_cast<std::size_t>(state.range(2)), 'x');
+  run(state, kBodyGet);
+}
+BENCHMARK_REGISTER_F(PipelineFixture, MakeResponseBody)
+    ->ArgsProduct({{1, 16}, {1}, {16, 1024, 4096, 16384, 49152}})
+    ->ArgNames({"batch", "nodelay", "body"})
+    ->UseRealTime();
+
+// Argument 2: the size of the chunks.
+BENCHMARK_DEFINE_F(PipelineFixture, StreamedChunks)(benchmark::State& state) {
+  responseBody.assign(static_cast<std::size_t>(state.range(2)), 'x');
+  run(state, state.range(3) != 0 ? kFixedGet : kChunkedGet);
+}
+BENCHMARK_REGISTER_F(PipelineFixture, StreamedChunks)
+    ->ArgsProduct({{1}, {1}, {64, 1024, 16384, 262144}, {0, 1}})
+    ->ArgNames({"batch", "nodelay", "chunk", "fixed"})
     ->UseRealTime();
 
 // Argument 0 is the size of the body in KiB (1, 8 and 64 MiB).

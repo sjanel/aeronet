@@ -30,6 +30,9 @@
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/http-version.hpp"
+#include "aeronet/internal/city.hpp"
+#include "aeronet/lower-ascii-key.hpp"
+#include "aeronet/lower-header-name.hpp"
 #include "aeronet/major-minor-version.hpp"
 #include "aeronet/memory-utils-sv.hpp"
 #include "aeronet/path-param-capture.hpp"
@@ -39,6 +42,7 @@
 #include "aeronet/string-equal-ignore-case.hpp"
 #include "aeronet/string-view-size-only-sentinel.hpp"
 #include "aeronet/sv-to-sv-map.hpp"
+#include "aeronet/swar.hpp"
 #include "aeronet/tchars.hpp"
 #include "aeronet/template-constants.hpp"
 #include "aeronet/tolower-str.hpp"
@@ -145,38 +149,61 @@ HttpResponse HttpRequestView::makeResponse(std::size_t additionalCapacity, http:
     additionalCapacity += http::HeaderSize(http::Vary.size(), http::AcceptEncoding.size());
   }
 #endif
-  return {additionalCapacity, statusCode, _pGlobalHeaders->fullStringWithLastSep(),
-          std::string_view{}, {},         makeResponseOptions()};
+  return {_pRecycledBuffer,     additionalCapacity,
+          statusCode,           _pGlobalHeaders->fullStringWithLastSep(),
+          std::string_view{},   {},
+          makeResponseOptions()};
 }
 
 HttpResponse HttpRequestView::makeResponse(std::string_view body, std::string_view contentType) const {
-  return {0UL,  http::StatusCodeOK, _pGlobalHeaders->fullStringWithLastSep(),
-          body, contentType,        makeResponseOptions(http::StatusCodeOK, body.size(), contentType)};
+  return {_pRecycledBuffer,
+          0UL,
+          http::StatusCodeOK,
+          _pGlobalHeaders->fullStringWithLastSep(),
+          body,
+          contentType,
+          makeResponseOptions(http::StatusCodeOK, body.size(), contentType)};
 }
 
 HttpResponse HttpRequestView::makeResponse(http::StatusCode statusCode, std::string_view body,
                                            std::string_view contentType) const {
-  return {0UL,  statusCode,  _pGlobalHeaders->fullStringWithLastSep(),
-          body, contentType, makeResponseOptions(statusCode, body.size(), contentType)};
+  return {_pRecycledBuffer,
+          0UL,
+          statusCode,
+          _pGlobalHeaders->fullStringWithLastSep(),
+          body,
+          contentType,
+          makeResponseOptions(statusCode, body.size(), contentType)};
 }
 
 HttpResponse HttpRequestView::makeResponse(std::span<const std::byte> body, std::string_view contentType) const {
   std::string_view asBody(reinterpret_cast<const char*>(body.data()), body.size());
-  return {0UL,    http::StatusCodeOK, _pGlobalHeaders->fullStringWithLastSep(),
-          asBody, contentType,        makeResponseOptions(http::StatusCodeOK, asBody.size(), contentType)};
+  return {_pRecycledBuffer,
+          0UL,
+          http::StatusCodeOK,
+          _pGlobalHeaders->fullStringWithLastSep(),
+          asBody,
+          contentType,
+          makeResponseOptions(http::StatusCodeOK, asBody.size(), contentType)};
 }
 
 HttpResponse HttpRequestView::makeResponse(http::StatusCode statusCode, std::span<const std::byte> body,
                                            std::string_view contentType) const {
   std::string_view asBody(reinterpret_cast<const char*>(body.data()), body.size());
-  return {0UL,    statusCode,  _pGlobalHeaders->fullStringWithLastSep(),
-          asBody, contentType, makeResponseOptions(statusCode, asBody.size(), contentType)};
+  return {_pRecycledBuffer,
+          0UL,
+          statusCode,
+          _pGlobalHeaders->fullStringWithLastSep(),
+          asBody,
+          contentType,
+          makeResponseOptions(statusCode, asBody.size(), contentType)};
 }
 
 HttpResponse HttpRequestView::makeCapturedResponse(http::StatusCode statusCode, HttpPayload body,
                                                    std::string_view contentType) const {
   const std::size_t bodySize = body.size();
-  return {0UL,
+  return {_pRecycledBuffer,
+          0UL,
           statusCode,
           _pGlobalHeaders->fullStringWithLastSep(),
           std::move(body),
@@ -192,7 +219,9 @@ bool HttpRequestView::hasExpectContinue() const noexcept {
 bool HttpRequestView::clientKeepsAliveForHttp1() const {
   // Connection is a list of connection options (RFC 9110 §7.6.1): the close option wins wherever it is.
   bool keepAliveSeen = false;
-  for (http::HeaderValueReverseTokensIterator it(headerValueOrEmpty(http::Connection)); it.hasNext();) {
+  for (http::HeaderValueReverseTokensIterator it(
+           framingFieldValue(FramingField::Connection).value_or(std::string_view{}));
+       it.hasNext();) {
     const std::string_view option = it.next();
     if (CaseInsensitiveEqual(option, http::close)) {
       return false;
@@ -205,7 +234,9 @@ bool HttpRequestView::clientKeepsAliveForHttp1() const {
   return keepAliveSeen || version() == http::HTTP_1_1;
 }
 
-void HttpRequestView::init(const HttpServerConfig& config, CompressionState& compressionState) {
+void HttpRequestView::init(const HttpServerConfig& config, CompressionState& compressionState,
+                           RawChars* pRecycledBuffer) {
+  _pRecycledBuffer = pRecycledBuffer;
   _pGlobalHeaders = &config.globalHeaders;
   _addTrailerHeader = config.addTrailerHeader;
   _addVaryAcceptEncoding = config.compression.addVaryAcceptEncodingHeader;
@@ -264,8 +295,8 @@ constexpr uint64_t FirstNBytesMask(uint8_t sz) noexcept {
   }
 }
 
-constexpr uint64_t kLoBits = 0x0101010101010101ULL;
-constexpr uint64_t kHiBits = 0x8080808080808080ULL;
+using swar::kHiBits;
+using swar::kLoBits;
 
 // 0x80 set in every byte lane of `word` that equals `needle`, 0 elsewhere. A lane never carries into the next one: the
 // sum of its low 7 bits and 0x7F sets its high bit when they are not all 0.
@@ -297,6 +328,54 @@ constexpr uint64_t SwarFindByte(uint64_t word, uint8_t needle) {
     return SwarFindByteExact(word, needle);
   }
 }
+
+// Skips the bytes that a path keeps as is: returns, at the latest, the first space, '?', '%', '#' or control character
+// of [first, last), or last. A few other bytes stop it too ('!', '"', '$'), for decodePath() to look at them.
+char* SkipPlainPath(char* first, char* last) noexcept {
+  static constexpr unsigned char kLastStop = '%';  // the controls, the space, '!', '"', '#', '$' and '%' come first
+  static constexpr unsigned char kDel = 0x7F;
+  for (; last - first >= static_cast<std::ptrdiff_t>(sizeof(uint64_t)); first += sizeof(uint64_t)) {
+    const uint64_t word = swar::Load<uint64_t>(first);
+    // Setting 0x40 turns '?' into DEL, to which adding 1 sets the high bit.
+    const uint64_t stops =
+        swar::BelowMask(word, kLastStop + 1U) | (((word | (kLoBits * 0x40U)) + kLoBits) & ~word & kHiBits);
+    if (stops != 0) {
+      return first + LeadingMatchIndex(stops);
+    }
+  }
+  return std::find_if(first, last, [](char ch) {
+    const auto byte = static_cast<unsigned char>(ch);
+    return byte <= kLastStop || byte == '?' || byte == kDel;
+  });
+}
+
+// The hash and the bit of the field of HttpRequestView::FramingField whose name has a given size: they all differ.
+template <std::size_t N>
+struct FramingFieldsBySize {
+  static constexpr std::size_t kMaxNameSize = 17;
+
+  consteval explicit FramingFieldsBySize(const LowerAsciiKey (&names)[N]) {
+    static_assert(N <= 8U);
+    for (std::size_t idx = 0; idx < N; ++idx) {
+      const std::size_t size = names[idx].size();
+      if (size > kMaxNameSize || bits[size] != 0U) {
+        throw std::invalid_argument("The names of the framing fields need different sizes, up to kMaxNameSize");
+      }
+      hashes[size] =
+          size <= 16U ? City::HashLen0to16(names[idx].data(), size) : City::HashLen17to32(names[idx].data(), size);
+      bits[size] = static_cast<uint8_t>(1U << idx);
+    }
+  }
+
+  // The bit of the field of this name, 0 if it is not one of them (or, with the hash of one of them, that bit: see
+  // HttpRequestView::mayHaveFramingField()).
+  [[nodiscard]] uint8_t bitOf(std::size_t nameSize, uint64_t nameHash) const noexcept {
+    return nameSize <= kMaxNameSize && hashes[nameSize] == nameHash ? bits[nameSize] : uint8_t{0};
+  }
+
+  uint64_t hashes[kMaxNameSize + 1U]{};
+  uint8_t bits[kMaxNameSize + 1U]{};
+};
 
 struct MethodCodes {
   uint64_t codes[http::kNbMethods];
@@ -549,7 +628,8 @@ http::StatusCode HttpRequestView::initTrySetHead(std::span<char> inBuffer, HeadP
 
     // Path
     pFirst = pNextSep + 1;
-    pNextSep = FindChar(pFirst, pLineLast, ' ');
+    char* pPlainEnd = SkipPlainPath(pFirst, pLineLast);
+    pNextSep = *pPlainEnd == ' ' ? pPlainEnd : FindChar(pPlainEnd, pLineLast, ' ');
 
     const RequestTargetForm targetForm = ClassifyRequestTarget(pFirst, pNextSep, _method);
     if (targetForm == RequestTargetForm::Invalid) {
@@ -567,8 +647,9 @@ http::StatusCode HttpRequestView::initTrySetHead(std::span<char> inBuffer, HeadP
       _authorityLength = SafeCast<uint32_t>(moved.authorityLength);
       pPathBeg = moved.pPathBeg;
       pPathEnd = moved.pPathEnd;
+      pPlainEnd = SkipPlainPath(pPathBeg, pPathEnd);
     }
-    if (!decodePath(pPathBeg, pPathEnd)) {
+    if (!decodePath(pPathBeg, pPlainEnd, pPathEnd)) {
       return http::StatusCodeBadRequest;
     }
 
@@ -595,6 +676,7 @@ http::StatusCode HttpRequestView::initTrySetHead(std::span<char> inBuffer, HeadP
 
     // Headers
     _headers.clear();
+    _framingFields = 0;
     pFirst = pLineLast + http::CRLF.size();
     if (pFirst == pLast) {
       // need more data - the headers are not complete yet (the request line fits the limit with the empty line)
@@ -602,6 +684,7 @@ http::StatusCode HttpRequestView::initTrySetHead(std::span<char> inBuffer, HeadP
       return needMoreData(pFirst);
     }
   }
+  static constexpr FramingFieldsBySize kFramingFields(kFramingFieldNames);
   bool foundEmptyLine = false;
   while (pFirst < pLast) {
     char* pLineLast = SearchCRLF(pFirst, pLast);
@@ -624,18 +707,19 @@ http::StatusCode HttpRequestView::initTrySetHead(std::span<char> inBuffer, HeadP
     }
 
     const auto [nameView, valueView] = http::ParseHeaderLineTrimValue(pFirst, pLineLast);
-    // tolower in place for header name (to avoid having to compare strings case-insensitively later)
-    tolower(pFirst, nameView.size());
-    if (!http::IsValidHeaderName(nameView) || !http::IsValidReceivedHeaderValue(valueView)) {
+    // Lower-cased in place, to avoid having to compare strings case-insensitively later.
+    const auto [nameHash, isValidName] = http::LowerHeaderName(pFirst, nameView.size());
+    if (!isValidName || !http::IsValidReceivedHeaderValue(valueView)) {
       return http::StatusCodeBadRequest;
     }
+    _framingFields |= kFramingFields.bitOf(nameView.size(), nameHash);
 
     if (nameView == http::ContentEncoding) {
       // Content codings are case-insensitive (RFC 9110 §8.4.1): lower-case them in place too.
       tolower(pFirst + (valueView.data() - pFirst), valueView.size());
     }
 
-    const auto [insertedIt, inserted] = _headers.emplace(nameView, valueView);
+    const auto [insertedIt, inserted] = _headers.try_emplace_hashed(nameHash, nameView, valueView);
     // Store header using in-place merge helper (headers live inside connection buffer).
     if (!inserted && !http::MergeHeaderInPlace(_headers, insertedIt, valueView, tmpBuffer, inBuffer.data(), pFirst,
                                                mergeAllowedForUnknownRequestHeaders)) {
@@ -779,11 +863,11 @@ void HttpRequestView::prefinalizeHttpResponse(HttpResponse& response, tracing::T
 
 void HttpRequestView::finalizeBeforeHandlerCall(std::span<const PathParamCapture> pathParams) {
   // Populate path params map view from router captures
-  _pathParams.clear();
+  ClearIfUsed(_pathParams);
   for (const auto& capture : pathParams) {
     _pathParams.emplace(capture.key, capture.value);
   }
-  _queryParams.clear();
+  ClearIfUsed(_queryParams);
   for (const auto& [key, value] : queryParamsRange()) {
     _queryParams.insert_or_assign(key, value);
   }
@@ -1015,22 +1099,28 @@ HttpResponse::Options HttpRequestView::makeResponseOptions() const noexcept {
 }
 
 bool HttpRequestView::decodePath(char* pathStart, char* pathEnd) {
-  if (std::any_of(pathStart, pathEnd, url::IsControlOrHash)) {
-    return false;
+  return decodePath(pathStart, SkipPlainPath(pathStart, pathEnd), pathEnd);
+}
+
+bool HttpRequestView::decodePath(char* pathStart, char* pPlainEnd, char* pathEnd) {
+  const char* pathLast = pathEnd;
+  _decodedQueryParamsLength = 0;
+  if (pPlainEnd != pathEnd) {
+    if (std::any_of(pPlainEnd, pathEnd, url::IsControlOrHash)) {
+      return false;
+    }
+    char* questionMark = FindChar(pPlainEnd, pathEnd, '?');
+    if (questionMark != pathEnd) {
+      const char* paramsEnd = url::DecodeQueryParamsInPlace(questionMark + 1, pathEnd);
+      _pDecodedQueryParams = questionMark + 1;
+      _decodedQueryParamsLength = SafeCast<uint32_t>(paramsEnd - _pDecodedQueryParams);
+    }
+    // Strict decoding also rejects a decoded NUL (%00): C APIs (file system...) would truncate the path there, while
+    // checks made on the full path (by middleware for instance) would see something else. A raw NUL has already been
+    // rejected above with the other control characters. An encoded slash (%2F) is rejected too: decoded, it would be
+    // routed as a path separator ("/a%2Fb" as "/a/b").
+    pathLast = url::DecodeInPlace(pPlainEnd, questionMark);
   }
-  char* questionMark = FindChar(pathStart, pathEnd, '?');
-  if (questionMark != pathEnd) {
-    const char* paramsEnd = url::DecodeQueryParamsInPlace(questionMark + 1, pathEnd);
-    _pDecodedQueryParams = questionMark + 1;
-    _decodedQueryParamsLength = SafeCast<uint32_t>(paramsEnd - _pDecodedQueryParams);
-  } else {
-    _decodedQueryParamsLength = 0;
-  }
-  // Strict decoding also rejects a decoded NUL (%00): C APIs (file system...) would truncate the path there, while
-  // checks made on the full path (by middleware for instance) would see something else. A raw NUL has already been
-  // rejected above with the other control characters. An encoded slash (%2F) is rejected too: decoded, it would be
-  // routed as a path separator ("/a%2Fb" as "/a/b").
-  const char* pathLast = url::DecodeInPlace(pathStart, questionMark);
   if (pathLast == nullptr || pathStart == pathLast) {
     return false;
   }

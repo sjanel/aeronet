@@ -254,6 +254,11 @@ AeronetAddUnitTest(
 )
 
 AeronetAddUnitTest(
+    swar_test
+    test/swar_test.cpp
+)
+
+AeronetAddUnitTest(
     tolower-str_test
     test/tolower-str_test.cpp
 )

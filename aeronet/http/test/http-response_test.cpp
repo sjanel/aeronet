@@ -155,6 +155,7 @@ class HttpResponseTest : public ::testing::Test {
   HttpResponse makePrepared(const PreparedOptions& opts, http::StatusCode statusCode = http::StatusCodeOK,
                             std::string_view body = "", std::size_t additionalCapacity = 0) {
     return {
+        nullptr,
         additionalCapacity,
         statusCode,
         opts.gh.fullStringWithLastSep(),
@@ -168,6 +169,7 @@ class HttpResponseTest : public ::testing::Test {
   HttpResponse makePreparedCaptured(const PreparedOptions& opts, http::StatusCode statusCode, std::string body,
                                     std::size_t additionalCapacity = 0) {
     return {
+        nullptr,
         additionalCapacity,
         statusCode,
         opts.gh.fullStringWithLastSep(),

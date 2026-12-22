@@ -215,7 +215,7 @@ void Http2ProtocolHandler::onHeadersDecoded(uint32_t streamId, DecodedHeaders& d
 
   HttpRequestView& req = streamReq.request;
 
-  req.init(_pCtx->config, _pCtx->compressionState);
+  req.init(_pCtx->config, _pCtx->compressionState, nullptr);
   req._pConnectionInfo = _pConnectionState;
   req._addTrailerHeader = false;  // no trailer header in HTTP/2
   req._streamId = streamId;

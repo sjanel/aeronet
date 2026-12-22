@@ -146,6 +146,40 @@ class HttpRequestViewTest : public ::testing::Test {
     }
   }
 
+  using FramingField = HttpRequestView::FramingField;
+
+  static constexpr FramingField kFramingFields[]{FramingField::ContentLength,   FramingField::TransferEncoding,
+                                                 FramingField::ContentEncoding, FramingField::AcceptEncoding,
+                                                 FramingField::Expect,          FramingField::Connection};
+
+  static std::string_view FramingFieldName(FramingField field) {
+    return HttpRequestView::kFramingFieldNames[static_cast<std::size_t>(field)];
+  }
+
+  // Checks that only 'expected' may be in the parsed head, with 'value'.
+  void checkOnlyFramingField(FramingField expected, std::string_view value) {
+    for (const FramingField field : kFramingFields) {
+      EXPECT_EQ(req.mayHaveFramingField(field), field == expected) << FramingFieldName(field);
+      EXPECT_EQ(req.framingFieldValue(field).value_or("(none)"), field == expected ? value : "(none)")
+          << FramingFieldName(field);
+    }
+  }
+
+  void checkNoFramingField() {
+    for (const FramingField field : kFramingFields) {
+      EXPECT_FALSE(req.mayHaveFramingField(field)) << FramingFieldName(field);
+      EXPECT_FALSE(req.framingFieldValue(field).has_value()) << FramingFieldName(field);
+    }
+  }
+
+  // The recycled buffer of the server, of the given capacity.
+  void recycleBuffer(std::size_t capacity) {
+    recycledBuffer = RawChars(capacity);
+    req._pRecycledBuffer = &recycledBuffer;
+  }
+
+  static const char* BufferOf(const HttpResponse& resp) { return resp.headersFlatView().data(); }
+
   void rehash(uint32_t capacity) { req._headers.rehash(capacity); }
 
   void shrinkAndMaybeClear() { req.shrinkAndMaybeClear(); }
@@ -338,6 +372,7 @@ class HttpRequestViewTest : public ::testing::Test {
 #endif
   RawChars previousInBuffer;
   RawChars headTmpBuffer;
+  RawChars recycledBuffer;
   // Progress of the parsing of the head, kept by the connection between its reads
   HeadParseState headParseState{HeadParseState::None};
 };
@@ -2713,6 +2748,108 @@ TEST_F(HttpRequestViewTest, HeaderParsingStress) {
 // ============================
 // HttpRequestView::makeResponse tests
 // ============================
+
+TEST_F(HttpRequestViewTest, FramingFieldsAreFoundWhileParsing) {
+  for (const FramingField field : kFramingFields) {
+    std::string name(FramingFieldName(field));
+    SCOPED_TRACE(name);
+    ASSERT_EQ(reqSet(BuildRaw("GET", "/p", "HTTP/1.1", name + ": some-value\r\nx-other: 1\r\n")), http::StatusCodeOK);
+    checkOnlyFramingField(field, "some-value");
+    std::ranges::transform(name, name.begin(),
+                           [](char ch) { return ch >= 'a' && ch <= 'z' ? static_cast<char>(ch - 'a' + 'A') : ch; });
+    ASSERT_EQ(reqSet(BuildRaw("GET", "/p", "HTTP/1.1", name + ": some-value\r\n")), http::StatusCodeOK);
+    checkOnlyFramingField(field, "some-value");
+    // The last character of the name differs.
+    name.back() = 'Z';
+    ASSERT_EQ(reqSet(BuildRaw("GET", "/p", "HTTP/1.1", name + ": some-value\r\n")), http::StatusCodeOK);
+    checkNoFramingField();
+  }
+  // Names of the same sizes, and longer ones.
+  ASSERT_EQ(reqSet(BuildRaw("GET", "/p", "HTTP/1.1",
+                            "Accept: a\r\nUser-Agent: b\r\nAccept-Charset: c\r\nx-seventeen-chars: d\r\n"
+                            "x-content-encoding-of-another-name: e\r\n")),
+            http::StatusCodeOK);
+  checkNoFramingField();
+}
+
+TEST_F(HttpRequestViewTest, FramingFieldsReceivedInSeveralReads) {
+  const RawChars raw = BuildRaw("GET", "/p", "HTTP/1.1", "Connection: a\r\nx-other: 1\r\nCONNECTION: close\r\n");
+  receive(std::string_view(raw).substr(0, http::kHttpReqLineMinLen));
+  for (const char ch :
+       std::string_view(raw).substr(http::kHttpReqLineMinLen, raw.size() - http::kHttpReqLineMinLen - 1U)) {
+    ASSERT_EQ(receiveAndParse(std::string_view(&ch, 1)), kNeedMoreData);
+  }
+  ASSERT_EQ(receiveAndParse("\n"), http::StatusCodeOK);
+  checkOnlyFramingField(FramingField::Connection, "a,close");
+}
+
+// The bytes that a path keeps as is are skipped several at once: any other byte is found at any position.
+TEST_F(HttpRequestViewTest, EveryByteOfTheRequestTarget) {
+  for (const std::string_view origin : {"", "http://host"}) {
+    for (std::size_t size = 1; size <= 19U; ++size) {
+      for (std::size_t pos = 1; pos < size; ++pos) {
+        for (unsigned int byte = 0; byte < 256U; ++byte) {
+          const char ch = static_cast<char>(byte);
+          std::string target(size, 'x');
+          target.front() = '/';
+          target[pos] = ch;
+          const auto status = reqSet(BuildRaw("GET", std::string(origin).append(target), "HTTP/1.1"));
+          const bool valid = byte > ' ' && byte != 0x7FU && ch != '#' && ch != '%';
+          ASSERT_EQ(status == http::StatusCodeOK, valid) << byte << " at " << pos << " of " << size << ": " << status;
+          if (valid) {
+            ASSERT_EQ(req.path(), std::string_view(target).substr(0, ch == '?' ? pos : size)) << byte << " at " << pos;
+            ASSERT_EQ(req.hasQueryParam(std::string(size - pos - 1U, 'x')), ch == '?' && pos + 1U < size) << byte;
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_F(HttpRequestViewTest, PercentEncodedByteAtEveryPosition) {
+  for (std::size_t before = 0; before <= 17U; ++before) {
+    const std::string prefix = "/" + std::string(before, 'x');
+    ASSERT_EQ(reqSet(BuildRaw("GET", prefix + "%41!y%3F", "HTTP/1.1")), http::StatusCodeOK);
+    EXPECT_EQ(req.path(), prefix + "A!y?");
+    ASSERT_EQ(reqSet(BuildRaw("GET", "http://host" + prefix + "%41?a=%42", "HTTP/1.1")), http::StatusCodeOK);
+    EXPECT_EQ(req.path(), prefix + "A");
+    EXPECT_EQ(req.queryParamValueOrEmpty("a"), "B");
+  }
+}
+
+TEST_F(HttpRequestViewTest, MakeResponseTakesTheRecycledBuffer) {
+  ASSERT_EQ(reqSet(BuildRaw("GET", "/p")), http::StatusCodeOK);
+  static constexpr std::string_view kExpectedBody = "hello";
+  const std::string reference(req.makeResponse(kExpectedBody).headersFlatView());
+
+  recycleBuffer(1024);
+  const char* pBuffer = recycledBuffer.data();
+  const auto isRecycled = [&pBuffer](const HttpResponse& resp) {
+    return BufferOf(resp) > pBuffer && BufferOf(resp) < pBuffer + 1024;
+  };
+  const HttpResponse first = req.makeResponse(kExpectedBody);
+  EXPECT_TRUE(isRecycled(first));
+  EXPECT_EQ(first.headersFlatView(), reference);
+  EXPECT_EQ(first.bodyInMemory(), kExpectedBody);
+  // Taken: the next response has its own buffer.
+  EXPECT_EQ(recycledBuffer.capacity(), 0U);
+  const HttpResponse second = req.makeResponse(kExpectedBody);
+  EXPECT_FALSE(isRecycled(second));
+  EXPECT_EQ(second.headersFlatView(), reference);
+
+  // A captured body.
+  recycleBuffer(1024);
+  pBuffer = recycledBuffer.data();
+  const HttpResponse captured = req.makeResponse(std::string(4096, 'c'));
+  EXPECT_TRUE(isRecycled(captured));
+  EXPECT_EQ(captured.bodyInMemory(), std::string(4096, 'c'));
+
+  // Too small: left for a smaller response.
+  recycleBuffer(1024);
+  const HttpResponse large = req.makeResponse(std::string_view(std::string(1024, 'l')));
+  EXPECT_EQ(large.bodyInMemory(), std::string(1024, 'l'));
+  EXPECT_EQ(recycledBuffer.capacity(), 1024U);
+}
 
 TEST_F(HttpRequestViewTest, MakeResponseStatusCodeOnly) {
   auto st = reqSet(BuildRaw("GET", "/test", "HTTP/1.1"));

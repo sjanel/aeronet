@@ -2,6 +2,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
+#include <string>
 #include <string_view>
 
 namespace aeronet::http {
@@ -77,6 +79,24 @@ TEST(HttpHeader, IsValidReceivedHeaderValue) {
   EXPECT_FALSE(IsValidReceivedHeaderValue("caf\xC3\xA9\n"));
   EXPECT_FALSE(IsValidReceivedHeaderValue(std::string_view("caf\xC3\xA9\0", 6)));
   EXPECT_FALSE(IsValidReceivedHeaderValue("caf\xC3\xA9\x7F"));
+}
+
+// Several bytes are checked at once: a byte is found at any position of a value of any size, whatever the other ones.
+TEST(HttpHeader, IsValidReceivedHeaderValueAtEveryPosition) {
+  for (const char other : {'x', '\t', '\x7E', '\xFF'}) {
+    for (std::size_t size = 1; size <= 26U; ++size) {
+      std::string value(size, other);
+      EXPECT_TRUE(IsValidReceivedHeaderValue(value));
+      for (std::size_t pos = 0; pos < size; ++pos) {
+        for (unsigned int byte = 0; byte < 256U; ++byte) {
+          value[pos] = static_cast<char>(byte);
+          const bool expected = byte == '\t' || (byte >= 0x20U && byte != 0x7FU);
+          ASSERT_EQ(IsValidReceivedHeaderValue(value), expected) << byte << " at " << pos << " of " << size;
+        }
+        value[pos] = other;
+      }
+    }
+  }
 }
 
 static_assert(IsValidHeaderName("content-type"));

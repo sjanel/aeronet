@@ -168,28 +168,28 @@ class HttpResponse final : public HttpMessageMutators<HttpResponse> {
   // Constructs an HttpResponse with the given status code, capturing the body without copy, like
   // body(std::string&&, ...). An empty body is allowed (no body).
   HttpResponse(http::StatusCode code, std::string&& body, std::string_view contentType = http::ContentTypeTextPlain)
-      : HttpResponse(0, code, {}, HttpPayload(std::move(body)), contentType, Options()) {}
+      : HttpResponse(nullptr, 0, code, {}, HttpPayload(std::move(body)), contentType, Options()) {}
 
   // Same as above, but with a vector of char for the body, and 'application/octet-stream' as the default content type.
   HttpResponse(http::StatusCode code, std::vector<char>&& body,
                std::string_view contentType = http::ContentTypeApplicationOctetStream)
-      : HttpResponse(0, code, {}, HttpPayload(std::move(body)), contentType, Options()) {}
+      : HttpResponse(nullptr, 0, code, {}, HttpPayload(std::move(body)), contentType, Options()) {}
 
   // Same as above, but with a vector of byte for the body, and 'application/octet-stream' as the default content type.
   HttpResponse(http::StatusCode code, std::vector<std::byte>&& body,
                std::string_view contentType = http::ContentTypeApplicationOctetStream)
-      : HttpResponse(0, code, {}, HttpPayload(std::move(body)), contentType, Options()) {}
+      : HttpResponse(nullptr, 0, code, {}, HttpPayload(std::move(body)), contentType, Options()) {}
 
   // Same as above, but with a unique_ptr to a char array of 'size' bytes, like body(std::unique_ptr<char[]>, ...).
   // The behavior is undefined if the char buffer actual size is different from the provided size.
   HttpResponse(http::StatusCode code, std::unique_ptr<char[]> body, std::size_t size,
                std::string_view contentType = http::ContentTypeApplicationOctetStream)
-      : HttpResponse(0, code, {}, HttpPayload(std::move(body), size), contentType, Options()) {}
+      : HttpResponse(nullptr, 0, code, {}, HttpPayload(std::move(body), size), contentType, Options()) {}
 
   // Same as above, but with a unique_ptr to a byte array for the body.
   HttpResponse(http::StatusCode code, std::unique_ptr<std::byte[]> body, std::size_t size,
                std::string_view contentType = http::ContentTypeApplicationOctetStream)
-      : HttpResponse(0, code, {}, HttpPayload(std::move(body), size), contentType, Options()) {}
+      : HttpResponse(nullptr, 0, code, {}, HttpPayload(std::move(body), size), contentType, Options()) {}
 
   // Constructs an HttpMessage with an additional initial capacity for the internal buffer.
   // The provided capacity will be added to the minimal required size to hold the status line and reserved headers.
@@ -250,7 +250,7 @@ class HttpResponse final : public HttpMessageMutators<HttpResponse> {
   // Throws std::invalid_argument if the concatenatedHeaders format is invalid (including an upper-case header name).
   HttpResponse(std::size_t additionalCapacity, http::StatusCode code, std::string_view concatenatedHeaders,
                std::string_view body = {}, std::string_view contentType = http::ContentTypeTextPlain)
-      : HttpResponse(additionalCapacity, code, concatenatedHeaders, body, contentType, Options()) {}
+      : HttpResponse(nullptr, additionalCapacity, code, concatenatedHeaders, body, contentType, Options()) {}
 
   // --------/
   // GETTERS /
@@ -398,10 +398,12 @@ class HttpResponse final : public HttpMessageMutators<HttpResponse> {
   // Use with care! All setters currently take the assumption that the internal buffer is allocated.
   explicit constexpr HttpResponse([[maybe_unused]] Check check) noexcept : HttpMessageMutators(check) {}
 
-  // Private constructor bypassing checks for internal use only.
-  HttpResponse(std::size_t additionalCapacity, http::StatusCode code, std::string_view concatenatedHeaders,
-               std::string_view body, std::string_view contentType, Options opts)
-      : HttpMessageMutators(HeadCapacity(concatenatedHeaders, body.size(), contentType, opts) +
+  // Private constructor bypassing checks for internal use only. The response takes the empty buffer 'pRecycledBuffer'
+  // (nullptr if none) when it is large enough.
+  HttpResponse(RawChars* pRecycledBuffer, std::size_t additionalCapacity, http::StatusCode code,
+               std::string_view concatenatedHeaders, std::string_view body, std::string_view contentType, Options opts)
+      : HttpMessageMutators(pRecycledBuffer,
+                            HeadCapacity(concatenatedHeaders, body.size(), contentType, opts) +
                                 (opts.isHeadMethod() ? EmbeddedPayload::kMaxFootprint : body.size()) +
                                 additionalCapacity,
                             opts) {
@@ -415,8 +417,8 @@ class HttpResponse final : public HttpMessageMutators<HttpResponse> {
   }
 
   // Same as above, but capturing 'body' without copy, like body(std::string&&, ...).
-  HttpResponse(std::size_t additionalCapacity, http::StatusCode code, std::string_view concatenatedHeaders,
-               HttpPayload body, std::string_view contentType, Options opts);
+  HttpResponse(RawChars* pRecycledBuffer, std::size_t additionalCapacity, http::StatusCode code,
+               std::string_view concatenatedHeaders, HttpPayload body, std::string_view contentType, Options opts);
 
   // Writes the status line, the concatenated headers and, for a non-empty body of 'bodySize' bytes, its body headers.
   // The data ends at the body start, the body itself is left to the caller. The capacity must be large enough, and

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <string_view>
 
+#include "aeronet/swar.hpp"
 #include "aeronet/tchars.hpp"
 
 namespace aeronet::http {
@@ -66,6 +67,16 @@ constexpr bool IsValidHeaderValue(std::string_view value) noexcept {
 // Returns true if the received header value is valid according to RFC 9110 §5.5: like IsValidHeaderValue, but also
 // accepting obs-text (bytes 0x80-0xFF, such as UTF-8 text), kept as opaque data.
 constexpr bool IsValidReceivedHeaderValue(std::string_view value) noexcept {
+  if !consteval {
+    // 8 bytes at a time: the rare value with a control character (an HTAB, which is allowed) is checked again byte per
+    // byte. Adding 1 only sets the high bit of a byte below 0x80 if it is DEL (0x7F).
+    const auto controlChars = [](uint64_t word) {
+      return swar::BelowMask(word, 0x20U) | ((word + swar::kLoBits) & ~word & swar::kHiBits);
+    };
+    if (value.size() >= sizeof(uint32_t) && swar::OrOfWordMasks(value, controlChars) == 0) {
+      return true;
+    }
+  }
   return detail::AllCharsOfClass(value, detail::kReceivedValueChar);
 }
 

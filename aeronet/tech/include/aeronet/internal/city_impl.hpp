@@ -29,6 +29,8 @@
 
 #pragma once
 
+#include <array>
+#include <bit>
 #include <cstddef>
 #include <cstring>  // for memcpy
 #include <utility>
@@ -89,21 +91,27 @@
 
 namespace City {
 
-inline uint64 UNALIGNED_LOAD64(const char* p) {
+constexpr uint64 UNALIGNED_LOAD64(const char* p) {
+  if consteval {
+    return std::bit_cast<uint64>(std::array<char, 8>{p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]});
+  }
   uint64 result;
   std::memcpy(&result, p, sizeof(result));
   return result;
 }
 
-inline uint32 UNALIGNED_LOAD32(const char* p) {
+constexpr uint32 UNALIGNED_LOAD32(const char* p) {
+  if consteval {
+    return std::bit_cast<uint32>(std::array<char, 4>{p[0], p[1], p[2], p[3]});
+  }
   uint32 result;
   std::memcpy(&result, p, sizeof(result));
   return result;
 }
 
-inline uint64 Fetch64(const char* p) { return uint64_in_expected_order(UNALIGNED_LOAD64(p)); }
+constexpr uint64 Fetch64(const char* p) { return uint64_in_expected_order(UNALIGNED_LOAD64(p)); }
 
-inline uint32 Fetch32(const char* p) { return uint32_in_expected_order(UNALIGNED_LOAD32(p)); }
+constexpr uint32 Fetch32(const char* p) { return uint32_in_expected_order(UNALIGNED_LOAD32(p)); }
 
 // Some primes between 2^63 and 2^64 for various uses.
 inline constexpr uint64 k0 = 0xc3a5c85c97cb3127ULL;
@@ -265,19 +273,41 @@ constexpr uint64 HashLen16(uint64 u, uint64 v, uint64 mul) {
   return b;
 }
 
-inline uint64 HashLen0to16(const char* s, size_t len) {
+// aeronet only: the hash of a string of 4 to 32 bytes, from the words that cover it, for the callers having them
+// already.
+
+constexpr uint64 HashLen4to7(uint32 first, uint32 last, size_t len) {
+  uint64 mul = k2 + len * 2;
+  uint64 a = first;
+  return HashLen16(len + (a << 3), last, mul);
+}
+
+constexpr uint64 HashLen8to16(uint64 first, uint64 last, size_t len) {
+  uint64 mul = k2 + len * 2;
+  uint64 a = first + k2;
+  uint64 b = last;
+  uint64 c = Rotate(b, 37) * mul + a;
+  uint64 d = (Rotate(a, 25) + b) * mul;
+  return HashLen16(c, d, mul);
+}
+
+// This probably works well for 16-byte strings as well, but it may be overkill
+// in that case.
+constexpr uint64 HashLen17to32(uint64 first, uint64 second, uint64 secondLast, uint64 last, size_t len) {
+  uint64 mul = k2 + len * 2;
+  uint64 a = first * k1;
+  uint64 b = second;
+  uint64 c = last * mul;
+  uint64 d = secondLast * k2;
+  return HashLen16(Rotate(a + b, 43) + Rotate(c, 30) + d, a + Rotate(b + k2, 18) + c, mul);
+}
+
+constexpr uint64 HashLen0to16(const char* s, size_t len) {
   if (len >= 8) {
-    uint64 mul = k2 + len * 2;
-    uint64 a = Fetch64(s) + k2;
-    uint64 b = Fetch64(s + len - 8);
-    uint64 c = Rotate(b, 37) * mul + a;
-    uint64 d = (Rotate(a, 25) + b) * mul;
-    return HashLen16(c, d, mul);
+    return HashLen8to16(Fetch64(s), Fetch64(s + len - 8), len);
   }
   if (len >= 4) {
-    uint64 mul = k2 + len * 2;
-    uint64 a = Fetch32(s);
-    return HashLen16(len + (a << 3), Fetch32(s + len - 4), mul);
+    return HashLen4to7(Fetch32(s), Fetch32(s + len - 4), len);
   }
   if (len > 0) {
     uint8 a = static_cast<uint8>(s[0]);
@@ -290,15 +320,8 @@ inline uint64 HashLen0to16(const char* s, size_t len) {
   return k2;
 }
 
-// This probably works well for 16-byte strings as well, but it may be overkill
-// in that case.
-inline uint64 HashLen17to32(const char* s, size_t len) {
-  uint64 mul = k2 + len * 2;
-  uint64 a = Fetch64(s) * k1;
-  uint64 b = Fetch64(s + 8);
-  uint64 c = Fetch64(s + len - 8) * mul;
-  uint64 d = Fetch64(s + len - 16) * k2;
-  return HashLen16(Rotate(a + b, 43) + Rotate(c, 30) + d, a + Rotate(b + k2, 18) + c, mul);
+constexpr uint64 HashLen17to32(const char* s, size_t len) {
+  return HashLen17to32(Fetch64(s), Fetch64(s + 8), Fetch64(s + len - 16), Fetch64(s + len - 8), len);
 }
 
 // Return a 16-byte hash for 48 bytes.  Quick and dirty.

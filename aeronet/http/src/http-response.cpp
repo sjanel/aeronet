@@ -157,9 +157,11 @@ HttpResponse::HttpResponse(std::size_t additionalCapacity, http::StatusCode code
   initHeadInline(code, {}, 0, {});
 }
 
-HttpResponse::HttpResponse(std::size_t additionalCapacity, http::StatusCode code, std::string_view concatenatedHeaders,
-                           HttpPayload body, std::string_view contentType, Options opts)
-    : HttpMessageMutators(HeadCapacity(concatenatedHeaders, body.size(), contentType, opts) +
+HttpResponse::HttpResponse(RawChars* pRecycledBuffer, std::size_t additionalCapacity, http::StatusCode code,
+                           std::string_view concatenatedHeaders, HttpPayload body, std::string_view contentType,
+                           Options opts)
+    : HttpMessageMutators(pRecycledBuffer,
+                          HeadCapacity(concatenatedHeaders, body.size(), contentType, opts) +
                               EmbeddedPayload::kMaxFootprint + additionalCapacity,
                           opts) {
   const std::size_t bodySize = body.size();

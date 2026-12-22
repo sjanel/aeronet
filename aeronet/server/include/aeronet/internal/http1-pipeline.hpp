@@ -85,6 +85,8 @@ class Http1Pipeline {
 #endif
 
  private:
+  using FramingField = HttpRequestView::FramingField;
+
   enum class BodyDecodeStatus : uint8_t { Ready, NeedMore, Error };
 
   // The loop of processRequests().

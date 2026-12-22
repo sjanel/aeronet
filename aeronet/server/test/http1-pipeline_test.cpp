@@ -1,18 +1,32 @@
 #include <gtest/gtest.h>
 
 #include <cstddef>
+#include <cstdint>
+#include <initializer_list>
+#include <iterator>
+#include <new>
+#include <numeric>
 #include <string>
 #include <string_view>
+#include <utility>
 
+#include "aeronet/char-hexadecimal-converter.hpp"
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/connection-state.hpp"
+#include "aeronet/fault-policy.hpp"
 #include "aeronet/format-lite.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request-view.hpp"
+#include "aeronet/http-response-writer.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/http-status-code.hpp"
+#include "aeronet/internal/connection-storage.hpp"
+#include "aeronet/raw-chars.hpp"
 #include "aeronet/request-metrics.hpp"
 #include "aeronet/router.hpp"
+#include "aeronet/sys-test-support.hpp"
+#include "aeronet/test-transport.hpp"
 #include "connection-loopback.hpp"
 
 // HTTP/1.1 requests served in memory (test::ConnectionLoopback): the same request received in any reads.
@@ -59,6 +73,65 @@ void RecordMetrics(test::ConnectionLoopback& loop, std::string& recorded) {
     recorded.append(Format("{} {} {} agent={} in={} reused={}\n", http::MethodToStr(metrics.method), metrics.path,
                            metrics.status, metrics.userAgent, metrics.bytesIn, metrics.reusedConnection ? 1 : 0));
   };
+}
+
+// Limits the writes of the server on the connection from now on: each accepts at most 'maxBytesPerWrite' bytes, and one
+// in 'eagainAfterEveryNWrites' would block (0 for no limit).
+void LimitWrites(test::ConnectionLoopback& loop, std::size_t maxBytesPerWrite, uint32_t eagainAfterEveryNWrites) {
+  test::FaultPolicy& policy = loop.state().transport.get<test::TestTransport>()->faultPolicy();
+  policy.maxBytesPerWrite = maxBytesPerWrite;
+  policy.eagainAfterEveryNWrites = eagainAfterEveryNWrites;
+}
+
+// Flushes the output of the connection until it is written, as on the writable events of its socket.
+void FlushAll(test::ConnectionLoopback& loop) {
+  ConnectionStorage& connections = loop.ctx.connections;
+  for (auto it = connections.begin(); it != connections.end(); ++it) {
+    while (*it && connections.connectionState(it).hasPendingOutput()) {
+      loop.ctx.io.flushOutbound(it);
+    }
+  }
+}
+
+// The data written by StreamRouter(): with their framing, chunks of a few bytes, of 4096 and 4097 bytes, and more.
+constexpr std::size_t kStreamedSizes[]{1U, 5U, 4089U, 4090U, 10000U};
+
+// "/chunked" (with a trailer) and "/fixed" stream kStreamedSizes, "/plain" answers a small response.
+Router StreamRouter() {
+  Router router;
+  router.setPath(http::Method::GET, "/plain", [](const HttpRequestView& req) { return req.makeResponse("plain"); });
+  const auto writeAll = [](HttpResponseWriter& writer) {
+    char ch = 'a';
+    for (const std::size_t size : kStreamedSizes) {
+      EXPECT_TRUE(writer.writeBody(std::string(size, ch)));
+      ++ch;
+    }
+  };
+  router.setPath(http::Method::GET, "/chunked", [writeAll](const HttpRequestView&, HttpResponseWriter& writer) {
+    writeAll(writer);
+    writer.trailerAddLine("x-trailer", "value");
+    writer.end();
+  });
+  router.setPath(http::Method::GET, "/fixed", [writeAll](const HttpRequestView&, HttpResponseWriter& writer) {
+    writer.contentLength(std::accumulate(std::begin(kStreamedSizes), std::end(kStreamedSizes), std::size_t{0}));
+    writeAll(writer);
+    writer.end();
+  });
+  return router;
+}
+
+std::string StreamedBody(bool chunked) {
+  std::string body;
+  char ch = 'a';
+  for (const std::size_t size : kStreamedSizes) {
+    if (chunked) {
+      char sizeLine[16];
+      body.append(sizeLine, ToLowerHex(size, sizeLine)).append("\r\n");
+    }
+    body.append(size, ch).append(chunked ? "\r\n" : "");
+    ++ch;
+  }
+  return body.append(chunked ? "0\r\nx-trailer: value\r\n\r\n" : "");
 }
 
 constexpr std::string_view kChunkedHead = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
@@ -161,6 +234,193 @@ TEST(Http1PipelineTest, BodyReadTimeoutIsRecordedWithItsRequest) {
   loop.ctx.maintenance.sweepIdleConnections();
   EXPECT_TRUE(loop.takeOutput().contains("HTTP/1.1 408"));
   EXPECT_EQ(recorded, "GET /first 200 agent= in=0 reused=0\nPOST /stalled 408 agent=ua in=0 reused=1\n");
+}
+
+// The written data are borrowed: only the bytes that the socket does not take at once are copied.
+TEST(Http1PipelineTest, StreamedResponseIsTheSameWhateverTheWrites) {
+  static constexpr struct {
+    std::string_view input;
+    bool chunked;
+  } kCases[]{
+      {"GET /chunked HTTP/1.1\r\nHost: x\r\n\r\n", true},
+      {"GET /fixed HTTP/1.1\r\nHost: x\r\n\r\n", false},
+      // Delimited by the close of the connection.
+      {"GET /chunked HTTP/1.0\r\n\r\n", false},
+      // Behind the response of the previous request, not written yet.
+      {"GET /plain HTTP/1.1\r\nHost: x\r\n\r\nGET /chunked HTTP/1.1\r\nHost: x\r\n\r\n", true},
+  };
+  for (const auto& [input, chunked] : kCases) {
+    SCOPED_TRACE(input);
+    test::ConnectionLoopback reference(HttpServerConfig{}, StreamRouter());
+    reference.feed(input);
+    const std::string expected = reference.takeOutput();
+    EXPECT_TRUE(expected.ends_with("\r\n\r\n" + StreamedBody(chunked)));
+
+    for (const std::size_t maxBytesPerWrite : {1U, 7U, 4095U, 5000U, 0U}) {
+      for (const uint32_t eagainAfterEveryNWrites : {0U, 2U, 3U, 7U}) {
+        test::ConnectionLoopback loop(HttpServerConfig{}, StreamRouter());
+        LimitWrites(loop, maxBytesPerWrite, eagainAfterEveryNWrites);
+        loop.feed(input);
+        FlushAll(loop);
+        EXPECT_TRUE(loop.takeOutput() == expected) << maxBytesPerWrite << ", " << eagainAfterEveryNWrites;
+      }
+    }
+  }
+}
+
+// The rest of a write that fills the socket is only tried once more, after the writable event is awaited.
+TEST(Http1PipelineTest, StreamedWriteFillingTheSocketIsRetriedOnce) {
+  static constexpr std::size_t kMaxBytesPerWrite = 100;
+  const std::string body(5000, 'b');
+  test::ConnectionLoopback* pLoop = nullptr;
+  bool served = false;
+  Router router;
+  router.setDefault([&](const HttpRequestView&, HttpResponseWriter& writer) {
+    writer.contentLength(1U + body.size());
+    EXPECT_TRUE(writer.writeBody("a"));
+
+    const test::TestTransport& transport = *pLoop->state().transport.get<test::TestTransport>();
+    const auto& stats = pLoop->ctx.stats;
+    const uint32_t nbWrites = transport.writeCallCount();
+    const uint64_t bytesQueued = stats.totalBytesQueued.load();
+    const uint64_t bytesWritten = stats.totalBytesWrittenImmediate.load();
+    // The next write is partial, the one after it would block.
+    LimitWrites(*pLoop, kMaxBytesPerWrite, nbWrites + 2U);
+    EXPECT_TRUE(writer.writeBody(body));
+    EXPECT_EQ(transport.writeCallCount(), nbWrites + 2U);
+    EXPECT_TRUE(pLoop->state().waitingWritable);
+    EXPECT_EQ(pLoop->state().bufferedOutputBytes(), body.size() - kMaxBytesPerWrite);
+    EXPECT_EQ(stats.totalBytesQueued.load() - bytesQueued, body.size());
+    EXPECT_EQ(stats.totalBytesWrittenImmediate.load() - bytesWritten, kMaxBytesPerWrite);
+    EXPECT_EQ(stats.maxConnectionOutboundBuffer.load(), body.size() - kMaxBytesPerWrite);
+
+    LimitWrites(*pLoop, 0, 0);
+    writer.end();
+    served = true;
+  });
+  test::ConnectionLoopback loop(HttpServerConfig{}, std::move(router));
+  pLoop = &loop;
+  loop.feed("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+  EXPECT_TRUE(served);
+  FlushAll(loop);
+  EXPECT_TRUE(loop.takeOutput().ends_with("\r\n\r\na" + body));
+  EXPECT_FALSE(loop.state().waitingWritable);
+}
+
+TEST(Http1PipelineTest, StreamedResponseFailsOnceItsConnectionIsReset) {
+  test::ConnectionLoopback* pLoop = nullptr;
+  bool served = false;
+  Router router;
+  router.setDefault([&](const HttpRequestView&, HttpResponseWriter& writer) {
+    EXPECT_TRUE(writer.writeBody("first"));
+    pLoop->state().transport.get<test::TestTransport>()->faultPolicy().resetOnNextWrite = true;
+    EXPECT_FALSE(writer.writeBody("second"));
+    EXPECT_TRUE(writer.failed());
+    served = true;
+  });
+  test::ConnectionLoopback loop(HttpServerConfig{}, std::move(router));
+  pLoop = &loop;
+  loop.feed("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+  EXPECT_TRUE(served);
+  EXPECT_TRUE(loop.takeOutput().ends_with("\r\n\r\n5\r\nfirst\r\n"));
+  EXPECT_TRUE(loop.closed());
+}
+
+#if AERONET_WANT_MALLOC_OVERRIDES
+// The rest of a chunk written in part cannot be kept: what the handler writes next would be read as this rest.
+TEST(Http1PipelineTest, StreamedResponseFailsIfTheRestOfAChunkCannotBeCopied) {
+  for (const std::string_view version : {"HTTP/1.1", "HTTP/1.0"}) {
+    SCOPED_TRACE(version);
+    test::ConnectionLoopback* pLoop = nullptr;
+    bool served = false;
+    Router router;
+    router.setDefault([&](const HttpRequestView&, HttpResponseWriter& writer) {
+      EXPECT_TRUE(writer.writeBody("first"));
+      const std::string second(5000, 's');
+      LimitWrites(*pLoop, 100, 0);
+      test::FailMallocsOfAtLeast(second.size() / 2U);
+      EXPECT_THROW(writer.writeBody(second), std::bad_alloc);
+      test::ResetToSysMalloc();
+      LimitWrites(*pLoop, 0, 0);
+      EXPECT_TRUE(writer.failed());
+      EXPECT_FALSE(writer.writeBody("third"));
+      served = true;
+    });
+    test::ConnectionLoopback loop(HttpServerConfig{}, std::move(router));
+    pLoop = &loop;
+    loop.feed(Format("GET / {}\r\nHost: x\r\n\r\n", version));
+    EXPECT_TRUE(served);
+    EXPECT_TRUE(loop.takeOutput().ends_with(std::string(90, 's')));
+    EXPECT_TRUE(loop.closed());
+  }
+}
+#endif
+
+TEST(Http1PipelineTest, ResponseBuffersAreRecycled) {
+  test::ConnectionLoopback* pLoop = nullptr;
+  Router router;
+  router.setDefault([&pLoop](const HttpRequestView& req) {
+    const std::string body(req.queryParamInt<std::size_t>("size").value(), 'b');
+    HttpResponse resp = req.makeResponse(std::string_view(body));
+    if (pLoop->ctx.sharedBuffers.response.capacity() != 0) {
+      resp.header("x-new-buffer", "1");
+    }
+    return resp;
+  });
+  test::ConnectionLoopback loop(HttpServerConfig{}, std::move(router));
+  pLoop = &loop;
+  const auto serve = [&loop](std::initializer_list<std::size_t> sizes) {
+    std::string input;
+    for (const std::size_t size : sizes) {
+      input.append(Format("GET /?size={} HTTP/1.1\r\nHost: x\r\n\r\n", size));
+    }
+    loop.feed(input);
+    FlushAll(loop);
+    const std::string output = loop.takeOutput();
+    std::size_t pos = 0;
+    for (const std::size_t size : sizes) {
+      pos = output.find("\r\n\r\n" + std::string(size, 'b'), pos);
+      EXPECT_NE(pos, std::string::npos) << size;
+      pos += pos == std::string::npos ? 0U : 4U + size;
+    }
+    EXPECT_EQ(pos, output.size());
+    return output;
+  };
+  const RawChars& recycled = loop.ctx.sharedBuffers.response;
+
+  serve({1000});
+  const std::size_t capacity = recycled.capacity();
+  EXPECT_GE(capacity, 1000U);
+  EXPECT_TRUE(recycled.empty());
+  // Taken by the next responses, then given back.
+  const char* pBuffer = recycled.data();
+  EXPECT_FALSE(serve({10}).contains("x-new-buffer"));
+  EXPECT_FALSE(serve({900}).contains("x-new-buffer"));
+  EXPECT_EQ(recycled.data(), pBuffer);
+  EXPECT_EQ(recycled.capacity(), capacity);
+  // Too small for this one, which gives a larger one.
+  EXPECT_TRUE(serve({2000}).contains("x-new-buffer"));
+  EXPECT_GE(recycled.capacity(), 2000U);
+  // Pipelined: copied in the output of the first one, or queued on their own.
+  serve({10, 20, 30, 40});
+  EXPECT_GT(recycled.capacity(), 0U);
+  serve({5000, 10, 5000, 10});
+  // The buffer of a large response is not kept.
+  serve({2000});
+  serve({2 * ConnectionState::kMaxIdleBufferCapacity});
+  EXPECT_LE(recycled.capacity(), ConnectionState::kMaxIdleBufferCapacity);
+  // Queued: its buffer is not free.
+  LimitWrites(loop, 100, 2);
+  serve({3000});
+  serve({10, 3000, 10});
+
+  // Halved by the maintenance, as the other buffers of the event loop.
+  LimitWrites(loop, 0, 0);
+  serve({3000});
+  const std::size_t largeCapacity = recycled.capacity();
+  EXPECT_GE(largeCapacity, 3000U);
+  loop.ctx.sharedBuffers.shrink_to_fit();
+  EXPECT_EQ(recycled.capacity(), largeCapacity / 2U);
 }
 
 }  // namespace aeronet::internal

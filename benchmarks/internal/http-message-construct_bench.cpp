@@ -39,11 +39,12 @@ constexpr std::string_view kServerGlobalHeaders = "server: aeronet\r\n";
 class HttpResponseTest {
  public:
   static HttpResponse MakeResponse(std::string_view body) {
-    return {0, http::StatusCodeOK, kServerGlobalHeaders, body, http::ContentTypeTextPlain, PreparedOptions()};
+    return {nullptr, 0, http::StatusCodeOK, kServerGlobalHeaders, body, http::ContentTypeTextPlain, PreparedOptions()};
   }
 
   static HttpResponse MakeResponse(std::string&& body) {
-    return {0,
+    return {nullptr,
+            0,
             http::StatusCodeOK,
             kServerGlobalHeaders,
             HttpPayload(std::move(body)),
@@ -63,7 +64,7 @@ class HttpResponseTest {
                                   http::ContentTypeTextPlain)) {
       opts.setVaryAcceptEncodingListed();
     }
-    return {0, http::StatusCodeOK, kServerGlobalHeaders, body, http::ContentTypeTextPlain, opts};
+    return {nullptr, 0, http::StatusCodeOK, kServerGlobalHeaders, body, http::ContentTypeTextPlain, opts};
   }
 #endif
 

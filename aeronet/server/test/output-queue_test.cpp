@@ -62,6 +62,18 @@ TEST(OutputQueueTest, LargeEntriesAreMovedInAndPoppedInOrder) {
   EXPECT_EQ(queue.bytes(), 0U);
 }
 
+TEST(OutputQueueTest, MergedDataKeepsItsBuffer) {
+  OutputQueue queue;
+  HttpMessageData first = test::MakeMessageData(100, 'a');
+  HttpMessageData second = test::MakeMessageData(200, 'b');
+  EXPECT_FALSE(queue.push(std::move(first)));
+  EXPECT_TRUE(queue.push(std::move(second)));
+  // NOLINTBEGIN(bugprone-use-after-move): see push()
+  EXPECT_EQ(first.releaseBuffer().capacity(), 0U);
+  EXPECT_GE(second.releaseBuffer().capacity(), 200U);
+  // NOLINTEND(bugprone-use-after-move)
+}
+
 TEST(OutputQueueTest, SmallDataIsMergedIntoTheLastEntry) {
   OutputQueue queue;
   EXPECT_FALSE(queue.push(test::MakeMessageData(100, 'a')));

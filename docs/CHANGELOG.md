@@ -128,6 +128,9 @@ Found by the new fuzz tests, and by a review of their fixes.
 - **Hash maps of amc 2.9.0** instead of the vendored `bytell_hash_map`: about 5% less server CPU per HTTP/2 request and 11 to 14% per HTTP/1.1 request of 50 headers. An idle HTTP/2 connection takes 0.5 to 2.9 KB less memory, an idle HTTP/1.1 one up to 0.9 KB more after a request of 50 headers.
 - **HTTP/1.1 responses stored in a single buffer are encrypted in place** over user-space TLS, instead of being copied into a record first: about 7% less time to encrypt and write a response of 16 KB, no measurable change up to 4 KB. See [TLS record I/O](protocols/tls.md#tls-record-io).
 - **Query strings are decoded in linear time**: many percent-encoded parameters took quadratic time. 1.3 to 1.5 times faster for a few escaped parameters, 5 to 6 times for 256. See [Query parameters](guides/requests.md#query-parameters).
+- **HTTP/1.1 request heads take about 30% less CPU time to parse** with the headers of a browser or an API client, 37% with a long target.
+- **`makeResponse()` reuses the buffer of a sent HTTP/1.1 response** instead of allocating: about 10% less CPU time in user space for a response built header by header, no measurable change for a tiny one.
+- **HTTP/1.1 streamed responses are written from the data of the handler**, without copying it first: 17% more requests per second (loopback) with writes of 256 KiB, up to 4% with smaller ones. See [How it works](guides/streaming-responses.md#how-it-works).
 
 ### Others
 

@@ -93,9 +93,10 @@ class HttpMessageData {
     _offsetBitmap += sz;
   }
 
-  // Appends the message bytes and the payload of 'other' (whose offset is ignored). The storage grows exponentially:
-  // a connection output can receive many small appends (see OutputQueue).
-  void append(HttpMessageData other) {
+  // Appends the message bytes and the payload of 'other' (whose offset is ignored), leaving it its buffer, to release
+  // (see releaseBuffer()). The storage grows exponentially: a connection output can receive many small appends (see
+  // OutputQueue).
+  void append(HttpMessageData&& other) {
     const std::string_view otherMsg(other._buf.data(), other.messageSize());
     if (hasPayload()) {
       // Our payload is already set: other's data can only be appended to it.
@@ -131,6 +132,12 @@ class HttpMessageData {
     destroyPayload();
     _buf.clear();
     _offsetBitmap = 0;
+  }
+
+  // Clears this data, and returns its empty buffer for another use.
+  [[nodiscard]] RawChars releaseBuffer() noexcept {
+    clear();
+    return std::move(_buf);
   }
 
   // The payload lives in the heap buffer: moving this object around does not move it.

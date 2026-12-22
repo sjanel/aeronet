@@ -281,7 +281,7 @@ A work function runs on its own thread, concurrently with the event loop and wit
 | Read the body obtained with `co_await req.bodyAwaitable()` **before** calling `deferWork()` | Yes |
 | Read or write local variables of the coroutine (captured by reference) | Yes: the coroutine is suspended until the work completes |
 | Call `req.body()`, `readBody()`, `hasMoreBody()`, `trailers()`, or await anything on the request | No: await the body in the coroutine first, then pass it to the work. The server does not modify the request while the work runs: a body received meanwhile only becomes readable once it ends |
-| Call `req.makeResponse()` | No: the response may use the compression state of the event loop thread. Call it in the coroutine, after `co_await` |
+| Call `req.makeResponse()` | No: the response uses the compression state and a recycled buffer of the event loop thread. Call it in the coroutine, after `co_await` |
 | Build a plain `HttpResponse` | Yes: it uses no state of the event loop |
 | Use application state shared with other requests | Only with synchronization (mutex, atomics, thread-safe pool) |
 | Use the router, the server, or `HttpServerConfig` | No |

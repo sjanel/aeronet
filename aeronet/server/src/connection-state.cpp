@@ -49,8 +49,8 @@
 namespace aeronet {
 
 void ConnectionState::initializeStateNewConnection(const HttpServerConfig& config, const sockaddr_storage& peerAddress,
-                                                   CompressionState& compressionState) {
-  request.init(config, compressionState);
+                                                   CompressionState& compressionState, RawChars& recycledBuffer) {
+  request.init(config, compressionState, &recycledBuffer);
   const bool isIpAddress = peerAddress.ss_family == AF_INET || peerAddress.ss_family == AF_INET6;
   if (isIpAddress) {
     clientAddressLength =

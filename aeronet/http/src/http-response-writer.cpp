@@ -37,7 +37,7 @@ HttpResponseWriter::HttpResponseWriter(IWriterTransport& transport, const HttpRe
       _noContent(request.method() == http::Method::HEAD),
       _encoding(encoding),
       // 64UL for Transfer-Encoding: chunked, Content-Length and other headers
-      _fixedResponse(64UL, http::StatusCodeOK, globalHeadersStr, std::string_view{}, std::string_view{}, opts),
+      _fixedResponse(nullptr, 64UL, http::StatusCodeOK, globalHeadersStr, std::string_view{}, std::string_view{}, opts),
       _declaredLength(IWriterTransport::kNoDeclaredLength),
       _pCompressionConfig(&compressionConfig),
       _pCompressionState(&compressionState) {
@@ -316,11 +316,13 @@ bool HttpResponseWriter::writeBody(std::string_view data) {
     }
     _declaredLength -= data.size();
   }
+  // Also failed if the transport throws: part of the data may be written, the next one cannot follow it.
+  _state = State::Failed;
   if (!_transport->emitData(data)) {
-    _state = State::Failed;
     log::error("Streaming: failed emitting data {} size={}", _transport->logId(), data.size());
     return false;
   }
+  _state = State::HeadersSent;
   return true;
 }
 
@@ -388,6 +390,8 @@ void HttpResponseWriter::end() {
     return;
   }
 
+  // Failed until the end is emitted, also if something throws (see writeBody()).
+  _state = State::Failed;
   if (_activeEncoderCtx != nullptr && !_noContent) {
     // encoders may need several calls to end() to flush all remaining data. We loop until they indicate completion.
     // A call after one that filled its room gets as much room as already written (see
@@ -399,7 +403,6 @@ void HttpResponseWriter::end() {
       const std::size_t givenRoom = _compressedBuffer.availableCapacity();
       const auto result = _activeEncoderCtx->end(givenRoom, _compressedBuffer.end());
       if (result.hasError()) [[unlikely]] {
-        _state = State::Failed;
         return;
       }
       const auto written = result.writtenIfNoError();
@@ -412,13 +415,11 @@ void HttpResponseWriter::end() {
       }
     }
     if (!_compressedBuffer.empty() && !_transport->emitData(_compressedBuffer)) {
-      _state = State::Failed;
       return;
     }
   } else if (!_noContent && !_preCompressBuffer.empty()) {
     // Identity path; emit headers now (they may not have been sent yet due to delayed strategy) then flush buffered.
     if (!_transport->emitData(_preCompressBuffer)) {
-      _state = State::Failed;
       return;
     }
     _preCompressBuffer.clear();
@@ -430,12 +431,10 @@ void HttpResponseWriter::end() {
     // stream reset (HTTP/2): the client knows that the response is incomplete.
     log::error("Streaming: body ended {} bytes short of the declared Content-Length {}", _declaredLength,
                _transport->logId());
-    _state = State::Failed;
     return;
   }
 
   if (!_transport->emitEnd(std::move(_trailers))) {
-    _state = State::Failed;
     log::error("Streaming: failed emitting end {}", _transport->logId());
     return;
   }
