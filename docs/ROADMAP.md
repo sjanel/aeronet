@@ -192,8 +192,6 @@ Goals: reduce duplicated code, split oversized multi-responsibility functions, a
 
 | Module | Target | Debt and performance-safe fix |
 | --- | --- | --- |
-| `tech` | `url-decode.cpp` (`DecodeInPlaceImpl`, `DecodeQueryParamsInPlace`) | Nesting depth 5 + duplicated key/value `memmove` shifts (O(N^2) on escaped queries): flatten `DecodeInPlaceImpl` with a separate `out` cursor and stream keys/values in a single pass (perf-positive). |
-| `tech` | `glaze-chrono-durations-adapters.hpp` | ~75 LOC across 8 `milliseconds`/`seconds` x `JSON`/`YAML` specializations (plus dead `start` save): collapse with `ChronoDuration` concept and `template <uint32_t Format, ChronoDuration D>`. |
 | `sys` | `socket-ops.cpp`, `event-fd.cpp`, `timer-fd.cpp` | ~34 LOC duplicated in `IsConnectionStale`/`IsPeerClosed` -> share `ProbeSocket(fd, staleOnReadableData)`; ~45 LOC duplicated non-Linux wakeup pipe/socket-pair -> compose `EventFd` in `TimerFd` or share wakeup-pair helpers. |
 | `sys` | `transport.hpp` (`OperationsFor`), `transport.cpp` (`socketWrite(span)`), `base-fd.cpp` (`close()`) | Extract static backend thunks from 91-LOC `OperationsFor`; isolate 5 `#ifdef` blocks in 102-LOC `socketWrite(span)` into inline `IoVec` helpers; move `while (true)` into POSIX branch of `BaseFd::close()` with early return and Windows `switch (_kind)`. |
 | `tls` | `tls-context.cpp` (`TlsContext::TlsContext()`) | 152 LOC (cog 54) + ~35 LOC duplicated between default and SNI `SSL_CTX`: extract `configureSslCtx()`, `attachOcspStaple()`, `attachKeyLogWriter()`, `initAlpn()`, `initTicketStore()`, `initSniRoutes()`. |

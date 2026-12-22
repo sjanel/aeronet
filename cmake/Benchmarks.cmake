@@ -128,6 +128,7 @@ set(AERONET_BENCH_INTERNAL_RAW_BYTES_GROWTH ${AERONET_BENCH_ROOT}/internal/raw-b
 set(AERONET_BENCH_INTERNAL_DATE_HEADER_CACHE ${AERONET_BENCH_ROOT}/internal/date-header-cache_bench.cpp)
 set(AERONET_BENCH_INTERNAL_RESERVED_HEADER_CHECK ${AERONET_BENCH_ROOT}/internal/reserved-header-check_bench.cpp)
 set(AERONET_BENCH_INTERNAL_URI_HOST ${AERONET_BENCH_ROOT}/internal/uri-host_bench.cpp)
+set(AERONET_BENCH_INTERNAL_URL_DECODE ${AERONET_BENCH_ROOT}/internal/url-decode_bench.cpp)
 set(AERONET_BENCH_INTERNAL_ZEROCOPY ${AERONET_BENCH_ROOT}/internal/zerocopy_bench.cpp)
 set(AERONET_BENCH_INTERNAL_TRANSPORT_DISPATCH ${AERONET_BENCH_ROOT}/internal/transport-dispatch_bench.cpp)
 
@@ -281,6 +282,10 @@ endif()
 AeronetAddProjectBenchmark(reserved-header-check_bench ${AERONET_BENCH_INTERNAL_RESERVED_HEADER_CHECK} LIBRARIES aeronet_objects FOLDER "benchmarks/internal")
 
 AeronetAddProjectBenchmark(uri-host_bench ${AERONET_BENCH_INTERNAL_URI_HOST} LIBRARIES aeronet_objects FOLDER "benchmarks/internal")
+
+AeronetAddProjectBenchmark(url-decode_bench ${AERONET_BENCH_INTERNAL_URL_DECODE}
+                           LIBRARIES aeronet_tech
+                           FOLDER "benchmarks/internal")
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND AERONET_ENABLE_HTTP_SERVER)
   AeronetAddProjectBenchmark(zerocopy_bench ${AERONET_BENCH_INTERNAL_ZEROCOPY}

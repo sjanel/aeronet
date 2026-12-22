@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <string>
 #include <string_view>
@@ -179,6 +180,70 @@ TEST(UrlEncodeDecode, QueryParamsDoNotDecodeSeparatorBytes) {
   expected.append("c%1f");
   expected.push_back(url::kNewKeyValueSep);
   expected.append("+%00");
+  EXPECT_EQ(std::string_view(inputStr.data(), last), expected);
+}
+
+// Decodes 'input' as query parameters, with '=' and '&' as delimiters of the decoded keys and values.
+TEST(UrlEncodeDecode, QueryParamsInPlace) {
+  struct Case {
+    std::string_view input;
+    std::string_view expected;
+  };
+  static constexpr Case kCases[]{
+      {"", ""},
+      {"a", "a"},
+      {"a=", "a="},
+      {"=a", "=a"},
+      {"=", "="},
+      {"&", "&"},
+      {"a=1&", "a=1&"},
+      {"&&a=1&&b", "&&a=1&&b"},
+      {"a=1&b=2", "a=1&b=2"},
+      // '+' is a space in the values only
+      {"a+b=c+d&e+f", "a+b=c d&e+f"},
+      // both the key and the value shrink, and shift the next pairs
+      {"%61%62=%63+%64&%65=%66&g", "ab=c d&e=f&g"},
+      // a truncated sequence does not extend over a delimiter
+      {"a%=1&b%4=2&c=%&d=%4&e%", "a%=1&b%4=2&c=%&d=%4&e%"},
+      {"%zz=%4g&%41=%zz", "%zz=%4g&A=%zz"},
+  };
+  for (const auto& [input, expected] : kCases) {
+    RawChars inputStr(input);
+    const char* last = url::DecodeQueryParamsInPlace(inputStr.begin(), inputStr.end());
+    std::string decoded(std::string_view(inputStr.data(), last));
+    std::ranges::replace(decoded, url::kNewKeyValueSep, '=');
+    std::ranges::replace(decoded, url::kNewPairSep, '&');
+    EXPECT_EQ(decoded, expected) << input;
+  }
+}
+
+// Only the first '=' of a pair is a delimiter, and a decoded '=' or '&' is not one.
+TEST(UrlEncodeDecode, QueryParamsDelimitersInValues) {
+  RawChars inputStr("a=b=c&d%3De=%26");
+  const char* last = url::DecodeQueryParamsInPlace(inputStr.begin(), inputStr.end());
+  std::string expected("a");
+  expected.push_back(url::kNewKeyValueSep);
+  expected.append("b=c");
+  expected.push_back(url::kNewPairSep);
+  expected.append("d=e");
+  expected.push_back(url::kNewKeyValueSep);
+  expected.push_back('&');
+  EXPECT_EQ(std::string_view(inputStr.data(), last), expected);
+}
+
+TEST(UrlEncodeDecode, QueryParamsManyEscapedPairs) {
+  std::string input;
+  std::string expected;
+  for (int pairPos = 0; pairPos < 2000; ++pairPos) {
+    const std::string number = std::to_string(pairPos);
+    input.append("k%5B").append(number).append("%5D=v+").append(number).append("%21&");
+    expected.append("k[").append(number).append("]");
+    expected.push_back(url::kNewKeyValueSep);
+    expected.append("v ").append(number).append("!");
+    expected.push_back(url::kNewPairSep);
+  }
+  RawChars inputStr(input);
+  const char* last = url::DecodeQueryParamsInPlace(inputStr.begin(), inputStr.end());
   EXPECT_EQ(std::string_view(inputStr.data(), last), expected);
 }
 

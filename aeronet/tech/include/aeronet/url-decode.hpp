@@ -18,6 +18,6 @@ inline constexpr char kNewPairSep = '\0';
 // Do not decode percent encoded chars if it would result in an error.
 // Returns pointer to the new logical end of queryParams.
 // We use the application/x-www-form-urlencoded format here: + are converted into spaces for values
-char* DecodeQueryParamsInPlace(char* first, char* last);
+char* DecodeQueryParamsInPlace(char* first, const char* last);
 
 }  // namespace aeronet::url

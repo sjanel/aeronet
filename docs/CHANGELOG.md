@@ -114,12 +114,14 @@ Found by the new fuzz tests, and by a review of their fixes.
 - **HTTP client: an `http` URL can no longer evict the `Secure` cookies of a domain by setting many cookies**: the non-secure cookies of a full domain are evicted first (RFC 6265bis §5.7). See [Cookies](modules/http-client.md#cookies).
 - **HTTP client: the cookie jar follows RFC 6265bis**: a `SameSite=None` cookie without `Secure` is refused, an empty last `Domain` attribute makes the cookie host-only, and an expired cookie not removed yet no longer prevents an `http` URL or a script from setting one of its name. `CookieJar` throws `std::invalid_argument` for the URLs that `HttpClient` refuses. See [Cookies](modules/http-client.md#cookies).
 - **HTTP client: a cookie whose replacement fails to allocate stays as it was** in the cookie jar, instead of being left corrupted.
+- **A malformed duration string in a configuration file (`"5s` without its closing quote) reports the syntax error**, instead of an unrelated invalid duration, or of an assertion failure in Debug builds.
 
 ### Performance
 
 - **`deferWork()` runs on a thread pool** instead of starting a thread per call: about 2 µs of event loop time per call instead of 10 to 15, and no allocation. 2.3 to 3.9 times more requests per second on a trivial deferred handler, 1.9 to 2.3 times with 1 ms of blocking on one core. Threads start on demand, are reused (`thread_local` values persist) and stop after `threadPool.idleThreadTimeout` (10 s) without work. Past `threadPool.maxQueuedTasks` waiting functions (no limit by default), `co_await` throws `std::system_error` (`std::errc::resource_unavailable_try_again`), to answer `503`. See [Performance](guides/async-handlers.md#performance).
 - **Hash maps of amc 2.9.0** instead of the vendored `bytell_hash_map`: about 5% less server CPU per HTTP/2 request and 11 to 14% per HTTP/1.1 request of 50 headers. An idle HTTP/2 connection takes 0.5 to 2.9 KB less memory, an idle HTTP/1.1 one up to 0.9 KB more after a request of 50 headers.
 - **HTTP/1.1 responses stored in a single buffer are encrypted in place** over user-space TLS, instead of being copied into a record first: about 7% less time to encrypt and write a response of 16 KB, no measurable change up to 4 KB. See [TLS record I/O](protocols/tls.md#tls-record-io).
+- **Query strings are decoded in linear time**: many percent-encoded parameters took quadratic time. 1.3 to 1.5 times faster for a few escaped parameters, 5 to 6 times for 256. See [Query parameters](guides/requests.md#query-parameters).
 
 ### Others
 
