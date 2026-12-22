@@ -70,7 +70,7 @@ ConnectionLoopback::ConnectionLoopback(HttpServerConfig config, Router router)
   _fd = serverFd;
   ConnectionState& state = ctx.connections.connectionState(cnxIt);
   // No client address: the peer of a local socket pair.
-  state.initializeStateNewConnection(ctx.config, sockaddr_storage{}, ctx.compressionState);
+  state.initializeStateNewConnection(ctx.config, sockaddr_storage{}, ctx.compressionState, ctx.sharedBuffers.response);
   state.transport = Transport(std::make_unique<TestTransport>(_pipe));
 #ifdef AERONET_LINUX
   // Not a plain socket.

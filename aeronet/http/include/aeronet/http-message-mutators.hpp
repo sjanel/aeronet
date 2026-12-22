@@ -14,6 +14,7 @@
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-message.hpp"
 #include "aeronet/lower-ascii-key.hpp"
+#include "aeronet/raw-chars.hpp"
 
 namespace aeronet {
 
@@ -626,6 +627,9 @@ class HttpMessageMutators : public HttpMessage {
   friend Derived;
 
   HttpMessageMutators(std::size_t dataCapacity, Options opts) : HttpMessage(dataCapacity, opts) {}
+
+  HttpMessageMutators(RawChars* pRecycledBuffer, std::size_t dataCapacity, Options opts)
+      : HttpMessage(pRecycledBuffer, dataCapacity, opts) {}
 
   explicit constexpr HttpMessageMutators(Check check) noexcept : HttpMessage(check) {}
 

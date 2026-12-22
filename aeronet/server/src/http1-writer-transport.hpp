@@ -3,7 +3,6 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <span>
 #include <string_view>
@@ -14,7 +13,6 @@
 #include "aeronet/cors-policy.hpp"
 #include "aeronet/decimal-writer.hpp"
 #include "aeronet/http-constants.hpp"
-#include "aeronet/http-message-data.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request-dispatch.hpp"
 #include "aeronet/http-request-view.hpp"
@@ -110,24 +108,14 @@ class Http1WriterTransport final : public IWriterTransport {
   bool emitData(std::string_view data) override {
     assert(!data.empty());
 
-    if (_chunked) {
-      // Format: hex-size\r\ndata\r\n
-      const auto nbDigitsHex = HexDigits(data.size());
-      const auto totalSize = nbDigitsHex + http::CRLF.size() + data.size() + http::CRLF.size();
-
-      RawChars chunkBuffer(totalSize);
-      char* pData = ToLowerHex(data.size(), chunkBuffer.data());
-
-      pData = AppendFixed<http::CRLF>(pData);
-
-      pData = Append(data, pData);
-
-      CopyFixed<http::CRLF>(pData);
-      chunkBuffer.setSize(totalSize);
-
-      return enqueue(HttpMessageData(std::move(chunkBuffer)));
+    if (!_chunked) {
+      return enqueue({&data, 1U});
     }
-    return enqueue(HttpMessageData(RawChars(data)));
+    // Format: hex-size\r\ndata\r\n
+    char sizeLine[HexDigits(std::numeric_limits<std::size_t>::max()) + http::CRLF.size()];
+    const char* pSizeLineEnd = AppendFixed<http::CRLF>(ToLowerHex(data.size(), sizeLine));
+    const std::string_view buffers[]{{sizeLine, pSizeLineEnd}, data, http::CRLF};
+    return enqueue(buffers);
   }
 
   bool emitEnd(RawChars trailers) override {
@@ -139,26 +127,12 @@ class Http1WriterTransport final : public IWriterTransport {
     //   0\r\n
     //   [trailer-name: value\r\n]*
     //   \r\n
-    trailers.ensureAvailableCapacity(http::EndChunk.size());
     if (trailers.empty()) {
-      trailers.unchecked_append(http::EndChunk);
-    } else {
-      // trailers already contain header lines; prepend "0\r\n" and append final "\r\n"
-      // shift right to make space for "0\r\n"
-      std::memmove(trailers.data() + 1UL + http::CRLF.size(), trailers.data(), trailers.size());
-
-      static constexpr std::string_view kEndChunkPrefix = "0\r\n";
-
-      char* pData = trailers.data();
-
-      pData = AppendFixed<kEndChunkPrefix>(pData);
-      pData += trailers.size();
-      pData = AppendFixed<http::CRLF>(pData);
-
-      trailers.setEnd(pData);
+      return enqueue({&http::EndChunk, 1U});
     }
-
-    return enqueue(HttpMessageData(std::move(trailers)));
+    static constexpr std::string_view kLastChunkLine = "0\r\n";
+    const std::string_view buffers[]{kLastChunkLine, trailers, http::CRLF};
+    return enqueue(buffers);
   }
 
   [[nodiscard]] uint32_t logId() const override { return static_cast<uint32_t>(_fd); }
@@ -167,7 +141,7 @@ class Http1WriterTransport final : public IWriterTransport {
   [[nodiscard]] bool closeAnnounced() const noexcept { return _closeAnnounced; }
 
  private:
-  bool enqueue(HttpMessageData responseData) {
+  bool enqueue(std::span<const std::string_view> buffers) {
     auto cnxIt = _ctx.connections.iterator(_fd);
 #ifdef AERONET_WINDOWS
     if (cnxIt == _ctx.connections.end()) {
@@ -176,13 +150,15 @@ class Http1WriterTransport final : public IWriterTransport {
 #endif
       return false;
     }
-    return queue(cnxIt, std::move(responseData));
+    return queue(cnxIt, buffers);
   }
 
-  // Queues `data` of the response, returning false once the connection closes. Unlike a buffered response, a streamed
-  // one grows while it waits for the socket, its handler writing on: beyond maxOutboundBufferBytes, the connection
-  // closes once its output is written, and the next writes fail.
-  bool queue(internal::ConnectionStorage::ConnectionIt cnxIt, HttpMessageData data) {
+  // Queues `data` of the response (HttpMessageData, or the buffers borrowed from the handler), returning false once the
+  // connection closes. Unlike a buffered response, a streamed one grows while it waits for the socket, its handler
+  // writing on: beyond maxOutboundBufferBytes, the connection closes once its output is written, and the next writes
+  // fail.
+  template <class Data>
+  bool queue(internal::ConnectionStorage::ConnectionIt cnxIt, Data data) {
     _ctx.io.queueData(cnxIt, std::move(data));
     ConnectionState& state = _ctx.connections.connectionState(cnxIt);
     if (state.bufferedOutputBytes() > _ctx.config.maxOutboundBufferBytes) {

@@ -1,13 +1,12 @@
 #pragma once
 
 #include <algorithm>
-#include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <string_view>
 
 #include "aeronet/http-header-is-valid.hpp"
 #include "aeronet/is-header-whitespace.hpp"
+#include "aeronet/swar.hpp"
 
 namespace aeronet::http2 {
 
@@ -37,31 +36,8 @@ constexpr bool IsValidHTTP2HeaderValue(std::string_view value) noexcept {
     return std::ranges::all_of(value, isAllowed);
   }
   // NUL, CR and LF are all below 0x0E: testing 8 bytes at a time that none is below 0x0E settles almost every value.
-  // The test is exact for the word as a whole: a lane is wrongly marked only by the borrow of a lower lane below 0x0E.
   // The rare value with such a byte (an HTAB, which is allowed) is checked again byte per byte.
-  static constexpr uint64_t kLoBits = 0x0101010101010101ULL;
-  static constexpr uint64_t kHiBits = 0x8080808080808080ULL;
-  const auto bytesBelow0E = [](uint64_t word) { return (word - (kLoBits * 0x0EU)) & ~word & kHiBits; };
-  const char* pos = value.data();
-  const char* const end = pos + value.size();
-  uint64_t below = 0;
-  uint64_t word;
-  if (value.size() >= sizeof(word)) {
-    for (; end - pos > static_cast<std::ptrdiff_t>(sizeof(word)); pos += sizeof(word)) {
-      std::memcpy(&word, pos, sizeof(word));
-      below |= bytesBelow0E(word);
-    }
-    // The last word overlaps the previous one.
-    std::memcpy(&word, end - sizeof(word), sizeof(word));
-  } else {
-    // 4 to 7 bytes: two overlapping halves.
-    uint32_t low;
-    uint32_t high;
-    std::memcpy(&low, pos, sizeof(low));
-    std::memcpy(&high, end - sizeof(high), sizeof(high));
-    word = low | (static_cast<uint64_t>(high) << 32U);
-  }
-  below |= bytesBelow0E(word);
+  const uint64_t below = swar::OrOfWordMasks(value, [](uint64_t word) { return swar::BelowMask(word, 0x0EU); });
   return below == 0 || std::ranges::all_of(value, isAllowed);
 }
 

@@ -49,8 +49,9 @@ class OutputQueue {
 
   // Queues 'data' (not empty, offset 0): copied at the end of the last entry when CanMerge() allows it, unless that
   // entry is the first one and not 'frontAppendable' (zerocopy sends may read it), moved in otherwise.
-  // Returns true if it was copied at the end of the last entry, false if queued as a new entry.
-  bool push(HttpMessageData data, bool frontAppendable = true) {
+  // Returns true if it was copied at the end of the last entry (its buffer is then left to 'data'), false if queued as
+  // a new entry.
+  bool push(HttpMessageData&& data, bool frontAppendable = true) {
     assert(!data.empty());
     _bytes += data.remainingSize();
     if (!empty() && (frontAppendable || size() > 1) && CanMerge(_entries.back(), data)) {

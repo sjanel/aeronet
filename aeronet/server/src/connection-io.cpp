@@ -20,6 +20,7 @@
 #include "aeronet/internal/connection-storage.hpp"
 #include "aeronet/internal/server-context.hpp"
 #include "aeronet/log.hpp"
+#include "aeronet/memory-utils-sv.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/protocol-handler.hpp"
 #include "aeronet/raw-chars.hpp"
@@ -68,6 +69,24 @@ void NotifyWebSocketTransportClosing(IProtocolHandler& handler, NativeHandle fd)
   }
 }
 #endif
+
+// Several buffers of at most this size together are copied to be written as a single one: cheaper than a gather write.
+constexpr std::size_t kMaxCopiedWriteSize = 4096;
+
+// Copies the concatenation of 'buffers' to 'out', without its first 'nbSkipped' bytes. Returns the end of the copy.
+char* CopyBuffers(std::span<const std::string_view> buffers, std::size_t nbSkipped, char* out) {
+  for (const std::string_view buffer : buffers) {
+    const std::size_t nbBytes = std::min(nbSkipped, buffer.size());
+    nbSkipped -= nbBytes;
+    out = Append(buffer.substr(nbBytes), out);
+  }
+  return out;
+}
+
+// A single buffer is written directly, without setting up a gather write.
+TransportResult WriteBuffers(ConnectionState& state, std::span<const std::string_view> buffers) {
+  return buffers.size() == 1 ? state.transportWrite(buffers.front()) : state.transportWrite(buffers);
+}
 
 }  // namespace
 
@@ -133,8 +152,7 @@ TransportResult ConnectionIo::writeMessages(ConnectionIt cnxIt, std::span<const 
     }
   }
 #endif
-  // A single buffer is written directly, without setting up a gather write.
-  return buffers.size() == 1 ? state.transportWrite(buffers.front()) : state.transportWrite(buffers);
+  return WriteBuffers(state, buffers);
 }
 
 #ifdef AERONET_LINUX
@@ -159,6 +177,22 @@ void ConnectionIo::waitForResetZerocopyBuffers() {
   }
 }
 #endif
+
+void ConnectionIo::recycle(RawChars buffer) noexcept {
+  RawChars& recycled = _pCtx->sharedBuffers.response;
+  if (recycled.capacity() < buffer.capacity() && buffer.capacity() <= ConnectionState::kMaxIdleBufferCapacity) {
+    recycled.swap(buffer);
+  }
+}
+
+bool ConnectionIo::queueOutput(ConnectionState& state, HttpMessageData& data) {
+  const bool copied = state.queueOutput(std::move(data));
+  if (copied) {
+    // NOLINTNEXTLINE(bugprone-use-after-move): its buffer is left to it
+    recycle(data.releaseBuffer());
+  }
+  return copied;
+}
 
 void ConnectionIo::queueData(ConnectionIt cnxIt, HttpMessageData httpResponseData) {
   ServerContext& ctx = *_pCtx;
@@ -191,7 +225,7 @@ void ConnectionIo::queueData(ConnectionIt cnxIt, HttpMessageData httpResponseDat
   // has a file or would make the batch too large: the batch is then written along with it.
   if (&state == _pOutputBatch && pFilePayload == nullptr && !state.waitingWritable && !state.isSendingFile() &&
       state.bufferedOutputBytes() + bufferedSz <= kMaxBatchedOutputBytes) {
-    (void)state.queueOutput(std::move(httpResponseData));
+    (void)queueOutput(state, httpResponseData);
     ctx.stats.totalBytesQueued += static_cast<uint64_t>(bufferedSz);
     return;
   }
@@ -199,7 +233,7 @@ void ConnectionIo::queueData(ConnectionIt cnxIt, HttpMessageData httpResponseDat
   if (state.hasPendingOutputOrFile()) {
     // Previous output is queued: the output batched for the requests served before this one, or output waiting for the
     // socket to become writable. Queue this data (its file payload included) after it.
-    const bool merged = state.queueOutput(std::move(httpResponseData));
+    const bool merged = queueOutput(state, httpResponseData);
     ctx.stats.totalBytesQueued += static_cast<uint64_t>(bufferedSz + extraQueuedBytes);
     // The batched output is written first, with this data. While the socket is full (its writable event awaited), small
     // data merged into the waiting output leaves the write to that event: retrying it would most often fail, for each
@@ -229,8 +263,11 @@ void ConnectionIo::queueData(ConnectionIt cnxIt, HttpMessageData httpResponseDat
   if (written == bufferedSz) {
     // The head of its response written, the file is sent.
     const bool sendFile = pFilePayload != nullptr && state.attachFilePayload(std::move(*pFilePayload));
+    if (!zerocopySent) {
+      recycle(httpResponseData.releaseBuffer());
+    }
 #ifdef AERONET_LINUX
-    if (zerocopySent) {
+    else {
       state.retainZerocopyBuffer(std::move(httpResponseData));
     }
 #endif
@@ -241,11 +278,54 @@ void ConnectionIo::queueData(ConnectionIt cnxIt, HttpMessageData httpResponseDat
   }
   // Partial write: the rest of the response, its file included, waits for the socket.
   httpResponseData.addOffset(static_cast<std::size_t>(written));
+  queueUnwritten(cnxIt, std::move(httpResponseData), zerocopySent);
+}
+
+void ConnectionIo::queueData(ConnectionIt cnxIt, std::span<const std::string_view> buffers) {
+  ServerContext& ctx = *_pCtx;
+  ConnectionState& state = ctx.connections.connectionState(cnxIt);
+  assert(!state.isAnyCloseRequested());
+  std::size_t size = 0;
+  for (const std::string_view buffer : buffers) {
+    size += buffer.size();
+  }
+
+  if (state.hasPendingOutputOrFile()) {
+    RawChars data(size);
+    data.setEnd(CopyBuffers(buffers, 0, data.data()));
+    queueData(cnxIt, HttpMessageData(std::move(data)));
+    return;
+  }
+
+  const TcpCorkGuard corkGuard(state.needsCork(size, false) ? cnxIt->fd() : kInvalidHandle);
+  TransportResult result;
+  if (buffers.size() != 1 && size <= kMaxCopiedWriteSize) {
+    char copy[kMaxCopiedWriteSize];
+    result = state.transportWrite(std::string_view(copy, CopyBuffers(buffers, 0, copy)));
+  } else {
+    result = WriteBuffers(state, buffers);
+  }
+  const auto [written, want] = result;
+  if (want == TransportHint::Error) {
+    state.requestDrainAndClose();
+    return;
+  }
+  ctx.stats.totalBytesQueued += static_cast<uint64_t>(size);
+  ctx.stats.totalBytesWrittenImmediate += static_cast<uint64_t>(written);
+  if (written != size) {
+    RawChars unwritten(size - written);
+    unwritten.setEnd(CopyBuffers(buffers, written, unwritten.data()));
+    queueUnwritten(cnxIt, HttpMessageData(std::move(unwritten)), false);
+  }
+}
+
+void ConnectionIo::queueUnwritten(ConnectionIt cnxIt, HttpMessageData data, bool zerocopySent) {
+  ConnectionState& state = _pCtx->connections.connectionState(cnxIt);
   assert(state.outQueue.empty() && !state.outQueueFrontZerocopySent);
-  (void)state.queueOutput(std::move(httpResponseData));
+  (void)state.queueOutput(std::move(data));
   state.outQueueFrontZerocopySent = zerocopySent;
 
-  ctx.stats.maxConnectionOutboundBuffer.updateMax(state.bufferedOutputBytes());
+  _pCtx->stats.maxConnectionOutboundBuffer.updateMax(state.bufferedOutputBytes());
   if (!state.waitingWritable) {
     enableWritableInterest(cnxIt);
   }

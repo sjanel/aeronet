@@ -199,6 +199,32 @@ TEST(HttpResponseDataTest, AppendHttpResponseDataNoBody) {
   EXPECT_EQ(data1.remainingSize(), 11U);
 }
 
+TEST(HttpResponseDataTest, AppendLeavesTheBufferToRelease) {
+  HttpMessageData data1(RawChars{"First"});
+  HttpMessageData data2(RawChars{"Second"}, HttpPayload(std::string("Body")));
+  const char* pStorage = data2.firstBuffer().data();
+
+  data1.append(std::move(data2));
+  EXPECT_EQ(data1.firstBuffer(), "FirstSecond");
+  EXPECT_EQ(data1.secondBuffer(), "Body");  // relocated: released with data1 only
+
+  // NOLINTNEXTLINE(bugprone-use-after-move): see append()
+  const RawChars buffer = data2.releaseBuffer();
+  EXPECT_EQ(buffer.data(), pStorage);
+  EXPECT_TRUE(buffer.empty());
+  EXPECT_GT(buffer.capacity(), 0U);
+}
+
+TEST(HttpResponseDataTest, ReleaseBufferClearsTheData) {
+  HttpMessageData data(RawChars{"Header"}, HttpPayload(std::string("Body")));
+  data.addOffset(3);
+
+  EXPECT_GT(data.releaseBuffer().capacity(), 0U);
+  EXPECT_TRUE(data.empty());
+  // Nothing left to release.
+  EXPECT_EQ(data.releaseBuffer().capacity(), 0U);
+}
+
 // Test append method with HttpMessageData (body already set)
 TEST(HttpResponseDataTest, AppendHttpResponseDataWithBody) {
   RawChars head("Header");

@@ -287,7 +287,7 @@ bool Http1Pipeline::serveRequests(ConnectionIt cnxIt) {
     // answered (interim responses, 100 Continue) the first time.
     bool found100Continue = false;
     if (!state.pendingRequest.expectationAnswered) {
-      if (const auto optExpect = request.headerValue(http::Expect);
+      if (const auto optExpect = request.framingFieldValue(FramingField::Expect);
           optExpect && handleExpectHeader(cnxIt, *optExpect, pCorsPolicy, found100Continue)) [[unlikely]] {
         // Answered without its body (an error or a final response closes the connection if it announces one): its head
         // is consumed, and the requests behind it are served.
@@ -308,7 +308,8 @@ bool Http1Pipeline::serveRequests(ConnectionIt cnxIt) {
     if (bodyReady) [[likely]] {
       // Async handlers included: the connection takes the shared buffer over if the handler suspends.
       static constexpr bool kUsePerConnectionBodyStorage = false;
-      if (!request._body.empty() && !maybeDecompressRequestBody(cnxIt, kUsePerConnectionBodyStorage)) [[unlikely]] {
+      if (!request._body.empty() && request.mayHaveFramingField(FramingField::ContentEncoding) &&
+          !maybeDecompressRequestBody(cnxIt, kUsePerConnectionBodyStorage)) [[unlikely]] {
         break;
       }
       state.installAggregatedBodyBridge();
@@ -442,7 +443,7 @@ AERONET_ALWAYS_INLINE Http1Pipeline::LoopAction Http1Pipeline::readHead(Connecti
 
   // Parse content-length. We are strict here - even if transfer encoding is present, we reject for empty or invalid
   // content-length header value.
-  if (const std::optional<std::string_view> optContentLength = request.headerValue(http::ContentLength)) {
+  if (const std::optional<std::string_view> optContentLength = request.framingFieldValue(FramingField::ContentLength)) {
     std::string_view lenViewAll = *optContentLength;
     std::size_t declaredContentLen;
     const auto [ptr, err] =
@@ -456,7 +457,7 @@ AERONET_ALWAYS_INLINE Http1Pipeline::LoopAction Http1Pipeline::readHead(Connecti
     request._body = std::string_view{};
   }
 
-  const std::optional<std::string_view> optTransferEncoding = request.headerValue(http::TransferEncoding);
+  const std::optional<std::string_view> optTransferEncoding = request.framingFieldValue(FramingField::TransferEncoding);
   if (optTransferEncoding) {
     if (!acceptChunkedTransferEncoding(cnxIt, *optTransferEncoding)) {
       return LoopAction::Break;
@@ -464,8 +465,8 @@ AERONET_ALWAYS_INLINE Http1Pipeline::LoopAction Http1Pipeline::readHead(Connecti
     isChunked = true;
   }
 
-  const auto [encoding, reject] =
-      ctx.compressionState.selector.negotiateAcceptEncoding(request.headerValueOrEmpty(http::AcceptEncoding));
+  const auto [encoding, reject] = ctx.compressionState.selector.negotiateAcceptEncoding(
+      request.framingFieldValue(FramingField::AcceptEncoding).value_or(std::string_view{}));
   // Set before answering a rejected request (none): its response must not use the coding of the previous request.
   request._responsePossibleEncoding = encoding;
 

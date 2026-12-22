@@ -385,37 +385,38 @@ constexpr std::string_view kOriginFormTwinRequestLines[]{
     "POST /this-is-a-very-long-path HTTP/1.1\r\n",
 };
 
-#define DEFINE_PRODUCTION_PARSE_BENCH(BenchName, RequestLines, HeaderSetFn)                                            \
-  void BenchName(benchmark::State& state) {                                                                            \
-    std::unique_ptr<std::string[]> requestLines =                                                                      \
-        std::make_unique_for_overwrite<std::string[]>(std::size(RequestLines));                                        \
-    for (uint32_t idx = 0; idx < std::size(RequestLines); ++idx) {                                                     \
-      requestLines[idx] = MakeRequestHead((RequestLines)[idx], HeaderSetFn());                                         \
-    }                                                                                                                  \
-    /* initTrySetHead decodes the request-target in place: parse a fresh copy each time, like new socket bytes */      \
-    std::string workBuffer(std::ranges::max(std::span<const std::string>(requestLines.get(), std::size(RequestLines)), \
-                                            {}, &std::string::size)                                                    \
-                               .size(),                                                                                \
-                           '\0');                                                                                      \
-    auto request = HttpRequestViewTest::MakeRequest();                                                                 \
-    RawChars tmpBuffer;                                                                                                \
-    uint64_t checksum = 0;                                                                                             \
-    uint32_t requestLineIdx = 0;                                                                                       \
-    for (auto st : state) {                                                                                            \
-      const std::string& requestHead = requestLines[requestLineIdx];                                                   \
-      std::memcpy(workBuffer.data(), requestHead.data(), requestHead.size());                                          \
-      auto status =                                                                                                    \
-          HttpRequestViewTest::ParseHead(request, std::span<char>(workBuffer.data(), requestHead.size()), tmpBuffer);  \
-      benchmark::DoNotOptimize(status);                                                                                \
-      checksum += static_cast<uint16_t>(status);                                                                       \
-      benchmark::ClobberMemory();                                                                                      \
-      if (++requestLineIdx >= std::size(RequestLines)) {                                                               \
-        requestLineIdx = 0;                                                                                            \
-      }                                                                                                                \
-    }                                                                                                                  \
-    state.SetItemsProcessed(static_cast<int64_t>(state.iterations()) * static_cast<int64_t>(HeaderSetFn().size()));    \
-    state.counters["checksum"] = benchmark::Counter(static_cast<double>(checksum));                                    \
-  }                                                                                                                    \
+// Each iteration parses a head per request line. All of them are copied first, as they are modified in place: a head
+// parsed right after its copy would wait for the stores of that copy, unlike the bytes received from a socket.
+void ParseHeads(benchmark::State& state, std::span<const std::string_view> requestLines,
+                const std::vector<std::string>& headerLines) {
+  std::string heads;
+  std::vector<std::size_t> headSizes;
+  for (std::string_view requestLine : requestLines) {
+    const std::string head = MakeRequestHead(requestLine, headerLines);
+    heads += head;
+    headSizes.push_back(head.size());
+  }
+  std::string workBuffer(heads.size(), '\0');
+  auto request = HttpRequestViewTest::MakeRequest();
+  RawChars tmpBuffer;
+  uint64_t checksum = 0;
+  for (auto st : state) {
+    std::memcpy(workBuffer.data(), heads.data(), heads.size());
+    benchmark::ClobberMemory();
+    char* pHead = workBuffer.data();
+    for (std::size_t headSize : headSizes) {
+      auto status = HttpRequestViewTest::ParseHead(request, std::span<char>(pHead, headSize), tmpBuffer);
+      benchmark::DoNotOptimize(status);
+      checksum += static_cast<uint16_t>(status);
+      pHead += headSize;
+    }
+  }
+  state.SetItemsProcessed(static_cast<int64_t>(state.iterations()) * static_cast<int64_t>(requestLines.size()));
+  state.counters["checksum"] = benchmark::Counter(static_cast<double>(checksum));
+}
+
+#define DEFINE_PRODUCTION_PARSE_BENCH(BenchName, RequestLines, HeaderSetFn)                   \
+  void BenchName(benchmark::State& state) { ParseHeads(state, RequestLines, HeaderSetFn()); } \
   BENCHMARK(BenchName)
 
 DEFINE_PRODUCTION_PARSE_BENCH(ProductionParse_minimal_requests, kRequestLines, MinimalRequestHeaders);

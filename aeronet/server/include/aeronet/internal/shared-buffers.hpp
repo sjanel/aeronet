@@ -11,6 +11,7 @@ struct SharedBuffers {
     buf.shrink_to_fit();
     decompressedBody.shrink_to_fit();
     trailersOrTraceEcho.shrink_to_fit();
+    response.shrink_to_fit();
     sv.shrink_to_fit();
   }
 
@@ -21,6 +22,9 @@ struct SharedBuffers {
   // Two mutually exclusive uses: the request trailers preserved during the decompression of a chunked body, and the
   // head of the HTTP/1 TRACE request being served, as received (see CopyTraceEcho()), only echoed without body.
   RawChars32 trailersOrTraceEcho;
+  // Empty buffer of a sent HTTP/1 response, taken by the next one (see ConnectionIo::recycle() and
+  // HttpRequestView::makeResponse()).
+  RawChars response;
   StringViewBuffer sv;  // scratch views for chunked decoding and protocol gather writes
 };
 

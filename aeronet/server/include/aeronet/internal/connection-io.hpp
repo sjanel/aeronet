@@ -45,6 +45,11 @@ class ConnectionIo {
   // connection. Only a streamed response, whose output grows while it waits, is bounded (see Http1WriterTransport).
   void queueData(ConnectionIt cnxIt, HttpMessageData httpResponseData);
 
+  // Same as above for the concatenation of 'buffers' (not empty), only read during the call: written in place when no
+  // output is waiting for the socket, the bytes that could not be written being copied. The connection must not be
+  // closing.
+  void queueData(ConnectionIt cnxIt, std::span<const std::string_view> buffers);
+
   // Writes the pending output of the connection: its HTTP/1 output (with its file payloads), then the output of its
   // protocol handler, until the socket would block. Returns true if some output was written, WebSocket frames excluded:
   // its client reads, which counts as activity (see ConnectionState::lastActivity).
@@ -183,6 +188,18 @@ class ConnectionIo {
   std::size_t writeOutput(ConnectionIt cnxIt, TransportHint& want);
 
   void flushFilePayload(ConnectionIt cnxIt);
+
+  // Queues 'data' behind the output of the connection not written yet, its buffer being recycled if it was copied into
+  // that output. Returns true in that case.
+  bool queueOutput(ConnectionState& state, HttpMessageData& data);
+
+  // Queues 'data', the rest of an output written in part while no other was queued, until the socket is writable.
+  // 'zerocopySent' tells whether its first part was sent with MSG_ZEROCOPY (see writeMessage()).
+  void queueUnwritten(ConnectionIt cnxIt, HttpMessageData data, bool zerocopySent);
+
+  // Keeps the buffer of an output written or copied for the next response (see HttpRequestView::makeResponse()), unless
+  // the one already kept is larger.
+  void recycle(RawChars buffer) noexcept;
 
   // Flushes the pending bytes of tunnelOrFileBuffer via user-space TLS (SSL_write), when kTLS is not available and file
   // data must be encrypted in user space. Returns true if the caller should return early: the buffer is still

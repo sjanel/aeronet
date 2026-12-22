@@ -482,7 +482,7 @@ void SingleHttpServer::acceptNewConnections() {
 
     ConnectionState& state = connections.connectionState(cnxIt);
 
-    state.initializeStateNewConnection(config, peerAddress, _ctx.compressionState);
+    state.initializeStateNewConnection(config, peerAddress, _ctx.compressionState, _ctx.sharedBuffers.response);
 
     // TCP_NODELAY disables Nagle — mark corkable so response writes use TCP_CORK to coalesce.
     state.corkable = tcpNoDelayActive;

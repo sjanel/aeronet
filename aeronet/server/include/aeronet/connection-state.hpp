@@ -51,7 +51,7 @@ class TlsContext;
 // ConnectionInfo base.
 struct ConnectionState : public ConnectionInfo {
   void initializeStateNewConnection(const HttpServerConfig& config, const sockaddr_storage& peerAddress,
-                                    CompressionState& compressionState);
+                                    CompressionState& compressionState, RawChars& recycledBuffer);
 
   [[nodiscard]] bool isDrainCloseRequested() const noexcept { return closeMode == CloseMode::DrainThenClose; }
   [[nodiscard]] bool isAnyCloseRequested() const noexcept { return closeMode != CloseMode::None; }
@@ -181,9 +181,9 @@ struct ConnectionState : public ConnectionInfo {
 
   /// Queues 'data' (its file payload included) behind the HTTP/1 output not written yet. Neither 'data' nor that output
   /// is copied, except small ones (see OutputQueue::CanMerge()): 'data' is then appended to the last of them, unless
-  /// zerocopy sends may read it. Returns true if 'data' was appended to the output ahead of it, false if queued on its
-  /// own.
-  bool queueOutput(HttpMessageData data) { return outQueue.push(std::move(data), !outQueueFrontZerocopySent); }
+  /// zerocopy sends may read it. Returns true if 'data' was appended to the output ahead of it (its buffer is then left
+  /// to 'data'), false if queued on its own.
+  bool queueOutput(HttpMessageData&& data) { return outQueue.push(std::move(data), !outQueueFrontZerocopySent); }
 
   struct GatheredOutput {
     std::size_t size;          // bytes of the gathered buffers

@@ -774,13 +774,40 @@ class HttpRequestView {
 
   static constexpr http::StatusCode kStatusNeedMoreData = static_cast<http::StatusCode>(0);
 
+  // The header fields that the server looks for in every HTTP/1 request, although most requests only have a few.
+  enum class FramingField : uint8_t {
+    ContentLength,
+    TransferEncoding,
+    ContentEncoding,
+    AcceptEncoding,
+    Expect,
+    Connection,
+  };
+
+  // Names of the fields of FramingField, in order.
+  static constexpr LowerAsciiKey kFramingFieldNames[]{
+      http::ContentLength,  http::TransferEncoding, http::ContentEncoding,
+      http::AcceptEncoding, http::Expect,           http::Connection,
+  };
+
   HttpRequestView() noexcept = default;
+
+  // Whether the head parsed by initTrySetHead() may have the field (certainly not if false): saves the lookup of an
+  // absent one. Not for an HTTP/2 request.
+  [[nodiscard]] bool mayHaveFramingField(FramingField field) const noexcept {
+    return ((uint32_t{_framingFields} >> static_cast<uint32_t>(field)) & 1U) != 0U;
+  }
+
+  // Same as headerValue() for a request parsed by initTrySetHead().
+  [[nodiscard]] std::optional<std::string_view> framingFieldValue(FramingField field) const noexcept {
+    return mayHaveFramingField(field) ? headerValue(kFramingFieldNames[static_cast<uint8_t>(field)]) : std::nullopt;
+  }
 
   // Whether the client keeps the connection of this HTTP/1.x request open after its response: it did not send the close
   // connection option, and sent the keep-alive one or speaks HTTP/1.1, persistent by default (RFC 9112 §9.3).
   [[nodiscard]] bool clientKeepsAliveForHttp1() const;
 
-  void init(const HttpServerConfig& config, CompressionState& compressionState);
+  void init(const HttpServerConfig& config, CompressionState& compressionState, RawChars* pRecycledBuffer);
 
   // Progress of the parsing of the head of an HTTP/1 request received in several reads, kept by its connection between
   // them (see ConnectionState::PendingHttp1Request). The parsing modifies the head in place (decoded request-target,
@@ -869,9 +896,12 @@ class HttpRequestView {
   [[nodiscard]] HttpResponse makeCapturedResponse(http::StatusCode statusCode, HttpPayload body,
                                                   std::string_view contentType) const;
 
-  // Decodes the path in-place and sets _pPath and _pathLength. Returns false if the path is malformed (e.g. invalid
+  // Decodes the path and the query in-place and sets their views. Returns false if the path is malformed (e.g. invalid
   // percent-encoding).
   bool decodePath(char* pathStart, char* pathEnd);
+
+  // Same, the bytes before pPlainEnd being known to be a path to keep as is.
+  bool decodePath(char* pathStart, char* pPlainEnd, char* pathEnd);
 
   // Offset in the head of the path, decoded in place at the start of the request-target (after the authority of an
   // absolute-form one): locates the head from the path.
@@ -885,6 +915,13 @@ class HttpRequestView {
   // Makes the views set by the parsing of the head point into the head at newBase, from where it was parsed.
   void rebaseHeadViews(const char* newBase) noexcept;
 
+  // Clears a map that most requests leave empty: SvToSvMap::clear() is out of line.
+  static void ClearIfUsed(SvToSvMap& map) noexcept {
+    if (!map.empty()) {
+      map.clear();
+    }
+  }
+
   // Resets the state derived from the body and the routing of the request, set again for each attempt to serve it.
   // Inlined: it is part of the parsing of every request head.
   AERONET_ALWAYS_INLINE void resetBodyState() noexcept {
@@ -893,9 +930,9 @@ class HttpRequestView {
     _bodyAccessMode = BodyAccessMode::Undecided;
     _pBodyAccessBridge = nullptr;
     _pBodyAccessContext = nullptr;
-    _trailers.clear();
-    _pathParams.clear();
-    _queryParams.clear();
+    ClearIfUsed(_trailers);
+    ClearIfUsed(_pathParams);
+    ClearIfUsed(_queryParams);
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
     _pAsyncAwait = nullptr;
 #endif
@@ -924,6 +961,8 @@ class HttpRequestView {
   // Raw query component (excluding '?') retained as-is; per-key/value decoding happens on iteration.
   const char* _pDecodedQueryParams{nullptr};
   const ConcatenatedHeaders* _pGlobalHeaders{nullptr};
+  // Buffer recycled by the server for the next response, empty (nullptr if none).
+  RawChars* _pRecycledBuffer{nullptr};
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   // State of the async handler of the request while it runs, owned by its protocol (see AsyncAwaitState).
@@ -957,6 +996,7 @@ class HttpRequestView {
   http::Version _version;
   BodyAccessMode _bodyAccessMode{BodyAccessMode::Undecided};
   Encoding _responsePossibleEncoding{Encoding::none};
+  uint8_t _framingFields{0};  // a bit per FramingField, see mayHaveFramingField()
   bool _headPinned{false};
   bool _addTrailerHeader{false};
   bool _addVaryAcceptEncoding{false};

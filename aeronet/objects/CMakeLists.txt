@@ -229,6 +229,15 @@ AeronetAddUnitTest(
 AeronetAddUnitTest(
     http-header-is-valid_test
     test/http-header-is-valid_test.cpp
+    LIBRARIES
+    aeronet_tech
+)
+
+AeronetAddUnitTest(
+    lower-header-name_test
+    test/lower-header-name_test.cpp
+    LIBRARIES
+    aeronet_tech
 )
 
 AeronetAddUnitTest(

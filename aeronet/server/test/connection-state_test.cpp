@@ -1066,8 +1066,9 @@ TEST(ConnectionStateZerocopyTest, PolicyFollowsModeAndPeerAddress) {
     HttpServerConfig config;
     config.withZerocopyMode(testCase.mode);
     CompressionState compressionState(config.compression);
+    RawChars recycledBuffer;
     ConnectionState state;
-    state.initializeStateNewConnection(config, testCase.peer, compressionState);
+    state.initializeStateNewConnection(config, testCase.peer, compressionState, recycledBuffer);
     EXPECT_EQ(state.zerocopyEnabled, testCase.enabled) << static_cast<int>(testCase.mode);
     EXPECT_EQ(state.zerocopyStopOnCopy, testCase.stopOnCopy) << static_cast<int>(testCase.mode);
   }

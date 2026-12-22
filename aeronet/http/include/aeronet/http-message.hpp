@@ -1049,7 +1049,13 @@ class HttpMessage {
 
  protected:
   // This is an internal base class - it should not be constructed directly.
-  HttpMessage(std::size_t dataCapacity, Options opts) : _data(dataCapacity), _opts(std::move(opts)) {
+  HttpMessage(std::size_t dataCapacity, Options opts) : HttpMessage(nullptr, dataCapacity, std::move(opts)) {}
+
+  // Same as above, taking the empty buffer 'pRecycledBuffer' (nullptr if none) when it is large enough.
+  HttpMessage(RawChars* pRecycledBuffer, std::size_t dataCapacity, Options opts)
+      : _data(pRecycledBuffer != nullptr && dataCapacity <= pRecycledBuffer->capacity() ? std::move(*pRecycledBuffer)
+                                                                                        : RawChars(dataCapacity)),
+        _opts(std::move(opts)) {
     // The embedded payload bit describes the object state - it must never be inherited from another message's options.
     assert(!_opts.hasEmbeddedPayload());
   }
