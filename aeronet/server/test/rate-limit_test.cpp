@@ -253,6 +253,29 @@ TEST(RateLimitStoreTest, ConcurrentDistinctInsertionsRemainUsableDuringEviction)
   EXPECT_EQ(allowedCount.load(std::memory_order_relaxed), std::size(keys));
 }
 
+// No key is idle: the first one is evicted although it was seen last, as with a shorter TTL.
+TEST(RateLimitStoreTest, VeryLongIdleTtlNeverExpires) {
+  RateLimitConfig cfg;
+  cfg.requestsPerSecond = 1;
+  cfg.burst = 1;
+  cfg.maxKeys = 2;
+  cfg.nbShards = 1;
+
+  const auto t0 = std::chrono::steady_clock::time_point{};
+  const auto t1 = t0 + std::chrono::seconds{1};
+  // The second one is 8 ms modulo 2^64 nanoseconds.
+  for (const std::chrono::seconds idleTtl :
+       {std::chrono::seconds{3600}, std::chrono::seconds{2066035336255469781}, std::chrono::seconds::max()}) {
+    cfg.idleTtl = idleTtl;
+    InMemoryTokenBucketRateLimitStore store(cfg.nbShards);
+    EXPECT_TRUE(store.consume("ip-a", t0, cfg).allowed());
+    EXPECT_TRUE(store.consume("ip-b", t0, cfg).allowed());
+    EXPECT_TRUE(store.consume("ip-a", t1, cfg).allowed());
+    EXPECT_TRUE(store.consume("ip-c", t1, cfg).allowed());
+    EXPECT_TRUE(store.consume("ip-a", t1, cfg).allowed()) << idleTtl.count();  // a new bucket
+  }
+}
+
 TEST(RateLimitStoreTest, EvictsMultipleIdleKeysAfterLimitIsLowered) {
   RateLimitConfig cfg;
   cfg.requestsPerSecond = 1;

@@ -2845,6 +2845,31 @@ TEST(TlsContextTest, SessionTimeoutIsTheTicketLifetime) {
   EXPECT_GT(::SSL_CTX_get_timeout(reinterpret_cast<SSL_CTX*>(noRotation.raw())), 0);
 }
 
+TEST(TlsContextTest, VeryLongTicketLifetimesSaturate) {
+  static constexpr std::chrono::seconds kLifetimes[]{
+      std::chrono::years{300},            // beyond the nanoseconds of the clock
+      std::chrono::seconds{18446744074},  // beyond the nanoseconds of OpenSSL 3.2+ (0.29 s modulo 2^64)
+      std::chrono::seconds{(std::chrono::milliseconds::max().count() / 1000) + 1},
+      std::chrono::seconds{2066035336255469781},  // 8 ms modulo 2^64
+      std::chrono::seconds::max(),
+  };
+  for (const std::chrono::seconds lifetime : kLifetimes) {
+    TLSConfig cfg = MakeTlsConfig({}, false);
+    cfg.withTlsSessionTickets(true).withTlsSessionTicketLifetime(lifetime).withTlsSessionTicketMaxKeys(1);
+    EXPECT_NO_THROW(cfg.validate());
+    TlsContext context(cfg);
+    EXPECT_EQ(::SSL_CTX_get_timeout(reinterpret_cast<SSL_CTX*>(context.raw())),
+              std::numeric_limits<std::int32_t>::max());
+
+    const auto first = HandshakeWithSession(context, nullptr, nullptr);
+    ASSERT_TRUE(first.handshakeOk) << lifetime.count();
+    std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    // Other tickets are issued: rotating the only key would drop the one of the first session.
+    EXPECT_TRUE(HandshakeWithSession(context, nullptr, nullptr).handshakeOk);
+    EXPECT_TRUE(HandshakeWithSession(context, first.session.get(), nullptr).resumed) << lifetime.count();
+  }
+}
+
 TEST(TlsContextTest, StrictAlpnRejectsAClientOfferingNoProtocol) {
   SslTestPair pair({"h2", "http/1.1"}, {}, true);
   TlsHandshakeObserver observer;

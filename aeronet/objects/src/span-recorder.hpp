@@ -203,7 +203,7 @@ class SpanRecorder {
   // The records of the pool not used by a span, linked by their _pNextFree.
   SpanRecord* _pFreeRecords{nullptr};
   SplitMix64 _ids;
-  std::chrono::steady_clock::duration _exportInterval;
+  std::chrono::milliseconds _exportInterval;
   std::chrono::steady_clock::time_point _lastHandoff;
   // System clock minus steady clock, in nanoseconds: the system time of a steady time point.
   int64_t _unixMinusSteadyNs{0};

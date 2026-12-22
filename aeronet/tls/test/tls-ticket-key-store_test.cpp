@@ -389,6 +389,30 @@ TEST(TlsTicketKeyStoreTest, RotateAfterLifetimeExpires) {
   EXPECT_EQ(issueRc, 1);
 }
 
+TEST(TlsTicketKeyStoreTest, LifetimeBeyondTheRangeOfTheClockNeverRotates) {
+  for (const std::chrono::milliseconds lifetime :
+       {std::chrono::milliseconds{std::chrono::years{300}}, std::chrono::milliseconds::max()}) {
+    TlsTicketKeyStore ticketStore(lifetime, 1);
+
+    unsigned char firstKeyName[16]{};
+    unsigned char secondKeyName[16]{};
+    unsigned char iv[EVP_MAX_IV_LENGTH]{};
+
+    CipherPtr cipherCtx{::EVP_CIPHER_CTX_new(), &::EVP_CIPHER_CTX_free};
+    ASSERT_NE(cipherCtx.get(), nullptr);
+    MacPtr mac(::EVP_MAC_fetch(nullptr, "HMAC", nullptr), &::EVP_MAC_free);
+    ASSERT_NE(mac.get(), nullptr);
+    MacCtxPtr macCtx{::EVP_MAC_CTX_new(mac.get()), &::EVP_MAC_CTX_free};
+    ASSERT_NE(macCtx.get(), nullptr);
+
+    for (auto* keyName : {firstKeyName, secondKeyName}) {
+      ASSERT_EQ(
+          ticketStore.processTicket(keyName, iv, static_cast<int>(std::size(iv)), cipherCtx.get(), macCtx.get(), 1), 1);
+    }
+    EXPECT_TRUE(std::ranges::equal(firstKeyName, secondKeyName)) << lifetime.count();
+  }
+}
+
 TEST(TlsTicketKeyStoreTest, EvpMacParamsWrongTypeParamFails) {
   MacPtr mac(::EVP_MAC_fetch(nullptr, "HMAC", nullptr), &::EVP_MAC_free);
   ASSERT_NE(mac.get(), nullptr);

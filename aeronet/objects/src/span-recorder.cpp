@@ -15,6 +15,7 @@
 #include "aeronet/log.hpp"
 #include "aeronet/memory-utils-sv.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/timedef.hpp"
 #include "aeronet/tracing/tracer.hpp"
 #include "aeronet/utf8-scalar.hpp"
 #include "otlp-wire.hpp"
@@ -330,7 +331,7 @@ void SpanRecorder::logDroppedSpans() noexcept {
 }
 
 void SpanRecorder::flush() noexcept {
-  if (_nbBatchSpans != 0 && std::chrono::steady_clock::now() - _lastHandoff >= _exportInterval) {
+  if (_nbBatchSpans != 0 && std::chrono::steady_clock::now() >= DeadlineAfter(_lastHandoff, _exportInterval)) {
     tryHandoff();
   }
 }

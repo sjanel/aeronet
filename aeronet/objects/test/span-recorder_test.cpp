@@ -449,6 +449,19 @@ TEST(SpanRecorder, FlushHandsOffOnceTheExportIntervalPassed) {
   EXPECT_EQ(SpansOf(ParseBatch(state.batches[0])).size(), 3);
 }
 
+TEST(SpanRecorder, FlushNeverHandsOffWithTheLongestExportInterval) {
+  SinkState state;
+  {
+    const std::unique_ptr<SpanRecorder> recorder = MakeRecorder(state, std::chrono::milliseconds::max());
+    for (int pos = 0; pos < 3; ++pos) {
+      recorder->createSpan("span")->end();
+      recorder->flush();
+    }
+  }
+  ASSERT_EQ(state.batches.size(), 1U);  // at the destruction
+  EXPECT_EQ(state.batchSpans[0], 3U);
+}
+
 TEST(SpanRecorder, DestructionExportsTheQueuedSpans) {
   SinkState state;
   {

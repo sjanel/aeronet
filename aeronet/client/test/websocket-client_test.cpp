@@ -2233,7 +2233,13 @@ TEST(WebSocketClientScripted, CloseWhileWaitingToReconnect) {
 }
 
 TEST(WebSocketClientScripted, StableConnectionsRestartTheAttempts) {
-  for (const bool stable : {false, true}) {
+  struct Case {
+    std::chrono::milliseconds maxDelay;
+    bool stable;
+  };
+  // No connection is stable with the longest maxDelay.
+  for (const auto [maxDelay, stable] :
+       {Case{30ms, false}, Case{30ms, true}, Case{std::chrono::milliseconds::max(), false}}) {
     test::RawServer server([stable](NativeHandle fd, int /*connIndex*/) {
       AnswerUpgrade(fd);
       if (stable) {
@@ -2242,7 +2248,7 @@ TEST(WebSocketClientScripted, StableConnectionsRestartTheAttempts) {
     });
     WebSocketReconnectConfig reconnect = FastReconnect(2);
     reconnect.retry.baseDelay = 5ms;
-    reconnect.retry.maxDelay = 30ms;
+    reconnect.retry.maxDelay = maxDelay;
     WebSocketClient client(PlainConfig(), {}, reconnect);
     Events events;
     WebSocketClientCallbacks callbacks = kRecording;
@@ -2256,7 +2262,7 @@ TEST(WebSocketClientScripted, StableConnectionsRestartTheAttempts) {
     ASSERT_TRUE(client.connect(RawUrl(server), callbacks, &events));
     ASSERT_TRUE(PollUntil(client, [&client] { return client.nbConnections() == 0; })) << stable;
     // Short connections count as attempts: 2 handshakes in a row at most. Stable ones start the series again.
-    EXPECT_EQ(events.nbOpen, stable ? 4 : 2);
+    EXPECT_EQ(events.nbOpen, stable ? 4 : 2) << maxDelay.count();
     EXPECT_FALSE(events.reconnectingInOnClose.back());
   }
 }

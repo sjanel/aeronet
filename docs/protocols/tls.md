@@ -259,7 +259,7 @@ With automatic rotation, aeronet generates random keys (`RAND_bytes()`) and repl
 | Method | Default | Purpose |
 | --- | --- | --- |
 | `withTlsSessionTickets(bool)` | disabled | Enable tickets with automatic key rotation. |
-| `withTlsSessionTicketLifetime(duration)` | 24 hours | Rotation interval of the automatic keys, and validity of the tickets. |
+| `withTlsSessionTicketLifetime(duration)` | 24 hours | Rotation interval of the automatic keys, and validity of the tickets. `std::chrono::seconds::max()` never rotates the keys. |
 | `withTlsSessionTicketMaxKeys(n)` | 2 | Keys kept for decryption during rotation. |
 | `withTlsSessionTicketKey(key)` | none | Append a static key. Enables tickets and disables automatic generation. |
 | `clearTlsSessionTicketKeys()` | | Remove (and scrub) the static keys. |
@@ -547,7 +547,7 @@ The [production configuration guide](../guides/production-configuration.md) cove
 - Certificate chains, rejected keys (encrypted, of another algorithm) and certificates (below the OpenSSL security level), every allocation failure of the context construction, trusted certificate bundles, session resumption with client certificates and its session id context, tickets disabled, strict ALPN without any offer, strict SNI (alerts, names of the main certificate, wildcards), cipher policies, OCSP stapling, CRLs, the revocation callback, key logging, detection of changed input files, OpenSSL errors left by other code, record coalescing, writes of several records, reads after a fatal error, reads stopping after a socket read that drained the socket, the release of the buffers (and their keeping with a record partially received or written, or data not read yet), and kTLS send: [tls-components_test.cpp](../../aeronet/tls/test/tls-components_test.cpp).
 - Resumed mTLS sessions and `tlsPeerSubject()`, handlers leaving OpenSSL errors, and a server handshake flight larger than the socket buffers: [tests/http-tls-handshake_test.cpp](../../tests/http-tls-handshake_test.cpp).
 - Client certificate chains and server name indication of the HTTP client: [http-client-tls-e2e_test.cpp](../../aeronet/client/test/http-client-tls-e2e_test.cpp).
-- Session ticket key store and rotation: [tls-ticket-key-store_test.cpp](../../aeronet/tls/test/tls-ticket-key-store_test.cpp).
+- Session ticket key store and rotation: [tls-ticket-key-store_test.cpp](../../aeronet/tls/test/tls-ticket-key-store_test.cpp), very long lifetimes: `TlsContextTest.VeryLongTicketLifetimesSaturate` in [tls-components_test.cpp](../../aeronet/tls/test/tls-components_test.cpp), tickets shared by the workers: `MultiHttpServer.SessionTicketsResumeOnAnyWorker` in [tests/multi-http-server_test.cpp](../../tests/multi-http-server_test.cpp).
 - Configuration validation and key scrubbing: [tls-config_test.cpp](../../aeronet/tls/test/tls-config_test.cpp).
 
 Tests generate ephemeral self-signed certificates and pass them in memory with `withTlsCertKeyMemory()`, which avoids depending on files.

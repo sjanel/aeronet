@@ -48,6 +48,8 @@
 #include "aeronet/test_util.hpp"
 
 #ifdef AERONET_ENABLE_OPENSSL
+#include <openssl/ssl.h>
+
 #include "aeronet/test-tls-helper.hpp"
 #include "aeronet/test_tls_client.hpp"
 #include "aeronet/tls-config.hpp"
@@ -246,6 +248,40 @@ TEST(MultiHttpServer, TlsUpdatesAreAppliedOrRejectedByEveryWorker) {
   test::WriteFile(keyPath, localhostCertKey.second);
   PostConfigUpdateToAllWorkers(multi, [](HttpServerConfig&) {});
   expectCommonNameOfNewConnections("localhost");
+
+  handle.stop();
+  handle.rethrowIfError();
+}
+
+TEST(MultiHttpServer, SessionTicketsResumeOnAnyWorker) {
+  // 8 ms modulo 2^64: without saturation, the only ticket key would be rotated every 8 ms.
+  static constexpr std::chrono::seconds kLifetime{2066035336255469781};
+  const auto [certPem, keyPem] = test::MakeEphemeralCertKey();
+  HttpServerConfig cfg = MakeConfig(2U);
+  cfg.withTlsCertKeyMemory(certPem, keyPem);
+  cfg.tls.withTlsSessionTickets(true).withTlsSessionTicketLifetime(kLifetime).withTlsSessionTicketMaxKeys(1);
+  MultiHttpServer multi(std::move(cfg));
+  multi.router().setDefault([](const HttpRequestView& req) { return req.makeResponse("TLS"); });
+  auto handle = multi.startDetached();
+
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    test::TlsClient first(multi.port());
+    ASSERT_TRUE(first.handshakeOk());
+    // A request, so that the client processed the tickets sent after the handshake.
+    ASSERT_TRUE(first.get("/").starts_with("HTTP/1.1 200"));
+    const auto session = first.get1Session();
+    ASSERT_NE(session.get(), nullptr);
+
+    std::this_thread::sleep_for(10ms);
+    test::TlsClient other(multi.port());
+    ASSERT_TRUE(other.handshakeOk());
+
+    test::TlsClient::Options opts;
+    opts.reuseSession = session.get();
+    test::TlsClient resumed(multi.port(), std::move(opts));
+    ASSERT_TRUE(resumed.handshakeOk());
+    EXPECT_EQ(::SSL_session_reused(resumed.sslHandle()), 1) << attempt;
+  }
 
   handle.stop();
   handle.rethrowIfError();
