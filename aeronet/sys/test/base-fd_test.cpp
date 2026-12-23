@@ -122,7 +122,9 @@ TEST(BaseFd, MoveAssignSelfNoOpLeavesFdIntact) {
   fdOwner.close();
 }
 
-TEST(BaseFd, CloseRetriesAfterEintr) {
+// The kernel releases the fd even when close() fails with EINTR: a second close() could close the fd that another
+// thread just opened with the same number.
+TEST(BaseFd, CloseDoesNotRetryAfterEintr) {
   CloseOverrideGuard guard;
   const int fd = test::CreateMemfd("aeronet-memfd-eintr");
   ASSERT_GE(fd, 0);
@@ -132,6 +134,9 @@ TEST(BaseFd, CloseRetriesAfterEintr) {
   BaseFd fdOwner(fd);
   fdOwner.close();
   EXPECT_FALSE(fdOwner);
+
+  // The emulated failure left the fd open: a second close() would have closed it.
+  EXPECT_EQ(0, CallRealClose(fd));
 }
 
 TEST(BaseFd, CloseLogsOtherErrorsButMarksClosed) {

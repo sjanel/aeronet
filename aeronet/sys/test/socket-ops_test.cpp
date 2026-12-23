@@ -495,6 +495,9 @@ TEST_F(SocketOpsTest, IsConnectionStaleTrueWithPendingData) {
   // An idle keep-alive connection must be quiet: unexpected pending bytes (e.g. a TLS close_notify on
   // graceful close) mean "do not reuse". The data is only peeked (MSG_PEEK), never consumed.
   EXPECT_TRUE(IsConnectionStale(endA.fd()));
+  char received = 0;
+  EXPECT_EQ(1, ::recv(endA.fd(), &received, sizeof(received), 0));
+  EXPECT_EQ(received, 'x');
 }
 
 TEST_F(SocketOpsTest, IsPeerClosedReportsBadFdAsClosed) { EXPECT_TRUE(IsPeerClosed(-1)); }
@@ -597,6 +600,22 @@ TEST_F(SocketOpsTest, IsConnectionStaleRetriesOnEintrThenDead) {
   test::PushRecvAction(endA.fd(), {-1, EINTR});
   test::PushRecvAction(endA.fd(), {-1, ECONNRESET});
   EXPECT_TRUE(IsConnectionStale(endA.fd()));
+}
+
+TEST_F(SocketOpsTest, IsPeerClosedRetriesOnEintr) {
+  test::g_recv_actions.reset();
+  test::QueueResetGuard guard(test::g_recv_actions);
+
+  NativeHandle sockets[2];
+  ASSERT_EQ(0, ::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets));
+  BaseFd endA(sockets[0]);
+  BaseFd endB(sockets[1]);
+  test::PushRecvAction(endA.fd(), {-1, EINTR});
+  EXPECT_FALSE(IsPeerClosed(endA.fd()));
+  test::PushRecvAction(endA.fd(), {-1, EINTR});
+  test::PushRecvAction(endA.fd(), {-1, ECONNRESET});
+  EXPECT_TRUE(IsPeerClosed(endA.fd()));
+  EXPECT_EQ(test::g_recv_actions.size(endA.fd()), 0U);
 }
 
 #endif  // AERONET_LINUX

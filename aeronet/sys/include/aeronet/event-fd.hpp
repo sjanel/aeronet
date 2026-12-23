@@ -8,7 +8,7 @@ namespace aeronet {
 // Simple RAII class wrapping a platform wakeup mechanism.
 // Linux  : eventfd (single fd, non-blocking, close-on-exec)
 // macOS  : pipe    (read end exposed as fd(), write end internal)
-// Windows: manual-reset event (CreateEventW)
+// Windows: loopback TCP socket pair (same ends as the pipe)
 class EventFd {
  public:
   // Create the wakeup fd/handle.

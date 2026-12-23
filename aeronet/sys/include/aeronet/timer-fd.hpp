@@ -1,6 +1,10 @@
 #pragma once
 
+#ifdef AERONET_LINUX
 #include "aeronet/base-fd.hpp"
+#else
+#include "aeronet/event-fd.hpp"
+#endif
 #include "aeronet/native-handle.hpp"
 #include "aeronet/timedef.hpp"
 
@@ -8,9 +12,8 @@ namespace aeronet {
 
 // RAII wrapper around a periodic timer.
 // Linux  : timerfd (non-blocking, close-on-exec)
-// macOS  : self-pipe with alarm (the event loop can also use EVFILT_TIMER natively,
-//          but using a pipe-based fd keeps the EventLoop interface uniform)
-// Windows: waitable timer stub
+// Others : an EventFd that is never signaled, so that the event loop has a handle to watch: the timer never fires, and
+//          its owner relies on the poll timeout of the event loop.
 class TimerFd {
  public:
   // Create a disabled timer.
@@ -22,12 +25,13 @@ class TimerFd {
   // Drain expirations (non-blocking). Safe to call even if the timer has not fired.
   void drain() const;
 
-  [[nodiscard]] NativeHandle fd() const noexcept { return _baseFd.fd(); }
+  [[nodiscard]] NativeHandle fd() const noexcept { return _timer.fd(); }
 
  private:
-  BaseFd _baseFd;
-#if defined(AERONET_MACOS) || defined(AERONET_WINDOWS)
-  BaseFd _writeFd;  // write end of timer pipe / socket pair
+#ifdef AERONET_LINUX
+  BaseFd _timer;
+#else
+  EventFd _timer;
 #endif
 };
 

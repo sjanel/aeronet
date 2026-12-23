@@ -1,17 +1,8 @@
 #include "aeronet/timer-fd.hpp"
 
-#include "aeronet/system-error-message.hpp"
-#include "aeronet/system-error.hpp"
-
 #ifdef AERONET_LINUX
 #include <sys/timerfd.h>
 #include <unistd.h>
-#elifdef AERONET_MACOS
-#include <sys/event.h>
-#include <sys/time.h>
-#include <unistd.h>
-#elifdef AERONET_WINDOWS
-// Socket pair — included via socket-ops.hpp
 #endif
 
 #include <cstdint>
@@ -22,11 +13,9 @@
 #include "aeronet/errno-throw.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/native-handle.hpp"
+#include "aeronet/system-error-message.hpp"
+#include "aeronet/system-error.hpp"
 #include "aeronet/timedef.hpp"
-
-#if defined(AERONET_MACOS) || defined(AERONET_WINDOWS)
-#include "aeronet/socket-ops.hpp"  // SetPipeNonBlockingCloExec / CreateLocalSocketPair
-#endif
 
 namespace aeronet {
 
@@ -46,8 +35,8 @@ constexpr timespec ToTimespec(SysDuration dur) {
 }  // namespace
 
 // NOLINTNEXTLINE(misc-include-cleaner)
-TimerFd::TimerFd() : _baseFd(::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC)) {
-  if (!_baseFd) {
+TimerFd::TimerFd() : _timer(::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC)) {
+  if (!_timer) {
     ThrowSystemError("Unable to create a new TimerFd");
   }
   log::debug("TimerFd fd # {} opened", fd());
@@ -90,63 +79,18 @@ void TimerFd::drain() const {
   }
 }
 
-// ---- macOS: pipe-based timer ----
-#elifdef AERONET_MACOS
+// ---- macOS, Windows: EventFd that is never signaled ----
+#else
 
-TimerFd::TimerFd() {
-  NativeHandle fds[2];
-  if (::pipe(fds) != 0) {
-    ThrowSystemError("Unable to create pipe for TimerFd");
-  }
-  _baseFd = BaseFd(fds[0]);   // read end — registered in event loop
-  _writeFd = BaseFd(fds[1]);  // write end — kqueue EVFILT_TIMER writes here
-
-  SetPipeNonBlockingCloExec(fds[0], fds[1]);
-  log::debug("TimerFd pipe read={} write={} opened", _baseFd.fd(), _writeFd.fd());
-}
+TimerFd::TimerFd() = default;
 
 void TimerFd::armPeriodic(SysDuration interval) const {
-  // On macOS, the EventLoop kqueue can register EVFILT_TIMER directly for the write end.
-  // For simplicity, we rely on the caller (SingleHttpServer lifecycle) to also
-  // register the timer pipe fd with the kqueue. The actual timer firing is achieved
-  // by the reactor's poll timeout + maintenance tick pathway — consistent with how
-  // the poll timeout already triggers maintenance. The pipe acts as a fallback wakeup.
-  // Full EVFILT_TIMER integration is a follow-up optimisation.
+  // Nothing to arm: the maintenance of the server is driven by the poll timeout of its event loop.
   const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(interval).count();
-  log::debug("TimerFd armPeriodic interval={}ms (macOS pipe-based, relying on poll timeout)", ms);
+  log::debug("TimerFd armPeriodic interval={}ms (relying on poll timeout)", ms);
 }
 
-void TimerFd::drain() const {
-  char buf[64];
-  while (::read(_baseFd.fd(), buf, sizeof(buf)) > 0) {
-  }
-}
-
-// ---- Windows: loopback socket pair (poll-timeout driven, like macOS) ----
-#elifdef AERONET_WINDOWS
-
-TimerFd::TimerFd() {
-  NativeHandle readEnd;
-  NativeHandle writeEnd;
-  CreateLocalSocketPair(readEnd, writeEnd);
-  _baseFd = BaseFd(readEnd);    // read end — registered in event loop
-  _writeFd = BaseFd(writeEnd);  // write end — unused (maintenance driven by poll timeout)
-  log::debug("TimerFd socket pair read={} write={} opened", static_cast<uintptr_t>(readEnd),
-             static_cast<uintptr_t>(writeEnd));
-}
-
-void TimerFd::armPeriodic(SysDuration interval) const {
-  // On Windows (like macOS), maintenance is driven by the event loop's poll timeout.
-  // The socket pair allows the timer fd to be registered in WSAPoll.
-  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(interval).count();
-  log::debug("TimerFd armPeriodic interval={}ms (Windows socket-pair, relying on poll timeout)", ms);
-}
-
-void TimerFd::drain() const {
-  char buf[64];
-  while (::recv(_baseFd.fd(), buf, sizeof(buf), 0) > 0) {
-  }
-}
+void TimerFd::drain() const { _timer.read(); }
 
 #endif
 

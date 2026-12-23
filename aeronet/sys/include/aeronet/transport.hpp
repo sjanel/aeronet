@@ -19,10 +19,10 @@ namespace aeronet {
 
 class File;
 
-// Backend feature detection, hoisted to namespace-scope concepts rather than inline requires-expressions
-// inside the OperationsFor() generic lambdas: MSVC has been observed to misevaluate a requires-expression
-// referencing a multi-argument member (here sendFile's mutable std::size_t& offset) when it lives nested in
-// a lambda inside a class-template-instantiated function template (reproduced on Windows CI, PR #686/#687).
+// Backend feature detection, hoisted to namespace-scope concepts rather than inline requires-expressions in the
+// operations of TransportBackend: MSVC has been observed to misevaluate a requires-expression referencing a
+// multi-argument member (here sendFile's mutable std::size_t& offset) in the lambdas they used to be (reproduced on
+// Windows CI, PR #686/#687).
 template <typename Backend>
 concept HasSendFile = requires(Backend& backend, const File& file, std::size_t& offset, std::size_t count) {
   { backend.sendFile(file, offset, count) } -> std::same_as<TransportResult>;
@@ -337,15 +337,21 @@ class TransportBackend : public ErasedTransportBackend {
   [[nodiscard]] static const Backend& Get(const ErasedTransportBackend* erased) noexcept {
     return static_cast<const Backend&>(*static_cast<const TransportBackend*>(erased));
   }
-};
 
-template <typename Backend, TransportKind Kind>
-const Transport::Operations& Transport::OperationsFor() noexcept {
-  using BackendBase = TransportBackend<Backend, Kind>;
+  // The entries of the operation table of Transport: they forward to the backend, with a default behavior for the
+  // members that it does not define.
 
-  static constexpr auto WriteTwo = [](ErasedTransportBackend* erased, std::string_view firstBuf,
-                                      std::string_view secondBuf) -> TransportResult {
-    Backend& backend = BackendBase::Get(erased);
+  static TransportResult Read(ErasedTransportBackend* erased, char* buf, std::size_t len) {
+    return Get(erased).read(buf, len);
+  }
+
+  static TransportResult Write(ErasedTransportBackend* erased, std::string_view data) {
+    return Get(erased).write(data);
+  }
+
+  static TransportResult WriteTwo(ErasedTransportBackend* erased, std::string_view firstBuf,
+                                  std::string_view secondBuf) {
+    Backend& backend = Get(erased);
     if constexpr (requires { backend.write(firstBuf, secondBuf); }) {
       return backend.write(firstBuf, secondBuf);
     } else {
@@ -360,14 +366,14 @@ const Transport::Operations& Transport::OperationsFor() noexcept {
       }
       return result;
     }
-  };
-  static constexpr auto WriteMany = [](ErasedTransportBackend* erased,
-                                       std::span<const std::string_view> buffers) -> TransportResult {
-    Backend& backend = BackendBase::Get(erased);
+  }
+
+  static TransportResult WriteMany(ErasedTransportBackend* erased, std::span<const std::string_view> buffers) {
+    Backend& backend = Get(erased);
     if constexpr (requires { backend.write(buffers); }) {
       return backend.write(buffers);
     } else {
-      TransportResult result{0, TransportHint::None};
+      TransportResult result;
       for (const std::string_view buffer : buffers) {
         if (buffer.empty()) {
           continue;
@@ -381,54 +387,59 @@ const Transport::Operations& Transport::OperationsFor() noexcept {
       }
       return result;
     }
-  };
+  }
 
-  static const Operations operations{
-      .read = [](ErasedTransportBackend* erased, char* buf,
-                 std::size_t len) { return BackendBase::Get(erased).read(buf, len); },
-      .write = [](ErasedTransportBackend* erased,
-                  std::string_view data) { return BackendBase::Get(erased).write(data); },
-      .writeTwo = WriteTwo,
-      .writeMany = WriteMany,
-      .sendFile = [](ErasedTransportBackend* erased, [[maybe_unused]] const File& file,
-                     [[maybe_unused]] std::size_t& offset, [[maybe_unused]] std::size_t count) -> TransportResult {
-        Backend& backend = BackendBase::Get(erased);
-        if constexpr (HasSendFile<Backend>) {
-          return backend.sendFile(file, offset, count);
-        } else {
-          return {0, TransportHint::Error};
-        }
-      },
-      .supportsSendfile =
-          [](const ErasedTransportBackend* erased) noexcept {
-            const Backend& backend = BackendBase::Get(erased);
-            if constexpr (HasSupportsSendfile<Backend>) {
-              return backend.supportsSendfile();
-            } else {
-              return false;
-            }
-          },
-      .handshakeDone =
-          [](const ErasedTransportBackend* erased) noexcept {
-            const Backend& backend = BackendBase::Get(erased);
-            if constexpr (requires { backend.handshakeDone(); }) {
-              return backend.handshakeDone();
-            } else {
-              return true;
-            }
-          },
-      .hasPendingReadData =
-          [](const ErasedTransportBackend* erased) noexcept {
-            const Backend& backend = BackendBase::Get(erased);
-            if constexpr (requires { backend.hasPendingReadData(); }) {
-              return backend.hasPendingReadData();
-            } else {
-              return false;
-            }
-          },
+  static TransportResult SendFile([[maybe_unused]] ErasedTransportBackend* erased, [[maybe_unused]] const File& file,
+                                  [[maybe_unused]] std::size_t& offset, [[maybe_unused]] std::size_t count) {
+    if constexpr (HasSendFile<Backend>) {
+      return Get(erased).sendFile(file, offset, count);
+    } else {
+      return {0, TransportHint::Error};
+    }
+  }
+
+  static bool SupportsSendfile([[maybe_unused]] const ErasedTransportBackend* erased) noexcept {
+    if constexpr (HasSupportsSendfile<Backend>) {
+      return Get(erased).supportsSendfile();
+    } else {
+      return false;
+    }
+  }
+
+  static bool HandshakeDone(const ErasedTransportBackend* erased) noexcept {
+    const Backend& backend = Get(erased);
+    if constexpr (requires { backend.handshakeDone(); }) {
+      return backend.handshakeDone();
+    } else {
+      return true;
+    }
+  }
+
+  static bool HasPendingReadData(const ErasedTransportBackend* erased) noexcept {
+    const Backend& backend = Get(erased);
+    if constexpr (requires { backend.hasPendingReadData(); }) {
+      return backend.hasPendingReadData();
+    } else {
+      return false;
+    }
+  }
+};
+
+template <typename Backend, TransportKind Kind>
+const Transport::Operations& Transport::OperationsFor() noexcept {
+  using BackendBase = TransportBackend<Backend, Kind>;
+  static constexpr Operations kOperations{
+      .read = BackendBase::Read,
+      .write = BackendBase::Write,
+      .writeTwo = BackendBase::WriteTwo,
+      .writeMany = BackendBase::WriteMany,
+      .sendFile = BackendBase::SendFile,
+      .supportsSendfile = BackendBase::SupportsSendfile,
+      .handshakeDone = BackendBase::HandshakeDone,
+      .hasPendingReadData = BackendBase::HasPendingReadData,
       .kind = Kind,
   };
-  return operations;
+  return kOperations;
 }
 
 template <typename Backend>
