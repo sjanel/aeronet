@@ -116,6 +116,22 @@ TEST(ResponseStreamerTest, MaxDecompressedBytesBoundary) {
   }
 }
 
+// The sink gets all that a received piece decodes to, without waiting for the next one, even when it does not fit in
+// the decoding buffer at first.
+TEST(ResponseStreamerTest, EachPieceIsDeliveredWhole) {
+  const std::string payload = test::MakePatternedPayload(40000);  // less than the 64 KiB window of the brotli body
+  for (const Encoding enc : test::SupportedEncodings()) {
+    SCOPED_TRACE(GetEncodingStr(enc));
+    const RawChars encoded = EncodeWithTrailer(enc, payload);
+    HttpClientConfig config;
+    config.decompression.decoderChunkSize = 1024;
+    const auto result = Stream(config, enc, encoded, encoded.size() - 1U);
+    EXPECT_EQ(result.error, HttpClientErrc::noError);
+    EXPECT_TRUE(result.body == payload);
+    EXPECT_EQ(result.trailingPieces, 1U);
+  }
+}
+
 // The decoded size may reach maxExpansionRatio times the coded size, not more. A body smaller than a decoder chunk is
 // only checked against its own size at its end.
 TEST(ResponseStreamerTest, MaxExpansionRatioBoundary) {
