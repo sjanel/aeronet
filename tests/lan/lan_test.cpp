@@ -732,10 +732,10 @@ std::chrono::microseconds MedianRequestDuration(std::string_view target, int nbR
   return durations[static_cast<std::size_t>(nbRequests / 2)];
 }
 
-// Without TCP_NODELAY (tcpNoDelay Auto on cleartext connections), Nagle's algorithm holds a partial segment until the
-// previous data is acknowledged, up to 40 ms with delayed acknowledgments: the server must write each of these
-// responses so that none waits for an acknowledgment. Real networks have segments of about 1.4 KiB, instead of 64 KiB
-// on loopback.
+// Without TCP_NODELAY (tcpNoDelay Auto on cleartext HTTP/1.1 connections), Nagle's algorithm holds a partial segment
+// until the previous data is acknowledged, up to 40 ms with delayed acknowledgments: the server must write each of
+// these responses so that none waits for an acknowledgment. Real networks have segments of about 1.4 KiB, instead of 64
+// KiB on loopback.
 TEST_F(LanTest, NagleNeverDelaysAResponse) {
   struct Case {
     std::string_view name;

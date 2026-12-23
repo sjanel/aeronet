@@ -11,6 +11,7 @@
 #include <initializer_list>
 #include <mutex>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -26,6 +27,7 @@
 #include "aeronet/file.hpp"
 #include "aeronet/format-lite.hpp"
 #include "aeronet/http-constants.hpp"
+#include "aeronet/http-header-view.hpp"
 #include "aeronet/http-helpers.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request-view.hpp"
@@ -36,6 +38,7 @@
 #include "aeronet/http-version.hpp"
 #include "aeronet/multi-http-server.hpp"
 #include "aeronet/native-handle.hpp"
+#include "aeronet/raw-bytes.hpp"
 #include "aeronet/request-metrics.hpp"
 #include "aeronet/simple-charconv.hpp"
 #include "aeronet/single-http-server.hpp"
@@ -47,6 +50,12 @@
 #include "aeronet/test_util.hpp"
 #include "aeronet/vector.hpp"
 #include "aeronet/zerocopy-mode.hpp"
+
+#ifdef AERONET_ENABLE_HTTP2
+#include "aeronet/http2-frame-types.hpp"
+#include "aeronet/http2-frame.hpp"
+#include "aeronet/http2-test-helpers.hpp"
+#endif
 
 #ifdef AERONET_ENABLE_WEBSOCKET
 #include "aeronet/router.hpp"
@@ -421,7 +430,8 @@ TEST(ConnectionManager, AcceptedSocketsGetTcpNoDelayFromTheListener) {
 // Under the default Auto mode, the TLS connections get TCP_NODELAY from the listener: OpenSSL writes each record on its
 // own, and with Nagle's algorithm the last partial segment of a record waits for the delayed acknowledgment of the
 // previous one (40 ms for the first response of each connection, and for each response of several records). The
-// cleartext connections keep Nagle's algorithm under Auto, also once TLS is disabled by a configuration update.
+// cleartext HTTP/1.1 connections keep Nagle's algorithm under Auto, also once TLS is disabled by a configuration
+// update.
 TEST(ConnectionManager, TlsConnectionsGetTcpNoDelayUnderAuto) {
   test::TlsTestServer tlsTs({"http/1.1"});
   tlsTs.setDefault([](const HttpRequestView& req) { return req.makeResponse(http::StatusCodeOK); });
@@ -447,6 +457,70 @@ TEST(ConnectionManager, Http2TlsConnectionsGetTcpNoDelayUnderAuto) {
   ASSERT_TRUE(client.isConnected());
   EXPECT_EQ(client.negotiatedAlpn(), "h2");
   EXPECT_TRUE(LastAcceptedSocketHasTcpNoDelay());
+}
+#endif
+#endif
+
+#ifdef AERONET_ENABLE_HTTP2
+namespace {
+
+// Serves a request on a new h2c connection to 'serverPort' (prior knowledge), and returns whether the server side of
+// this connection has TCP_NODELAY.
+bool AcceptedH2cSocketHasTcpNoDelay(uint16_t serverPort) {
+  RawBytes request(std::as_bytes(std::span<const char>(http2::kConnectionPreface)));
+  http2::WriteSettingsFrame(request, std::span<const http2::SettingsEntry>{});
+  RawBytes block;
+  for (const http::HeaderView& field : std::initializer_list<http::HeaderView>{
+           {":method", "GET"}, {":scheme", "http"}, {":path", "/"}, {":authority", "localhost"}}) {
+    http2::AppendLiteralField(block, field.name, field.value);
+  }
+  http2::WriteFrame(request, http2::FrameType::Headers, http2::ComputeHeaderFrameFlags(/*endStream=*/true, true), 1,
+                    static_cast<uint32_t>(block.size()));
+  request.append(block);
+
+  test::ClientConnection client(serverPort);
+  test::sendAll(client.fd(), std::string_view(reinterpret_cast<const char*>(request.data()), request.size()));
+  std::string resp;
+  while (!resp.contains("h2c body")) {
+    const std::string received = test::recvWithTimeout(client.fd(), 2000ms, 1);
+    if (received.empty()) {
+      ADD_FAILURE() << "no response over h2c";
+      break;
+    }
+    resp += received;
+  }
+  return LastAcceptedSocketHasTcpNoDelay();
+}
+
+}  // namespace
+
+// Under Auto, a cleartext connection gets TCP_NODELAY once it switches to HTTP/2: with Nagle's algorithm, a response
+// waits for the delayed acknowledgment of the WINDOW_UPDATE frames sent while the request body was received.
+TEST(ConnectionManager, H2cConnectionsGetTcpNoDelayUnderAuto) {
+  test::TestServer localTs(HttpServerConfig{});
+  localTs.router().setDefault([](const HttpRequestView& req) { return req.makeResponse("h2c body"); });
+  EXPECT_TRUE(AcceptedH2cSocketHasTcpNoDelay(localTs.port()));
+  EXPECT_FALSE(AcceptedSocketHasTcpNoDelay(localTs.port()));  // HTTP/1.1
+
+  PostTcpNoDelayMode(localTs, TcpNoDelayMode::Disabled);
+  EXPECT_FALSE(AcceptedH2cSocketHasTcpNoDelay(localTs.port()));
+
+  PostTcpNoDelayMode(localTs, TcpNoDelayMode::Enabled);
+  EXPECT_TRUE(AcceptedH2cSocketHasTcpNoDelay(localTs.port()));
+}
+
+#ifdef AERONET_LINUX
+// An h2c connection whose TCP_NODELAY cannot be set is served with Nagle's algorithm.
+TEST(ConnectionManagerErrors, H2cTcpNoDelayFailure) {
+  test::TestServer localTs(HttpServerConfig{});
+  localTs.router().setDefault([](const HttpRequestView& req) { return req.makeResponse("h2c body"); });
+  test::QueueResetGuard<decltype(test::g_setsockopt_actions)> guard(test::g_setsockopt_actions);
+  // On Linux, the client creates and connects its socket without setsockopt, before the preface that makes the server
+  // set the option. sendAll() sets a send timeout first.
+  test::PushSetsockoptAction({0, 0});
+  test::PushSetsockoptAction({-1, EPERM});
+  EXPECT_FALSE(AcceptedH2cSocketHasTcpNoDelay(localTs.port()));
+  EXPECT_TRUE(test::g_setsockopt_actions.empty());
 }
 #endif
 #endif

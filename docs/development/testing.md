@@ -116,7 +116,7 @@ The routes of the server are listed in [lan-server.hpp](../../tests/lan/lan-serv
 | `SendBuffer/LanPipelinedZerocopyTest.ResponsesKeepTheirBytes` | 4 connections of 24 pipelined responses (in memory, files, streamed, 16 KiB to 3 MiB), each byte checked, with the send buffer tuned by the kernel or of 64 KiB (partial writes). No buffer left retained. | Same. |
 | `LanTest.ZerocopyRetainLimitCopiesUntilCompletionsReleaseBuffers` | Writes copied beyond `maxZerocopyPendingBytes`, then sent with `MSG_ZEROCOPY` again once completions released buffers. | Same. |
 | `LanTest.ZerocopyReaderThatStopsReadingIsReset` | A client that stops reading is reset once its zerocopy sends made no progress during `keepAliveTimeout`, the server serving on. | Same. |
-| `LanTest.NagleNeverDelaysAResponse` | Without `TCP_NODELAY` (`tcpNoDelay` `Auto` on cleartext connections), bodies and files (around `inlineFileThresholdBytes`) take less than 20 ms more than with it: no response waits for a delayed acknowledgment. | Same, with 64 KiB segments. |
+| `LanTest.NagleNeverDelaysAResponse` | Without `TCP_NODELAY` (`tcpNoDelay` `Auto` on cleartext HTTP/1.1 connections), bodies and files (around `inlineFileThresholdBytes`) take less than 20 ms more than with it: no response waits for a delayed acknowledgment. | Same, with 64 KiB segments. |
 | `LanTest.TlsBodiesAndFilesKeepTheirBytes`, `LanTest.KtlsSendsTheFiles` | Bodies and files over TLS, the files encrypted by kTLS. | Same. |
 | `Transport/LanUploadTest.BodiesKeepTheirBytes` | Request bodies up to 8 MiB, cleartext and TLS. | Same. |
 | `Transport/LanHttp2Test.ResponsesAndUploadsKeepTheirBytes` | h2c and h2: responses (in memory, file, streamed) and an upload larger than the flow control windows. | Same. |

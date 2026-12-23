@@ -84,6 +84,10 @@ class ConnectionIo {
   // Number of connections waiting for writable events.
   [[nodiscard]] uint32_t nbWritableConnections() const noexcept { return _nbWritableConnections; }
 
+  // Sets TCP_NODELAY on the socket of the connection, which is then corkable. A failure is logged: the connection keeps
+  // Nagle's algorithm.
+  void enableTcpNoDelay(NativeHandle fd, ConnectionState& state);
+
   // Resumes the input of the connection at the end of the event loop iteration (see takeDeferredInputs()), once: those
   // that hit the per-event fairness cap with data still in their TCP buffer (edge-triggered polling - EPOLLET on Linux,
   // EV_CLEAR on macOS - only fires on state transitions), or requests in their input buffer, or records read ahead by

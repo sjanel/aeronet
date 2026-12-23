@@ -53,7 +53,8 @@ namespace aeronet {
 
 namespace {
 
-// Whether the accepted sockets get TCP_NODELAY. Auto enables it with TLS: OpenSSL writes each record on its own, so the
+// Whether the accepted sockets get TCP_NODELAY (under Auto, an h2c connection gets it once it switches to HTTP/2, see
+// ProtocolDispatch::processConnectionInput()). Auto enables it with TLS: OpenSSL writes each record on its own, so the
 // last partial segment of a record waits, under Nagle's algorithm, for the acknowledgment of the previous one - 40 ms
 // with delayed acknowledgments, for the first response of each connection and for each response of several records.
 bool TcpNoDelayActive(const HttpServerConfig& config) {
@@ -448,21 +449,6 @@ void SingleHttpServer::acceptNewConnections() {
       break;
     }
     const auto cnxFd = cnx.fd();
-#ifdef AERONET_LINUX
-    // Inherited from the listener (see syncListenerTcpNoDelay()): no setsockopt() per connection.
-    const bool tcpNoDelayActive = _listenerTcpNoDelay;
-#else
-    bool tcpNoDelayActive = false;
-    if (TcpNoDelayActive(config)) {
-      if (SetTcpNoDelay(cnxFd)) [[likely]] {
-        tcpNoDelayActive = true;
-      } else {
-        const auto err = LastSystemError();
-        log::error("setsockopt(TCP_NODELAY) failed for fd # {} err={}", cnxFd, err);
-        _ctx.telemetry.counterAdd("aeronet.connections.errors.tcp_nodelay_failed", 1UL);
-      }
-    }
-#endif
     // Not inherited from the listener like TCP_NODELAY: a socket whose SO_SNDBUF is set no longer returns to the
     // automatic tuning (Linux), which a configuration update back to 0 needs for the connections accepted after it.
     if (config.socketSendBufferBytes != 0 && !SetSendBufferSize(cnxFd, static_cast<int>(config.socketSendBufferBytes)))
@@ -484,8 +470,14 @@ void SingleHttpServer::acceptNewConnections() {
 
     state.initializeStateNewConnection(config, peerAddress, _ctx.compressionState, _ctx.sharedBuffers.response);
 
-    // TCP_NODELAY disables Nagle — mark corkable so response writes use TCP_CORK to coalesce.
-    state.corkable = tcpNoDelayActive;
+#ifdef AERONET_LINUX
+    // Inherited from the listener (see syncListenerTcpNoDelay()): no setsockopt() per connection.
+    state.corkable = _listenerTcpNoDelay;
+#else
+    if (TcpNoDelayActive(config)) {
+      _ctx.io.enableTcpNoDelay(cnxFd, state);
+    }
+#endif
 
 #ifdef AERONET_ENABLE_OPENSSL
     if (_ctx.tls.hasContext()) {

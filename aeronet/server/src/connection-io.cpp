@@ -659,6 +659,15 @@ bool ConnectionIo::updateReadInterest(ConnectionIt cnxIt) {
 // Input
 // ============================================================================
 
+void ConnectionIo::enableTcpNoDelay(NativeHandle fd, ConnectionState& state) {
+  state.corkable = SetTcpNoDelay(fd);
+  if (!state.corkable) [[unlikely]] {
+    const auto err = LastSystemError();
+    log::error("setsockopt(TCP_NODELAY) failed for fd # {} err={}", fd, err);
+    _pCtx->telemetry.counterAdd("aeronet.connections.errors.tcp_nodelay_failed", 1UL);
+  }
+}
+
 void ConnectionIo::deferInput(NativeHandle fd, ConnectionState& state) {
   // No wakeup needed: the next poll does not wait while there are deferred inputs (see SingleHttpServer::eventLoop()).
   if (!state.inputDeferred) {
