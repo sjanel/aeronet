@@ -303,6 +303,84 @@ TEST(PlainTransport, GatherWriteTracksPartialProgressAcrossFragments) {
   EXPECT_EQ(result.want, TransportHint::WriteReady);
 }
 
+TEST(PlainTransport, GatherWriteResumesAfterEveryPartialWrite) {
+  static constexpr std::string_view kFragments[]{"HEAD", "", "BODY!", "TAIL"};
+  static constexpr std::string_view kExpected = "HEADBODY!TAIL";
+  for (std::size_t nbWritten = 1; nbWritten < kExpected.size(); ++nbWritten) {
+    int fds[2];
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+    BaseFd readFdGuard(fds[0]);
+    BaseFd writeFdGuard(fds[1]);
+
+    // The first sendmsg() pretends to have written nbWritten bytes, ending anywhere in the fragments.
+    test::SetSendmsgActions(fds[1], {IoAction{static_cast<int64_t>(nbWritten), 0}});
+
+    PlainTransport transport(fds[1]);
+    const auto result = transport.write(std::span<const std::string_view>(kFragments));
+    EXPECT_EQ(result.bytesProcessed, kExpected.size()) << nbWritten;
+    EXPECT_EQ(result.want, TransportHint::None) << nbWritten;
+
+    // The next calls really write the rest.
+    char received[kExpected.size()];
+    const auto nbRead = ::read(fds[0], received, std::size(received));
+    ASSERT_GE(nbRead, 0) << nbWritten;
+    EXPECT_EQ(std::string_view(received, static_cast<std::size_t>(nbRead)), kExpected.substr(nbWritten)) << nbWritten;
+  }
+}
+
+TEST(PlainTransport, GatherWriteStopsInTheSecondBatch) {
+  int fds[2];
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+  BaseFd readFdGuard(fds[0]);
+  BaseFd writeFdGuard(fds[1]);
+
+  // 70 fragments make a batch of 64, fully written, then one of 6, written in part.
+  test::SetSendmsgActions(fds[1], {IoAction{64, 0}, IoAction{2, 0}, IoAction{-1, error::kWouldBlock}});
+
+  PlainTransport transport(fds[1]);
+  std::string_view fragments[70];
+  std::ranges::fill(fragments, "x");
+
+  const auto result = transport.write(std::span<const std::string_view>(fragments));
+  EXPECT_EQ(result.bytesProcessed, 66U);
+  EXPECT_EQ(result.want, TransportHint::WriteReady);
+  EXPECT_EQ(test::g_sendmsg_actions.size(fds[1]), 0U);
+}
+
+// Fragments much larger than the send buffer of the socket: the caller resumes from bytesProcessed at each write.
+TEST(PlainTransport, GatherWriteOfLargeFragmentsArrivesInOrder) {
+  int fds[2];
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds), 0);
+  BaseFd readFdGuard(fds[0]);
+  BaseFd writeFdGuard(fds[1]);
+
+  std::string expected(2UL * 1024 * 1024, '\0');
+  for (std::size_t pos = 0; pos < expected.size(); ++pos) {
+    expected[pos] = static_cast<char>('a' + (pos % 23));
+  }
+
+  PlainTransport transport(fds[1]);
+  std::string received;
+  std::string readBuf(256UL * 1024, '\0');
+  std::size_t nbWritten = 0;
+  while (received.size() < expected.size()) {
+    if (nbWritten < expected.size()) {
+      const std::string_view rest = std::string_view(expected).substr(nbWritten);
+      const std::string_view fragments[]{rest.substr(0, rest.size() / 3), rest.substr(rest.size() / 3, rest.size() / 2),
+                                         rest.substr((rest.size() / 3) + (rest.size() / 2))};
+      const auto result = transport.write(std::span<const std::string_view>(fragments));
+      ASSERT_NE(result.want, TransportHint::Error);
+      ASSERT_EQ(result.want == TransportHint::None, result.bytesProcessed == rest.size());
+      nbWritten += result.bytesProcessed;
+    }
+    const auto nbRead = ::read(fds[0], readBuf.data(), readBuf.size());
+    ASSERT_GT(nbRead, 0);
+    received.append(readBuf.data(), static_cast<std::size_t>(nbRead));
+  }
+  EXPECT_EQ(nbWritten, expected.size());
+  EXPECT_TRUE(received == expected);
+}
+
 #ifdef AERONET_LINUX
 // Writing to a connection the peer has closed must report an error and never raise SIGPIPE, whose default action
 // terminates the process: every plain transport write path sends with MSG_NOSIGNAL.

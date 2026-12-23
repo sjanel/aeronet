@@ -2,16 +2,14 @@
 
 #ifdef AERONET_POSIX
 #include <sys/socket.h>
-#include <sys/types.h>
 #include <sys/uio.h>  // NOLINT(misc-include-cleaner) used by iovec
 #elifdef AERONET_WINDOWS
 #include <ws2tcpip.h>
-
-#include <limits>
 #endif
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <string_view>
 
@@ -71,6 +69,95 @@ TransportResult SendAll(NativeHandle fd, std::string_view data) {
   return ret;
 }
 
+// IoVec: one buffer of a gather write, in the form of the system call. It holds at most kMaxIoVecSize bytes.
+#ifdef AERONET_POSIX
+
+using IoVec = iovec;  // NOLINT(misc-include-cleaner)
+
+constexpr std::size_t kMaxIoVecSize = std::numeric_limits<std::size_t>::max();
+
+inline IoVec MakeIoVec(std::string_view buffer) {
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+  return {const_cast<char*>(buffer.data()), buffer.size()};
+}
+
+inline std::size_t IoVecSize(const IoVec& ioVec) { return ioVec.iov_len; }
+
+inline void RemovePrefix(IoVec& ioVec, std::size_t nbBytes) {
+  ioVec.iov_base = static_cast<char*>(ioVec.iov_base) + nbBytes;
+  ioVec.iov_len -= nbBytes;
+}
+
+// Returns the number of bytes written, or -1 on error.
+inline int64_t SendIoVecs(NativeHandle fd, std::span<IoVec> ioVecs) {
+  if (ioVecs.size() == 1) {
+    // A single remaining buffer (for instance a WebSocket handler's contiguous output): send() is cheaper.
+    return ::send(fd, ioVecs.front().iov_base, ioVecs.front().iov_len, kSendFlags);
+  }
+  msghdr msg{};
+  msg.msg_iov = ioVecs.data();
+  msg.msg_iovlen = static_cast<decltype(msg.msg_iovlen)>(ioVecs.size());
+  return ::sendmsg(fd, &msg, kSendFlags);
+}
+
+#elifdef AERONET_WINDOWS
+
+using IoVec = WSABUF;
+
+constexpr std::size_t kMaxIoVecSize = std::numeric_limits<ULONG>::max();
+
+inline IoVec MakeIoVec(std::string_view buffer) {
+  return {static_cast<ULONG>(buffer.size()), const_cast<char*>(buffer.data())};
+}
+
+inline std::size_t IoVecSize(const IoVec& ioVec) { return ioVec.len; }
+
+inline void RemovePrefix(IoVec& ioVec, std::size_t nbBytes) {
+  ioVec.buf += nbBytes;
+  ioVec.len -= static_cast<ULONG>(nbBytes);
+}
+
+// Returns the number of bytes written, or -1 on error.
+inline int64_t SendIoVecs(NativeHandle fd, std::span<IoVec> ioVecs) {
+  DWORD bytesSent = 0;
+  if (::WSASend(fd, ioVecs.data(), static_cast<DWORD>(ioVecs.size()), &bytesSent, 0, nullptr, nullptr) != 0) {
+    return -1;
+  }
+  return static_cast<int64_t>(bytesSent);
+}
+
+#endif
+
+// Sends 'ioVecs' in order until they are fully written or the socket would block / fails, adding to 'result'.
+// Returns true when they are fully written.
+bool SendAllIoVecs(NativeHandle fd, std::span<IoVec> ioVecs, TransportResult& result) {
+  while (!ioVecs.empty()) {
+    const int64_t nbWritten = SendIoVecs(fd, ioVecs);
+    if (nbWritten == -1) {
+      const int err = LastSystemError();
+      if (err == error::kInterrupted) {
+        continue;
+      }
+      result.want = err == error::kWouldBlock ? TransportHint::WriteReady : TransportHint::Error;
+      return false;
+    }
+    if (nbWritten == 0) [[unlikely]] {
+      return false;
+    }
+
+    std::size_t remaining = static_cast<std::size_t>(nbWritten);
+    result.bytesProcessed += remaining;
+    while (!ioVecs.empty() && remaining >= IoVecSize(ioVecs.front())) {
+      remaining -= IoVecSize(ioVecs.front());
+      ioVecs = ioVecs.subspan(1);
+    }
+    if (!ioVecs.empty()) {
+      RemovePrefix(ioVecs.front(), remaining);
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 TransportResult PlainTransport::read(char* buf, std::size_t len) {
@@ -107,103 +194,43 @@ TransportResult SocketTransportState::socketWrite(std::string_view firstBuf, std
 }
 
 TransportResult SocketTransportState::socketWrite(std::span<const std::string_view> buffers) {
-  static constexpr uint8_t kMaxGatherBuffers = 64;
+  static constexpr std::size_t kMaxGatherBuffers = 64;
 
-#ifdef AERONET_POSIX
-  iovec ioVectors[kMaxGatherBuffers];  // NOLINT(misc-include-cleaner)
-#elifdef AERONET_WINDOWS
-  WSABUF ioVectors[kMaxGatherBuffers];
-#endif
-
-  TransportResult result{0, TransportHint::None};
+  IoVec ioVecs[kMaxGatherBuffers];
+  TransportResult result;
   std::size_t bufIdx = 0;  // next buffer to consider
 
   // Kernel-copy scatter I/O: HTTP/2 releases accepted fragments immediately, which is earlier than a MSG_ZEROCOPY
   // completion.
   while (bufIdx < buffers.size()) {
-    // Build a batch of at most kMaxGatherBuffers non empty iovecs.
-    std::size_t ioVectorCount = 0;
-    for (; bufIdx < buffers.size() && ioVectorCount < kMaxGatherBuffers; ++bufIdx) {
+    // Build a batch of at most kMaxGatherBuffers non empty buffers.
+    std::size_t nbIoVecs = 0;
+    for (; bufIdx < buffers.size() && nbIoVecs < kMaxGatherBuffers; ++bufIdx) {
       const std::string_view buffer = buffers[bufIdx];
       if (buffer.empty()) {
         continue;
       }
-#ifdef AERONET_POSIX
-      // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
-      ioVectors[ioVectorCount] = {const_cast<char*>(buffer.data()), buffer.size()};
-#elifdef AERONET_WINDOWS
-      if (buffer.size() > std::numeric_limits<ULONG>::max()) [[unlikely]] {
-        // Too long for a WSABUF: this buffer is sent on its own, after the buffers of the batch built so far.
-        if (ioVectorCount != 0) {
-          break;  // keeps bufIdx on this buffer, for the next batch
-        }
-        const TransportResult bufferResult = SendAll(_fd, buffer);
-        result.bytesProcessed += bufferResult.bytesProcessed;
-        if (bufferResult.bytesProcessed != buffer.size()) {
-          result.want = bufferResult.want;
-          return result;
-        }
-        continue;
-      }
-      ioVectors[ioVectorCount] = {static_cast<ULONG>(buffer.size()), const_cast<char*>(buffer.data())};
-#endif
-      ++ioVectorCount;
-    }
-
-    std::size_t ioVectorIndex = 0;
-    while (ioVectorIndex < ioVectorCount) {
-#ifdef AERONET_POSIX
-      ssize_t nbWritten;
-      if (ioVectorCount - ioVectorIndex == 1) {
-        // A single remaining buffer (for instance a WebSocket handler's contiguous output): send() is cheaper.
-        nbWritten = ::send(_fd, ioVectors[ioVectorIndex].iov_base, ioVectors[ioVectorIndex].iov_len, kSendFlags);
-      } else {
-        msghdr msg{};
-        msg.msg_iov = ioVectors + ioVectorIndex;
-        msg.msg_iovlen = static_cast<decltype(msg.msg_iovlen)>(ioVectorCount - ioVectorIndex);
-        nbWritten = ::sendmsg(_fd, &msg, kSendFlags);
-      }
-#elifdef AERONET_WINDOWS
-      DWORD bytesSent = 0;
-      const int wsaResult = ::WSASend(_fd, ioVectors + ioVectorIndex, static_cast<DWORD>(ioVectorCount - ioVectorIndex),
-                                      &bytesSent, 0, nullptr, nullptr);
-      const auto nbWritten = wsaResult == 0 ? static_cast<int64_t>(bytesSent) : static_cast<int64_t>(-1);
-#endif
-      if (nbWritten == -1) {
-        const int err = LastSystemError();
-        if (err == error::kInterrupted) {
+      if constexpr (kMaxIoVecSize < std::numeric_limits<std::size_t>::max()) {
+        if (buffer.size() > kMaxIoVecSize) [[unlikely]] {
+          // This buffer is sent on its own, after the buffers of the batch built so far.
+          if (nbIoVecs != 0) {
+            break;  // keeps bufIdx on this buffer, for the next batch
+          }
+          const TransportResult bufferResult = SendAll(_fd, buffer);
+          result.bytesProcessed += bufferResult.bytesProcessed;
+          if (bufferResult.bytesProcessed != buffer.size()) {
+            result.want = bufferResult.want;
+            return result;
+          }
           continue;
         }
-        result.want = err == error::kWouldBlock ? TransportHint::WriteReady : TransportHint::Error;
-        return result;  // we cannot continue to the next batch in case of error.
       }
-      if (nbWritten == 0) [[unlikely]] {
-        return result;
-      }
-
-      std::size_t remaining = static_cast<std::size_t>(nbWritten);
-      result.bytesProcessed += remaining;
-      while (ioVectorIndex < ioVectorCount) {
-#ifdef AERONET_POSIX
-        const std::size_t ioVectorSize = ioVectors[ioVectorIndex].iov_len;
-#elifdef AERONET_WINDOWS
-        const std::size_t ioVectorSize = ioVectors[ioVectorIndex].len;
-#endif
-        if (remaining < ioVectorSize) {
-#ifdef AERONET_POSIX
-          ioVectors[ioVectorIndex].iov_base = static_cast<char*>(ioVectors[ioVectorIndex].iov_base) + remaining;
-          ioVectors[ioVectorIndex].iov_len -= remaining;
-#elifdef AERONET_WINDOWS
-          ioVectors[ioVectorIndex].buf += remaining;
-          ioVectors[ioVectorIndex].len -= static_cast<ULONG>(remaining);
-#endif
-          break;
-        }
-        remaining -= ioVectorSize;
-        ++ioVectorIndex;
-      }
+      ioVecs[nbIoVecs++] = MakeIoVec(buffer);
     }
-    // Batch completely written. We can proceed to next buffers, if any.
+
+    if (!SendAllIoVecs(_fd, std::span<IoVec>(ioVecs, nbIoVecs), result)) {
+      break;  // the next batches cannot be sent before the rest of this one
+    }
   }
 
   return result;

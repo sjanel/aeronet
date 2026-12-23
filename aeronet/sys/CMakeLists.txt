@@ -75,6 +75,14 @@ AeronetAddUnitTest(
     aeronet_sys
 )
 
+# EventFd and TimerFd watched by an EventLoop, on every platform
+AeronetAddUnitTest(
+    wakeup-fds_test
+    test/wakeup-fds_test.cpp
+    LIBRARIES
+    aeronet_sys
+)
+
 # Background host name resolution (getaddrinfo delayed or failed by an override on POSIX)
 AeronetAddUnitTest(
     host-resolver_test

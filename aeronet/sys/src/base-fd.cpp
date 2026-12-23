@@ -30,55 +30,46 @@ BaseFd& BaseFd::operator=(BaseFd&& other) noexcept {
 }
 
 void BaseFd::close() noexcept {
-  if (_fd != kClosedFd) {
+  if (_fd == kClosedFd) {
+    return;
+  }
 #ifdef AERONET_MACOS
-    if (!_owns) {
-      // Non-owning (borrowed) fd — do not close, just forget.
-      log::debug("fd # {} released (borrowed, not closed)", static_cast<intptr_t>(_fd));
-      _fd = kClosedFd;
-      return;
-    }
+  if (!_owns) {
+    // Non-owning (borrowed) fd - do not close, just forget.
+    log::debug("fd # {} released (borrowed, not closed)", static_cast<intptr_t>(_fd));
+    _fd = kClosedFd;
+    return;
+  }
 #endif
-    while (true) {
 #ifdef AERONET_WINDOWS
-      if (_kind == HandleKind::CrtFd) {
-        if (::_close(static_cast<int>(_fd)) == 0) {
-          break;
-        }
+  switch (_kind) {
+    case HandleKind::CrtFd:
+      if (::_close(static_cast<int>(_fd)) != 0) {
         log::error("_close crt fd {} failed: error {}: {}", static_cast<int>(_fd), errno, SystemErrorMessage(errno));
-        break;
       }
-      if (_kind == HandleKind::Win32Handle) {
-        // Win32 kernel objects (Event, WaitableTimer) must use CloseHandle.
-        if (::CloseHandle(reinterpret_cast<HANDLE>(_fd))) {
-          break;
-        }
+      break;
+    case HandleKind::Win32Handle:
+      // Win32 kernel objects (Event, WaitableTimer) must use CloseHandle.
+      if (::CloseHandle(reinterpret_cast<HANDLE>(_fd)) == 0) {
         log::error("CloseHandle {} failed: error {}", static_cast<uintptr_t>(_fd), ::GetLastError());
-      } else {
-        if (::closesocket(_fd) == 0) {
-          break;
-        }
+      }
+      break;
+    case HandleKind::Socket:
+      if (::closesocket(_fd) != 0) {
         log::error("closesocket handle {} failed: error {}", static_cast<uintptr_t>(_fd), LastSystemError());
       }
       break;
-#else
-      if (::close(_fd) == 0) {
-        // success
-        break;
-      }
-      const int err = LastSystemError();
-      if (err == error::kInterrupted) {
-        // Retry close if interrupted; POSIX allows either retry or treat as closed.
-        continue;
-      }
-      // Other errors: EBADF (benign if race closed elsewhere), ENOSPC (should not happen here), etc.
-      log::error("close fd # {} failed: {}", _fd, SystemErrorMessage(err));
-      break;
-#endif
-    }
-    log::debug("fd # {} closed", static_cast<intptr_t>(_fd));
-    _fd = kClosedFd;
   }
+#else
+  // Never retried, not even after EINTR: Linux and macOS release the fd before reporting an error, so that a second
+  // close() could close the fd that another thread just opened with the same number.
+  if (::close(_fd) != 0) {
+    const int err = LastSystemError();
+    log::error("close fd # {} failed: error {}: {}", _fd, err, SystemErrorMessage(err));
+  }
+#endif
+  log::debug("fd # {} closed", static_cast<intptr_t>(_fd));
+  _fd = kClosedFd;
 }
 
 }  // namespace aeronet

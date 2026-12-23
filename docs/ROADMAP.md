@@ -176,13 +176,6 @@ Known limit of the existing `FaultInjectingTransport` tests: a simulated read `E
 
 Goals: reduce duplicated code, split oversized multi-responsibility functions, and simplify tangled control flow without regressing hot-path performance. Keep zero-copy / single-allocation `RawChars` appends, SIMD kernels, tight wire parsers and flat switch tables intact; prefer outlining cold paths (`AERONET_NOINLINE`), compile-time templates / CRTP, and `inline` / `static` helpers. Respect module boundaries and compile-time feature flags.
 
-### High priority
-
-| Module | Target | Debt and performance-safe fix |
-| --- | --- | --- |
-| `sys` | `socket-ops.cpp`, `event-fd.cpp`, `timer-fd.cpp` | ~34 LOC duplicated in `IsConnectionStale`/`IsPeerClosed` -> share `ProbeSocket(fd, staleOnReadableData)`; ~45 LOC duplicated non-Linux wakeup pipe/socket-pair -> compose `EventFd` in `TimerFd` or share wakeup-pair helpers. |
-| `sys` | `transport.hpp` (`OperationsFor`), `transport.cpp` (`socketWrite(span)`), `base-fd.cpp` (`close()`) | Extract static backend thunks from 91-LOC `OperationsFor`; isolate 5 `#ifdef` blocks in 102-LOC `socketWrite(span)` into inline `IoVec` helpers; move `while (true)` into POSIX branch of `BaseFd::close()` with early return and Windows `switch (_kind)`. |
-
 ### Medium priority
 
 | Module | Target | Debt and performance-safe fix |
