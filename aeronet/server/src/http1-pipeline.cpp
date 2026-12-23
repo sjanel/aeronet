@@ -654,58 +654,30 @@ Http1Pipeline::LoopAction Http1Pipeline::serveStreamingRequest(ConnectionIt cnxI
 
   // Create the protocol-specific transport backend and the protocol-agnostic writer
   Http1WriterTransport transport(ctx, cnxIt->fd(), routingResult.corsPolicy(), routingResult.postMiddlewareRange());
-  HttpMessage::Options opts;
-  if (ctx.config.addTrailerHeader) {
-    opts.addTrailerHeader();
-  }
-  if (request.method() == http::Method::HEAD) {
-    opts.setHeadMethod();
-  }
-  opts.setPrepared();
+  HttpResponseWriter writer(transport, request, ctx.config, ctx.compressionState);
 
-  HttpResponseWriter writer(transport, request, request.responsePossibleEncoding(), ctx.config.compression,
-                            ctx.compressionState, ctx.config.globalHeaders.fullStringWithLastSep(), opts);
-
-  bool handlerThrew = false;
-  try {
-    (*routingResult.streamingHandler())(request, writer);
-  } catch (const std::exception& ex) {
-    handlerThrew = true;
-    log::error("Exception in streaming handler: {}", ex.what());
-  } catch (...) {
-    handlerThrew = true;
-    log::error("Unknown exception in streaming handler");
+  const bool completed = RequestPipeline::CallStreamingHandler(request, routingResult, writer);
+  if (!completed && writer.headersPending()) {
+    // Nothing was sent: answer like for any handler throwing.
+    sendResponse(cnxIt, request.makeResponse(http::StatusCodeInternalServerError), routingResult, kStreaming);
+    return LoopAction::Continue;
   }
-  if (handlerThrew) {
-    if (writer.headersPending()) {
-      // Nothing was sent: answer like for any handler throwing.
-      sendResponse(cnxIt, request.makeResponse(http::StatusCodeInternalServerError), routingResult, kStreaming);
-      return LoopAction::Continue;
-    }
-    // Part of the response was sent: close the connection without completing the body (no final chunk, or a short
-    // Content-Length), so that the client knows that it is incomplete.
-    ctx.maintenance.endRequestTimers(state);
-    endRequest(state, http::StatusCodeInternalServerError);
-    state.requestDrainAndClose();
-    return LoopAction::Break;
-  }
-  if (!writer.finished()) {
-    writer.end();
-  }
+  // An exception after the head, or a failed writer (a compression error), leaves the response incomplete, or not as
+  // declared: a server error, as over HTTP/2, whatever the status sent (set by the handler or changed by the response
+  // middleware).
+  const bool incomplete = !completed || writer.failed();
 
   // The timers of the next request start with its first bytes, or right away for a request pipelined behind this one.
   ctx.maintenance.endRequestTimers(state);
-  // A failed writer leaves the response incomplete (or not as declared): a server error, as for a handler throwing
-  // after the head and as over HTTP/2, whatever the status sent (set by the handler or changed by the response
-  // middleware).
-  endRequest(state, writer.failed() ? http::StatusCodeInternalServerError : writer.status());
+  endRequest(state, incomplete ? http::StatusCodeInternalServerError : writer.status());
 
   // A close-delimited body (HTTP/1.0 without Content-Length) ends with the connection, announced by its head.
-  // A drain or a stop that began after the head was sent, announcing a persistent connection, closes it too. So does a
-  // failed writer (a compression error): the client must not take the next response for the rest of this one.
+  // A drain or a stop that began after the head was sent, announcing a persistent connection, closes it too. So does an
+  // incomplete response, without completing its body (no final chunk, or a short Content-Length): the client knows that
+  // it is incomplete, and must not take the next response for the rest of this one.
   // A close requested meanwhile (a write error, the output limit...) made the transport fail the writer.
-  assert(!state.isAnyCloseRequested() || writer.failed());
-  if (transport.closeAnnounced() || writer.failed() || !ctx.lifecycle.isRunning()) {
+  assert(!state.isAnyCloseRequested() || incomplete);
+  if (transport.closeAnnounced() || incomplete || !ctx.lifecycle.isRunning()) {
     state.requestDrainAndClose();
     return LoopAction::Break;
   }

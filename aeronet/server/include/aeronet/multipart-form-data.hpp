@@ -82,8 +82,12 @@ class MultipartFormData {
   using trivially_relocatable = std::true_type;
 
  private:
+  // Returns the reason why the form is invalid, empty if it is valid.
   std::string_view parse(std::string_view contentTypeHeader, std::string_view body,
                          const MultipartFormDataOptions& options);
+
+  // Same for a part, without the delimiters around it, that it appends to _parts.
+  std::string_view parsePart(std::string_view partBytes, const MultipartFormDataOptions& options);
 
   // Points each part to its headers, stored in order in _headers.
   void pointPartsToHeaders() noexcept;

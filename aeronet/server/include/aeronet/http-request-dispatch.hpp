@@ -18,6 +18,8 @@
 
 namespace aeronet {
 
+class HttpResponseWriter;
+
 /// Configuration for special method processing.
 struct SpecialMethodConfig {
   /// Whether the TRACE requests of the connection are echoed, according to the policy and the transport.
@@ -104,6 +106,13 @@ class RequestPipeline {
 
   /// The 403 answering a request whose origin is denied by the CORS policy of its route (see IsOriginDenied()).
   [[nodiscard]] static HttpResponse MakeOriginDenial(const HttpRequestView& request);
+
+  /// Call the streaming handler of the route of a request, then end its response unless the handler did.
+  /// Returns false when one of them throws (logged): the response is then incomplete, or not started, in which case the
+  /// protocol answers 500.
+  [[nodiscard]] static bool CallStreamingHandler(const HttpRequestView& request,
+                                                 const Router::RoutingResult& routingResult,
+                                                 HttpResponseWriter& writer);
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   /// Call an async handler, which creates the task of its coroutine (not started yet). Returns an invalid task when the

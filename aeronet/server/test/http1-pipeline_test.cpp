@@ -354,6 +354,69 @@ TEST(Http1PipelineTest, StreamedResponseFailsIfTheRestOfAChunkCannotBeCopied) {
     EXPECT_TRUE(loop.closed());
   }
 }
+
+// The handler returns without ending its response, whose end then throws: handled as an exception of the handler.
+TEST(Http1PipelineTest, StreamedResponseFailsIfItsEndThrows) {
+  test::ConnectionLoopback* pLoop = nullptr;
+  Router router;
+  router.setDefault([&](const HttpRequestView&, HttpResponseWriter& writer) {
+    const std::string trailer(5000, 't');
+    EXPECT_TRUE(writer.writeBody("first"));
+    writer.trailerAddLine("x-trailer", trailer);
+    LimitWrites(*pLoop, 100, 0);
+    test::FailMallocsOfAtLeast(trailer.size() / 2U);
+  });
+  test::ConnectionLoopback loop(HttpServerConfig{}, std::move(router));
+  pLoop = &loop;
+  std::string recorded;
+  RecordMetrics(loop, recorded);
+  EXPECT_NO_THROW(loop.feed("GET / HTTP/1.1\r\nHost: x\r\n\r\n"));
+  test::ResetToSysMalloc();
+  EXPECT_TRUE(loop.takeOutput().ends_with("tttt"));
+  EXPECT_TRUE(loop.closed());
+  EXPECT_EQ(recorded, "GET / 500 agent= in=0 reused=0\n");
+}
+
+// Whatever the allocation failing at the end of the response, and although each write only takes a part of its head, no
+// second response follows a part of the first one: the connection closes.
+TEST(Http1PipelineTest, StreamedResponseWhoseEndThrowsIsFollowedByNoOther) {
+  static constexpr int kMaxAllocations = 12;
+  test::ConnectionLoopback* pLoop = nullptr;
+  int nbSuccessfulAllocations = 0;
+  Router router;
+  router.setDefault([&](const HttpRequestView&, HttpResponseWriter& writer) {
+    writer.headerAddLine("x-header", std::string(300, 'h'));
+    LimitWrites(*pLoop, 50, 2);
+    test::FailNextMalloc(nbSuccessfulAllocations, 1);
+  });
+  int nbClosed = 0;
+  for (; nbSuccessfulAllocations < kMaxAllocations; ++nbSuccessfulAllocations) {
+    SCOPED_TRACE(nbSuccessfulAllocations);
+    test::ConnectionLoopback loop(HttpServerConfig{}, router);
+    pLoop = &loop;
+    try {
+      loop.feed("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    } catch (const std::bad_alloc&) {
+      // The simulated socket allocates too, after the end of the response.
+      test::ResetToSysMalloc();
+      continue;
+    }
+    test::ResetToSysMalloc();
+    const bool closes = loop.closed() || loop.state().isAnyCloseRequested();
+    if (!loop.closed()) {
+      LimitWrites(loop, 0, 0);
+      FlushAll(loop);
+    }
+    const std::string output = loop.takeOutput();
+    EXPECT_EQ(output.find("HTTP/1.1 ", 1), std::string::npos) << output;
+    if (closes) {
+      ++nbClosed;
+    } else {
+      EXPECT_TRUE(output.ends_with("\r\n\r\n0\r\n\r\n") || output.starts_with("HTTP/1.1 500")) << output;
+    }
+  }
+  EXPECT_GT(nbClosed, 0);
+}
 #endif
 
 TEST(Http1PipelineTest, ResponseBuffersAreRecycled) {

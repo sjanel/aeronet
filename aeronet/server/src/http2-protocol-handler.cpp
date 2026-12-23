@@ -5,10 +5,10 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <memory>
 #include <ratio>
 #include <span>
+#include <stdexcept>
 #include <string_view>
 #include <system_error>
 #include <type_traits>
@@ -28,7 +28,6 @@
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-headers-view.hpp"
 #include "aeronet/http-message-data.hpp"
-#include "aeronet/http-message.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request-dispatch.hpp"
 #include "aeronet/http-request-view.hpp"
@@ -943,65 +942,68 @@ void Http2ProtocolHandler::flushPendingSends() {
     // The streams closed or reset meanwhile forgot their pending send (see releasePendingSend()).
     assert(it != _streams.end() && pStream != nullptr);
     StreamState& state = it->second;
+    const ResumedSend resumed = resumePendingSend(*pStream, state, fileReadShare);
 
-    bool sent = false;
-    bool progressed = false;
-    // Without credit left on the connection, nothing can be sent on this stream, nor on the next ones.
-    if (_connection.connectionSendWindow() > 0) {
-      if (PendingFileSend* pFileSend = state.fileSend(); pFileSend != nullptr) {
-        // File + trailers is unreachable via the public HttpResponse API (trailerAddLine
-        // requires an in-memory body, which file() clears), so endStreamAfterBody is always true.
-        constexpr bool endStreamAfterBody = true;
-        const std::size_t lengthBefore = pFileSend->filePayload.length;
-        const ErrorCode err = sendPendingFileBody(*pStream, pFileSend->filePayload, endStreamAfterBody, fileReadShare);
-        if (err != ErrorCode::NoError) [[unlikely]] {
-          _pendingSends.erase(_pendingSends.begin() + pos);
-          _streams.erase(it);
-          _connection.sendRstStream(streamId, err);
-          continue;
-        }
-        sent = pFileSend->filePayload.length == 0;
-        progressed = pFileSend->filePayload.length != lengthBefore;
+    if (resumed.completed || resumed.err != ErrorCode::NoError) {
+      creditUsed = creditUsed || resumed.progressed;
+      // The stream waited for nothing else (see deferSend()). CONNECT tunnels never have a pending send: tunnel bytes
+      // flow through injectTunnelData() → _connection.sendData() directly, bypassing the deferred-send machinery
+      // entirely.
+      assert(!state.hasRequest() && state.tunnelUpstreamFd == kInvalidHandle);
+      _pendingSends.erase(_pendingSends.begin() + pos);
+      _streams.erase(it);
+      if (resumed.completed) [[likely]] {
+        closeAnsweredStream(*pStream);
       } else {
-        PendingStreamingSend& pending = *state.streamingSend();
-        const std::size_t sizeBefore = pending.body.size();
-        // Its trailers never wait without body: they are sent with its end.
-        assert(sizeBefore != 0);
-        sent = sendPendingStreamingBody(*pStream, pending);
-        progressed = pending.body.size() != sizeBefore;
+        _connection.sendRstStream(streamId, resumed.err);
       }
-    }
-    if (!sent) {
-      // A flush follows any input, a PING for instance: only the bytes sent on the stream restart its idle time, or the
-      // write that just drained the output, if it held frames of the stream (a flush only starts on an empty output, so
-      // such a stream waited for it until now). The stream then waits for the output again, or for credit.
-      if (progressed || state.waitsForOutput) {
-        state.deadline = streamIdleDeadline();
-      }
-      state.waitsForOutput = progressed;
-      if (creditUsed && nextFirstPos == nbPendingSends && _connection.connectionSendWindow() <= 0 &&
-          pStream->sendWindow() > 0) {
-        nextFirstPos = pos;
-      }
-      creditUsed = creditUsed || progressed;
-      ++pos;
       continue;
     }
 
-    creditUsed = true;
-    _pendingSends.erase(_pendingSends.begin() + pos);
-
-    // The stream waited for nothing else (see deferSend()). CONNECT tunnels never have a pending send: tunnel bytes
-    // flow through injectTunnelData() → _connection.sendData() directly, bypassing the deferred-send machinery
-    // entirely.
-    assert(!state.hasRequest() && state.tunnelUpstreamFd == kInvalidHandle);
-    _streams.erase(it);
-    closeAnsweredStream(*pStream);
+    // A flush follows any input, a PING for instance: only the bytes sent on the stream restart its idle time, or the
+    // write that just drained the output, if it held frames of the stream (a flush only starts on an empty output, so
+    // such a stream waited for it until now). The stream then waits for the output again, or for credit.
+    if (resumed.progressed || state.waitsForOutput) {
+      state.deadline = streamIdleDeadline();
+    }
+    state.waitsForOutput = resumed.progressed;
+    if (creditUsed && nextFirstPos == nbPendingSends && _connection.connectionSendWindow() <= 0 &&
+        pStream->sendWindow() > 0) {
+      nextFirstPos = pos;
+    }
+    creditUsed = creditUsed || resumed.progressed;
+    ++pos;
   }
   // No stream is forgotten once the credit of the connection is used up, thus after the position found.
   if (nextFirstPos != nbPendingSends) {
     std::ranges::rotate(_pendingSends, _pendingSends.begin() + nextFirstPos);
   }
+}
+
+Http2ProtocolHandler::ResumedSend Http2ProtocolHandler::resumePendingSend(Http2Stream& stream, StreamState& state,
+                                                                          std::size_t maxFileBytes) {
+  ResumedSend ret;
+  if (_connection.connectionSendWindow() <= 0) {
+    // Nothing can be sent on this stream, nor on the next ones.
+    return ret;
+  }
+  if (PendingFileSend* pFileSend = state.fileSend(); pFileSend != nullptr) {
+    // File + trailers is unreachable via the public HttpResponse API (trailerAddLine requires an in-memory body, which
+    // file() clears): its last DATA frame always ends the stream.
+    static constexpr bool kEndStreamAfterBody = true;
+    const std::size_t lengthBefore = pFileSend->filePayload.length;
+    ret.err = sendPendingFileBody(stream, pFileSend->filePayload, kEndStreamAfterBody, maxFileBytes);
+    ret.progressed = pFileSend->filePayload.length != lengthBefore;
+    ret.completed = pFileSend->filePayload.length == 0;
+    return ret;
+  }
+  PendingStreamingSend& pending = *state.streamingSend();
+  const std::size_t sizeBefore = pending.body.size();
+  // Its trailers never wait without body: they are sent with its end.
+  assert(sizeBefore != 0);
+  ret.completed = sendPendingStreamingBody(stream, pending);
+  ret.progressed = pending.body.size() != sizeBefore;
+  return ret;
 }
 
 bool Http2ProtocolHandler::sendPendingStreamingBody(Http2Stream& stream, PendingStreamingSend& pending) {
@@ -1059,45 +1061,23 @@ void Http2ProtocolHandler::handleStreamingRequest(StreamRequestPtr& request,
   HttpRequestView& req = request->request;
   Http2Stream& stream = streamOf(req);
   const uint32_t streamId = stream.id();
-  const bool isHeadMethod = req.method() == http::Method::HEAD;
 
   // Create H2 transport and writer
   const RequestPipeline requestPipeline = _pCtx->requestPipeline();
   Http2WriterTransport transport(*_pCtx, _fd, _connection, stream, requestPipeline, routingResult,
                                  _deferredOutputBytes);
 
-  HttpMessage::Options opts;
-  if (_pCtx->config.addTrailerHeader) {
-    opts.addTrailerHeader();
-  }
-  if (isHeadMethod) {
-    opts.setHeadMethod();
-  }
-  if (!_pCtx->config.http2.sendContentLengthHeader) {
-    opts.setDoNotSendContentLengthHeader();
-  }
-  opts.setPrepared();
-
   // Negotiate compression has been done in onHeadersDecoded.
-  HttpResponseWriter writer(transport, req, req.responsePossibleEncoding(), _pCtx->config.compression,
-                            _pCtx->compressionState, _pCtx->config.globalHeaders.fullStringWithLastSep(), opts);
+  HttpResponseWriter writer(transport, req, _pCtx->config, _pCtx->compressionState);
 
-  bool handlerThrew = false;
   _streamingHandlerRuns = true;
-  try {
-    (*routingResult.streamingHandler())(req, writer);
-  } catch (const std::exception& ex) {
-    handlerThrew = true;
-    log::error("HTTP/2 streaming handler exception on stream {}: {}", streamId, ex.what());
-  } catch (...) {
-    handlerThrew = true;
-    log::error("HTTP/2 streaming handler unknown exception on stream {}", streamId);
-  }
-  if (!handlerThrew && !writer.finished()) {
-    writer.end();
-  }
+  const bool completed = RequestPipeline::CallStreamingHandler(req, routingResult, writer);
   _streamingHandlerRuns = false;
-  if (handlerThrew) {
+  if (transport.sendInterrupted()) [[unlikely]] {
+    // Fails the connection (see ProtocolDispatch::processSpecialProtocolHandler()): it cannot be answered, nor reset.
+    throw std::runtime_error("HTTP/2 frame of a streamed response interrupted by an exception");
+  }
+  if (!completed) {
     if (writer.headersPending()) {
       // Nothing was sent: answer like for any handler throwing.
       HttpResponse response = req.makeResponse(http::StatusCodeInternalServerError);

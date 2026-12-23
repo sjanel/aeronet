@@ -47,34 +47,21 @@ void InMemoryTokenBucketRateLimitStore::evictToLimit(const RateLimitConfig& conf
   const std::chrono::milliseconds idleTtl = ClampToMilliseconds(config.idleTtl);
   std::scoped_lock evictionLock(_evictionLock);
 
-  for (std::size_t shardIndex = 0; shardIndex < _nbShards && _size.load(std::memory_order_relaxed) > config.maxKeys;
-       ++shardIndex) {
-    Shard& shard = _shards[shardIndex];
-    std::scoped_lock lock(shard.lock);
-    for (auto it = shard.buckets.begin();
-         it != shard.buckets.end() && _size.load(std::memory_order_relaxed) > config.maxKeys;) {
-      const bool protectedEntry = shardIndex == protectedShardIndex && it->first == protectedKey;
-      if (!protectedEntry && now >= DeadlineAfter(it->second.lastSeen, idleTtl)) {
-        it = shard.buckets.erase(it);
-        _size.fetch_sub(1U, std::memory_order_relaxed);
-      } else {
-        ++it;
-      }
-    }
-  }
+  const auto exceedsLimit = [this, &config] { return _size.load(std::memory_order_relaxed) > config.maxKeys; };
 
-  for (std::size_t shardIndex = 0; shardIndex < _nbShards && _size.load(std::memory_order_relaxed) > config.maxKeys;
-       ++shardIndex) {
-    Shard& shard = _shards[shardIndex];
-    std::scoped_lock lock(shard.lock);
-    for (auto it = shard.buckets.begin();
-         it != shard.buckets.end() && _size.load(std::memory_order_relaxed) > config.maxKeys;) {
-      const bool protectedEntry = shardIndex == protectedShardIndex && it->first == protectedKey;
-      if (!protectedEntry) {
-        it = shard.buckets.erase(it);
-        _size.fetch_sub(1U, std::memory_order_relaxed);
-      } else {
-        ++it;
+  // The idle keys first, then any other one if they do not suffice.
+  for (const bool onlyIdle : {true, false}) {
+    for (std::size_t shardIndex = 0; shardIndex < _nbShards && exceedsLimit(); ++shardIndex) {
+      Shard& shard = _shards[shardIndex];
+      std::scoped_lock lock(shard.lock);
+      for (auto it = shard.buckets.begin(); it != shard.buckets.end() && exceedsLimit();) {
+        const bool isProtected = shardIndex == protectedShardIndex && it->first == protectedKey;
+        if (isProtected || (onlyIdle && now < DeadlineAfter(it->second.lastSeen, idleTtl))) {
+          ++it;
+        } else {
+          it = shard.buckets.erase(it);
+          _size.fetch_sub(1U, std::memory_order_relaxed);
+        }
       }
     }
   }
