@@ -32,29 +32,14 @@ namespace aeronet {
 
 namespace {
 
-// The element of a comma-separated list (RFC 9110 §5.6.1) equal to 'token', compared case-insensitively: a view of the
-// list, trimmed of whitespace, empty if there is none.
-[[nodiscard]] std::string_view FindListElement(std::string_view list, std::string_view token) {
-  for (http::HeaderValueReverseTokensIterator it(list); it.hasNext();) {
-    const std::string_view element = it.next();
-    if (CaseInsensitiveEqual(element, token)) {
-      return element;
-    }
-  }
-  return {};
-}
-
-[[nodiscard]] bool ListContains(std::string_view list, std::string_view token) {
-  return !FindListElement(list, token).empty();
-}
-
 // Select the first subprotocol of the server (in its preference order) that the client offers, compared
 // case-insensitively, in both spellings: the client's one, a view of 'offered', is the one of the response, which the
 // client compares with its offer byte for byte (RFC 6455 §4.1).
 void NegotiateSubprotocol(std::string_view offered, const ConcatenatedStrings& supported,
                           UpgradeValidationResult& result) {
   for (const std::string_view serverProto : supported) {
-    if (const std::string_view clientProto = FindListElement(offered, serverProto); !clientProto.empty()) {
+    const std::string_view clientProto = http::HeaderValueListFindCI(offered, serverProto);
+    if (!clientProto.empty()) {
       result.selectedProtocol = clientProto;
       result.supportedProtocol = serverProto;
       return;
@@ -86,7 +71,7 @@ void NegotiateSubprotocol(std::string_view offered, const ConcatenatedStrings& s
 namespace upgrade {
 
 bool ConnectionContainsUpgrade(std::string_view connectionValue) {
-  return ListContains(connectionValue, http::Upgrade);
+  return http::HeaderValueListContainsCI(connectionValue, http::Upgrade);
 }
 
 UpgradeValidationResult ValidateWebSocketUpgrade(const SvToSvMap& headers, const WebSocketUpgradeConfig& config) {
@@ -100,7 +85,7 @@ UpgradeValidationResult ValidateWebSocketUpgrade(const SvToSvMap& headers, const
   }
 
   // A list of protocols, in the client's order of preference (RFC 9110 §7.8): the server picks websocket among them.
-  if (!ListContains(it->second, websocket::UpgradeValue)) {
+  if (!http::HeaderValueListContainsCI(it->second, websocket::UpgradeValue)) {
     result.pErrorMessage = "Upgrade header does not contain 'websocket'";
     return result;
   }
@@ -162,7 +147,7 @@ UpgradeValidationResult ValidateWebSocketUpgrade(const SvToSvMap& headers, const
 
 ProtocolType DetectUpgradeTarget(std::string_view upgradeHeaderValue) {
   // "h2c" is intentionally not an upgrade target (RFC 9113 §3.1 deprecated it): such requests stay on HTTP/1.1.
-  if (ListContains(upgradeHeaderValue, websocket::UpgradeValue)) {
+  if (http::HeaderValueListContainsCI(upgradeHeaderValue, websocket::UpgradeValue)) {
     return ProtocolType::WebSocket;
   }
 

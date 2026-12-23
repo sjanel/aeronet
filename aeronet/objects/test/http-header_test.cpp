@@ -220,12 +220,6 @@ TEST(HttpHeader, ReverseIteratorWithEscapedQuotes) {
   EXPECT_FALSE(it.hasNext());
 }
 
-// ============================
-// Allocation Failure Tests
-// ============================
-
-#if AERONET_WANT_MALLOC_OVERRIDES
-
 TEST(HttpHeader, HeaderValueListContains) {
   EXPECT_FALSE(http::HeaderValueListContains("", "a"));
   EXPECT_TRUE(http::HeaderValueListContains("a", "a"));
@@ -244,7 +238,39 @@ TEST(HttpHeader, HeaderValueListContainsCI) {
   EXPECT_TRUE(http::HeaderValueListContainsCI("x-A,,", "X-a"));
   EXPECT_FALSE(http::HeaderValueListContainsCI("x-ab, x", "x-a"));
   EXPECT_FALSE(http::HeaderValueListContainsCI(R"("x-b, x-a")", "x-a"));
+  EXPECT_FALSE(http::HeaderValueListContainsCI("x-b, *", "x-a"));
 }
+
+TEST(HttpHeader, HeaderValueListContainsCIOrWildcard) {
+  EXPECT_FALSE(http::HeaderValueListContainsCIOrWildcard("", "x-a"));
+  EXPECT_FALSE(http::HeaderValueListContainsCIOrWildcard(",", "x-a"));
+  EXPECT_TRUE(http::HeaderValueListContainsCIOrWildcard("X-A", "x-a"));
+  EXPECT_TRUE(http::HeaderValueListContainsCIOrWildcard(" X-a\t, x-b ", "x-a"));
+  EXPECT_TRUE(http::HeaderValueListContainsCIOrWildcard("*", "x-a"));
+  EXPECT_TRUE(http::HeaderValueListContainsCIOrWildcard("* , x-b,", "x-a"));
+  EXPECT_FALSE(http::HeaderValueListContainsCIOrWildcard("x-ab, **, x-*", "x-a"));
+  EXPECT_FALSE(http::HeaderValueListContainsCIOrWildcard(R"("x-b, *, x-a", "*")", "x-a"));
+}
+
+TEST(HttpHeader, HeaderValueListFindCI) {
+  // The element found is a view of the list, in its spelling.
+  static constexpr std::string_view kList = " chat ,\tGraphQL-WS , x";
+  const std::string_view found = http::HeaderValueListFindCI(kList, "graphql-ws");
+  EXPECT_EQ(found, "GraphQL-WS");
+  EXPECT_EQ(found.data(), kList.data() + kList.find("GraphQL-WS"));
+
+  EXPECT_EQ(http::HeaderValueListFindCI("CHAT, x, Chat", "chat"), "Chat");  // the last one
+  EXPECT_TRUE(http::HeaderValueListFindCI("", "chat").empty());
+  EXPECT_TRUE(http::HeaderValueListFindCI("chats, xchat", "chat").empty());
+  EXPECT_TRUE(http::HeaderValueListFindCI(R"("x, chat")", "chat").empty());
+  EXPECT_TRUE(http::HeaderValueListFindCI("chat,, x", "").empty());
+}
+
+// ============================
+// Allocation Failure Tests
+// ============================
+
+#if AERONET_WANT_MALLOC_OVERRIDES
 
 TEST(HttpHeader, ConstructorMallocFailureThrowsBadAlloc) {
   // The http::Header(name, value) constructor calls malloc.

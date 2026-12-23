@@ -276,13 +276,16 @@ TEST_F(UpgradeHandlerHarness, ValidateWebSocketUpgrade_WithProtocol) {
   ASSERT_EQ(status, http::StatusCodeOK);
 
   ConcatenatedStrings serverProtocols;
+  serverProtocols.append("");
   serverProtocols.append("chat");
   WebSocketUpgradeConfig config = NewWebSocketUpgradeConfig(serverProtocols);
   const auto result = upgrade::ValidateWebSocketUpgrade(request.headers(), config);
   EXPECT_TRUE(result.valid());
 
-  // Offered tokens are parsed (empty ones ignored) so that the server's "chat" is found among them
+  // Offered tokens are parsed (empty ones ignored, even for an empty protocol of the server) so that the server's
+  // "chat" is found among them
   EXPECT_EQ(result.selectedProtocol, "chat");
+  EXPECT_EQ(result.supportedProtocol, "chat");
 }
 
 TEST_F(UpgradeHandlerHarness, ValidateWebSocketUpgrade_SubprotocolNegotiation) {

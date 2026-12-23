@@ -45,7 +45,6 @@
 #include "aeronet/safe-cast.hpp"
 #include "aeronet/search-crlf.hpp"
 #include "aeronet/static-string-view-helpers.hpp"
-#include "aeronet/string-equal-ignore-case.hpp"
 #include "aeronet/string-trim.hpp"
 #include "aeronet/string-view-size-only-sentinel.hpp"
 
@@ -119,18 +118,6 @@ std::size_t HttpMessage::bodyLength() const noexcept {
 }
 
 namespace {
-
-// Whether the comma-separated list 'list' (trimmed) has the element 'element' (case-insensitive), or, when
-// 'wildcardMatches', the element '*'.
-bool ListHasElement(std::string_view list, std::string_view element, bool wildcardMatches) {
-  for (http::HeaderValueReverseTokensIterator it(list); it.hasNext();) {
-    const std::string_view token = it.next();
-    if ((wildcardMatches && token == "*") || CaseInsensitiveEqual(token, element)) {
-      return true;
-    }
-  }
-  return false;
-}
 
 struct HeaderSearchResult {
   // if nullptr, not found. It's different from valueBegin == valueEnd, which means found but empty value.
@@ -297,7 +284,8 @@ struct HttpMessage::DirectCompressionPlan {
       if (varyFirst == nullptr) {
         plan.varyAction = VaryAction::AddHeader;
         plan.extraSize += http::HeaderSize(http::Vary.size(), http::AcceptEncoding.size());
-      } else if (!ListHasElement(std::string_view(varyFirst, varyLast), http::AcceptEncoding, true)) {
+      } else if (!http::HeaderValueListContainsCIOrWildcard(std::string_view(varyFirst, varyLast),
+                                                            http::AcceptEncoding)) {
         plan.varyAction = VaryAction::AppendValue;
         plan.extraSize += http::AcceptEncoding.size() + kVaryValueSep.size();
       }
@@ -793,11 +781,14 @@ void HttpMessage::headerAppendValueIfAbsentImpl(LowerAsciiKey key, std::string_v
   // A reserved or invalid header name throws even when the header already has the value.
   CheckAddableHeader(key, _opts.isHttpRequest(), hasBodyHeaders());
   value = TrimOws(value);
-  // A list split over several lines is a single list (RFC 9110 §5.3).
-  const bool wildcardMatches = key == http::Vary;
-  for (const http::HeaderView header : headers()) {
-    if (header.name == key && ListHasElement(header.value, value, wildcardMatches)) {
-      return;
+  if (!value.empty()) {
+    const auto listContains =
+        key == http::Vary ? http::HeaderValueListContainsCIOrWildcard : http::HeaderValueListContainsCI;
+    // A list split over several lines is a single list (RFC 9110 §5.3).
+    for (const http::HeaderView header : headers()) {
+      if (header.name == key && listContains(header.value, value)) {
+        return;
+      }
     }
   }
   headerAppendValueImpl(key, value);
