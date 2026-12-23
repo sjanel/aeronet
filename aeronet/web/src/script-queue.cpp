@@ -1,6 +1,5 @@
 #include "script-queue.hpp"
 
-#include <lexbor/dom/interfaces/character_data.h>
 #include <lexbor/dom/interfaces/node.h>
 #include <lexbor/ns/const.h>
 #include <lexbor/tag/const.h>
@@ -84,8 +83,7 @@ bool IsScript(const lxb_dom_node_t* pNode) noexcept {
 // Whether pScript has a child text node with some text: its "child text content" is not empty.
 bool HasChildText(const lxb_dom_node_t* pScript) noexcept {
   for (const lxb_dom_node_t* pChild = pScript->first_child; pChild != nullptr; pChild = pChild->next) {
-    // The character data interfaces start with their node.
-    if (IsTextNode(pChild) && reinterpret_cast<const lxb_dom_character_data_t*>(pChild)->data.length != 0) {
+    if (IsTextNode(pChild) && !CharacterDataView(pChild).empty()) {
       return true;
     }
   }
@@ -165,20 +163,20 @@ void ScriptQueue::collect(lxb_dom_node_t* pFirst, lxb_dom_node_t* pEnd, std::str
   vector<ParserScript>& blockingScripts = _scripts[static_cast<std::size_t>(Kind::Blocking)];
   // The blocking scripts go after the current one, in document order.
   auto insertPos = static_cast<std::ptrdiff_t>(_next[static_cast<std::size_t>(Kind::Blocking)]);
-  const auto visit = [&](lxb_dom_node_t* pNode) {
+  WalkSubtrees(pFirst, pEnd, [&](lxb_dom_node_t* pNode) {
     if (!IsScript(pNode)) {
-      return;
+      return true;
     }
     const HtmlElement script = HtmlNodeAccess::Element(pNode);
     const ScriptType type = TypeToRun(script, url);
     if (type == ScriptType::None) {
-      return;
+      return true;
     }
     if (type == ScriptType::Module) {
       // Deferred, inline or not, unless async.
       _scripts[static_cast<std::size_t>(script.hasAttribute("async") ? Kind::Async : Kind::Defer)].emplace_back(pNode,
                                                                                                                 true);
-      return;
+      return true;
     }
     // async and defer only apply to external classic scripts.
     const bool external = script.hasAttribute("src");
@@ -189,14 +187,8 @@ void ScriptQueue::collect(lxb_dom_node_t* pFirst, lxb_dom_node_t* pEnd, std::str
     } else {
       blockingScripts.emplace(blockingScripts.begin() + insertPos++, pNode, false);
     }
-  };
-  for (lxb_dom_node_t* pNode = pFirst; pNode != pEnd; pNode = pNode->next) {
-    visit(pNode);
-    WalkDescendants(pNode, [&](lxb_dom_node_t* pDescendant) {
-      visit(pDescendant);
-      return true;
-    });
-  }
+    return true;
+  });
 }
 
 }  // namespace aeronet::internal

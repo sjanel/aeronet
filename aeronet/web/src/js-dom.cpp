@@ -5,9 +5,6 @@
 
 #include "js-dom.hpp"
 
-#include <lexbor/core/base.h>
-#include <lexbor/core/str.h>
-#include <lexbor/dom/interfaces/character_data.h>
 #include <lexbor/dom/interfaces/node.h>
 #include <lexbor/ns/const.h>
 #include <lexbor/tag/const.h>
@@ -209,12 +206,6 @@ NodeClass NodeClassOf(const lxb_dom_node_t* pNode) noexcept {
 
 HtmlElement Element(lxb_dom_node_t* pNode) noexcept { return HtmlNodeAccess::Element(pNode); }
 
-std::string_view Data(const lxb_dom_node_t* pNode) noexcept {
-  // The character data interfaces start with their node.
-  const lexbor_str_t& data = reinterpret_cast<const lxb_dom_character_data_t*>(pNode)->data;
-  return {reinterpret_cast<const char*>(data.data), data.length};
-}
-
 // The node argument argv[index] of 'function': null, with a TypeError thrown, when it is missing or not a node.
 lxb_dom_node_t* NodeArgument(JSContext* pCtx, int argc, JSValueConst* argv, int index, const char* function) noexcept {
   if (index >= argc) {
@@ -300,13 +291,6 @@ JSValue GetLinkedNode(JSContext* pCtx, lxb_dom_node_t* pNode) {
   return Page::Of(pCtx).wrap(pNode->*kLink);
 }
 
-lxb_dom_node_t* RootOf(lxb_dom_node_t* pNode) noexcept {
-  while (pNode->parent != nullptr) {
-    pNode = pNode->parent;
-  }
-  return pNode;
-}
-
 // The document whose tree has the node. That of the page for a node out of a tree, whichever document created it.
 JSValue GetOwnerDocument(JSContext* pCtx, lxb_dom_node_t* pNode) {
   if (IsDocument(pNode)) {
@@ -314,21 +298,23 @@ JSValue GetOwnerDocument(JSContext* pCtx, lxb_dom_node_t* pNode) {
   }
   Page& page = Page::Of(pCtx);
   if (page.hasInertDocuments()) {
-    if (lxb_dom_node_t* pRoot = RootOf(pNode); IsDocument(pRoot)) {
+    if (lxb_dom_node_t* pRoot = RootNodeOf(pNode); IsDocument(pRoot)) {
       return page.wrap(pRoot);
     }
   }
   return page.wrap(page.documentNode());
 }
 
-JSValue GetIsConnected(JSContext* pCtx, lxb_dom_node_t* pNode) { return JS_NewBool(pCtx, IsDocument(RootOf(pNode))); }
+JSValue GetIsConnected(JSContext* pCtx, lxb_dom_node_t* pNode) {
+  return JS_NewBool(pCtx, IsDocument(RootNodeOf(pNode)));
+}
 
 // Replaces the data of pNode, a character data node, counting its size change in the native memory of the page: the
 // text of a script created empty, which then starts (see Page::scriptChanged()). Returns JS_UNDEFINED, or JS_EXCEPTION
 // with the error pending: out of memory when the page cannot hold it, or the uncatchable error of the script started.
 JSValue SetCharacterData(JSContext* pCtx, lxb_dom_node_t* pNode, std::string_view data) {
   Page& page = Page::Of(pCtx);
-  const std::size_t size = Data(pNode).size();
+  const std::size_t size = CharacterDataView(pNode).size();
   const std::size_t growth = data.size() > size ? data.size() - size : 0;
   if (!page.memory().canHold(growth)) {
     return JS_ThrowOutOfMemory(pCtx);
@@ -349,7 +335,7 @@ JSValue SetCharacterData(JSContext* pCtx, lxb_dom_node_t* pNode, std::string_vie
 
 JSValue GetTextContent(JSContext* pCtx, lxb_dom_node_t* pNode) {
   if (IsCharacterData(pNode)) {
-    return NewString(pCtx, Data(pNode));
+    return NewString(pCtx, CharacterDataView(pNode));
   }
   if (!IsElement(pNode) && pNode->type != LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT) {
     return JS_NULL;
@@ -388,7 +374,7 @@ JSValue SetTextContent(JSContext* pCtx, lxb_dom_node_t* pNode, JSValueConst valu
 namespace {
 
 JSValue GetNodeValue(JSContext* pCtx, lxb_dom_node_t* pNode) {
-  return IsCharacterData(pNode) ? NewString(pCtx, Data(pNode)) : JS_NULL;
+  return IsCharacterData(pNode) ? NewString(pCtx, CharacterDataView(pNode)) : JS_NULL;
 }
 
 JSValue SetNodeValue(JSContext* pCtx, lxb_dom_node_t* pNode, JSValueConst value) {
@@ -695,25 +681,16 @@ JSValue Remove(JSContext* pCtx, lxb_dom_node_t* pNode, int /*argc*/, JSValueCons
 
 // --- ParentNode (Element and Document) ---
 
-// The first element among pNode and its siblings in the direction of kNext.
-template <lxb_dom_node_t* lxb_dom_node_t::* kNext>
-lxb_dom_node_t* ElementFrom(lxb_dom_node_t* pNode) noexcept {
-  while (pNode != nullptr && !IsElement(pNode)) {
-    pNode = pNode->*kNext;
-  }
-  return pNode;
-}
-
 template <lxb_dom_node_t* lxb_dom_node_t::* kNext>
 JSValue GetLinkedElement(JSContext* pCtx, lxb_dom_node_t* pNode) {
-  return Page::Of(pCtx).wrap(ElementFrom<kNext>(pNode->*kNext));
+  return Page::Of(pCtx).wrap(FirstElementNodeFrom<kNext>(pNode->*kNext));
 }
 
 JSValue GetChildren(JSContext* pCtx, lxb_dom_node_t* pNode) {
   Page& page = Page::Of(pCtx);
   JsArray children(pCtx);
-  for (lxb_dom_node_t* pChild = ElementFrom<&lxb_dom_node_t::next>(pNode->first_child); pChild != nullptr;
-       pChild = ElementFrom<&lxb_dom_node_t::next>(pChild->next)) {
+  for (lxb_dom_node_t* pChild = FirstElementNodeFrom<&lxb_dom_node_t::next>(pNode->first_child); pChild != nullptr;
+       pChild = FirstElementNodeFrom<&lxb_dom_node_t::next>(pChild->next)) {
     if (!children.push(page.wrap(pChild))) {
       break;
     }
@@ -722,11 +699,11 @@ JSValue GetChildren(JSContext* pCtx, lxb_dom_node_t* pNode) {
 }
 
 JSValue GetFirstElementChild(JSContext* pCtx, lxb_dom_node_t* pNode) {
-  return Page::Of(pCtx).wrap(ElementFrom<&lxb_dom_node_t::next>(pNode->first_child));
+  return Page::Of(pCtx).wrap(FirstElementNodeFrom<&lxb_dom_node_t::next>(pNode->first_child));
 }
 
 JSValue GetLastElementChild(JSContext* pCtx, lxb_dom_node_t* pNode) {
-  return Page::Of(pCtx).wrap(ElementFrom<&lxb_dom_node_t::prev>(pNode->last_child));
+  return Page::Of(pCtx).wrap(FirstElementNodeFrom<&lxb_dom_node_t::prev>(pNode->last_child));
 }
 
 JSValue GetChildElementCount(JSContext* pCtx, lxb_dom_node_t* pNode) {
@@ -1171,14 +1148,16 @@ JSValue MatchSelectorMethod(JSContext* pCtx, lxb_dom_node_t* pElement, int argc,
 
 // --- CharacterData ---
 
-JSValue GetData(JSContext* pCtx, lxb_dom_node_t* pNode) { return NewString(pCtx, Data(pNode)); }
+JSValue GetData(JSContext* pCtx, lxb_dom_node_t* pNode) { return NewString(pCtx, CharacterDataView(pNode)); }
 
 JSValue SetData(JSContext* pCtx, lxb_dom_node_t* pNode, JSValueConst value) {
   const NullableString data(pCtx, value);
   return data.failed() ? JS_EXCEPTION : SetCharacterData(pCtx, pNode, data.view());
 }
 
-JSValue GetLength(JSContext* pCtx, lxb_dom_node_t* pNode) { return JS_NewUint32(pCtx, Utf16Length(Data(pNode))); }
+JSValue GetLength(JSContext* pCtx, lxb_dom_node_t* pNode) {
+  return JS_NewUint32(pCtx, Utf16Length(CharacterDataView(pNode)));
+}
 
 // --- Document ---
 
@@ -1440,7 +1419,7 @@ JSValue GetBoundingClientRect(JSContext* pCtx, lxb_dom_node_t* /*pElement*/, int
 // --- Positions of the nodes ---
 
 JSValue GetRootNode(JSContext* pCtx, lxb_dom_node_t* pNode, int /*argc*/, JSValueConst* /*argv*/) {
-  return Page::Of(pCtx).wrap(RootOf(pNode));
+  return Page::Of(pCtx).wrap(RootNodeOf(pNode));
 }
 
 JSValue IsSameNode(JSContext* pCtx, lxb_dom_node_t* pNode, int argc, JSValueConst* argv) {

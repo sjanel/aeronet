@@ -92,8 +92,7 @@ std::size_t NodeMemory(const lxb_dom_node_t* pNode) noexcept {
       memory += kNodeMemory + (pAttr->value != nullptr ? pAttr->value->length : 0);
     }
   } else {
-    assert(IsTextNode(pNode) || pNode->type == LXB_DOM_NODE_TYPE_COMMENT);
-    memory += reinterpret_cast<const lxb_dom_character_data_t*>(pNode)->data.length;
+    memory += CharacterDataView(pNode).size();
   }
   return memory;
 }
@@ -267,8 +266,7 @@ bool SameNode(const lxb_dom_node_t& lhs, const lxb_dom_node_t& rhs) noexcept {
     case LXB_DOM_NODE_TYPE_TEXT:
     case LXB_DOM_NODE_TYPE_CDATA_SECTION:
     case LXB_DOM_NODE_TYPE_COMMENT:
-      return View(&reinterpret_cast<const lxb_dom_character_data_t&>(lhs).data) ==
-             View(&reinterpret_cast<const lxb_dom_character_data_t&>(rhs).data);
+      return CharacterDataView(&lhs) == CharacterDataView(&rhs);
     case LXB_DOM_NODE_TYPE_DOCUMENT_TYPE: {
       const auto& lhsType = reinterpret_cast<const lxb_dom_document_type_t&>(lhs);
       const auto& rhsType = reinterpret_cast<const lxb_dom_document_type_t&>(rhs);
@@ -314,8 +312,7 @@ bool NodesEqual(const lxb_dom_node_t* pNode, const lxb_dom_node_t* pOther) noexc
 }
 
 void SetNodeData(lxb_dom_node_t* pNode, std::string_view data) {
-  assert(pNode->type == LXB_DOM_NODE_TYPE_TEXT || pNode->type == LXB_DOM_NODE_TYPE_COMMENT ||
-         pNode->type == LXB_DOM_NODE_TYPE_CDATA_SECTION);
+  assert(IsCharacterData(pNode));
   // The character data interfaces start with their node.
   auto* pCharacterData = reinterpret_cast<lxb_dom_character_data_t*>(pNode);
   lexbor_str_t& str = pCharacterData->data;
