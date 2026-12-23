@@ -47,6 +47,32 @@ TEST(CompressionConfigTest, DuplicatesInPreferredFormatsThrows) {
 }
 #endif
 
+TEST(CompressionConfigTest, PreferredFormatsAcceptEachSupportedEncodingOnce) {
+  CompressionConfig config;
+  for (std::underlying_type_t<Encoding> pos = 0; pos < kNbContentEncodings; ++pos) {
+    const auto encoding = static_cast<Encoding>(pos);
+    config.preferredFormats.clear();
+    config.preferredFormats.push_back(encoding);
+    if (IsEncodingEnabled(encoding)) {
+      EXPECT_NO_THROW(config.validate());
+      config.preferredFormats.push_back(encoding);
+    }
+    EXPECT_THROW(config.validate(), std::invalid_argument) << GetEncodingStr(encoding);
+  }
+}
+
+#if defined(AERONET_ENABLE_ZLIB) && defined(AERONET_ENABLE_ZSTD)
+TEST(CompressionConfigTest, PreferredFormatsDuplicatesNeedNotBeAdjacent) {
+  CompressionConfig config;
+  config.preferredFormats.push_back(Encoding::deflate);
+  config.preferredFormats.push_back(Encoding::zstd);
+  config.preferredFormats.push_back(Encoding::gzip);
+  EXPECT_NO_THROW(config.validate());
+  config.preferredFormats.push_back(Encoding::deflate);
+  EXPECT_THROW(config.validate(), std::invalid_argument);
+}
+#endif
+
 TEST(CompressionConfigTest, ZlibOK) {
   CompressionConfig config;
   config.zlib.level = 5;

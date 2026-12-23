@@ -17,6 +17,7 @@
 #include "aeronet/close-native-handle.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/sys-test-support.hpp"
+#include "aeronet/system-error.hpp"
 #include "aeronet/tcp-cork-guard.hpp"
 
 #ifdef AERONET_POSIX
@@ -91,6 +92,40 @@ TEST_F(SocketOpsTest, SetNoSigPipeSucceeds) {
 
 #ifdef AERONET_POSIX
 
+TEST_F(SocketOpsTest, CreateNonBlockingSocketSetsItsOptions) {
+  for (const int family : {AF_INET, AF_INET6, AF_UNIX}) {
+    for (const int type : {SOCK_STREAM, SOCK_DGRAM}) {
+      const BaseFd sock = CreateNonBlockingSocket(family, type, 0);
+      ASSERT_TRUE(sock) << family << ' ' << type;
+      EXPECT_TRUE(::fcntl(sock.fd(), F_GETFL, 0) & O_NONBLOCK);  // NOLINT(bugprone-signed-bitwise)
+      EXPECT_TRUE(::fcntl(sock.fd(), F_GETFD, 0) & FD_CLOEXEC);  // NOLINT(bugprone-signed-bitwise)
+      int actualType = 0;
+      socklen_t len = sizeof(actualType);
+      ASSERT_EQ(::getsockopt(sock.fd(), SOL_SOCKET, SO_TYPE, &actualType, &len), 0);
+      EXPECT_EQ(actualType, type);
+    }
+  }
+}
+
+TEST_F(SocketOpsTest, CreateNonBlockingSocketReportsTheError) {
+  errno = 0;
+  EXPECT_FALSE(CreateNonBlockingSocket(-1, SOCK_STREAM, 0));
+  EXPECT_EQ(LastSystemError(), EAFNOSUPPORT);
+}
+
+TEST_F(SocketOpsTest, SetNonBlockingSocketOptions) {
+  const BaseFd sock(CreateTestSocket());
+  ASSERT_TRUE(sock);
+  EXPECT_FALSE(::fcntl(sock.fd(), F_GETFL, 0) & O_NONBLOCK);  // NOLINT(bugprone-signed-bitwise)
+  EXPECT_FALSE(::fcntl(sock.fd(), F_GETFD, 0) & FD_CLOEXEC);  // NOLINT(bugprone-signed-bitwise)
+  EXPECT_TRUE(SetNonBlockingSocketOptions(sock.fd()));
+  EXPECT_TRUE(::fcntl(sock.fd(), F_GETFL, 0) & O_NONBLOCK);  // NOLINT(bugprone-signed-bitwise)
+  EXPECT_TRUE(::fcntl(sock.fd(), F_GETFD, 0) & FD_CLOEXEC);  // NOLINT(bugprone-signed-bitwise)
+
+  EXPECT_FALSE(SetNonBlockingSocketOptions(-1));
+  EXPECT_EQ(LastSystemError(), EBADF);
+}
+
 TEST_F(SocketOpsTest, SetPipeNonBlockingCloExec) {
   NativeHandle fds[2];
   ASSERT_EQ(0, ::pipe(fds));
@@ -101,14 +136,21 @@ TEST_F(SocketOpsTest, SetPipeNonBlockingCloExec) {
   const auto flags1 = ::fcntl(fds[1], F_GETFL, 0);
   EXPECT_NE(flags0, -1);
   EXPECT_NE(flags1, -1);
-  EXPECT_TRUE(flags0 & O_NONBLOCK);  // NOLINT(bugprone-signed-bitwise)
-  EXPECT_TRUE(flags1 & O_NONBLOCK);  // NOLINT(bugprone-signed-bitwise)
+  EXPECT_TRUE(flags0 & O_NONBLOCK);                       // NOLINT(bugprone-signed-bitwise)
+  EXPECT_TRUE(flags1 & O_NONBLOCK);                       // NOLINT(bugprone-signed-bitwise)
+  EXPECT_TRUE(::fcntl(fds[0], F_GETFD, 0) & FD_CLOEXEC);  // NOLINT(bugprone-signed-bitwise)
+  EXPECT_TRUE(::fcntl(fds[1], F_GETFD, 0) & FD_CLOEXEC);  // NOLINT(bugprone-signed-bitwise)
 
   CloseSocket(fds[0]);
   CloseSocket(fds[1]);
 }
 
 #endif
+
+TEST_F(SocketOpsTest, SetLastSystemError) {
+  SetLastSystemError(error::kInProgress);
+  EXPECT_EQ(LastSystemError(), error::kInProgress);
+}
 
 TEST_F(SocketOpsTest, SetCloseOnExecFailsOnBadFd) { EXPECT_FALSE(SetCloseOnExec(-1)); }
 

@@ -17,6 +17,7 @@ All notable changes to aeronet are documented in this file.
 - **`B64UrlDecode()` is strict**: it refuses `=` padding, a length of 4n+1 and unused bits that are not zero, so that a byte sequence has a single encoding. See [Security posture](modules/jwt.md#security-posture).
 - **Web pages: the `value` and `checked` that the scripts set no longer change the attributes of the controls**, as in browsers: `outerHTML`, `[value=...]`, `[checked]` and `attribute("value")` in C++ keep the initial ones. Read them with `WebPage::evaluate()`, or `:checked` in the selectors of the scripts and in `untilSelector`. See [What the scripts can use](modules/web.md#what-the-scripts-can-use).
 - **`Router::setPath()` rejects conflicting parameters that it missed before**: `/users/{id}` and `/users/{name}/posts/{post:[0-9]+}` now throw `std::invalid_argument`, as they already did without the constraint of the last segment. Write the parameter the same way in both. See [Path patterns](guides/routing.md#path-patterns).
+- **`ConnectResult` has a single `status`** (`Connected`, `Pending`, `Failed` or `Blocked`) instead of `connectPending`, `failure` and `blocked`, for the direct users of `ConnectTCP()` (`aeronet/tcp-connector.hpp`): replace `failure` with `failed()`. A default constructed one is now a failure.
 
 ### New features
 
@@ -129,6 +130,7 @@ Found by the new fuzz tests, and by a review of their fixes.
 - **A malformed duration string in a configuration file (`"5s` without its closing quote) reports the syntax error**, instead of an unrelated invalid duration, or of an assertion failure in Debug builds.
 - **A duration too large for 64 bits of milliseconds in a configuration file (`"99999999999999999999s"`, `"300000000y"`) is an error**: it was silently read as `0` or another duration, or failed an assertion in Debug builds. See [Configuration files](modules/json-and-config-files.md).
 - **A duration beyond 64 bits of milliseconds is dumped saturated in a configuration file**, instead of as another one (`-1s` for `std::chrono::seconds::max()`), and is an error as a JSON integer. See [Configuration files](modules/json-and-config-files.md).
+- **OpenTelemetry: the name of a gauge, a timing or a histogram can be a temporary string**: `TelemetryContext` kept a view of it, so that later values could be recorded for another metric. See [Metric labels](operations/observability.md#metric-labels).
 
 ### Performance
 

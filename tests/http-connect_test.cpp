@@ -388,7 +388,7 @@ TEST(HttpConnectUpstreamSocket, WriteToAClosedTargetFailsWithoutSigpipe) {
     char host[] = "127.0.0.1";
     upstream = ConnectTCP(std::span<char>(host, sizeof(host) - 1U), target.port, AF_INET, 5000);
   }  // the target closed its connection
-  ASSERT_FALSE(upstream.failure);
+  ASSERT_EQ(upstream.status, ConnectResult::Status::Connected);
   Transport transport(upstream.cnx.fd());
   // The first writes may succeed: the target answers them with a reset.
   TransportResult result;

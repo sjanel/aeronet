@@ -61,8 +61,7 @@ class EventLoopInterestTest : public ::testing::Test {
     _listener.bindAndListen(false, port);
     char host[] = "127.0.0.1";
     _client = ConnectTCP(std::span<char>(host, sizeof(host) - 1U), port, 0, 5000);
-    ASSERT_FALSE(_client.failure);
-    ASSERT_FALSE(_client.connectPending);
+    ASSERT_EQ(_client.status, ConnectResult::Status::Connected);
     sockaddr_storage peerAddress{};
     _server = Connection(_listener, peerAddress);
     ASSERT_TRUE(_client.cnx && _server);

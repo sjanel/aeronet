@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <limits>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -18,6 +21,31 @@
 #endif
 
 namespace aeronet {
+
+namespace {
+
+void ValidatePreferredFormats(std::span<const Encoding> preferredFormats) {
+  uint8_t seenMask = 0;  // one bit per encoding
+  static_assert(kNbContentEncodings <= std::numeric_limits<decltype(seenMask)>::digits);
+  for (const Encoding enc : preferredFormats) {
+    const auto pos = static_cast<std::underlying_type_t<Encoding>>(enc);
+    if (pos >= kNbContentEncodings) {
+      throw std::invalid_argument("preferredFormats contains invalid encodings");
+    }
+    if constexpr (kNbSupportedEncodings != kNbContentEncodings) {
+      if (!IsEncodingEnabled(enc)) {
+        throw std::invalid_argument("Unsupported encoding in preferredFormats");
+      }
+    }
+    const auto encodingBit = static_cast<uint8_t>(1U << pos);
+    if ((seenMask & encodingBit) != 0) {
+      throw std::invalid_argument("preferredFormats contains duplicate encodings");
+    }
+    seenMask |= encodingBit;
+  }
+}
+
+}  // namespace
 
 bool CompressionConfig::allowListContainsMediaTypeOf(std::string_view contentType) const noexcept {
   const std::string_view mediaType = http::ValueWithoutParameters(contentType);
@@ -44,23 +72,7 @@ void CompressionConfig::validate() const {
     throw std::invalid_argument("minBytes must be at least 1");
   }
 
-  if (std::ranges::any_of(preferredFormats, [](Encoding enc) {
-        return static_cast<std::underlying_type_t<Encoding>>(enc) >= kNbContentEncodings;
-      })) {
-    throw std::invalid_argument("preferredFormats contains invalid encodings");
-  }
-
-#if !defined(AERONET_ENABLE_ZLIB) || !defined(AERONET_ENABLE_ZSTD) || !defined(AERONET_ENABLE_BROTLI)
-  if (!std::ranges::all_of(preferredFormats, [](Encoding enc) { return IsEncodingEnabled(enc); })) {
-    throw std::invalid_argument("Unsupported encoding in preferredFormats");
-  }
-#endif
-
-  // check if preferredFormats has duplicates (forbidden)
-  if (std::ranges::any_of(preferredFormats,
-                          [this](Encoding enc) { return std::ranges::count(preferredFormats, enc) > 1; })) {
-    throw std::invalid_argument("preferredFormats contains duplicate encodings");
-  }
+  ValidatePreferredFormats(preferredFormats);
 
 #ifdef AERONET_ENABLE_BROTLI
   if (brotli.quality < Brotli::kMinQuality || brotli.quality > Brotli::kMaxQuality) {

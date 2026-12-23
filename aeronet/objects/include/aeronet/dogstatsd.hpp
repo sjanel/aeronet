@@ -55,26 +55,21 @@ class DogStatsD {
   // Sends the buffered metrics.
   ~DogStatsD() { flush(); }
 
-  void increment(std::string_view metric, uint64_t value = 1UL, const DogStatsDTags& tags = {}) noexcept;
+  // Each metric is sent with 'tags', then with 'labels' in the key:value form.
 
-  void increment(std::string_view metric, uint64_t value, const DogStatsDTags& tags, MetricLabels labels) noexcept;
+  void increment(std::string_view metric, uint64_t value = 1UL, const DogStatsDTags& tags = {},
+                 MetricLabels labels = {}) noexcept;
 
-  void gauge(std::string_view metric, int64_t value, const DogStatsDTags& tags = {}) noexcept;
+  void gauge(std::string_view metric, int64_t value, const DogStatsDTags& tags = {}, MetricLabels labels = {}) noexcept;
 
-  void gauge(std::string_view metric, int64_t value, const DogStatsDTags& tags, MetricLabels labels) noexcept;
+  void histogram(std::string_view metric, double value, const DogStatsDTags& tags = {},
+                 MetricLabels labels = {}) noexcept;
 
-  void histogram(std::string_view metric, double value, const DogStatsDTags& tags = {}) noexcept;
+  void timing(std::string_view metric, std::chrono::milliseconds ms, const DogStatsDTags& tags = {},
+              MetricLabels labels = {}) noexcept;
 
-  void histogram(std::string_view metric, double value, const DogStatsDTags& tags, MetricLabels labels) noexcept;
-
-  void timing(std::string_view metric, std::chrono::milliseconds ms, const DogStatsDTags& tags = {}) noexcept;
-
-  void timing(std::string_view metric, std::chrono::milliseconds ms, const DogStatsDTags& tags,
-              MetricLabels labels) noexcept;
-
-  void set(std::string_view metric, std::string_view value, const DogStatsDTags& tags = {}) noexcept;
-
-  void set(std::string_view metric, std::string_view value, const DogStatsDTags& tags, MetricLabels labels) noexcept;
+  void set(std::string_view metric, std::string_view value, const DogStatsDTags& tags = {},
+           MetricLabels labels = {}) noexcept;
 
   // Sends the buffered metrics, if any.
   void flush() noexcept;

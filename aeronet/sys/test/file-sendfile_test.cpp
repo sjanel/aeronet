@@ -110,8 +110,7 @@ std::string TransferOverLoopback(std::initializer_list<FileRegion> regions) {
 
   char host[] = "127.0.0.1";
   ConnectResult connectResult = ConnectTCP(std::span<char>(host, sizeof(host) - 1U), port, 0, 5000);
-  EXPECT_FALSE(connectResult.failure);
-  EXPECT_FALSE(connectResult.connectPending);
+  EXPECT_EQ(connectResult.status, ConnectResult::Status::Connected);
   sockaddr_storage peerAddress{};
   Connection receiver(listener, peerAddress);
   EXPECT_TRUE(connectResult.cnx && receiver);

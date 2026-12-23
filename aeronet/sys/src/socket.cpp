@@ -16,53 +16,31 @@
 #include "aeronet/base-fd.hpp"
 #include "aeronet/errno-throw.hpp"
 #include "aeronet/log.hpp"
-#include "aeronet/native-handle.hpp"
-
-#ifndef AERONET_LINUX
-#include "aeronet/socket-ops.hpp"  // SetNonBlocking, SetCloseOnExec, EnsureWinsockInitialized
-#endif
+#include "aeronet/socket-ops.hpp"
 
 namespace aeronet {
 
 namespace {
 
-NativeHandle CreateSocket(Socket::Type type, int protocol) {
+BaseFd CreateSocket(Socket::Type type, int protocol) {
   switch (type) {
-    case Socket::Type::Stream:
+    case Socket::Type::Stream: {
+#ifdef AERONET_WINDOWS
+      EnsureWinsockInitialized();
+#endif
+      BaseFd sock(::socket(AF_INET, SOCK_STREAM, protocol));
+      if (sock) {
+        // Orthogonal to the blocking mode: without it, writing to a peer that already closed the connection raises on
+        // macOS an unblockable SIGPIPE that kills the process, instead of send() returning EPIPE.
+        SetNoSigPipe(sock.fd());
+      }
+      return sock;
+    }
     case Socket::Type::StreamNonBlock:
-      break;
+      return CreateNonBlockingSocket(AF_INET, SOCK_STREAM, protocol);
     default:
       throw std::invalid_argument("Invalid Socket::Type");
   }
-
-#ifdef AERONET_LINUX
-  int sockType = SOCK_STREAM;
-  if (type == Socket::Type::StreamNonBlock) {
-    // NOLINTNEXTLINE(bugprone-signed-bitwise)
-    sockType |= SOCK_NONBLOCK | SOCK_CLOEXEC;
-  }
-  return ::socket(AF_INET, sockType, protocol);
-#elifdef AERONET_WINDOWS
-  EnsureWinsockInitialized();
-  SOCKET sock = ::WSASocketW(AF_INET, SOCK_STREAM, protocol, nullptr, 0, WSA_FLAG_OVERLAPPED);
-  if (sock != INVALID_SOCKET && type == Socket::Type::StreamNonBlock) {
-    u_long mode = 1;
-    ::ioctlsocket(sock, FIONBIO, &mode);
-  }
-  return sock;
-#else
-  NativeHandle sock = ::socket(AF_INET, SOCK_STREAM, protocol);
-  if (sock != kInvalidHandle) {
-    // SO_NOSIGPIPE is orthogonal to blocking mode: without it, writing to a peer that already closed the
-    // connection raises an unblockable SIGPIPE that kills the process instead of send() returning EPIPE.
-    SetNoSigPipe(sock);
-    if (type == Socket::Type::StreamNonBlock) {
-      SetNonBlocking(sock);
-      SetCloseOnExec(sock);
-    }
-  }
-  return sock;
-#endif
 }
 
 }  // namespace

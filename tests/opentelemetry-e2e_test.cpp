@@ -201,6 +201,21 @@ int64_t ExportedGaugeValue(const ::opentelemetry::proto::collector::metrics::v1:
   return -1;
 }
 
+// Sum of the values of the first data point of the histogram of this name in proto, -1 if absent.
+double ExportedHistogramSum(const ::opentelemetry::proto::collector::metrics::v1::ExportMetricsServiceRequest& proto,
+                            std::string_view metricName) {
+  for (const auto& resourceMetric : proto.resource_metrics()) {
+    for (const auto& scopeMetric : resourceMetric.scope_metrics()) {
+      for (const auto& metric : scopeMetric.metrics()) {
+        if (metric.name() == metricName && metric.has_histogram() && metric.histogram().data_points_size() != 0) {
+          return metric.histogram().data_points(0).sum();
+        }
+      }
+    }
+  }
+  return -1;
+}
+
 }  // namespace
 
 TEST(OpenTelemetryEndToEnd, EmitsTracesAndMetrics) {
@@ -450,6 +465,72 @@ TEST(OpenTelemetryEndToEnd, GaugesExportTheirLastValue) {
   EXPECT_EQ(h2Value, 2);
   EXPECT_EQ(h1Value, 4);
   EXPECT_EQ(timingValue, 25);
+}
+
+// The name of a metric only needs to remain valid until the call returns: here, all the names are written in the same
+// buffer.
+TEST(OpenTelemetryEndToEnd, MetricNamesMayBeTemporary) {
+  test::OtlpTestCollector collector;
+
+  TelemetryConfig cfg;
+  cfg.otelEnabled = true;
+  cfg.withEndpoint(collector.endpointForTraces());
+  cfg.withServiceName("aeronet-metric-names-e2e");
+  cfg.exportInterval = 50ms;
+  cfg.exportTimeout = 49ms;
+
+  static constexpr int kFirstIdx = 10;  // all the names have the same size
+  static constexpr int kEndIdx = 100;
+  static constexpr int kLastRound = 2;
+  static constexpr std::string_view kGaugePrefix = "aeronet.test.temporary_gauge_";
+  static constexpr std::string_view kHistogramPrefix = "aeronet.test.temporary_histogram_";
+
+  tracing::TelemetryContext telemetry(cfg);
+  std::string gaugeName;
+  std::string histogramName;
+  for (int round = 1; round <= kLastRound; ++round) {
+    for (int idx = kFirstIdx; idx < kEndIdx; ++idx) {
+      gaugeName.assign(kGaugePrefix).append(std::to_string(idx));
+      histogramName.assign(kHistogramPrefix).append(std::to_string(idx));
+      telemetry.gauge(gaugeName, (round * 1000) + idx);
+      telemetry.histogram(histogramName, idx);
+    }
+  }
+
+  // Number of gauges with their own last value, and of histograms with all their own values, in an export.
+  int nbGauges = 0;
+  int nbHistograms = 0;
+  const auto deadline = std::chrono::steady_clock::now() + 2s;  // NOLINT(misc-include-cleaner)
+  while ((nbGauges != kEndIdx - kFirstIdx || nbHistograms != kEndIdx - kFirstIdx) &&
+         std::chrono::steady_clock::now() < deadline) {
+    try {
+      const auto request = collector.waitForRequest(250ms);
+      if (request.path != "/v1/metrics") {
+        continue;
+      }
+
+      ::opentelemetry::proto::collector::metrics::v1::ExportMetricsServiceRequest proto;
+      ASSERT_TRUE(proto.ParseFromString(request.body));
+      nbGauges = 0;
+      nbHistograms = 0;
+      for (int idx = kFirstIdx; idx < kEndIdx; ++idx) {
+        gaugeName.assign(kGaugePrefix).append(std::to_string(idx));
+        histogramName.assign(kHistogramPrefix).append(std::to_string(idx));
+        if (ExportedGaugeValue(proto, gaugeName, "", "") == (kLastRound * 1000) + idx) {
+          ++nbGauges;
+        }
+        if (ExportedHistogramSum(proto, histogramName) == kLastRound * idx) {
+          ++nbHistograms;
+        }
+      }
+    } catch (const std::exception& ex) {
+      // Periodic exports are asynchronous. Keep polling until the overall deadline.
+      log::warn("timed out waiting for a single request; loop and check overall deadline: {}", ex.what());
+    }
+  }
+
+  EXPECT_EQ(nbGauges, kEndIdx - kFirstIdx);
+  EXPECT_EQ(nbHistograms, kEndIdx - kFirstIdx);
 }
 
 TEST(OpenTelemetryEndToEnd, EmitsMiddlewareSpanAttributes) {

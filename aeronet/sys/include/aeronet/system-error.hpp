@@ -21,6 +21,13 @@ inline int LastSystemError() noexcept { return WSAGetLastError(); }
 inline int LastSystemError() noexcept { return errno; }
 #endif
 
+// Sets the error that LastSystemError() returns, to report the one of a call after others that may have changed it.
+#ifdef AERONET_WINDOWS
+inline void SetLastSystemError(int err) noexcept { ::WSASetLastError(err); }
+#else
+inline void SetLastSystemError(int err) noexcept { errno = err; }
+#endif
+
 // ---------------------------------------------------------------------------
 // Portable error-code constants for socket / system operations.
 // On POSIX these map to the standard errno values; on Windows they map to

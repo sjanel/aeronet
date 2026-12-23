@@ -13,17 +13,24 @@ struct addrinfo;
 namespace aeronet {
 
 struct ConnectResult {
+  enum class Status : uint8_t {
+    Connected,  // cnx is connected
+    Pending,    // the connect of cnx is in progress: the socket becomes writable once it completes, or fails
+    Failed,     // no address could be resolved or connected to
+    Blocked,    // every address was less public than the minimum address space: none was tried
+  };
+
+  // Whether there is no connection: cnx is then empty.
+  [[nodiscard]] bool failed() const noexcept { return status == Status::Failed || status == Status::Blocked; }
+
   Connection cnx;
   AddressSpace addressSpace{AddressSpace::Loopback};  // of the address of cnx
-  bool connectPending{false};
-  bool failure{false};
-  // With failure: every address was less public than the minimum address space, none was tried.
-  bool blocked{false};
+  Status status{Status::Failed};
 };
 
 // Attempt to resolve host:port and connect to one of the returned addresses.
-// On success returns a ConnectResult owning the connected socket and a flag
-// indicating whether the connect is still pending (non-blocking error::kInProgress).
+// On success returns a ConnectResult owning the socket, whose status tells whether it is connected or its connect is
+// still pending (non-blocking error::kInProgress).
 //
 // Address fallback: getaddrinfo may return several candidates (e.g. "localhost" -> ::1 and 127.0.0.1).
 // A synchronous connect() failure (ECONNREFUSED, ...) is transparently retried on the next candidate.
@@ -31,8 +38,8 @@ struct ConnectResult {
 // outcome and would otherwise hide a failed first candidate. Pass connectTimeoutMs > 0 to opt into a
 // blocking fallback: ConnectTCP then waits (up to the given budget, shared across candidates) for each
 // pending connect to resolve and, on failure, falls back to the next candidate. The returned socket is
-// then already connected (connectPending == false). With connectTimeoutMs == 0 (the default) the first
-// pending connect is returned as-is (connectPending == true) for the caller to complete via its own
+// then already connected (Status::Connected). With connectTimeoutMs == 0 (the default) the first
+// pending connect is returned as-is (Status::Pending) for the caller to complete via its own
 // event loop — used by the server where blocking the loop is not acceptable.
 //
 // Note: the default family value is 0 (unspecified). We avoid using
@@ -65,10 +72,10 @@ using AddrInfoPtr = std::unique_ptr<addrinfo, AddrInfoDeleter>;
                                        AddressSpace minAddressSpace = AddressSpace::Loopback);
 
 // Start a non-blocking connect to 'pAddress', or to the next of its successors when a connect fails at once: the
-// addresses less public than 'minAddressSpace' are skipped. Returns the socket, connected or with its connect pending
-// (connectPending), 'pAddress' then pointing to its address: when the pending connect fails, the next attempt starts
-// from pAddress->ai_next. Returns a failure when no address is left, 'pAddress' then null, with blocked when none was
-// tried. For an event loop driving the connects itself, whose completion it learns from the writability of the socket.
+// addresses less public than 'minAddressSpace' are skipped. Returns the socket, connected or with its connect pending,
+// 'pAddress' then pointing to its address: when the pending connect fails, the next attempt starts from
+// pAddress->ai_next. Fails when no address is left, 'pAddress' then null, with Status::Blocked when none was tried. For
+// an event loop driving the connects itself, whose completion it learns from the writability of the socket.
 // The sockets of every connect function here are non-blocking, close-on-exec on POSIX and SO_NOSIGPIPE on macOS:
 // callers need not set these.
 [[nodiscard]] ConnectResult StartConnectTCP(const addrinfo*& pAddress,

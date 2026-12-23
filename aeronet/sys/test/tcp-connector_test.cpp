@@ -471,8 +471,7 @@ TEST(TcpConnectorTest, ResolutionFailureMarksFailure) {
   auto override = AddrinfoOverrideGuard::WithError(EAI_FAIL);
   auto buffer = MakeHostPortBuffer("invalid-host", 8080);
   ConnectResult result = ConnectTCP(buffer.host, buffer.port, AF_UNSPEC);
-  EXPECT_TRUE(result.failure);
-  EXPECT_FALSE(result.connectPending);
+  EXPECT_EQ(result.status, ConnectResult::Status::Failed);
   EXPECT_FALSE(result.cnx);
 }
 
@@ -491,8 +490,7 @@ TEST(TcpConnectorTest, ResolveThenConnectToResolvedAddresses) {
   const AddrInfoPtr addresses = ResolveTCP(buffer.host, buffer.port, AF_UNSPEC);
   ASSERT_NE(addresses, nullptr);
   ConnectResult result = ConnectTCP(*addresses);
-  EXPECT_FALSE(result.failure);
-  EXPECT_TRUE(result.connectPending);
+  EXPECT_EQ(result.status, ConnectResult::Status::Pending);
   ASSERT_TRUE(result.cnx);
   result.cnx.close();
 }
@@ -520,8 +518,7 @@ TEST(TcpConnectorTest, SocketEmfileStopsIteration) {
   SetSocketErrorSequence({error::kTooManyFiles});
   auto buffer = MakeHostPortBuffer("loopback", 9);
   ConnectResult result = ConnectTCP(buffer.host, buffer.port, AF_UNSPEC);
-  EXPECT_TRUE(result.failure);
-  EXPECT_FALSE(result.connectPending);
+  EXPECT_EQ(result.status, ConnectResult::Status::Failed);
   EXPECT_FALSE(result.cnx);
 }
 
@@ -531,8 +528,7 @@ TEST(TcpConnectorTest, SocketEnfileStopsIteration) {
   SetSocketErrorSequence({ENFILE});
   auto buffer = MakeHostPortBuffer("loopback", 9);
   ConnectResult result = ConnectTCP(buffer.host, buffer.port, AF_UNSPEC);
-  EXPECT_TRUE(result.failure);
-  EXPECT_FALSE(result.connectPending);
+  EXPECT_EQ(result.status, ConnectResult::Status::Failed);
   EXPECT_FALSE(result.cnx);
 }
 
@@ -543,8 +539,7 @@ TEST(TcpConnectorTest, SocketErrorContinuesToNextAddress) {
   SetConnectActionSequence({ConnectErr(ECONNREFUSED)});
   auto buffer = MakeHostPortBuffer("loopback", 10000);
   ConnectResult result = ConnectTCP(buffer.host, buffer.port, AF_UNSPEC);
-  EXPECT_TRUE(result.failure);
-  EXPECT_FALSE(result.connectPending);
+  EXPECT_EQ(result.status, ConnectResult::Status::Failed);
   if (result.cnx) {
     result.cnx.close();
   }
@@ -556,8 +551,7 @@ TEST(TcpConnectorTest, ConnectSucceedsImmediately) {
   SetConnectActionSequence({ConnectSuccess()});
   auto buffer = MakeHostPortBuffer("127.0.0.1", 15000);
   ConnectResult result = ConnectTCP(buffer.host, buffer.port, AF_INET);
-  EXPECT_FALSE(result.failure);
-  EXPECT_FALSE(result.connectPending);
+  EXPECT_EQ(result.status, ConnectResult::Status::Connected);
   ASSERT_TRUE(result.cnx);
   result.cnx.close();
 }
@@ -568,8 +562,7 @@ TEST(TcpConnectorTest, ConnectReportsTheAddressSpaceOfTheAddress) {
   SetConnectActionSequence({ConnectSuccess()});
   auto buffer = MakeHostPortBuffer("127.0.0.1", 15002);
   ConnectResult result = ConnectTCP(buffer.host, buffer.port, AF_UNSPEC);
-  EXPECT_FALSE(result.failure);
-  EXPECT_FALSE(result.blocked);
+  EXPECT_EQ(result.status, ConnectResult::Status::Connected);
   EXPECT_EQ(result.addressSpace, AddressSpace::Loopback);
   ASSERT_TRUE(result.cnx);
   result.cnx.close();
@@ -583,8 +576,7 @@ TEST(TcpConnectorTest, AddressesLessPublicThanTheMinimumAreSkipped) {
   SetConnectActionSequence({ConnectSuccess()});  // only one connect() expected
   auto buffer = MakeHostPortBuffer("example.com", 15003);
   ConnectResult result = ConnectTCP(buffer.host, buffer.port, AF_UNSPEC, 0, AddressSpace::Public);
-  EXPECT_FALSE(result.failure);
-  EXPECT_FALSE(result.blocked);
+  EXPECT_EQ(result.status, ConnectResult::Status::Connected);
   EXPECT_EQ(result.addressSpace, AddressSpace::Public);
   ASSERT_TRUE(result.cnx);
   result.cnx.close();
@@ -596,7 +588,7 @@ TEST(TcpConnectorTest, AddressesOfTheMinimumAddressSpaceAreConnectedTo) {
   SetConnectActionSequence({ConnectSuccess()});
   auto buffer = MakeHostPortBuffer("intranet", 15004);
   ConnectResult result = ConnectTCP(buffer.host, buffer.port, AF_UNSPEC, 0, AddressSpace::Local);
-  EXPECT_FALSE(result.failure);
+  EXPECT_EQ(result.status, ConnectResult::Status::Connected);
   EXPECT_EQ(result.addressSpace, AddressSpace::Local);
   ASSERT_TRUE(result.cnx);
   result.cnx.close();
@@ -609,9 +601,7 @@ TEST(TcpConnectorTest, NoAddressPublicEnoughIsBlocked) {
       {MakeLoopback6Entry(15005), MakeLoopbackEntry(15005), MakeIpv4Entry(kLocalAddress, 15005)});
   auto buffer = MakeHostPortBuffer("rebound.example.com", 15005);
   ConnectResult result = ConnectTCP(buffer.host, buffer.port, AF_UNSPEC, 1000, AddressSpace::Public);
-  EXPECT_TRUE(result.failure);
-  EXPECT_TRUE(result.blocked);
-  EXPECT_FALSE(result.connectPending);
+  EXPECT_EQ(result.status, ConnectResult::Status::Blocked);
   EXPECT_FALSE(result.cnx);
   EXPECT_EQ(gHookState.lastOwnedFd, -1);
 }
@@ -623,9 +613,33 @@ TEST(TcpConnectorTest, FailureAfterSkippedAddressesIsNotBlocked) {
   SetConnectActionSequence({ConnectErr(ECONNREFUSED)});
   auto buffer = MakeHostPortBuffer("example.com", 15006);
   ConnectResult result = ConnectTCP(buffer.host, buffer.port, AF_UNSPEC, 0, AddressSpace::Public);
-  EXPECT_TRUE(result.failure);
-  EXPECT_FALSE(result.blocked);
+  EXPECT_EQ(result.status, ConnectResult::Status::Failed);
   EXPECT_FALSE(result.cnx);
+}
+
+// Same with the blocking fallback when the addresses skipped are the last ones, after a pending connect that failed.
+TEST(TcpConnectorTest, FailureBeforeSkippedAddressesIsNotBlocked) {
+  HookGuard guard;
+  AddrinfoOverrideGuard override({MakeIpv4Entry(kPublicAddress, 15007), MakeLoopbackEntry(15007)});
+  SetConnectActionSequence({ConnectErr(error::kInProgress)});
+  SetPollActionSequence({PollErr(EFAULT)});
+  auto buffer = MakeHostPortBuffer("example.com", 15007);
+  ConnectResult result = ConnectTCP(buffer.host, buffer.port, AF_UNSPEC, 1000, AddressSpace::Public);
+  EXPECT_EQ(result.status, ConnectResult::Status::Failed);
+  EXPECT_FALSE(result.cnx);
+}
+
+// A result without connection is a failure, as is a default constructed one.
+TEST(TcpConnectorTest, FailedStatuses) {
+  ConnectResult result;
+  EXPECT_EQ(result.status, ConnectResult::Status::Failed);
+  EXPECT_TRUE(result.failed());
+  result.status = ConnectResult::Status::Blocked;
+  EXPECT_TRUE(result.failed());
+  result.status = ConnectResult::Status::Pending;
+  EXPECT_FALSE(result.failed());
+  result.status = ConnectResult::Status::Connected;
+  EXPECT_FALSE(result.failed());
 }
 
 TEST(TcpConnectorTest, ConnectReportsPendingWhenInProgress) {
@@ -634,8 +648,7 @@ TEST(TcpConnectorTest, ConnectReportsPendingWhenInProgress) {
   SetConnectActionSequence({ConnectErr(error::kInProgress)});
   auto buffer = MakeHostPortBuffer("loopback", 11000);
   ConnectResult result = ConnectTCP(buffer.host, buffer.port, AF_UNSPEC);
-  EXPECT_FALSE(result.failure);
-  EXPECT_TRUE(result.connectPending);
+  EXPECT_EQ(result.status, ConnectResult::Status::Pending);
   ASSERT_TRUE(result.cnx);
   result.cnx.close();
 }
@@ -646,8 +659,7 @@ TEST(TcpConnectorTest, ConnectReportsPendingWhenAlready) {
   SetConnectActionSequence({ConnectErr(EALREADY)});
   auto buffer = MakeHostPortBuffer("loopback", 11111);
   ConnectResult result = ConnectTCP(buffer.host, buffer.port, AF_UNSPEC);
-  EXPECT_FALSE(result.failure);
-  EXPECT_TRUE(result.connectPending);
+  EXPECT_EQ(result.status, ConnectResult::Status::Pending);
   ASSERT_TRUE(result.cnx);
   result.cnx.close();
 }
@@ -658,8 +670,7 @@ TEST(TcpConnectorTest, ConnectRetriesAfterEintrAndSucceeds) {
   SetConnectActionSequence({ConnectErr(error::kInterrupted), ConnectSuccess()});
   auto buffer = MakeHostPortBuffer("127.0.0.1", 16000);
   ConnectResult result = ConnectTCP(buffer.host, buffer.port, AF_UNSPEC);
-  EXPECT_FALSE(result.failure);
-  EXPECT_FALSE(result.connectPending);
+  EXPECT_EQ(result.status, ConnectResult::Status::Connected);
   ASSERT_TRUE(result.cnx);
   result.cnx.close();
 }
@@ -670,8 +681,7 @@ TEST(TcpConnectorTest, ConnectFailureSetsFailureFlag) {
   SetConnectActionSequence({ConnectErr(ECONNREFUSED)});
   auto buffer = MakeHostPortBuffer("loopback", 12000);
   ConnectResult result = ConnectTCP(buffer.host, buffer.port, AF_UNSPEC);
-  EXPECT_TRUE(result.failure);
-  EXPECT_FALSE(result.connectPending);
+  EXPECT_EQ(result.status, ConnectResult::Status::Failed);
   if (result.cnx) {
     result.cnx.close();
   }
@@ -679,7 +689,7 @@ TEST(TcpConnectorTest, ConnectFailureSetsFailureFlag) {
 
 // The regression at the heart of the dual-stack CI failure: getaddrinfo yields ::1 before 127.0.0.1, but
 // the server only listens on IPv4. With a connect-timeout budget the connector must drive the refused ::1
-// connect to completion and fall back to 127.0.0.1 — returning an established socket, not connectPending.
+// connect to completion and fall back to 127.0.0.1 - returning an established socket, not a pending one.
 TEST(TcpConnectorTest, BlockingFallbackTriesNextAddressOnRefusal) {
   HookGuard guard;
   // Real IPv4 loopback listener; nothing listens on ::1.
@@ -699,8 +709,7 @@ TEST(TcpConnectorTest, BlockingFallbackTriesNextAddressOnRefusal) {
   AddrinfoOverrideGuard override({MakeLoopback6Entry(port), MakeLoopbackEntry(port)});
   auto buffer = MakeHostPortBuffer("localhost", 0);
   ConnectResult result = ConnectTCP(buffer.host, buffer.port, AF_UNSPEC, /*connectTimeoutMs=*/2000);
-  EXPECT_FALSE(result.failure);
-  EXPECT_FALSE(result.connectPending);
+  EXPECT_EQ(result.status, ConnectResult::Status::Connected);
   ASSERT_TRUE(result.cnx);
   result.cnx.close();
 }
@@ -713,8 +722,7 @@ TEST(TcpConnectorTest, BlockingFallbackFailsWhenAllCandidatesRefused) {
   AddrinfoOverrideGuard override({MakeLoopback6Entry(deadPort), MakeLoopbackEntry(deadPort)});
   auto buffer = MakeHostPortBuffer("localhost", 0);
   ConnectResult result = ConnectTCP(buffer.host, buffer.port, AF_UNSPEC, /*connectTimeoutMs=*/1000);
-  EXPECT_TRUE(result.failure);
-  EXPECT_FALSE(result.connectPending);
+  EXPECT_EQ(result.status, ConnectResult::Status::Failed);
   EXPECT_FALSE(result.cnx);
 }
 
@@ -726,8 +734,7 @@ TEST(TcpConnectorTest, ConnectWouldBlockTreatedAsInProgress) {
   SetConnectActionSequence({ConnectErr(error::kWouldBlock)});
   auto buffer = MakeHostPortBuffer("loopback", 14000);
   ConnectResult result = ConnectTCP(buffer.host, buffer.port, AF_UNSPEC);  // blockingFallback == false
-  EXPECT_FALSE(result.failure);
-  EXPECT_TRUE(result.connectPending);
+  EXPECT_EQ(result.status, ConnectResult::Status::Pending);
   ASSERT_TRUE(result.cnx);
   result.cnx.close();
 }
@@ -741,8 +748,7 @@ TEST(TcpConnectorTest, BlockingFallbackTimesOutWhenPollReportsNoEvents) {
   SetPollActionSequence({PollTimeout()});
   auto buffer = MakeHostPortBuffer("loopback", 13003);
   ConnectResult result = ConnectTCP(buffer.host, buffer.port, AF_UNSPEC, /*connectTimeoutMs=*/2000);
-  EXPECT_TRUE(result.failure);
-  EXPECT_FALSE(result.connectPending);
+  EXPECT_EQ(result.status, ConnectResult::Status::Failed);
   EXPECT_FALSE(result.cnx);
 }
 
@@ -755,8 +761,7 @@ TEST(TcpConnectorTest, BlockingFallbackTreatsPollErrorAsCandidateFailure) {
   SetPollActionSequence({PollErr(EFAULT), PollErr(EFAULT)});
   auto buffer = MakeHostPortBuffer("loopback", 13001);
   ConnectResult result = ConnectTCP(buffer.host, buffer.port, AF_UNSPEC, /*connectTimeoutMs=*/2000);
-  EXPECT_TRUE(result.failure);
-  EXPECT_FALSE(result.connectPending);
+  EXPECT_EQ(result.status, ConnectResult::Status::Failed);
   EXPECT_FALSE(result.cnx);
 }
 
@@ -770,8 +775,7 @@ TEST(TcpConnectorTest, BlockingFallbackTimesOutWhenDeadlineElapsesBetweenPollCal
   SetPollActionSequence({PollErr(error::kInterrupted, std::chrono::milliseconds(30))});
   auto buffer = MakeHostPortBuffer("loopback", 13000);
   ConnectResult result = ConnectTCP(buffer.host, buffer.port, AF_UNSPEC, /*connectTimeoutMs=*/1);
-  EXPECT_TRUE(result.failure);
-  EXPECT_FALSE(result.connectPending);
+  EXPECT_EQ(result.status, ConnectResult::Status::Failed);
   EXPECT_FALSE(result.cnx);
 }
 

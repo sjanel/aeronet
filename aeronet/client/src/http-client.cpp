@@ -562,8 +562,9 @@ std::expected<HttpClient::ActiveConnection, HttpClientErrc> HttpClient::connectN
   // committing to the first, whose non-blocking connect would otherwise hide a deferred ECONNREFUSED.
   const auto connectTimeoutMs = static_cast<int>(_config.connectTimeout.count());
   ConnectResult cr = ConnectTCP(connectHost, connectPort, 0, connectTimeoutMs, minAddressSpace);
-  if (cr.failure || !cr.cnx) {
-    return std::unexpected(cr.blocked ? HttpClientErrc::addressBlocked : HttpClientErrc::connectFailed);
+  if (cr.failed()) {
+    return std::unexpected(cr.status == ConnectResult::Status::Blocked ? HttpClientErrc::addressBlocked
+                                                                       : HttpClientErrc::connectFailed);
   }
   ActiveConnection conn;
   conn.cnx = std::move(cr.cnx);

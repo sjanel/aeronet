@@ -21,6 +21,11 @@ class TelemetryConfig {
  public:
   using HistogramBoundariesMap = HashMap<RawChars32, vector<double>, CityHash, std::equal_to<>>;
 
+  // Completes the configuration, then checks it. Throws std::invalid_argument if it is not valid.
+  // Two settings are completed, once (calling it again changes nothing):
+  // - dogstatsdSocketPath, when it is empty and dogStatsDEnabled is set: taken from the environment variable
+  //   DD_DOGSTATSD_SOCKET_PATH, or DD_DOGSTATSD_SOCKET without it.
+  // - dogstatsdTags, when otelEnabled is set: the tag service:<serviceName> is added, unless serviceName is empty.
   void validate();
 
   // OTLP endpoint. May be a TCP URL (http://host:4318 or host:4317 for gRPC) or a unix socket URI
@@ -60,7 +65,7 @@ class TelemetryConfig {
   // Service name to attach to traces. If empty, the application may supply a default.
   TelemetryConfig& withServiceName(std::string_view serviceName);
 
-  // DogStatsD socket path (e.g. /var/run/datadog/dsd.socket). Empty => consult environment.
+  // DogStatsD socket path (e.g. /var/run/datadog/dsd.socket). Empty => consult environment (see validate()).
   TelemetryConfig& withDogStatsdSocketPath(std::string_view path);
 
   // Optional namespace prefix for DogStatsD metrics (defaults to serviceName when empty).

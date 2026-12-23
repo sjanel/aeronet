@@ -24,10 +24,10 @@
 
 #endif
 
+#include "aeronet/base-fd.hpp"
 #include "aeronet/memory-utils-sv.hpp"
 #include "aeronet/native-handle.hpp"
 #ifdef AERONET_WINDOWS
-#include "aeronet/base-fd.hpp"
 #include "aeronet/errno-throw.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/saturate-cast.hpp"
@@ -96,21 +96,36 @@ bool SetNoSigPipe(NativeHandle fd) noexcept {
 #endif
 }
 
+BaseFd CreateNonBlockingSocket(int family, int type, int protocol) noexcept {
+#ifdef AERONET_LINUX
+  // NOLINTNEXTLINE(bugprone-signed-bitwise)
+  return BaseFd(::socket(family, type | SOCK_NONBLOCK | SOCK_CLOEXEC, protocol));
+#else
+#ifdef AERONET_WINDOWS
+  EnsureWinsockInitialized();
+#endif
+  BaseFd sock(::socket(family, type, protocol));
+  if (sock && !SetNonBlockingSocketOptions(sock.fd())) [[unlikely]] {
+    const int err = LastSystemError();
+    sock.close();
+    SetLastSystemError(err);
+  }
+  return sock;
+#endif
+}
+
+bool SetNonBlockingSocketOptions(NativeHandle fd) noexcept {
+  // SO_NOSIGPIPE last: macOS refuses it (EINVAL) on a connection that its peer already reset.
+  return SetNonBlocking(fd) && SetCloseOnExec(fd) && SetNoSigPipe(fd);
+}
+
 #ifdef AERONET_POSIX
 void SetPipeNonBlockingCloExec(NativeHandle pipeRd, NativeHandle pipeWr) noexcept {
-  const NativeHandle sockets[]{pipeRd, pipeWr};
-  for (NativeHandle pfd : sockets) {
-    int flags = ::fcntl(pfd, F_GETFL, 0);
-    assert(flags != -1);
-    // NOLINTNEXTLINE(bugprone-signed-bitwise)
-    flags = ::fcntl(pfd, F_SETFL, flags | O_NONBLOCK);
-    assert(flags != -1);
-
-    flags = ::fcntl(pfd, F_GETFD, 0);
-    assert(flags != -1);
-    // NOLINTNEXTLINE(bugprone-signed-bitwise)
-    flags = ::fcntl(pfd, F_SETFD, flags | FD_CLOEXEC);
-    assert(flags != -1);
+  for (const NativeHandle pfd : {pipeRd, pipeWr}) {
+    [[maybe_unused]] const bool nonBlocking = SetNonBlocking(pfd);
+    assert(nonBlocking);
+    [[maybe_unused]] const bool closeOnExec = SetCloseOnExec(pfd);
+    assert(closeOnExec);
   }
 }
 #endif
