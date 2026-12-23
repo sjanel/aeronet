@@ -193,7 +193,7 @@ TransportResult SocketTransportState::socketWrite(std::string_view firstBuf, std
   return socketWrite(std::span<const std::string_view>(buffers));
 }
 
-TransportResult SocketTransportState::socketWrite(std::span<const std::string_view> buffers) {
+TransportResult SocketTransportState::socketWrite(std::span<const std::string_view> buffers) const {
   static constexpr std::size_t kMaxGatherBuffers = 64;
 
   IoVec ioVecs[kMaxGatherBuffers];

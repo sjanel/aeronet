@@ -1004,7 +1004,9 @@ ErrorCode Http2Connection::prepareSendData(Http2Stream& stream, std::size_t data
   if (!stream.canSend()) {
     return ErrorCode::StreamClosed;
   }
-  if (std::cmp_less(_connectionSendWindow, dataSize)) {
+  assert(_connectionSendWindow >= 0);  // unlike the window of a stream
+  // NOLINTNEXTLINE(modernize-use-integer-sign-comparison)
+  if (static_cast<std::size_t>(_connectionSendWindow) < dataSize) {
     return ErrorCode::FlowControlError;
   }
   if (!stream.consumeSendWindow(dataSize)) {

@@ -1,5 +1,3 @@
-#include "aeronet/internal/protocol-dispatch.hpp"
-
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -42,10 +40,12 @@ std::string H2cClientBytes() {
   RawBytes bytes;
   bytes.append(std::as_bytes(std::span<const char>(kConnectionPreface)));
   RawBytes block;
-  for (const auto& [name, value] : {std::pair<std::string_view, std::string_view>{":method", "GET"},
-                                    {":scheme", "http"},
-                                    {":authority", "h"},
-                                    {":path", "/body"}}) {
+  for (const auto& [name, value] : {
+           std::pair<std::string_view, std::string_view>{":method", "GET"},
+           {":scheme", "http"},
+           {":authority", "h"},
+           {":path", "/body"},
+       }) {
     http2::AppendLiteralField(block, name, value);
   }
   std::byte header[http2::FrameHeader::kSize];

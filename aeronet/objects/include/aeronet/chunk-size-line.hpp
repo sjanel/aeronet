@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <limits>
 #include <string_view>
-#include <utility>
 
 #include "aeronet/char-hexadecimal-converter.hpp"
 #include "aeronet/http-header-is-valid.hpp"
@@ -54,7 +53,8 @@ constexpr ChunkSizeLine ParseChunkSizeLine(const char* pFirst, const char* pLast
     return ChunkSizeLine{.pMessage = pMessage, .status = status, .state = ChunkSizeLine::State::Rejected};
   };
   // Only the first maxLineSize bytes can hold the line.
-  const bool isBounded = std::cmp_greater_equal(pLast - pFirst, maxLineSize);
+  // NOLINTNEXTLINE(modernize-use-integer-sign-comparison)
+  const bool isBounded = static_cast<std::size_t>(pLast - pFirst) >= maxLineSize;
   const char* const pEnd = isBounded ? pFirst + maxLineSize : pLast;
   // All the bytes the line can have are valid, but do not end it.
   const auto unterminated = [isBounded, &rejected] {

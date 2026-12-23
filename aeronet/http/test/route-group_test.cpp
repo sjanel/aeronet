@@ -54,8 +54,10 @@ struct ThrowingCopy {
   ThrowingCopy& operator=(ThrowingCopy&&) = delete;
   ~ThrowingCopy() = default;
 
-  HttpResponse operator()(const HttpRequestView&) const { return HttpResponse(http::StatusCodeOK); }
-  MiddlewareResult operator()(HttpRequestView&) const { return MiddlewareResult::Continue(); }
+  HttpResponse operator()([[maybe_unused]] const HttpRequestView& req) const {
+    return HttpResponse(http::StatusCodeOK);
+  }
+  MiddlewareResult operator()([[maybe_unused]] HttpRequestView& req) const { return MiddlewareResult::Continue(); }
 
   const bool* pThrowOnCopy;
 };

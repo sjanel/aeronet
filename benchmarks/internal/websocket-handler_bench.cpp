@@ -41,7 +41,7 @@ constexpr MaskingKey kMaskingKey = 0x12345678U;
 std::string MakeText(std::size_t size) {
   std::string text(size, '\0');
   for (std::size_t pos = 0; pos < size; ++pos) {
-    text[pos] = static_cast<char>('a' + ((pos * 7U + pos / 31U) % 26U));
+    text[pos] = static_cast<char>('a' + (((pos * 7U) + (pos / 31U)) % 26U));
   }
   return text;
 }

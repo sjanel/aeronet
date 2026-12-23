@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -684,7 +685,451 @@ std::string ClientDataPayload(std::string_view written, uint32_t streamId) {
   return payload;
 }
 
+// A transport whose server sent all of 'input' already, delivered by reads of at most 'maxReadSize' bytes, then closed
+// the connection.
+class ByteStreamTransport final : public TransportBackend<ByteStreamTransport> {
+ public:
+  explicit ByteStreamTransport(std::string input,
+                               std::size_t maxReadSize = std::numeric_limits<std::size_t>::max()) noexcept
+      : _input(std::move(input)), _maxReadSize(maxReadSize) {}
+
+  TransportResult read(char* buf, std::size_t len) {
+    const std::size_t readSize = std::min({len, _maxReadSize, _input.size() - _inputPos});
+    std::memcpy(buf, _input.data() + _inputPos, readSize);
+    _inputPos += readSize;
+    ++_nbReads;
+    return {readSize, TransportHint::None};
+  }
+
+  TransportResult write(std::string_view data) { return write(std::span<const std::string_view>(&data, 1)); }
+
+  TransportResult write(std::span<const std::string_view> buffers) {
+    if (_writeSizes.size() == _maxWrites) {
+      return {0, TransportHint::Error};
+    }
+    std::size_t size = 0;
+    for (const std::string_view buffer : buffers) {
+      _written.append(buffer);
+      size += buffer.size();
+    }
+    _writeSizes.push_back(size);
+    return {size, TransportHint::None};
+  }
+
+  // The next writes fail once 'maxWrites' succeeded.
+  void setMaxWrites(std::size_t maxWrites) noexcept { _maxWrites = maxWrites; }
+
+  // No readiness of the socket signals these reads.
+  static bool hasPendingReadData() noexcept { return true; }
+
+  [[nodiscard]] std::string_view written() const noexcept { return _written; }
+  [[nodiscard]] const vector<std::size_t>& writeSizes() const noexcept { return _writeSizes; }
+  [[nodiscard]] uint32_t nbReads() const noexcept { return _nbReads; }
+
+ private:
+  std::string _input;
+  std::size_t _maxReadSize;
+  std::size_t _maxWrites{std::numeric_limits<std::size_t>::max()};
+  std::size_t _inputPos{0};
+  std::string _written;
+  vector<std::size_t> _writeSizes;
+  uint32_t _nbReads{0};
+};
+
+std::string ToString(const RawBytes& bytes) { return {reinterpret_cast<const char*>(bytes.data()), bytes.size()}; }
+
+// The first frames of a server granting windows of 'size' bytes to the upload of the client.
+std::string ServerWindows(uint32_t size) {
+  RawBytes frames;
+  const http2::SettingsEntry settings[]{{http2::SettingsParameter::InitialWindowSize, size}};
+  http2::WriteSettingsFrame(frames, settings);
+  http2::WriteWindowUpdateFrame(frames, 0, size - http2::kDefaultInitialWindowSize);
+  return ToString(frames);
+}
+
+// The frames of a 200 response on 'streamId', its body split in DATA frames of at most 'dataFrameSize' bytes, the last
+// one ending the stream.
+std::string ResponseFrames(std::span<const http::HeaderView> fields, std::string_view body,
+                           std::size_t dataFrameSize = 16384, uint32_t streamId = 1) {
+  RawBytes block;
+  http2::AppendLiteralField(block, http::PseudoHeaderStatus, "200");
+  for (const http::HeaderView& field : fields) {
+    http2::AppendLiteralField(block, field.name, field.value);
+  }
+  RawBytes frames;
+  http2::WriteFrame(frames, http2::FrameType::Headers, http2::ComputeHeaderFrameFlags(body.empty(), true), streamId,
+                    static_cast<uint32_t>(block.size()));
+  frames.unchecked_append(block);
+  while (!body.empty()) {
+    const std::string_view data = body.substr(0, dataFrameSize);
+    body.remove_prefix(data.size());
+    http2::WriteFrame(frames, http2::FrameType::Data, body.empty() ? http2::FrameFlags::DataEndStream : 0, streamId,
+                      static_cast<uint32_t>(data.size()));
+    frames.unchecked_append(std::as_bytes(std::span<const char>(data)));
+  }
+  return ToString(frames);
+}
+
+// 'size' bytes that differ from one frame, or one read, to the next.
+std::string PatternBody(std::size_t size) {
+  std::string body(size, '\0');
+  for (std::size_t pos = 0; pos < size; ++pos) {
+    body[pos] = static_cast<char>('a' + ((pos + (pos / 251)) % 26));
+  }
+  return body;
+}
+
 }  // namespace
+
+// The body of a response is received whole whatever the reads that deliver its frames, larger or smaller than them, and
+// whether its size is announced or not.
+TEST(HttpClientHttp2TransportTest, ResponseBodyIsReceivedWhateverTheReads) {
+  static constexpr std::size_t kNoLimit = std::numeric_limits<std::size_t>::max();
+  struct Case {
+    std::size_t bodySize;
+    std::size_t dataFrameSize;
+    std::size_t maxReadSize;
+  };
+  static constexpr Case kCases[]{
+      {5, 16384, kNoLimit},       {5, 16384, 1},          {5, 2, kNoLimit},
+      {5000, 16384, 100},         {16384, 16384, 16384},  {16384, 16384, kNoLimit},
+      {100000, 1000, kNoLimit},   {100000, 1000, 1500},   {100000, 16384, kNoLimit},
+      {200000, 16384, 20000},     {200000, 100000, 1500}, {200000, 100000, kNoLimit},
+      {3000000, 16384, kNoLimit},  // larger than what is reserved from a content-length
+  };
+  HttpClientConfig config;
+  config.withHttpVersion(HttpVersionMode::Http2);
+  config.http2.maxFrameSize = 100000;
+  config.http2.initialWindowSize = 1U << 23U;
+  config.http2.connectionWindowSize = 1U << 23U;
+  HttpClient client(config);
+  for (const Case& testCase : kCases) {
+    const std::string body = PatternBody(testCase.bodySize);
+    const std::string length = std::to_string(body.size());
+    for (const bool sendLength : {false, true}) {
+      SCOPED_TRACE(testing::Message() << testCase.bodySize << " bytes in frames of " << testCase.dataFrameSize
+                                      << ", reads of " << testCase.maxReadSize << ", length: " << sendLength);
+      vector<http::HeaderView> fields{{"content-type", "text/plain"}, {"x-field", "value"}};
+      if (sendLength) {
+        fields.push_back({"content-length", length});
+      }
+      HttpRequest req = MakeFinalizedHttp2Request(client);
+      ByteStreamTransport transport(ServerWindows(1U << 20U) + ResponseFrames(fields, body, testCase.dataFrameSize),
+                                    testCase.maxReadSize);
+      internal::ClientConnection connection(config);
+      bool requestSent = false;
+
+      const auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+
+      ASSERT_TRUE(result) << ErrcToStr(result.error());
+      EXPECT_EQ(result->status(), http::StatusCodeOK);
+      EXPECT_EQ(result->headerValueOrEmpty("x-field"), "value");
+      EXPECT_EQ(result->headerValueOrEmpty(http::ContentType), "text/plain");
+      EXPECT_EQ(result->headerValueOrEmpty(http::ContentLength), length);
+      EXPECT_EQ(result->bodyInMemory().size(), body.size());
+      EXPECT_TRUE(result->bodyInMemory() == body);
+      EXPECT_TRUE(connection.keepAlive());
+      if (sendLength && body.size() <= (1U << 20U)) {
+        EXPECT_FALSE(result->hasBodyCaptured());  // received in the response itself
+      }
+    }
+  }
+}
+
+// The room of a body received in the response is reserved with its head, also when the response has no content-type.
+TEST(HttpClientHttp2TransportTest, InlineBodyIsReservedWithTheHead) {
+  static constexpr http::HeaderView kFields[]{{"content-length", "100000"}, {"content-type", "text/plain"}};
+  HttpClient client = MakeHttp2Client();
+  const std::string body = PatternBody(100000);
+  for (const std::size_t nbFields : {1UL, 2UL}) {
+    HttpRequest req = MakeFinalizedHttp2Request(client);
+    ByteStreamTransport transport(ServerWindows(1U << 20U) + ResponseFrames(std::span(kFields).first(nbFields), body));
+    internal::ClientConnection connection(client.config());
+    bool requestSent = false;
+
+    const auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+
+    ASSERT_TRUE(result) << ErrcToStr(result.error());
+    EXPECT_TRUE(result->bodyInMemory() == body);
+    EXPECT_LT(result->capacityInlined(), body.size() + 300);
+  }
+}
+
+// The frames that are not split by the end of the reads are read several at a time.
+TEST(HttpClientHttp2TransportTest, LargeBodyIsReadSeveralFramesAtATime) {
+  static constexpr uint32_t kNbFrames = 60;
+  HttpClientConfig config;
+  config.withHttpVersion(HttpVersionMode::Http2);
+  HttpClient client(config);
+  const std::string body = PatternBody(kNbFrames * 16384UL);
+  HttpRequest req = MakeFinalizedHttp2Request(client);
+  ByteStreamTransport transport(ServerWindows(1U << 20U) + ResponseFrames({}, body));
+  internal::ClientConnection connection(config);
+  bool requestSent = false;
+
+  const auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+
+  ASSERT_TRUE(result) << ErrcToStr(result.error());
+  EXPECT_TRUE(result->bodyInMemory() == body);
+  EXPECT_TRUE(result->hasBodyCaptured());  // of unknown size: the accumulator moves to the response
+  EXPECT_LT(transport.nbReads(), (kNbFrames * 3U) / 4U);
+}
+
+// Whatever its content-length, a response larger than maxResponseBytes fails, and only its stream.
+TEST(HttpClientHttp2TransportTest, AnnouncedBodyAboveMaxResponseBytesIsTooLarge) {
+  HttpClientConfig config;
+  config.withHttpVersion(HttpVersionMode::Http2);
+  config.maxResponseBytes = 1000;
+  HttpClient client(config);
+  static constexpr http::HeaderView kFields[]{{"content-length", "2000"}};
+  HttpRequest req = MakeFinalizedHttp2Request(client);
+  ByteStreamTransport transport(ServerWindows(1U << 20U) + ResponseFrames(kFields, PatternBody(2000), 500));
+  internal::ClientConnection connection(config);
+  bool requestSent = false;
+
+  const auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error(), HttpClientErrc::responseTooLarge);
+  EXPECT_TRUE(connection.keepAlive());
+}
+
+// The codings of a repeated content-encoding form a single list (RFC 9110 §5.3), as over HTTP/1.1. The other repeated
+// fields keep their lines.
+TEST(HttpClientHttp2TransportTest, RepeatedContentEncodingIsASingleList) {
+  HttpClientConfig config;
+  config.withHttpVersion(HttpVersionMode::Http2).withDecompression(false);
+  HttpClient client(config);
+  static constexpr http::HeaderView kFields[]{
+      {"content-encoding", "gzip"}, {"link", "</a>"}, {"content-encoding", ""},
+      {"content-encoding", "br"},   {"link", "</b>"},
+  };
+  HttpRequest req = MakeFinalizedHttp2Request(client);
+  ByteStreamTransport transport(ServerWindows(1U << 20U) + ResponseFrames(kFields, "coded"));
+  internal::ClientConnection connection(config);
+  bool requestSent = false;
+
+  const auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+
+  ASSERT_TRUE(result) << ErrcToStr(result.error());
+  EXPECT_EQ(result->bodyInMemory(), "coded");
+  EXPECT_EQ(result->headerValueOrEmpty(http::ContentEncoding), "gzip, br");
+  uint32_t nbLinks = 0;
+  for (const auto& [name, value] : result->headers()) {
+    EXPECT_FALSE(name == http::ContentEncoding && value != "gzip, br") << value;
+    nbLinks += name == "link" ? 1U : 0U;
+  }
+  EXPECT_EQ(nbLinks, 2U);
+}
+
+// The frames received behind a GOAWAY belong to the streams it keeps: the response completes, on a connection that is
+// not used again.
+TEST(HttpClientHttp2TransportTest, ResponseReceivedWithAGoAwayCompletes) {
+  RawBytes goAway;
+  http2::WriteGoAwayFrame(goAway, 1, http2::ErrorCode::NoError, http2::ErrorMsg::NoError);
+  HttpClient client = MakeHttp2Client();
+  HttpRequest req = MakeFinalizedHttp2Request(client);
+  ByteStreamTransport transport(ServerWindows(1U << 20U) + ToString(goAway) + ResponseFrames({}, "last"));
+  internal::ClientConnection connection(client.config());
+  bool requestSent = false;
+
+  const auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+
+  ASSERT_TRUE(result) << ErrcToStr(result.error());
+  EXPECT_EQ(result->bodyInMemory(), "last");
+  EXPECT_FALSE(connection.keepAlive());
+}
+
+// A request whose body fits in a flush is written at once, its body and trailers included.
+TEST(HttpClientHttp2TransportTest, RequestIsWrittenAtOnce) {
+  for (const std::size_t bodySize : {0UL, 100UL, 5000UL, 65535UL}) {
+    for (const bool hasTrailers : {false, true}) {
+      if (bodySize == 0 && hasTrailers) {
+        continue;
+      }
+      SCOPED_TRACE(testing::Message() << bodySize << " bytes, trailers: " << hasTrailers);
+      const std::string body = PatternBody(bodySize);
+      HttpClient client = MakeHttp2Client();
+      auto req = client.makeRequest(http::Method::POST, "http://example.test/upload");
+      if (!body.empty()) {
+        req.body(body, "text/plain");
+      }
+      if (hasTrailers) {
+        req.trailerAddLine("x-checksum", "abc");
+      }
+      HttpRequestTest::Finalize(req);
+      ByteStreamTransport transport(ServerWindows(1U << 20U) + ResponseFrames({}, "ok"));
+      internal::ClientConnection connection(client.config());
+      bool requestSent = false;
+
+      const auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+
+      ASSERT_TRUE(result) << ErrcToStr(result.error());
+      EXPECT_EQ(result->bodyInMemory(), "ok");
+      EXPECT_TRUE(ClientDataPayload(transport.written(), 1) == body);
+      // Then only the acknowledgment of the SETTINGS.
+      ASSERT_EQ(transport.writeSizes().size(), 2U);
+      EXPECT_EQ(transport.writeSizes()[1], http2::FrameHeader::kSize);
+    }
+  }
+}
+
+// A large upload is written by batches of frames, from memory or from a file.
+TEST(HttpClientHttp2TransportTest, LargeUploadIsWrittenByBatches) {
+  static constexpr std::size_t kBatchSize = 65536;
+  static constexpr std::size_t kNbBatches = 8;
+  const std::string body = PatternBody((kNbBatches * kBatchSize) - 1000);
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, body);
+  for (const bool fromFile : {false, true}) {
+    SCOPED_TRACE(fromFile ? "file" : "memory");
+    HttpClient client = MakeHttp2Client();
+    auto req = client.makeRequest(http::Method::POST, "http://example.test/upload");
+    if (fromFile) {
+      req.file(File(tmp.filePath().string()), "text/plain");
+    } else {
+      req.bodyStatic(body, "text/plain");
+    }
+    HttpRequestTest::Finalize(req);
+    ByteStreamTransport transport(ResponseFrames({}, "ok"));
+    internal::ClientConnection connection(client.config(), ServerWindows(1U << 20U));
+    bool requestSent = false;
+
+    const auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+
+    ASSERT_TRUE(result) << ErrcToStr(result.error());
+    EXPECT_EQ(result->bodyInMemory(), "ok");
+    EXPECT_TRUE(ClientDataPayload(transport.written(), 1) == body);
+    EXPECT_EQ(transport.writeSizes().size(), kNbBatches);
+    EXPECT_LT(std::ranges::max(transport.writeSizes()), kBatchSize + 1000);
+  }
+}
+
+// The frames received with the connection are processed with its first request, which fails if they are invalid.
+TEST(HttpClientHttp2TransportTest, InvalidFramesReceivedWithTheConnectionFailTheRequestUnsent) {
+  RawBytes frame;  // of a stream which is not open
+  http2::WriteFrame(frame, http2::FrameType::Data, 0, 1, 0);
+  HttpClient client = MakeHttp2Client();
+  for (const bool hasBody : {false, true}) {
+    auto req = client.makeRequest(http::Method::POST, "http://example.test/upload");
+    if (hasBody) {
+      req.body("body", "text/plain");
+    }
+    HttpRequestTest::Finalize(req);
+    ByteStreamTransport transport({});
+    internal::ClientConnection connection(client.config(), ToString(frame));
+    bool requestSent = false;
+
+    const auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), HttpClientErrc::malformedResponse);
+    EXPECT_FALSE(requestSent);
+    EXPECT_FALSE(connection.keepAlive());
+    EXPECT_TRUE(transport.written().empty());
+  }
+}
+
+// A failure to write the last frames of the client does not affect a response already complete, only its connection.
+TEST(HttpClientHttp2TransportTest, WriteFailureAfterTheResponseOnlyDropsTheConnection) {
+  HttpClient client = MakeHttp2Client();
+  HttpRequest req = MakeFinalizedHttp2Request(client);
+  ByteStreamTransport transport(ServerWindows(1U << 20U) + ResponseFrames({}, "complete"));
+  transport.setMaxWrites(1);  // the request, then the acknowledgment of the SETTINGS fails
+  internal::ClientConnection connection(client.config());
+  bool requestSent = false;
+
+  const auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+
+  ASSERT_TRUE(result) << ErrcToStr(result.error());
+  EXPECT_EQ(result->bodyInMemory(), "complete");
+  EXPECT_FALSE(connection.keepAlive());
+}
+
+// The DATA still arriving on a stream that was reset is not taken for the body of the next response, even behind its
+// head.
+TEST(HttpClientHttp2TransportTest, LateDataOfAResetStreamIsNotTheBodyOfTheNextResponse) {
+  HttpClientConfig config;
+  config.withHttpVersion(HttpVersionMode::Http2);
+  config.maxResponseBytes = 1000;
+  HttpClient client(config);
+  internal::ClientConnection connection(config);
+  bool requestSent = false;
+
+  const std::string tooLarge = ResponseFrames({}, PatternBody(3000), 1500);
+  const std::string lateFrame = tooLarge.substr(tooLarge.size() - http2::FrameHeader::kSize - 1500);
+  ByteStreamTransport firstTransport(ServerWindows(1U << 20U) + tooLarge.substr(0, tooLarge.size() - lateFrame.size()));
+  HttpRequest firstReq = MakeFinalizedHttp2Request(client);
+  const auto firstResult =
+      connection.exchange(client, firstTransport, kInvalidHandle, firstReq, SteadyClock::now(), requestSent);
+  ASSERT_FALSE(firstResult);
+  EXPECT_EQ(firstResult.error(), HttpClientErrc::responseTooLarge);
+  ASSERT_TRUE(connection.keepAlive());
+
+  std::string frames = ResponseFrames({}, "next", 16384, 3);
+  frames.insert(frames.size() - http2::FrameHeader::kSize - 4, lateFrame);
+  ByteStreamTransport transport(std::move(frames));
+  HttpRequest req = MakeFinalizedHttp2Request(client);
+  const auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+
+  ASSERT_TRUE(result) << ErrcToStr(result.error());
+  EXPECT_EQ(result->bodyInMemory(), "next");
+  EXPECT_TRUE(connection.keepAlive());
+}
+
+// A pooled connection which received an invalid frame is not used again.
+TEST(HttpClientHttp2TransportTest, InvalidFrameOnAPooledConnectionPreventsItsReuse) {
+  HttpClient client = MakeHttp2Client();
+  internal::ClientConnection connection(client.config());
+  bool requestSent = false;
+  HttpRequest req = MakeFinalizedHttp2Request(client);
+  ByteStreamTransport transport(ServerWindows(1U << 20U) + ResponseFrames({}, "ok"));
+  ASSERT_TRUE(connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent));
+  ASSERT_TRUE(connection.keepAlive());
+
+  ByteStreamTransport invalidFrame(ResponseFrames({}, "unexpected", 16384, 5));  // of a stream which is not open
+  Transport borrowed = Transport::Borrow(invalidFrame);
+  EXPECT_FALSE(connection.prepareForReuse(borrowed, kInvalidHandle));
+}
+
+// The beginning of a frame received behind a response is kept for the next exchange when the memory is released.
+TEST(HttpClientHttp2TransportTest, ReleaseUnusedMemoryKeepsAPartialFrame) {
+  RawBytes ping;
+  http2::WritePingFrame(ping, http2::PingFrame{});
+  const std::string pingFrame = ToString(ping);
+  HttpClient client = MakeHttp2Client();
+  internal::ClientConnection connection(client.config());
+  bool requestSent = false;
+  HttpRequest firstReq = MakeFinalizedHttp2Request(client);
+  ByteStreamTransport firstTransport(ServerWindows(1U << 20U) + ResponseFrames({}, "first") + pingFrame.substr(0, 12));
+  ASSERT_TRUE(connection.exchange(client, firstTransport, kInvalidHandle, firstReq, SteadyClock::now(), requestSent));
+  connection.releaseUnusedMemory();
+
+  HttpRequest req = MakeFinalizedHttp2Request(client);
+  ByteStreamTransport transport(pingFrame.substr(12) + ResponseFrames({}, "second", 16384, 3));
+  const auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+
+  ASSERT_TRUE(result) << ErrcToStr(result.error());
+  EXPECT_EQ(result->bodyInMemory(), "second");
+}
+
+// The memory of an idle connection can be released between two exchanges.
+TEST(HttpClientHttp2TransportTest, ReleaseUnusedMemoryKeepsTheConnectionUsable) {
+  HttpClient client = MakeHttp2Client();
+  internal::ClientConnection connection(client.config());
+  const std::string body = PatternBody(200000);
+  std::string windows = ServerWindows(1U << 20U);
+  for (uint32_t streamId = 1; streamId <= 9; streamId += 2) {
+    HttpRequest req = MakeFinalizedHttp2Request(client);
+    ByteStreamTransport transport(std::exchange(windows, {}) + ResponseFrames({}, body, 16384, streamId));
+    bool requestSent = false;
+    const auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+    ASSERT_TRUE(result) << ErrcToStr(result.error());
+    EXPECT_TRUE(result->bodyInMemory() == body);
+    EXPECT_TRUE(connection.keepAlive());
+    connection.releaseUnusedMemory();
+  }
+}
 
 TEST(HttpClientHttp2TransportTest, PeerResetAndGoAwayAbortCurrentExchange) {
   HttpClientConfig config;
@@ -835,12 +1280,22 @@ class StalledWriteTransport final : public TransportBackend<StalledWriteTranspor
     return {data.size(), TransportHint::None};
   }
 
-  static TransportResult write(std::string_view /*data*/) noexcept { return {0, TransportHint::WriteReady}; }
+  [[nodiscard]] TransportResult write(std::string_view data) const noexcept {
+    if (_nextRead < _reads.size() || _afterReads == TransportHint::WriteReady) {
+      return {0, TransportHint::WriteReady};
+    }
+    return {_afterReads == TransportHint::None ? data.size() : 0, _afterReads};
+  }
+
+  // What the writes give once the reads are over: they still stall (WriteReady, the default), fail (Error) or succeed
+  // (None).
+  void setWritesAfterReads(TransportHint hint) noexcept { _afterReads = hint; }
 
   static bool hasPendingReadData() noexcept { return false; }
 
  private:
   vector<std::string> _reads;
+  TransportHint _afterReads{TransportHint::WriteReady};
   uint32_t _nextRead{0};
 };
 
@@ -881,6 +1336,53 @@ TEST(HttpClientHttp2TransportTest, InputEndingOrBreakingTheProtocolStopsAStalled
     EXPECT_EQ(result.error(), breaksProtocol ? HttpClientErrc::malformedResponse : HttpClientErrc::connectionClosed);
     EXPECT_FALSE(requestSent);
     EXPECT_EQ(connection.closedUnanswered(), !breaksProtocol);
+  }
+}
+
+// The end of the exchange may be received while the last write of the request stalls: the client does not wait for more
+// input. A connection closed or failing after a complete response does not affect it.
+TEST(HttpClientHttp2TransportTest, ExchangeEndingDuringTheLastWriteDoesNotWaitForMoreInput) {
+  const test::RawServer server([](NativeHandle fd, int) {
+    static constexpr char kByte = 'x';
+    EXPECT_EQ(SafeSend(fd, &kByte, 1), 1);
+    test::WaitReadable(fd, 5000);  // until the client closes the connection
+  });
+  enum class Then : uint8_t { WritesResume, WriteFails, InputEnds, Refused };
+  for (const Then then : {Then::WritesResume, Then::WriteFails, Then::InputEnds, Then::Refused}) {
+    SCOPED_TRACE(static_cast<int>(then));
+    StalledWriteTransport transport;
+    RawBytes frames;
+    http2::WriteSettingsFrame(frames, std::span<const http2::SettingsEntry>{});
+    if (then == Then::Refused) {
+      http2::WriteRstStreamFrame(frames, 1, http2::ErrorCode::RefusedStream);
+    } else {
+      frames.append(std::as_bytes(std::span<const char>(ResponseFrames({}, "early"))));
+    }
+    transport.addRead(frames);
+    if (then == Then::WritesResume || then == Then::Refused) {
+      transport.setWritesAfterReads(TransportHint::None);
+    } else if (then == Then::WriteFails) {
+      transport.setWritesAfterReads(TransportHint::Error);
+    }
+    const test::ClientConnection socket(server.port());
+    HttpClient client = MakeHttp2Client();  // destroyed before the socket that its event loop watches
+    auto req = client.makeRequest(http::Method::POST, "http://example.test/upload");
+    req.body(PatternBody(5000), "text/plain");
+    HttpRequestTest::Finalize(req);
+    internal::ClientConnection connection(client.config());
+    bool requestSent = false;
+
+    const auto result = connection.exchange(client, transport, socket.fd(), req,
+                                            SteadyClock::now() + std::chrono::seconds{2}, requestSent);
+
+    if (then == Then::Refused) {
+      EXPECT_FALSE(result);
+      EXPECT_TRUE(connection.refused());  // sent again by HttpClient
+    } else {
+      ASSERT_TRUE(result) << ErrcToStr(result.error());
+      EXPECT_EQ(result->bodyInMemory(), "early");
+      EXPECT_EQ(connection.keepAlive(), then == Then::WritesResume);
+    }
   }
 }
 
@@ -1325,7 +1827,7 @@ TEST(HttpClientHttp2TransportTest, MissingOrInvalidContentTypeDefaultsToOctetStr
 
     ASSERT_TRUE(result);
     EXPECT_EQ(result->bodyInMemory(), "raw");
-    EXPECT_TRUE(result->hasBodyCaptured());
+    EXPECT_FALSE(result->hasBodyCaptured());  // received in the response itself
     EXPECT_EQ(result->headerValueOrEmpty(http::ContentType), http::ContentTypeApplicationOctetStream);
   }
 }
@@ -1740,20 +2242,52 @@ TEST(HttpClientHttp2E2ETest, PostFileBodyReadErrorFailsExchange) {
   EXPECT_FALSE(connection.closedUnanswered());  // not the server's doing: the request is not sent again
 }
 
+// A file that cannot be read fails the request once: it is not sent again on the other pooled connections, which would
+// all be closed.
+TEST(HttpClientHttp2E2ETest, FileBodyReadErrorIsNotRetriedOnPooledConnections) {
+  HttpClient client = MakeHttp2Client();
+  EXPECT_EQ(client.get(Url("/hello")).value().bodyInMemory(), "world");  // pools a connection
+
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, MakeLargeBody());
+  auto req = client.makeRequest(http::Method::PUT, Url("/echo"));
+  req.file(File(tmp.filePath().string()), "application/octet-stream");
+  std::filesystem::resize_file(tmp.filePath(), 0);
+
+  test::LogCapture capture;
+  const auto result = client.request(std::move(req));
+  const std::string logs = capture.take();
+
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error(), HttpClientErrc::writeError);
+  if constexpr (test::LogCapture::kCapturesLogs) {
+    static constexpr std::string_view kError = "reading request file body";
+    const std::size_t pos = logs.find(kError);
+    ASSERT_NE(pos, std::string::npos) << logs;
+    EXPECT_EQ(logs.find(kError, pos + 1), std::string::npos) << logs;
+  }
+}
+
 // A file truncated in the middle of a DATA frame makes readAt() return fewer bytes than the frame header (already
 // written) declares: the exchange must fail before flushing that frame, whose payload would otherwise carry stale
-// output buffer bytes. Covers a short first read and a short read after full DATA frames went out (16384-byte frames:
-// the server SETTINGS are never read, so the default SETTINGS_MAX_FRAME_SIZE applies).
+// output buffer bytes. Covers a short read in the first batch of frames, before anything is sent, and one after full
+// batches went out.
 TEST(HttpClientHttp2E2ETest, PostFileBodyShortReadFailsWithoutSendingStaleBytes) {
   static constexpr std::size_t kFrameSize = 16384;
+  static constexpr std::size_t kBatchSize = 4 * kFrameSize;
   const std::string payload = MakeLargeBody();
+  const std::string windows = ServerWindows(1U << 20U);
 
   struct Case {
     std::size_t truncatedSize;
-    std::size_t expectedDataBytes;  // full DATA frames flushed before the short read
+    std::size_t expectedDataBytes;  // full batches of DATA frames flushed before the short read
   };
-  for (const Case testCase :
-       {Case{100, 0}, Case{kFrameSize + 100, kFrameSize}, Case{(3 * kFrameSize) - 1, 2 * kFrameSize}}) {
+  for (const Case testCase : {
+           Case{100, 0},
+           Case{kFrameSize + 100, 0},
+           Case{kBatchSize + kFrameSize + 1, kBatchSize},
+           Case{(3 * kBatchSize) - 1, 2 * kBatchSize},
+       }) {
     SCOPED_TRACE(testCase.truncatedSize);
     test::ScopedTempDir tmpDir;
     test::ScopedTempFile tmp(tmpDir, payload);
@@ -1766,8 +2300,8 @@ TEST(HttpClientHttp2E2ETest, PostFileBodyShortReadFailsWithoutSendingStaleBytes)
     HttpRequestTest::Finalize(req);
     std::filesystem::resize_file(tmp.filePath(), testCase.truncatedSize);
 
-    ScriptedHttp2Transport transport(ScriptedHttp2Transport::Action::CloseOnRead);
-    internal::ClientConnection connection(client.config());
+    ByteStreamTransport transport({});
+    internal::ClientConnection connection(client.config(), windows);
     bool requestSent = false;
 
     auto result = connection.exchange(client, transport, kInvalidHandle, req,
@@ -1775,11 +2309,12 @@ TEST(HttpClientHttp2E2ETest, PostFileBodyShortReadFailsWithoutSendingStaleBytes)
 
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error(), HttpClientErrc::writeError);
-    EXPECT_TRUE(requestSent);
+    EXPECT_TRUE(requestSent);  // never sent again: the file would fail the same way
     EXPECT_FALSE(connection.keepAlive());
     EXPECT_FALSE(connection.closedUnanswered());
     // Only file bytes went out, in full frames.
-    const std::string dataPayload = ClientDataPayload(transport.written(), 1);
+    const std::string dataPayload =
+        transport.written().empty() ? std::string{} : ClientDataPayload(transport.written(), 1);
     EXPECT_EQ(dataPayload.size(), testCase.expectedDataBytes);
     EXPECT_TRUE(std::string_view(payload).starts_with(dataPayload));
   }
@@ -1796,20 +2331,16 @@ TEST(HttpClientHttp2E2ETest, LargeResponseBodyReassembledAcrossDataFrames) {
   auto first = client.get(Url("/big")).value();
   EXPECT_EQ(first.status(), 200);
   EXPECT_EQ(first.bodyInMemory(), expected);
-  EXPECT_TRUE(first.hasBodyCaptured());
+  EXPECT_FALSE(first.hasBodyCaptured());  // its content-length is known: received in the response itself
   const char* const firstAllocation = first.bodyInMemory().data();
 
-  // The first transfer leaves an equal-capacity accumulator behind. A following small response is copied
-  // instead of making both it and the client retain a 1 MiB allocation, while the first response remains valid.
   auto smallResponse = client.get(Url("/hello")).value();
   EXPECT_EQ(smallResponse.bodyInMemory(), "world");
   EXPECT_FALSE(smallResponse.hasBodyCaptured());
   EXPECT_EQ(first.bodyInMemory(), expected);
 
-  // The retained accumulator is filled directly by the next large response and rotates into that result.
   auto second = client.get(Url("/big")).value();
   EXPECT_EQ(second.bodyInMemory(), expected);
-  EXPECT_TRUE(second.hasBodyCaptured());
   EXPECT_NE(second.bodyInMemory().data(), firstAllocation);
   EXPECT_EQ(first.bodyInMemory(), expected);
 }
@@ -2005,6 +2536,16 @@ TEST(HttpClientHttp2E2ETest, ManySequentialRequestsOnOneConnection) {
     auto resp = client.get(Url("/hello")).value();
     ASSERT_EQ(resp.status(), 200);
     ASSERT_EQ(resp.bodyInMemory(), "world");
+  }
+}
+
+TEST(HttpClientHttp2E2ETest, ReleaseUnusedMemoryKeepsPooledConnections) {
+  HttpClient client = MakeHttp2Client();
+  const std::string expected = MakeLargeBody();
+  for (int idx = 0; idx < 3; ++idx) {
+    EXPECT_TRUE(client.get(Url("/big")).value().bodyInMemory() == expected);
+    client.releaseUnusedMemory();
+    EXPECT_EQ(client.get(Url("/hello")).value().bodyInMemory(), "world");
   }
 }
 
@@ -2449,7 +2990,7 @@ void ServeHttp2(NativeHandle fd, std::span<const Http2Reply> replies, std::atomi
     if (goAwaySent) {
       continue;  // discarded, as by a lingering close
     }
-    input.append(std::string_view(buf, static_cast<std::size_t>(nbRead)));
+    input.append(buf, static_cast<std::size_t>(nbRead));
     std::size_t consumed = 0;
     while (consumed < input.size()) {
       const auto res =

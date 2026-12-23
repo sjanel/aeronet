@@ -982,7 +982,7 @@ Router::RoutingResult Router::matchNonLiteral(http::Method method, std::string_v
   std::span<const PathParamCapture> pathParams;
   const Route* pRoute = pMatchedNode->pRoute;
   assert(pRoute != nullptr);
-  assert(std::cmp_equal(pRoute->paramNames.nbConcatenatedStrings(), _matchStateBuffer.size()));
+  assert(pRoute->paramNames.nbConcatenatedStrings() == _matchStateBuffer.size());
 
   _pathParamCaptureBuffer.clear();
   for (auto [paramPos, param] : std::views::enumerate(pRoute->paramNames)) {

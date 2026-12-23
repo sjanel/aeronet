@@ -102,13 +102,13 @@ class StaticConcatenatedStrings {
     uintmax_t totalSz = kParts;  // +1 for null terminator after each part
     for (std::string_view part : parts) {
       if constexpr (sizeof(size_type) < sizeof(std::string_view::size_type)) {
-        if (std::cmp_greater_equal(part.size(), std::numeric_limits<size_type>::max())) {
+        if (part.size() >= std::numeric_limits<size_type>::max()) {
           ThrowStaticConcatenatedStringsPartOverflow(part.size(), std::numeric_limits<size_type>::max());
         }
       }
       totalSz += part.size();
       if constexpr (sizeof(size_type) < sizeof(std::string_view::size_type)) {
-        if (std::cmp_greater_equal(totalSz, std::numeric_limits<size_type>::max())) {
+        if (totalSz >= std::numeric_limits<size_type>::max()) {
           ThrowStaticConcatenatedStringsTotalOverflow(totalSz, std::numeric_limits<size_type>::max());
         }
       }

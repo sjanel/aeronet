@@ -1067,8 +1067,15 @@ TEST(Http2ProtocolHandler, FewLargeBuffersArePartiallyFilled) {
 TEST(Http2ProtocolHandler, SmallFilesOfAllSizesAreSentWhole) {
   test::ScopedTempDir tmpDir;
   const std::string content = MakePatternedBody(70000);
-  for (const std::size_t fileSize : {std::size_t{1}, std::size_t{1023}, std::size_t{1024}, std::size_t{1025},
-                                     std::size_t{65535 + 1}, std::size_t{65535 + 1024}, std::size_t{65535 + 1025}}) {
+  for (const std::size_t fileSize : {
+           std::size_t{1},
+           std::size_t{1023},
+           std::size_t{1024},
+           std::size_t{1025},
+           std::size_t{65535 + 1},
+           std::size_t{65535 + 1024},
+           std::size_t{65535 + 1025},
+       }) {
     SCOPED_TRACE(fileSize);
     const std::string fileContent = content.substr(0, fileSize);
     test::ScopedTempFile tmpFile(tmpDir, fileContent);

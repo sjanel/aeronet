@@ -471,7 +471,11 @@ bool AcceptedH2cSocketHasTcpNoDelay(uint16_t serverPort) {
   http2::WriteSettingsFrame(request, std::span<const http2::SettingsEntry>{});
   RawBytes block;
   for (const http::HeaderView& field : std::initializer_list<http::HeaderView>{
-           {":method", "GET"}, {":scheme", "http"}, {":path", "/"}, {":authority", "localhost"}}) {
+           {":method", "GET"},
+           {":scheme", "http"},
+           {":path", "/"},
+           {":authority", "localhost"},
+       }) {
     http2::AppendLiteralField(block, field.name, field.value);
   }
   http2::WriteFrame(request, http2::FrameType::Headers, http2::ComputeHeaderFrameFlags(/*endStream=*/true, true), 1,

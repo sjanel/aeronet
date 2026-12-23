@@ -424,10 +424,10 @@ class HttpClient {
   // Trim the memory the client only keeps for reuse, so that a long-running client does not slowly grow forever.
   // Closes the idle pooled connections older than keepAliveTimeout (and erases the per-origin pool entries left
   // empty), drops the expired cached responses and cookies, and shrinks the request / response / decompression scratch
-  // buffers, which otherwise keep the capacity of the largest exchange so far. The buffers are not freed: each call at
-  // most halves a mostly unused one, so the next requests do not allocate from scratch. Still valid pooled connections
-  // and fresh cache entries are kept. Meant to be called periodically (e.g. from a maintenance timer); use
-  // clearIdleConnections() / clearResponseCache() to drop everything.
+  // buffers and those of the pooled HTTP/2 connections, which otherwise keep the capacity of the largest exchange so
+  // far. The buffers are not freed: each call at most halves a mostly unused one, so the next requests do not allocate
+  // from scratch. Still valid pooled connections and fresh cache entries are kept. Meant to be called periodically
+  // (e.g. from a maintenance timer); use clearIdleConnections() / clearResponseCache() to drop everything.
   void releaseUnusedMemory();
 
  private:

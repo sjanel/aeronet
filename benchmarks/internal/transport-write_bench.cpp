@@ -8,7 +8,6 @@
 // being discarded instead of written on a socket: they measure the copies and the encryption only.
 #include <benchmark/benchmark.h>
 #include <sys/socket.h>
-#include <sys/types.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -72,7 +71,7 @@ void BM_PlainWrite(benchmark::State& state, Shape shape) {
   for ([[maybe_unused]] auto iteration : state) {
     const TransportResult result = WriteResponse(transport, response, shape);
     const auto nbRead = ::recv(readFd.fd(), received.data(), received.size(), MSG_WAITALL);
-    if (result.bytesProcessed != response.size() || nbRead != static_cast<ssize_t>(response.size())) {
+    if (result.bytesProcessed != response.size() || static_cast<std::size_t>(nbRead) != response.size()) {
       state.SkipWithError("incomplete write");
       break;
     }
@@ -170,10 +169,11 @@ void BM_TlsWriteDataFrames(benchmark::State& state, DataFraming framing) {
     }
   }
   state.SetBytesProcessed(state.iterations() * state.range(0));
-  state.counters["records"] = static_cast<double>((nbBytes + kRecordSize - 1U) / kRecordSize);
+  const std::size_t nbRecords = (nbBytes + kRecordSize - 1U) / kRecordSize;
+  state.counters["records"] = static_cast<double>(nbRecords);
 }
 
-void BodySizes(benchmark::Benchmark* bench) { bench->Arg(16000)->Arg(16384)->Arg(65536)->Arg(1 << 20); }
+void BodySizes(benchmark::Benchmark* bench) { bench->Arg(16000)->Arg(16384)->Arg(65536)->Arg(1U << 20U); }
 
 BENCHMARK_CAPTURE(BM_TlsWriteDataFrames, MaxFrameSize, DataFraming::MaxFrameSize)->Apply(BodySizes);
 BENCHMARK_CAPTURE(BM_TlsWriteDataFrames, RecordAligned, DataFraming::RecordAligned)->Apply(BodySizes);

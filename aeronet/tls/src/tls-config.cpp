@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string_view>
-#include <utility>
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/log.hpp"
@@ -111,7 +110,7 @@ void TLSConfig::validate() {
     throw std::invalid_argument("ALPN protocol entries must be non-empty");
   }
   if (std::ranges::any_of(alpnProtocols,
-                          [](std::string_view proto) { return std::cmp_less(kMaxAlpnProtocolLength, proto.size()); })) {
+                          [](std::string_view proto) { return proto.size() > kMaxAlpnProtocolLength; })) {
     throw std::invalid_argument("ALPN protocol entry exceeds maximum length");
   }
   // "h2c" names HTTP/2 over cleartext TCP: a server must not select it through ALPN (RFC 9113 §3.2).

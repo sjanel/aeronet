@@ -7,7 +7,6 @@
 
 #include <cstdint>
 #include <ctime>
-#include <utility>
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/errno-throw.hpp"
@@ -63,7 +62,7 @@ void TimerFd::drain() const {
   while (true) {
     std::uint64_t expirations = 0;
     const auto ret = ::read(fd(), &expirations, sizeof(expirations));
-    if (std::cmp_equal(ret, sizeof(expirations))) {
+    if (static_cast<std::size_t>(ret) == sizeof(expirations)) {
       // Keep draining in case multiple expirations accumulated.
       continue;
     }

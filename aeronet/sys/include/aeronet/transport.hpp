@@ -47,7 +47,7 @@ class SocketTransportState {
   TransportResult socketWrite(std::string_view firstBuf, std::string_view secondBuf);
 
   /// Gather write using writev / WSASend.
-  TransportResult socketWrite(std::span<const std::string_view> buffers);
+  [[nodiscard]] TransportResult socketWrite(std::span<const std::string_view> buffers) const;
 
   NativeHandle _fd{kInvalidHandle};
 };

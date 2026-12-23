@@ -159,7 +159,7 @@ class StaticFileHandlerTest : public ::testing::Test {
   static std::size_t headerCacheSize(const StaticFileHandler& handler) { return handler._headerCache.size(); }
   static bool headerCacheContains(const StaticFileHandler& handler, std::string_view name) {
     const auto key = (handler._root / name).string();
-    return handler._headerCache.find(std::string_view(key)) != handler._headerCache.end();
+    return handler._headerCache.contains(std::string_view(key));
   }
 
   static bool isRealPathServable(const StaticFileHandler& handler, const std::filesystem::path& path,

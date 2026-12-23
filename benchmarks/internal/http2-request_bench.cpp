@@ -284,12 +284,14 @@ void BM_Http2GetFile(benchmark::State& state) {
   state.SetItemsProcessed(state.iterations());
   state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) * static_cast<int64_t>(fileSize));
 }
-BENCHMARK(BM_Http2GetFile)->Arg(100)->Arg(1000)->Arg(16384)->Arg(262144)->Arg(1 << 20)->Arg(16 << 20);
+BENCHMARK(BM_Http2GetFile)->Arg(100)->Arg(1000)->Arg(16384)->Arg(262144)->Arg(1U << 20U)->Arg(16U << 20U);
 
 // One GET request per stream, answered by a streaming handler. Arguments: its number of writes, and the size of each.
 void BM_Http2StreamedResponse(benchmark::State& state) {
-  const Http2RequestBench::StreamedResponse response{static_cast<std::size_t>(state.range(0)),
-                                                     static_cast<std::size_t>(state.range(1))};
+  const Http2RequestBench::StreamedResponse response{
+      static_cast<std::size_t>(state.range(0)),
+      static_cast<std::size_t>(state.range(1)),
+  };
   Http2RequestBench bench(response);
   for ([[maybe_unused]] auto iter : state) {
     bench.sendRequest();
@@ -310,7 +312,7 @@ void BM_Http2PostBody(benchmark::State& state) {
   state.SetItemsProcessed(state.iterations());
   state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) * static_cast<int64_t>(bodySize));
 }
-BENCHMARK(BM_Http2PostBody)->Arg(100)->Arg(4096)->Arg(16384)->Arg(65536)->Arg(1 << 20);
+BENCHMARK(BM_Http2PostBody)->Arg(100)->Arg(4096)->Arg(16384)->Arg(65536)->Arg(1U << 20U);
 
 // Responses downloaded in parallel by a client giving as little credit to the connection as by default: they compete
 // for it, each flush of the pending responses (see Http2ProtocolHandler::flushPendingSends()) sending on one or two

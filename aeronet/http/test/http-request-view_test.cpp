@@ -150,9 +150,10 @@ class HttpRequestViewTest : public ::testing::Test {
 
   using FramingField = HttpRequestView::FramingField;
 
-  static constexpr FramingField kFramingFields[]{FramingField::ContentLength,   FramingField::TransferEncoding,
-                                                 FramingField::ContentEncoding, FramingField::AcceptEncoding,
-                                                 FramingField::Expect,          FramingField::Connection};
+  static constexpr FramingField kFramingFields[]{
+      FramingField::ContentLength,  FramingField::TransferEncoding, FramingField::ContentEncoding,
+      FramingField::AcceptEncoding, FramingField::Expect,           FramingField::Connection,
+  };
 
   static std::string_view FramingFieldName(FramingField field) {
     return HttpRequestView::kFramingFieldNames[static_cast<std::size_t>(field)];
@@ -196,8 +197,12 @@ class HttpRequestViewTest : public ::testing::Test {
     for (uint32_t idx = 0; idx < nbMapEntries; ++idx) {
       names.push_back("name-" + std::to_string(idx));
     }
-    SvToSvMap HttpRequestView::* const maps[]{&HttpRequestView::_headers, &HttpRequestView::_trailers,
-                                              &HttpRequestView::_pathParams, &HttpRequestView::_queryParams};
+    SvToSvMap HttpRequestView::* const maps[]{
+        &HttpRequestView::_headers,
+        &HttpRequestView::_trailers,
+        &HttpRequestView::_pathParams,
+        &HttpRequestView::_queryParams,
+    };
     for (const auto pMap : maps) {
       for (const std::string& name : names) {
         (req.*pMap).emplace(name, "value");

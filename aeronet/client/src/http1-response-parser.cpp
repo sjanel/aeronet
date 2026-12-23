@@ -28,6 +28,7 @@
 #include "aeronet/transfer-coding.hpp"
 #include "buffered-body.hpp"
 #include "status-line.hpp"
+#include "transport-io.hpp"
 
 namespace aeronet {
 
@@ -50,16 +51,6 @@ void ScanConnectionTokens(std::string_view trimmedValue, bool& closeSeen, bool& 
 }
 
 }  // namespace
-
-void Http1ResponseParser::AppendContentCodings(HttpResponse& resp, std::string_view codings) {
-  if (codings.empty()) {
-    return;  // an empty list element is ignored (RFC 9110 §5.6.1.2)
-  }
-  const std::string_view stored = resp.headerValueOrEmpty(http::ContentEncoding);
-  static constexpr std::string_view kListSep = ", ";
-  resp.appendHeaderValueUnchecked(stored.data() + stored.size(), codings,
-                                  stored.empty() ? std::string_view{} : kListSep);
-}
 
 void Http1ResponseParser::reset(bool headRequest, bool streamHead, bool upgradeRequest) noexcept {
   _bodyBuf.clear();
@@ -337,7 +328,7 @@ Http1ResponseParser::Status Http1ResponseParser::parseChunkedBody(std::string_vi
       if (bodySize > maxResponseBytes || take > maxResponseBytes - bodySize) {
         return Status::TooLarge;
       }
-      GrowForAppend(_bodyBuf, take, maxResponseBytes - bodySize - take);
+      internal::GrowForAppend(_bodyBuf, take, maxResponseBytes - bodySize - take);
       _bodyBuf.append(buffer.data() + _pos, take);
       _pos += take;
       _bodyRemaining -= take;
@@ -529,7 +520,7 @@ Http1ResponseParser::Status Http1ResponseParser::parseResponse(std::span<char> b
         if (_headerFlags.hasContentEncoding) {
           // A repeated field continues the list of codings (RFC 9110 §5.3): the line of the response holds them all, in
           // their order, so that the body is decoded with each of them.
-          AppendContentCodings(resp, value);
+          internal::HttpResponseAccess::AppendContentCodings(resp, value);
           continue;
         }
         _headerFlags.hasContentEncoding = !isInterim();

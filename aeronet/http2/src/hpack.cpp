@@ -225,10 +225,12 @@ constexpr uint8_t StaticNameIndex(std::string_view name) noexcept {
 //    whose value is not stored as received.
 //  - the index (1-based) of the first entry of the static table with the name of the field, if any. The rest is in
 //    kStaticNames: neither the hash of its name nor what its name means is computed again.
-//  - the hash of the name of the field otherwise: a regular field.
+//  - the hash of the name of the field otherwise: a regular field. Those of a response, whose names are not hashed,
+//    share kResponseFieldTag.
 
 constexpr std::size_t kNoFieldTag = 0;
 constexpr std::size_t kMaxStaticNameTag = std::size(kStaticTable);
+constexpr std::size_t kResponseFieldTag = kMaxStaticNameTag + 1U;
 
 constexpr uint8_t kNotPseudoHeader = static_cast<uint8_t>(std::size(kPseudoHeaderNames));
 
@@ -1040,12 +1042,14 @@ DecodedIndex DecodeInteger(std::span<const std::byte> data, uint8_t prefixBits) 
 
 void DecodedHeaders::clear() noexcept {
   headers.clear();
+  fieldLines.clear();
   storage.clear();
   std::ranges::fill(pseudoHeaders, std::string_view());
   std::ranges::fill(recordedFields, std::string_view());
   namesAndValuesSize = 0;
   pseudoHeadersMask = 0;
   hasConnectionSpecificField = false;
+  hasContentEncoding = false;
 }
 
 HpackDecoder::HpackDecoder(uint32_t maxDynamicTableSize, uint32_t maxHeaderListSize,
@@ -1396,11 +1400,15 @@ HpackDecoder::DecodeResult::Error HpackDecoder::storeField(std::string_view name
     // value.
     valueSource = Source::Transient;
     isStoredAsReceived = false;
+    _decodedHeaders.hasContentEncoding = true;
   }
   // The name is hashed where it is, before its copy to the storage: a load from bytes that were just copied waits for
-  // them.
-  const std::size_t nameHash = nameTag != kNoFieldTag ? nameTag : CityHash{}(name);
-  assert(nameHash == CityHash{}(name));
+  // them. The fields of a response are not looked up by name.
+  std::size_t nameHash = nameTag;
+  if (nameHash == kNoFieldTag) {
+    nameHash = _messages == Messages::Responses ? kResponseFieldTag : CityHash{}(name);
+  }
+  assert(_messages == Messages::Responses || nameHash == CityHash{}(name));
   const std::string_view storedValue = stableString(value, valueSource);
   if (isContentEncoding) {
     // A plain loop is enough for these few bytes (the vectorized tolower() of tolower-str.hpp would bring
@@ -1448,7 +1456,7 @@ HpackDecoder::DecodeResult::Error HpackDecoder::storeTaggedField(const IndexedFi
     storedValue = {pValue, value.size()};
     nameHash = field.tag;
   }
-  assert(nameHash == CityHash{}(name));
+  assert(_messages == Messages::Responses || nameHash == CityHash{}(name));
   seenRegularHeader = true;
   return storeStableField(storedName, nameHash, storedValue, recordedField);
 }
@@ -1478,6 +1486,9 @@ HpackDecoder::DecodeResult::Error HpackDecoder::storePseudoHeader(PseudoHeader p
 
 HpackDecoder::DecodeResult::Error HpackDecoder::storeStableField(std::string_view name, std::size_t nameHash,
                                                                  std::string_view value, std::size_t recordedField) {
+  if (_messages == Messages::Responses) {
+    return storeFieldLine(name, value, recordedField);
+  }
   const auto [it, inserted] = _decodedHeaders.headers.try_emplace_hashed(nameHash, name, value);
   if (inserted) [[likely]] {
     _decodedHeaders.recordedFields[recordedField] = value;
@@ -1491,21 +1502,24 @@ HpackDecoder::DecodeResult::Error HpackDecoder::storeStableField(std::string_vie
   return DecodeResult::Error::None;
 }
 
+HpackDecoder::DecodeResult::Error HpackDecoder::storeFieldLine(std::string_view name, std::string_view value,
+                                                               std::size_t recordedField) {
+  if (recordedField == static_cast<std::size_t>(RecordedField::ContentLength) &&
+      _decodedHeaders.hasField(RecordedField::ContentLength)) {
+    // RFC 9110 §8.6, as for the HTTP/1.1 response parser and nghttp2.
+    return DecodeResult::Error::DuplicateHeaderForbiddenToMerge;
+  }
+  _decodedHeaders.recordedFields[recordedField] = value;
+  _decodedHeaders.fieldLines.emplace_back(name, value);
+  _decodedHeaders.namesAndValuesSize += name.size() + value.size();
+  return DecodeResult::Error::None;
+}
+
 HpackDecoder::DecodeResult::Error HpackDecoder::mergeRepeatedField(SvToSvMap::iterator it,
                                                                    std::string_view storedValue) {
-  // Header already exists. In a request, same rules as for HTTP/1.1 (see http::MergeHeaderInPlace()), the cookie fields
-  // being joined with "; " (RFC 9113 §8.2.3). In a response, its lines are kept apart for the client, which splits them
-  // back as the HTTP/1.1 response parser keeps them: the rules of the requests would reject a repeated singleton of a
-  // request, such as an authorization, or any repeated unknown field without mergeAllowedForUnknownRequestHeaders.
-  char mergeSep;
-  if (_messages == Messages::Requests) {
-    mergeSep = http::ReqHeaderValueSeparator(it->first, _mergeAllowedForUnknownRequestHeaders);
-  } else if (it->first == http::ContentLength) {
-    mergeSep = '\0';  // RFC 9110 §8.6, as for the HTTP/1.1 response parser and nghttp2
-  } else {
-    // The codings of a content-encoding form a single list, as for the HTTP/1.1 response parser (RFC 9110 §5.3).
-    mergeSep = it->first == http::ContentEncoding ? ',' : DecodedHeaders::kFieldLineSeparator;
-  }
+  // Header already exists. Same rules as for HTTP/1.1 (see http::MergeHeaderInPlace()), the cookie fields being joined
+  // with "; " (RFC 9113 §8.2.3).
+  const char mergeSep = http::ReqHeaderValueSeparator(it->first, _mergeAllowedForUnknownRequestHeaders);
   if (mergeSep == '\0') {
     return DecodeResult::Error::DuplicateHeaderForbiddenToMerge;
   }

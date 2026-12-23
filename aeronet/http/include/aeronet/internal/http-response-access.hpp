@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "aeronet/compiler-config.hpp"
+#include "aeronet/http-constants.hpp"
 #include "aeronet/http-message.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/lower-ascii-key.hpp"
@@ -31,6 +32,25 @@ class HttpResponseAccess {
                                                                bool addSlash) {
     response.headerAddLocationUnchecked(location, addSlash);
   }
+
+  // Append the lower-case 'codings' of a repeated Content-Encoding line to the Content-Encoding line of 'response'.
+  static void AppendContentCodings(HttpResponse& response, std::string_view codings) {
+    if (codings.empty()) {
+      return;  // an empty list element is ignored (RFC 9110 §5.6.1.2)
+    }
+    const std::string_view stored = response.headerValueOrEmpty(http::ContentEncoding);
+    static constexpr std::string_view kListSep = ", ";
+    response.appendHeaderValueUnchecked(stored.data() + stored.size(), codings,
+                                        stored.empty() ? std::string_view{} : kListSep);
+  }
+
+  // Writes the headers of an inline body of 'bodySize' bytes (not 0) and reserves their room. These bytes then have to
+  // be appended to InlineBodyBuffer(), before any other use of 'response'.
+  static void StartInlineBody(HttpResponse& response, std::string_view contentType, std::size_t bodySize) {
+    response.setBodyHeaders(contentType, bodySize, HttpMessage::BodySetContext::Inline);
+  }
+
+  [[nodiscard]] static RawChars& InlineBodyBuffer(HttpResponse& response) noexcept { return response._data; }
 
   // Moves 'buffer' into 'response', its bytes from 'bodyOffset' becoming the captured body.
   static void SetCapturedBody(HttpResponse& response, std::string_view contentType, RawChars&& buffer,

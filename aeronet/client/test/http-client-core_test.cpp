@@ -3567,8 +3567,7 @@ void WaitFor(const std::atomic<bool>& flag) {
 // before reading the next one: it reads the request only while the client reads the response.
 void ChunkedEcho(NativeHandle fd, std::size_t bodySize) {
   test::SetReceiveBufferSize(fd, kSmallReceiveBuffer);
-  const int sendBufferSize = kSmallReceiveBuffer;
-  ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sendBufferSize, sizeof(sendBufferSize));
+  EXPECT_TRUE(SetSendBufferSize(fd, kSmallReceiveBuffer));
   std::string piece = test::RecvHead(fd);
   piece.erase(0, piece.find(http::DoubleCRLF) + http::DoubleCRLF.size());
   SendAll(fd, "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n");
@@ -3761,9 +3760,11 @@ TEST(HttpClientRawServerTest, SuccessFailingDuringTheUploadStopsIt) {
   static constexpr std::string_view kChunked = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
   const std::string malformed = std::string(kChunked) + "zz\r\n";
   const std::string oneChunk = std::string(kChunked) + "5\r\nhello\r\n";
-  for (const Case& testCase :
-       {Case{malformed, true, HttpClientErrc::malformedResponse}, Case{oneChunk, false, HttpClientErrc::aborted},
-        Case{oneChunk, true, HttpClientErrc::aborted}}) {
+  for (const Case& testCase : {
+           Case{malformed, true, HttpClientErrc::malformedResponse},
+           Case{oneChunk, false, HttpClientErrc::aborted},
+           Case{oneChunk, true, HttpClientErrc::aborted},
+       }) {
     std::atomic<bool> clientDone{false};
     RawServer server([&clientDone, &testCase](NativeHandle fd, int) {
       test::SetReceiveBufferSize(fd, kSmallReceiveBuffer);
@@ -5743,7 +5744,7 @@ TEST(HttpClientSinkE2ETest, Http2DecodedBodiesTellTheirOriginalEncoding) {
         HttpClientConfig cfg = Http2RawConfig();
         cfg.decompression.enable = decode;
         test::CollectingBodySink sink;
-        const auto fetch = [&]() {
+        const auto fetch = [&] {
           HttpClient client(cfg);  // closes its connection when done, releasing the server
           return toSink ? client.get(MakeUrl(server.port()), sink) : client.get(MakeUrl(server.port()));
         };

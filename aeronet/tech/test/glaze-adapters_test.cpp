@@ -39,6 +39,9 @@ std::vector<std::string> CollectStrings(const StringRange& values) {
   return result;
 }
 
+template <class D>
+class GlazeDurationTest : public ::testing::Test {};
+
 }  // namespace
 
 TEST(GlazeAdaptersTest, JsonSecondsRejectInvalidDurationString) {
@@ -64,9 +67,6 @@ TEST(GlazeAdaptersTest, YamlSecondsRejectInvalidDurationString) {
 
   EXPECT_TRUE(bool(error));
 }
-
-template <class D>
-class GlazeDurationTest : public ::testing::Test {};
 
 using ChronoDurations = ::testing::Types<std::chrono::milliseconds, std::chrono::seconds>;
 TYPED_TEST_SUITE(GlazeDurationTest, ChronoDurations);

@@ -2742,9 +2742,12 @@ TEST_F(RouterTest, EscapedBracesInStaticTextShareRadixNodesWithParams) {
     std::string_view pattern;
     std::string_view request;
   };
-  for (const auto [pattern, request] :
-       {EscapedStaticCase{"/api/{{v}}/{id}", "/api/{v}/7"}, EscapedStaticCase{"/a{{b/{id}", "/a{b/7"},
-        EscapedStaticCase{"/c}}d/{id}", "/c}d/7"}, EscapedStaticCase{"/e}}}/{id}", "/e}}/7"}}) {
+  for (const auto [pattern, request] : {
+           EscapedStaticCase{"/api/{{v}}/{id}", "/api/{v}/7"},
+           EscapedStaticCase{"/a{{b/{id}", "/a{b/7"},
+           EscapedStaticCase{"/c}}d/{id}", "/c}d/7"},
+           EscapedStaticCase{"/e}}}/{id}", "/e}}/7"},
+       }) {
     SCOPED_TRACE(pattern);
     Router localRouter;
     localRouter.setPath(http::Method::GET, pattern, OkHandler);
@@ -2887,62 +2890,112 @@ TEST_F(RouterTest, WildcardRoutesDoNotDependOnRegistrationOrder) {
   static constexpr auto kGet = http::Method::GET;
   static constexpr auto kPost = http::Method::POST;
   const OrderCase cases[] = {
-      {{{kGet, "/api/*", 200}, {kGet, "/api/users/{id}", 201}, {kPost, "/api/*", 202}},
-       {{kGet, "/api", 200},
-        {kPost, "/api", 202},
-        {kGet, "/api/x", 200},
-        {kPost, "/api/x/y", 202},
-        {kGet, "/api/users/5", 201},
-        {kPost, "/api/users/5", 405},
-        {kGet, "/api/users/5/x", 200}}},
-      {{{kGet, "/users/{id}", 200}, {kGet, "/users/{id}/*", 201}, {kGet, "/users/{id}/posts", 202}},
-       {{kGet, "/users/5", 200},
-        {kGet, "/users/5/x/y", 201},
-        {kGet, "/users/5/posts", 202},
-        {kGet, "/users/5/posts/7", 201},
-        {kGet, "/users/5/postscript", 201},
-        {kGet, "/users", 404}}},
-      {{{kGet, "/*", 200}, {kGet, "/users/{id}", 201}, {kGet, "/users/{id}/*", 202}, {kPost, "/*", 203}},
-       {{kGet, "/", 200},
-        {kGet, "/x", 200},
-        {kGet, "/users", 200},
-        {kGet, "/users/5", 201},
-        {kGet, "/users/5/x", 202},
-        {kPost, "/", 203},
-        {kPost, "/x/y", 203},
-        {kPost, "/users/5", 405}}},
-      {{{kGet, "/admin/{id}/view", 200}, {kGet, "/admin/*", 201}, {kGet, "/admin/{id:[0-9]+}/edit", 202}},
-       {{kGet, "/admin", 201},
-        {kGet, "/admin/x", 201},
-        {kGet, "/admin/x/view", 200},
-        {kGet, "/admin/x/other", 201},
-        {kGet, "/admin/7/edit", 202},
-        {kGet, "/admin/7/other", 201}}},
-      {{{kGet, "/files/*", 200}, {kGet, "/users/{id}/*", 201}, {kGet, "/{any}/{id}", 202}},
-       {{kGet, "/files", 200}, {kGet, "/users/5", 201}, {kGet, "/users/5/x", 201}, {kGet, "/other/5", 202}}},
+      {
+          {{kGet, "/api/*", 200}, {kGet, "/api/users/{id}", 201}, {kPost, "/api/*", 202}},
+          {
+              {kGet, "/api", 200},
+              {kPost, "/api", 202},
+              {kGet, "/api/x", 200},
+              {kPost, "/api/x/y", 202},
+              {kGet, "/api/users/5", 201},
+              {kPost, "/api/users/5", 405},
+              {kGet, "/api/users/5/x", 200},
+          },
+      },
+      {
+          {{kGet, "/users/{id}", 200}, {kGet, "/users/{id}/*", 201}, {kGet, "/users/{id}/posts", 202}},
+          {
+              {kGet, "/users/5", 200},
+              {kGet, "/users/5/x/y", 201},
+              {kGet, "/users/5/posts", 202},
+              {kGet, "/users/5/posts/7", 201},
+              {kGet, "/users/5/postscript", 201},
+              {kGet, "/users", 404},
+          },
+      },
+      {
+          {{kGet, "/*", 200}, {kGet, "/users/{id}", 201}, {kGet, "/users/{id}/*", 202}, {kPost, "/*", 203}},
+          {
+              {kGet, "/", 200},
+              {kGet, "/x", 200},
+              {kGet, "/users", 200},
+              {kGet, "/users/5", 201},
+              {kGet, "/users/5/x", 202},
+              {kPost, "/", 203},
+              {kPost, "/x/y", 203},
+              {kPost, "/users/5", 405},
+          },
+      },
+      {
+          {{kGet, "/admin/{id}/view", 200}, {kGet, "/admin/*", 201}, {kGet, "/admin/{id:[0-9]+}/edit", 202}},
+          {
+              {kGet, "/admin", 201},
+              {kGet, "/admin/x", 201},
+              {kGet, "/admin/x/view", 200},
+              {kGet, "/admin/x/other", 201},
+              {kGet, "/admin/7/edit", 202},
+              {kGet, "/admin/7/other", 201},
+          },
+      },
+      {
+          {{kGet, "/files/*", 200}, {kGet, "/users/{id}/*", 201}, {kGet, "/{any}/{id}", 202}},
+          {
+              {kGet, "/files", 200},
+              {kGet, "/users/5", 201},
+              {kGet, "/users/5/x", 201},
+              {kGet, "/other/5", 202},
+          },
+      },
       // After a dead end, the next less specific route is tried
-      {{{kGet, "/api/users/{id}", 200}, {kGet, "/api/uploads/{id}", 201}, {kGet, "/api/{resource}/{id}", 202}},
-       {{kGet, "/api/users/5", 200},
-        {kGet, "/api/urls/5", 202},
-        {kGet, "/api/u/5", 202},
-        {kGet, "/api/users/5/x", 404}}},
-      {{{kGet, "/{a:[0-9]+}/x/{b}", 200}, {kGet, "/{a}/y/{b}", 201}, {kGet, "/7/{a}/{b}/z", 202}, {kPost, "/*", 203}},
-       {{kGet, "/7/x/1", 200},
-        {kGet, "/7/y/1", 201},
-        {kGet, "/a/y/1", 201},
-        {kGet, "/7/y/1/z", 202},
-        {kGet, "/a/x/1", 405},
-        {kPost, "/a/x/1", 203}}},
-      {{{kGet, "/o/{name}", 200}, {kGet, "/o/{id:[0-9]+}-x", 201}, {kGet, "/o/{id:[0-9]{2}}/y", 202}},
-       {{kGet, "/o/42-x", 201}, {kGet, "/o/a-x", 200}, {kGet, "/o/42", 200}, {kGet, "/o/42/y", 202}}},
-      {{{kGet, "/star/*", 200}, {kGet, "/star{id}", 201}},
-       {{kGet, "/star", 200}, {kGet, "/star42", 201}, {kGet, "/star/x", 200}, {kGet, "/star42/x", 404}}},
+      {
+          {{kGet, "/api/users/{id}", 200}, {kGet, "/api/uploads/{id}", 201}, {kGet, "/api/{resource}/{id}", 202}},
+          {
+              {kGet, "/api/users/5", 200},
+              {kGet, "/api/urls/5", 202},
+              {kGet, "/api/u/5", 202},
+              {kGet, "/api/users/5/x", 404},
+          },
+      },
+      {
+          {
+              {kGet, "/{a:[0-9]+}/x/{b}", 200},
+              {kGet, "/{a}/y/{b}", 201},
+              {kGet, "/7/{a}/{b}/z", 202},
+              {kPost, "/*", 203},
+          },
+          {
+              {kGet, "/7/x/1", 200},
+              {kGet, "/7/y/1", 201},
+              {kGet, "/a/y/1", 201},
+              {kGet, "/7/y/1/z", 202},
+              {kGet, "/a/x/1", 405},
+              {kPost, "/a/x/1", 203},
+          },
+      },
+      {
+          {{kGet, "/o/{name}", 200}, {kGet, "/o/{id:[0-9]+}-x", 201}, {kGet, "/o/{id:[0-9]{2}}/y", 202}},
+          {
+              {kGet, "/o/42-x", 201},
+              {kGet, "/o/a-x", 200},
+              {kGet, "/o/42", 200},
+              {kGet, "/o/42/y", 202},
+          },
+      },
+      {
+          {{kGet, "/star/*", 200}, {kGet, "/star{id}", 201}},
+          {
+              {kGet, "/star", 200},
+              {kGet, "/star42", 201},
+              {kGet, "/star/x", 200},
+              {kGet, "/star42/x", 404},
+          },
+      },
       {{{kGet, "/star{id}", 201}}, {{kGet, "/star42", 201}, {kGet, "/star/x", 404}}},
   };
 
   for (const auto& [routes, requests] : cases) {
     vector<uint32_t> order(routes.size());
-    std::iota(order.begin(), order.end(), uint32_t{0});
+    std::ranges::iota(order, uint32_t{0});
     do {
       Router localRouter;
       std::string trace;
@@ -3000,10 +3053,12 @@ TEST_F(RouterTest, LiteralAfterParamCanAlsoBeInItsValue) {
   router.setPath(http::Method::GET, "/files/{base}.{ext}", AcceptedHandler);
   router.setPath(http::Method::GET, "/logs/{day}-{name}.gz", CreatedHandler);
 
-  for (const auto& [path, first, second] : {std::array<std::string_view, 3>{"/api/users/5", "user", "5"},
-                                            {"/api/classes/5", "classe", "5"},
-                                            {"/files/a.tar.gz", "a", "tar.gz"},
-                                            {"/logs/1-a.gz.gz", "1", "a.gz"}}) {
+  for (const auto& [path, first, second] : {
+           std::array<std::string_view, 3>{"/api/users/5", "user", "5"},
+           {"/api/classes/5", "classe", "5"},
+           {"/files/a.tar.gz", "a", "tar.gz"},
+           {"/logs/1-a.gz.gz", "1", "a.gz"},
+       }) {
     SCOPED_TRACE(path);
     const auto res = router.match(http::Method::GET, path);
     ASSERT_NE(res.requestHandler(), nullptr);

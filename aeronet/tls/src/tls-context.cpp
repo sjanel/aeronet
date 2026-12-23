@@ -306,7 +306,8 @@ std::span<const std::byte> LoadOcspResponse(ObjectArrayPool<char>& charStorage, 
   }
 
   const std::streamoff endPos = file.tellg();
-  if (endPos <= 0 || std::cmp_greater(endPos, kMaxOcspResponseBytes)) {
+  // NOLINTNEXTLINE(modernize-use-integer-sign-comparison)
+  if (endPos <= 0 || static_cast<uint64_t>(endPos) > kMaxOcspResponseBytes) {
     throw std::runtime_error("TLS OCSP response file is empty or exceeds 1 MiB: " + std::string(path));
   }
   const auto size = static_cast<std::size_t>(endPos);

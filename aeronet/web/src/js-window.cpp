@@ -269,7 +269,8 @@ JSValue Key(JSContext* pCtx, StorageAreas::Area& area, int argc, JSValueConst* a
   if (argc > 0 && JS_ToInt64(pCtx, &index, argv[0]) < 0) {
     return JS_EXCEPTION;
   }
-  return index >= 0 && std::cmp_less(index, area.items.size())
+  // NOLINTNEXTLINE(modernize-use-integer-sign-comparison)
+  return index >= 0 && static_cast<uint64_t>(index) < area.items.size()
              ? NewString(pCtx, area.items[static_cast<vector<StorageAreas::Item>::size_type>(index)].key())
              : JS_NULL;
 }
