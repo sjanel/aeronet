@@ -26,6 +26,7 @@
 #include "aeronet/http2-event-sink.hpp"
 #include "aeronet/http2-frame-types.hpp"
 #include "aeronet/http2-process-result-error-msg.hpp"
+#include "aeronet/http2-stream.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/object-pool.hpp"
 #include "aeronet/protocol-handler.hpp"
@@ -258,10 +259,13 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
 
   /// In-memory body data (and trailers) waiting for flow-control credit.
   struct PendingStreamingSend {
-    // Owns the memory of body: the storage of a response (possibly with its captured body), or a streaming buffer.
+    // Owns the memory of body: the storage of a response (possibly with its captured body), or a streaming buffer. The
+    // output of the connection refers to the bytes already sent without owning them: they are not copied (see
+    // retainSentBody()).
     HttpMessageData storage;
-    std::string_view body;  // Body bytes not sent yet, in storage
-    RawChars trailersData;  // Trailer lines (may be empty)
+    std::string_view body;    // Body bytes not sent yet, in storage
+    RawChars trailersData;    // Trailer lines (may be empty)
+    std::size_t sentSize{0};  // Number of body bytes sent, just before body
   };
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
@@ -280,11 +284,11 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   using PendingWork = std::variant<PendingFileSend, PendingStreamingSend>;
 #endif
 
-  /// Consolidated per-stream state.
-  /// All per-stream state lives in a single struct stored in one map.
-  /// Cold pending work uses a single heap-allocated variant to keep inline size small.
+  /// State of a stream that waits for something: the body of its request, the rest of its response (for its client),
+  /// its async handler or its tunnel. A request answered as soon as it is received has none. Cold pending work uses a
+  /// single heap-allocated variant to keep inline size small.
   struct StreamState {
-    /// Whether there is an active request being aggregated (headers received).
+    /// Whether the body of the request is awaited, or the tunnel of a CONNECT request.
     [[nodiscard]] bool hasRequest() const noexcept { return request != nullptr; }
 
     [[nodiscard]] PendingFileSend* fileSend() const noexcept {
@@ -367,17 +371,23 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   }
 
   /// Keeps the rest of the response body of a stream, sent as flow-control credit is granted (see flushPendingSends()).
+  /// The stream holds no other state.
   template <class PendingSend>
-  void deferSend(uint32_t streamId, PendingSend&& pendingSend);
+  std::remove_cvref_t<PendingSend>& deferSend(uint32_t streamId, PendingSend&& pendingSend);
 
   /// Forgets the pending send of a stream about to be erased, if any.
   void releasePendingSend(uint32_t streamId, const StreamState& state) noexcept;
+
+  /// Hands the memory of a pending send about to be destroyed before its end over to the output of the connection,
+  /// which may still refer to its last bytes sent.
+  void retainSentBody(PendingStreamingSend& pending) noexcept;
 
   /// Whether a response is refused (see sendResponse()) for the memory that the connection would retain: it exceeds the
   /// limit of its stream or of the connection on its own, the output already reached the latter, or bytes waiting for
   /// the credit of the client leave too little room. Otherwise, it may take the output over the limit of the connection
   /// once, the input waiting meanwhile (see outputBlocksInput()).
-  [[nodiscard]] bool responseExceedsPendingLimits(uint32_t streamId, const HttpResponse& response, bool isHeadMethod);
+  [[nodiscard]] bool responseExceedsPendingLimits(const Http2Stream& stream, const HttpResponse& response,
+                                                  bool isHeadMethod) const;
 
   /// Result of validating a request's Content-Length header.
   struct DeclaredBody {
@@ -386,37 +396,42 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   };
 
   /// Handle a trailing HEADERS block on an already-open request stream: request trailers (RFC 9113 §8.1).
-  AERONET_NOINLINE void onTrailersReceived(StreamsMap::iterator it, DecodedHeaders& trailers, bool endStream);
+  AERONET_NOINLINE void onTrailersReceived(uint32_t streamId, DecodedHeaders& trailers, bool endStream);
+
+  // The functions below taking a StreamRequestPtr& answer its request, or keep it for later (in _streams): unless they
+  // return false, they take it.
 
   /// Refuse a newly-opened stream with REFUSED_STREAM when the connection is at its outbound or orphaned-async limit.
-  AERONET_NOINLINE void refuseOverloadedStream(StreamsMap::iterator it);
+  AERONET_NOINLINE void refuseOverloadedStream(uint32_t streamId);
 
   /// Reject a request whose pseudo-headers failed RFC 9113 §8.3 validation (PROTOCOL_ERROR) or carried an unsupported
   /// extension method (501).
-  AERONET_NOINLINE void rejectInvalidPseudoHeaders(StreamsMap::iterator it, const DecodedHeaders& decodedHeaders,
+  AERONET_NOINLINE void rejectInvalidPseudoHeaders(StreamRequestPtr& request, const DecodedHeaders& decodedHeaders,
                                                    http::Method parsedMethod);
 
-  /// Answer a request refused before its head is valid (400 or 501, not recorded in request metrics) and release its
-  /// stream.
-  AERONET_NOINLINE void rejectInvalidHead(StreamsMap::iterator it, http::StatusCode status, std::string_view reason);
+  /// Answer a request refused before its head is valid (400 or 501, not recorded in request metrics).
+  AERONET_NOINLINE void rejectInvalidHead(StreamRequestPtr& request, http::StatusCode status, std::string_view reason);
 
-  /// Answer 406 Not Acceptable when Accept-Encoding forbids identity and no other encoding is available, then release
-  /// the stream.
-  AERONET_NOINLINE void rejectNotAcceptable(StreamsMap::iterator it);
+  /// Answer a request with a response built in memory by the server (see sendInMemoryResponse()).
+  AERONET_NOINLINE void answerInMemory(StreamRequestPtr& request, HttpResponse&& response);
 
   /// Validate and decode the request target (:path, or :authority for CONNECT) and verify :authority / Host consistency
-  /// (RFC 9113 §8.3.1, RFC 9110 §7.2). Answers 400 and releases the stream on failure.
-  [[nodiscard]] bool validateRequestTargetAndHost(StreamsMap::iterator it, std::string_view pathValue);
+  /// (RFC 9113 §8.3.1, RFC 9110 §7.2). Answers 400 and returns false on failure.
+  [[nodiscard]] bool validateRequestTargetAndHost(StreamRequestPtr& request, std::string_view pathValue,
+                                                  std::string_view hostValue);
 
   /// Parse and validate a request's Content-Length header (RFC 9113 §8.1.1). Resets the stream with PROTOCOL_ERROR and
   /// returns false if malformed.
-  [[nodiscard]] AERONET_NOINLINE bool parseDeclaredContentLength(uint32_t streamId, const HttpRequestView& req,
+  [[nodiscard]] AERONET_NOINLINE bool parseDeclaredContentLength(const HttpRequestView& req,
                                                                  std::string_view contentLengthValue, bool endStream,
                                                                  DeclaredBody& declaredBody);
 
-  /// Prepare a non-END_STREAM non-CONNECT stream to receive its request body: refuse a declared body exceeding the
-  /// server limit (413), handle Expect: 100-continue, reserve body storage, and arm the stream idle deadline.
-  AERONET_NOINLINE void prepareForRequestBody(StreamsMap::iterator it, DeclaredBody declaredBody);
+  /// Keep a non-CONNECT request without END_STREAM until its body is received, with a stream idle deadline. A declared
+  /// body exceeding the server limit is refused first (413), and Expect: 100-continue handled.
+  AERONET_NOINLINE void awaitRequestBody(StreamRequestPtr& request, DeclaredBody declaredBody, bool hasExpect);
+
+  /// Take the request of a stream, which waits for nothing else, and erase its state.
+  [[nodiscard]] StreamRequestPtr extractRequest(StreamsMap::iterator it);
 
   /// A request for a new stream: a recycled one if any.
   [[nodiscard]] StreamRequestPtr acquireRequest();
@@ -428,16 +443,16 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// size of a body to decompress.
   [[nodiscard]] bool exceedsBodyLimits(const HttpRequestView& request, std::size_t bodySize) const;
 
-  /// Answer 413 to a request whose body exceeds the server limit, while the client is still sending it, then reset the
-  /// stream (NO_ERROR) so that the client stops sending it.
-  void rejectTooLargeBody(StreamsMap::iterator it);
-
-  /// Reset the stream of a malformed request with PROTOCOL_ERROR (RFC 9113 §8.1.1), which releases its state.
+  /// Reset the stream of a malformed request with PROTOCOL_ERROR (RFC 9113 §8.1.1), which releases its state if any.
   AERONET_NOINLINE void rejectMalformedRequest(uint32_t streamId, std::string_view reason);
 
-  /// Install the aggregated request body (applying request-body decompression) and dispatch the request.
+  /// Install the request body received whole (applying request-body decompression) and dispatch the request. The body
+  /// is in the bodyBuffer of the request, or in the input when it was received in a single frame.
   /// Shared by the DATA-END_STREAM path and the trailing-HEADERS (trailers) path.
-  void finalizeRequestBodyAndDispatch(StreamsMap::iterator it);
+  void finalizeRequestBodyAndDispatch(StreamsMap::iterator it, std::string_view body);
+
+  /// The stream of a request not answered yet.
+  [[nodiscard]] Http2Stream& streamOf(const HttpRequestView& request);
 
   /// Continue the pending sends of the streams, as far as the flow-control windows allow. They take turns with the
   /// credit of the connection when it does not suffice for all of them.
@@ -446,62 +461,61 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// The most bytes of their file that each of 'nbFileSends' file sends may read now (see the definition).
   [[nodiscard]] std::size_t fileReadBudget(std::size_t nbFileSends) const noexcept;
 
-  /// Send the file body of a response whose HEADERS were just sent on 'streamId', as far as the flow-control windows
-  /// and the read-ahead budget allow: its first DATA frames are written with the HEADERS. The rest is deferred.
-  [[nodiscard]] ErrorCode sendFileBody(uint32_t streamId, FilePayload filePayload);
+  /// Send the file body of a response whose HEADERS were just sent on 'stream', as far as the flow-control windows and
+  /// the read-ahead budget allow: its first DATA frames are written with the HEADERS. The rest is deferred.
+  [[nodiscard]] ErrorCode sendFileBody(Http2Stream& stream, FilePayload filePayload);
 
   /// Read and send up to 'maxBytes' of the file of a response, as far as the flow-control windows allow.
-  [[nodiscard]] ErrorCode sendPendingFileBody(uint32_t streamId, FilePayload& pending, bool endStreamAfterBody,
+  [[nodiscard]] ErrorCode sendPendingFileBody(Http2Stream& stream, FilePayload& pending, bool endStreamAfterBody,
                                               std::size_t maxBytes);
 
   /// Send the buffered body (then the trailers) of a pending streaming send as far as the flow-control windows allow.
   /// Returns true once all of it is sent.
-  bool sendPendingStreamingBody(uint32_t streamId, PendingStreamingSend& pending);
+  bool sendPendingStreamingBody(Http2Stream& stream, PendingStreamingSend& pending);
 
-  /// Release request state after a response, retaining it only while deferred output remains.
-  void releaseStreamAfterResponse(StreamsMap::iterator it);
+  /// Release a request whose response was sent, or deferred (see deferSend()), and close its stream in the first case.
+  void releaseAnsweredRequest(StreamRequestPtr& request, Http2Stream& stream);
 
-  /// Erase the state of a stream whose response is sent whole, and close the stream: a client still sending its request
-  /// is asked to stop with RST_STREAM(NO_ERROR) (RFC 9113 §8.1).
-  /// @return The iterator following the erased entry
-  StreamsMap::iterator closeAnsweredStream(StreamsMap::iterator it);
+  /// Close a stream whose response is sent whole, and whose state is erased: a client still sending its request is
+  /// asked to stop with RST_STREAM(NO_ERROR) (RFC 9113 §8.1).
+  void closeAnsweredStream(Http2Stream& stream);
 
-  /// Call the streaming handler of the route of the request of a stream.
-  void handleStreamingRequest(StreamsMap::iterator it, const Router::RoutingResult& routingResult);
+  /// Call the streaming handler of the route of a request.
+  void handleStreamingRequest(StreamRequestPtr& request, const Router::RoutingResult& routingResult);
 
-  /// Complete the request of a streaming response that cannot be sent whole as a 500, erase the state of its stream and
-  /// reset it, so that the client knows that the response is incomplete.
-  void resetIncompleteStreamingResponse(StreamsMap::iterator it, ErrorCode errorCode);
+  /// Complete the request of a streaming response that cannot be sent whole as a 500, and reset its stream, so that the
+  /// client knows that the response is incomplete.
+  void resetIncompleteStreamingResponse(StreamRequestPtr& request, ErrorCode errorCode);
 
   /// Route a completed request and answer it through the request pipeline (see RequestPipeline).
-  void dispatchRequest(StreamsMap::iterator it);
+  void dispatchRequest(StreamRequestPtr& request);
 
   /// Answer a routed request, with a body of 'bodySize' bytes (0 if not known yet), unless its handler has to: limits
   /// of its route, OPTIONS and TRACE, request middleware (run once per request, see
   /// StreamRequest::requestMiddlewareRan) and requests without handler. None of them reads its body: it may not be
   /// received yet.
-  /// @return Whether the request was answered, its stream then being released.
-  [[nodiscard]] bool answerBeforeHandler(StreamsMap::iterator it, const Router::RoutingResult& routingResult,
+  /// @return Whether the request was answered.
+  [[nodiscard]] bool answerBeforeHandler(StreamRequestPtr& request, const Router::RoutingResult& routingResult,
                                          std::size_t bodySize);
 
-  /// Run the response middleware on the response to the routed request of a stream, then finalize and send it (see
+  /// Run the response middleware on the response to a routed request, then finalize and send it (see
   /// finalizeAndSendResponse()).
-  void sendPipelineResponse(StreamsMap::iterator it, const Router::RoutingResult& routingResult,
+  void sendPipelineResponse(StreamRequestPtr& request, const Router::RoutingResult& routingResult,
                             HttpResponse&& response);
 
-  /// Answer the request of a stream with its redirect to https (see HttpServerConfig::httpsRedirect), before its body
-  /// is received: the stream is then reset (NO_ERROR) if the client did not end it.
-  AERONET_NOINLINE void answerHttpsRedirect(StreamsMap::iterator it);
+  /// Answer a request with its redirect to https (see HttpServerConfig::httpsRedirect), before its body is received:
+  /// its stream is then reset (NO_ERROR) if the client did not end it.
+  AERONET_NOINLINE void answerHttpsRedirect(StreamRequestPtr& request);
 
-  /// Apply the CORS policy of the route to the response to the request of a stream, finalize and send it, then release
-  /// the stream.
-  void finalizeAndSendResponse(StreamsMap::iterator it, HttpResponse&& response, const CorsPolicy* pCorsPolicy);
+  /// Apply the CORS policy of the route to the response to a request, finalize and send it.
+  void finalizeAndSendResponse(StreamRequestPtr& request, HttpResponse&& response, const CorsPolicy* pCorsPolicy);
 
-  /// Handle a CONNECT request: validate target, set up tunnel, send 200 response.
-  void handleConnectRequest(uint32_t streamId, HttpRequestView& request);
+  /// Handle a CONNECT request: validate target, set up tunnel, send 200 response. It is kept while its tunnel is
+  /// pending (until onTunnelResolved()).
+  void handleConnectRequest(StreamRequestPtr& request);
 
-  // Answer 200 to the CONNECT request of the stream, which tunnels with upstreamFd from now on.
-  void establishTunnel(uint32_t streamId, NativeHandle upstreamFd);
+  // Answer 200 to the CONNECT request of the stream of 'state', which tunnels with upstreamFd from now on.
+  void establishTunnel(StreamState& state, HttpRequestView& request, NativeHandle upstreamFd);
 
   // Whether the client of the established tunnel of the stream ended its side (END_STREAM).
   [[nodiscard]] bool tunnelClientEnded(uint32_t streamId);
@@ -516,32 +530,29 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
     http::StatusCode status;
   };
 
-  /// Send an HTTP response on a stream, or a 503 instead when it exceeds the pending-output limits (see
-  /// responseExceedsPendingLimits()), to which the CORS policy of its route applies if not null.
+  /// Send an HTTP response on the stream of its request, or a 503 instead when it exceeds the pending-output limits
+  /// (see responseExceedsPendingLimits()), to which the CORS policy of its route applies if not null.
   /// @return The status sent, and the error of a file payload whose first read failed.
-  [[nodiscard]] SendResult sendResponse(HttpRequestView& request, HttpResponse&& response,
+  [[nodiscard]] SendResult sendResponse(Http2Stream& stream, HttpRequestView& request, HttpResponse&& response,
                                         const CorsPolicy* pCorsPolicy);
 
   /// Send a response built in memory by the server, which cannot fail (only reading a file payload can).
   /// @return The status sent: the one of the response, or 503 (see sendResponse()).
-  http::StatusCode sendInMemoryResponse(HttpRequestView& request, HttpResponse&& response);
+  http::StatusCode sendInMemoryResponse(Http2Stream& stream, HttpRequestView& request, HttpResponse&& response);
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
-  /// Start an async handler for a stream. Its response is already sent if it completed synchronously, otherwise it will
-  /// be sent when resumeAsyncTask() completes it.
-  void startAsyncHandler(StreamsMap::iterator it, const Router::RoutingResult& routingResult);
+  /// Start the async handler of a request. Its response is already sent if it completed synchronously, otherwise it
+  /// will be sent when resumeAsyncTaskByHandle() completes it.
+  void startAsyncHandler(StreamRequestPtr& request, const Router::RoutingResult& routingResult);
 
-  /// Resume a pending async task's coroutine after suspension.
-  void resumeAsyncTask(uint32_t streamId);
-
-  /// Called when an async task completes: finalize and send the response.
-  void onAsyncTaskCompleted(uint32_t streamId);
+  /// Called when the async task of a stream completes: finalize and send the response.
+  void onAsyncTaskCompleted(StreamsMap::iterator it);
 
   /// Keeps the async task of a stream about to be erased if its coroutine waits for deferred work (which may use it).
   void orphanAsyncTask(StreamState& state);
 
-  /// Moves the request of the async task of a stream back to the stream, destroys the task and returns the request.
-  static HttpRequestView& ReleaseAsyncTask(StreamState& state) noexcept;
+  /// Take the request of the async task of a stream, and erase the task with the state of the stream.
+  [[nodiscard]] StreamRequestPtr releaseAsyncTask(StreamsMap::iterator it);
 #endif
 
   Http2Connection _connection;
@@ -552,8 +563,7 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// Pool for PendingWork allocations (avoids repeated heap alloc/free cycles).
   ObjectPool<PendingWork> _pendingWorkPool;
 
-  /// Unified per-stream state map (replaces _streamRequests, _pendingFileSends,
-  /// _pendingStreamingSends, _pendingAsyncTasks, and _tunnelStreams).
+  /// The streams that wait for something (see StreamState).
   StreamsMap _streams;
 
   // The streams with a pending send (see StreamState::hasPendingSend()), in the order in which the next flush serves
@@ -580,6 +590,9 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   std::unique_ptr<ITunnelBridge> _tunnelBridge;
 
   NativeHandle _fd;
+
+  // The stream of the last request received (see onHeadersDecoded()).
+  uint32_t _lastRequestStreamId{0};
 
   // Whether a streaming handler runs (see onOutputWritten()).
   bool _streamingHandlerRuns{false};

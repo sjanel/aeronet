@@ -10,6 +10,7 @@
 #include <initializer_list>
 #include <iterator>
 #include <limits>
+#include <new>
 #include <random>
 #include <span>
 #include <string>
@@ -17,6 +18,7 @@
 #include <utility>
 
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/chunk-buffer-pool.hpp"
 #include "aeronet/concatenated-headers.hpp"
 #include "aeronet/hpack.hpp"
 #include "aeronet/http-constants.hpp"
@@ -38,6 +40,7 @@
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/sv-buffer.hpp"
 #include "aeronet/sv-to-sv-map.hpp"
+#include "aeronet/sys-test-support.hpp"
 #include "aeronet/time-constants.hpp"
 #include "aeronet/timedef.hpp"
 #include "aeronet/timestring.hpp"
@@ -1586,6 +1589,335 @@ TEST(Http2Connection, OwnedMessageDataSendsItsEmbeddedPayloadWithoutCopy) {
 
   connection.onOutputWritten(connection.pendingOutputSize());
   EXPECT_FALSE(connection.hasPendingOutput());
+}
+
+// Data sent without owner is not copied. Its memory may be handed over later, while some of it still waits: it is then
+// released once written, even if a control frame was sent ahead of its last frames meanwhile.
+TEST(Http2Connection, DataSentWithoutOwnerIsRetainedUntilWritten) {
+  static constexpr std::size_t kPayloadSize = 60000;
+  // Written before the memory is handed over: nothing, a part of the first frame, all but the last byte, all.
+  for (const std::size_t nbWritten : {std::size_t{0}, std::size_t{100}, std::size_t{60000}, std::size_t{61000}}) {
+    for (const bool sendPing : {false, true}) {
+      Http2Config config;
+      Http2Connection connection(config, true);
+      AdvanceToOpenAndDrainSettingsAck(connection);
+      ASSERT_EQ(connection.sendHeaders(1, http::StatusCodeOK, HeadersView{}, false), ErrorCode::NoError);
+      (void)DrainPendingOutput(connection);
+
+      HttpMessageData owner(RawChars("head"), HttpPayload(std::string(kPayloadSize, 'P')));
+      const auto payload = std::as_bytes(std::span<const char>(owner.secondBuffer()));
+      ASSERT_EQ(connection.sendData(1, HttpMessageData{}, payload, false), ErrorCode::NoError);
+      StringViewBuffer fragments;
+      connection.getPendingOutputFragments(fragments);
+      EXPECT_EQ(reinterpret_cast<const std::byte*>(fragments.data()[1].data()), payload.data());
+      if (sendPing) {
+        RawBytes ping;
+        WritePingFrame(ping, PingFrame{});
+        FeedConnection(connection, ping);
+      }
+
+      connection.onOutputWritten(std::min(nbWritten, connection.pendingOutputSize()));
+      const bool stillPending = connection.hasPendingOutput();
+      connection.retainUntilWritten(std::move(owner), payload);
+      // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
+      EXPECT_EQ(owner.empty(), stillPending);
+
+      std::size_t nbPayloadBytes = 0;
+      for (const std::byte byte : DrainPendingOutput(connection)) {
+        nbPayloadBytes += static_cast<std::size_t>(byte == std::byte{'P'});
+      }
+      if (nbWritten == 0) {
+        EXPECT_EQ(nbPayloadBytes, kPayloadSize);
+      }
+      EXPECT_FALSE(connection.hasPendingOutput());
+    }
+  }
+}
+
+// The start of a much larger memory is copied rather than retaining all of it, unless the copy cannot be allocated.
+TEST(Http2Connection, UnwrittenStartOfALargeMemoryIsCopied) {
+  static constexpr std::size_t kSentSize = 60000;
+  for (const bool failCopy : {false, true}) {
+    if (failCopy && !AERONET_WANT_MALLOC_OVERRIDES) {
+      continue;
+    }
+    // Written before the memory is handed over: nothing, a part of the first frame, several frames.
+    for (const std::size_t nbWritten : {std::size_t{0}, std::size_t{100}, std::size_t{40000}}) {
+      for (const bool sendPing : {false, true}) {
+        SCOPED_TRACE(testing::Message() << failCopy << ' ' << nbWritten << ' ' << sendPing);
+        Http2Config config;
+        Http2Connection connection(config, true);
+        AdvanceToOpenAndDrainSettingsAck(connection);
+        ASSERT_EQ(connection.sendHeaders(1, http::StatusCodeOK, HeadersView{}, false), ErrorCode::NoError);
+        (void)DrainPendingOutput(connection);
+
+        std::string body(4U * kSentSize, '\0');
+        for (std::size_t pos = 0; pos < body.size(); ++pos) {
+          body[pos] = static_cast<char>('a' + (pos % 23U));
+        }
+        HttpMessageData owner(RawChars("head"), HttpPayload(std::move(body)));
+        const std::string_view payload = owner.secondBuffer();
+        const auto sentData = std::as_bytes(std::span<const char>(payload)).first(kSentSize);
+        ASSERT_EQ(connection.sendData(1, HttpMessageData{}, sentData, false), ErrorCode::NoError);
+        if (sendPing) {
+          RawBytes ping;
+          WritePingFrame(ping, PingFrame{});
+          FeedConnection(connection, ping);
+        }
+        connection.onOutputWritten(nbWritten);
+
+        const auto pendingOutput = [&connection, payload](bool& refersToPayload) {
+          StringViewBuffer fragments;
+          connection.getPendingOutputFragments(fragments);
+          std::string output;
+          refersToPayload = false;
+          for (const std::string_view fragment : fragments) {
+            output += fragment;
+            refersToPayload |=
+                reinterpret_cast<std::uintptr_t>(fragment.data()) - reinterpret_cast<std::uintptr_t>(payload.data()) <
+                payload.size();
+          }
+          return output;
+        };
+        bool refersToPayload = false;
+        const std::string expected = pendingOutput(refersToPayload);
+        EXPECT_TRUE(refersToPayload);
+
+        if (failCopy) {
+          test::FailMallocsOfAtLeast(kSentSize / 4U);
+        }
+        connection.retainUntilWritten(std::move(owner), sentData);
+        test::ResetToSysMalloc();
+
+        // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
+        EXPECT_EQ(owner.empty(), failCopy);
+        EXPECT_TRUE(pendingOutput(refersToPayload) == expected);
+        EXPECT_EQ(refersToPayload, failCopy);
+
+        owner.clear();
+        const auto output = DrainPendingOutput(connection);
+        EXPECT_TRUE(std::string_view(reinterpret_cast<const char*>(output.data()), output.size()) == expected);
+        EXPECT_FALSE(connection.hasPendingOutput());
+      }
+    }
+  }
+}
+
+#if AERONET_WANT_MALLOC_OVERRIDES
+// A stream that could not be opened for lack of memory is not active.
+TEST(Http2Connection, StreamNotOpenedForLackOfMemoryIsNotCounted) {
+  Http2Config config;
+  Http2Connection connection(config, false);
+  AdvanceToOpenAndDrainSettingsAck(connection);
+  test::FailNextMalloc();
+  EXPECT_THROW((void)connection.sendHeaders(1, http::StatusCode{}, HeadersView{}, true), std::bad_alloc);
+  test::ResetToSysMalloc();
+  EXPECT_EQ(connection.activeStreamCount(), 0U);
+  EXPECT_EQ(connection.getStream(1), nullptr);
+
+  EXPECT_EQ(connection.sendHeaders(1, http::StatusCode{}, HeadersView{}, true), ErrorCode::NoError);
+  EXPECT_EQ(connection.activeStreamCount(), 1U);
+}
+#endif
+
+// The memory handed over for other data, or data copied beside its frame header, is left to its owner.
+TEST(Http2Connection, RetainUntilWrittenIgnoresOtherData) {
+  Http2Config config;
+  Http2Connection connection(config, true);
+  AdvanceToOpenAndDrainSettingsAck(connection);
+  ASSERT_EQ(connection.sendHeaders(1, http::StatusCodeOK, HeadersView{}, false), ErrorCode::NoError);
+
+  const HttpMessageData sent(RawChars("head"), HttpPayload(std::string(5000, 'P')));
+  const auto sentData = std::as_bytes(std::span<const char>(sent.secondBuffer()));
+  ASSERT_EQ(connection.sendData(1, HttpMessageData{}, sentData, false), ErrorCode::NoError);
+  ASSERT_EQ(connection.sendData(1, HttpMessageData{}, sentData.first(100), false), ErrorCode::NoError);
+
+  HttpMessageData other(RawChars("head"), HttpPayload(std::string(5000, 'O')));
+  const std::string_view otherPayload = other.secondBuffer();
+  connection.retainUntilWritten(std::move(other), std::as_bytes(std::span<const char>(otherPayload)));
+  // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
+  EXPECT_EQ(other.secondBuffer().data(), otherPayload.data());
+  connection.retainUntilWritten(std::move(other), sentData.first(0));
+  // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
+  EXPECT_EQ(other.secondBuffer().data(), otherPayload.data());
+  (void)DrainPendingOutput(connection);
+}
+
+// The buffers of the DATA written are given back to be reused, if they have the capacity of the pool.
+TEST(Http2Connection, WrittenChunkBuffersAreRecycled) {
+  Http2Config config;
+  Http2Connection connection(config, true);
+  AdvanceToOpenAndDrainSettingsAck(connection);
+  ASSERT_EQ(connection.sendHeaders(1, http::StatusCodeOK, HeadersView{}, false), ErrorCode::NoError);
+  (void)DrainPendingOutput(connection);
+
+  static constexpr std::size_t kDataSize = 20000;
+  ChunkBufferPool pool;
+  RawBytes chunk = pool.acquire();
+  chunk.setSize(kDataSize);
+  const std::byte* pChunk = chunk.data();
+  ASSERT_EQ(connection.sendData(1, std::move(chunk), 0, kDataSize, false), ErrorCode::NoError);
+  RawBytes other(kDataSize);
+  other.setSize(kDataSize);
+  ASSERT_EQ(connection.sendData(1, std::move(other), 0, kDataSize, false), ErrorCode::NoError);
+
+  const std::size_t outputSize = connection.pendingOutputSize();
+  connection.onOutputWritten((outputSize / 2U) - 1U, &pool);
+  EXPECT_EQ(pool.nbSpareBuffers(), 0U);
+  connection.onOutputWritten(1U, &pool);
+  EXPECT_EQ(pool.nbSpareBuffers(), 1U);
+  connection.onOutputWritten(outputSize / 2U, &pool);
+  EXPECT_FALSE(connection.hasPendingOutput());
+  EXPECT_EQ(pool.nbSpareBuffers(), 1U);
+  EXPECT_EQ(pool.acquire().data(), pChunk);
+}
+
+// The payload of a small DATA frame may be written directly in the output.
+TEST(Http2Connection, InlineDataPayloadIsSentFromItsPlace) {
+  Http2Config config;
+  Http2Connection connection(config, true);
+  AdvanceToOpenAndDrainSettingsAck(connection);
+  ASSERT_EQ(connection.sendHeaders(1, http::StatusCodeOK, HeadersView{}, false), ErrorCode::NoError);
+  (void)DrainPendingOutput(connection);
+
+  Http2Stream* pStream = connection.getStream(1);
+  ASSERT_NE(pStream, nullptr);
+  std::string expected;
+  for (const std::size_t size : {std::size_t{1}, std::size_t{100}, std::size_t{1024}}) {
+    const std::size_t outputSize = connection.pendingOutputSize();
+    std::byte* pData = connection.nextInlineDataPayload(size);
+    std::ranges::fill_n(pData, static_cast<std::ptrdiff_t>(size), std::byte{'x'});
+    // Nothing is sent before.
+    EXPECT_EQ(connection.pendingOutputSize(), outputSize);
+    // Fewer bytes than asked for may be sent.
+    const std::size_t sentSize = (size + 1U) / 2U;
+    ASSERT_EQ(connection.sendData(*pStream, std::span<const std::byte>(pData, sentSize), false), ErrorCode::NoError);
+    EXPECT_EQ(connection.pendingOutputSize(), outputSize + FrameHeader::kSize + sentSize);
+    expected.append(sentSize, 'x');
+  }
+
+  std::string received;
+  const auto output = DrainPendingOutput(connection);
+  for (std::span<const std::byte> frames(output); !frames.empty();) {
+    const FrameHeader header = ParseFrameHeader(frames);
+    EXPECT_EQ(header.type(), FrameType::Data);
+    received.append(reinterpret_cast<const char*>(frames.data()) + FrameHeader::kSize, header.length());
+    frames = frames.subspan(FrameHeader::kSize + header.length());
+  }
+  EXPECT_EQ(received, expected);
+}
+
+// The date given aside is sent like a field of the response, after its status.
+TEST(Http2Connection, SendHeadersWithADate) {
+  Http2Config config;
+  Http2Connection connection(config, true);
+  AdvanceToOpenAndDrainSettingsAck(connection);
+  OpenClientStream(connection, 1);
+  OpenClientStream(connection, 3);
+
+  static constexpr std::string_view kDate = "Tue, 22 Dec 2026 12:00:00 GMT";
+  const RawChars headers = MakeHttp1HeaderLine("x-field", "value");
+  ASSERT_EQ(connection.sendHeaders(1, http::StatusCodeOK, HeadersView(headers), true, nullptr, kDate),
+            ErrorCode::NoError);
+  const auto withDate = DecodeFirstHeadersFromOutput(DrainPendingOutput(connection));
+  ASSERT_TRUE(withDate.decodeSuccess);
+  EXPECT_TRUE(withDate.hasDate);
+  EXPECT_TRUE(std::ranges::contains(withDate.headers, std::pair<std::string, std::string>(http::Date, kDate)));
+  EXPECT_TRUE(std::ranges::contains(withDate.headers, std::pair<std::string, std::string>("x-field", "value")));
+  EXPECT_EQ(withDate.headers.size(), 3U);
+
+  ASSERT_EQ(connection.sendHeaders(3, http::StatusCodeOK, HeadersView{}, true), ErrorCode::NoError);
+  EXPECT_FALSE(DecodeFirstHeadersFromOutput(DrainPendingOutput(connection)).hasDate);
+}
+
+// Ids that a stream cannot have.
+TEST(Http2Connection, NoStreamHasAnIdOutOfTheProtocol) {
+  Http2Config config;
+  Http2Connection connection(config, true);
+  static constexpr uint32_t kOtherIds[]{0U, 1U << 31U, std::numeric_limits<uint32_t>::max()};
+  for (const uint32_t streamId : kOtherIds) {
+    EXPECT_EQ(connection.getStream(streamId), nullptr);
+  }
+  AdvanceToOpenAndDrainSettingsAck(connection);
+  OpenClientStream(connection, 1);
+  for (const uint32_t streamId : kOtherIds) {
+    EXPECT_EQ(connection.getStream(streamId), nullptr);
+    connection.holdStreamRecvWindow(streamId);
+    connection.releaseStreamRecvWindow(streamId);
+  }
+  EXPECT_FALSE(connection.hasPendingOutput());
+}
+
+TEST(Http2Connection, DataOfAnUnknownStreamIsRefused) {
+  Http2Config config;
+  Http2Connection connection(config, true);
+  AdvanceToOpenAndDrainSettingsAck(connection);
+  const std::byte data[10]{};
+  EXPECT_EQ(connection.sendData(1, std::span<const std::byte>(data), true), ErrorCode::ProtocolError);
+  EXPECT_EQ(connection.sendData(1, RawBytes(10), 0, 0, true), ErrorCode::ProtocolError);
+  const auto [pData, err] = connection.sendDataInline(1, sizeof(data), true);
+  EXPECT_EQ(pData, nullptr);
+  EXPECT_EQ(err, ErrorCode::ProtocolError);
+  EXPECT_FALSE(connection.hasPendingOutput());
+}
+
+// The SETTINGS of the peer, and their acknowledgement, adjust the windows of all the streams, however the client chose
+// their ids: the ones distant of many ids share the same place in the table of the streams.
+TEST(Http2Connection, SettingsAdjustTheWindowsOfStreamsWithDistantIds) {
+  Http2Config config;
+  config.initialWindowSize = 1000;
+  Http2Connection connection(config, true);
+  AdvanceToOpenAndDrainSettingsAck(connection);
+  static constexpr uint32_t kStreamIds[]{1U, 3U, 1025U, 2049U, 65537U, 65539U};
+  for (const uint32_t streamId : kStreamIds) {
+    OpenClientStream(connection, streamId);
+  }
+
+  static constexpr SettingsEntry kSettings[]{{SettingsParameter::InitialWindowSize, 70000U}};
+  RawBytes settings;
+  WriteSettingsFrame(settings, kSettings);
+  FeedConnection(connection, settings);
+  AcknowledgeSettings(connection);
+  for (const uint32_t streamId : kStreamIds) {
+    const Http2Stream* pStream = connection.getStream(streamId);
+    ASSERT_NE(pStream, nullptr) << streamId;
+    EXPECT_EQ(pStream->id(), streamId);
+    EXPECT_EQ(pStream->sendWindow(), 70000) << streamId;
+    EXPECT_EQ(pStream->recvWindow(), 1000) << streamId;
+  }
+}
+
+// The owner of a stream finalizes it itself once answered: it is not told that it closed.
+TEST(Http2Connection, FinalizeAnsweredStreamDoesNotNotifyTheSink) {
+  Http2Config config;
+  Http2Connection connection(config, true);
+  RecordingEventSink sink(connection);
+  vector<uint32_t> closedStreams;
+  sink.onStreamClosedFn = [&closedStreams](uint32_t streamId) { closedStreams.push_back(streamId); };
+  AdvanceToOpenAndDrainSettingsAck(connection);
+
+  for (const uint32_t streamId : {1U, 3U}) {
+    FeedConnection(connection,
+                   SerializeFrame(FrameHeader(static_cast<uint32_t>(sizeof(kStaticGetRequest)), FrameType::Headers,
+                                              FrameFlags::HeadersEndHeaders | FrameFlags::HeadersEndStream, streamId),
+                                  kStaticGetRequest));
+  }
+  EXPECT_EQ(connection.activeStreamCount(), 2U);
+
+  Http2Stream* pStream = connection.getStream(1);
+  ASSERT_NE(pStream, nullptr);
+  EXPECT_FALSE(connection.finalizeAnsweredStream(*pStream));
+  EXPECT_EQ(connection.activeStreamCount(), 2U);
+  ASSERT_EQ(connection.sendHeaders(*pStream, http::StatusCodeOK, HeadersView{}, true), ErrorCode::NoError);
+  EXPECT_TRUE(connection.finalizeAnsweredStream(*pStream));
+  EXPECT_EQ(connection.activeStreamCount(), 1U);
+  EXPECT_TRUE(closedStreams.empty());
+
+  // The other way to finalize a stream tells it.
+  ASSERT_EQ(connection.sendHeaders(3, http::StatusCodeOK, HeadersView{}, true), ErrorCode::NoError);
+  EXPECT_TRUE(connection.finalizeSendClosedStream(3));
+  EXPECT_EQ(connection.activeStreamCount(), 0U);
+  EXPECT_EQ(closedStreams, vector<uint32_t>{3U});
 }
 
 // Small data is copied beside its frame header, leaving its owner untouched (the caller may still use its memory).

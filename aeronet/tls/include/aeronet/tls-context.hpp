@@ -21,7 +21,8 @@ namespace aeronet {
 class TlsTicketKeyStore;
 
 // Configures the minimum and maximum TLS protocol versions of an SSL_CTX.
-// An unset minVersion defaults to TLS 1.2; an unset maxVersion leaves the library default (highest supported).
+// An unset minVersion defaults to TLS 1.2; an unset maxVersion leaves the library default (highest supported, unless
+// the OpenSSL configuration of the system limits it).
 // Throws std::runtime_error if a version is unsupported or rejected by OpenSSL.
 void ConfigureTlsProtocolBounds(ssl_ctx_st* ctx, TLSConfig::Version minVersion, TLSConfig::Version maxVersion);
 

@@ -40,9 +40,8 @@ Header::Header(Header&& rhs, std::string_view name, std::string_view value)
     : _pData(std::exchange(rhs._pData, nullptr)),
       _nameLength(SafeCast<uint32_t>(name.size())),
       _valueLength(SafeCast<uint32_t>(value.size())) {
-  // The name may be the one of rhs (an HPACK dynamic table entry added with the name of the entry it evicts): its bytes
-  // are already in place, and kept by realloc. Otherwise, name and value must not point into the buffer of rhs, which
-  // realloc may free and which is overwritten.
+  // The name may be the one of rhs: its bytes are already in place, and kept by realloc. Otherwise, name and value must
+  // not point into the buffer of rhs, which realloc may free and which is overwritten.
   const bool nameInPlace = name.data() == _pData;
   assert(nameInPlace || name.empty() || !StartsIn(name, _pData, rhs.size()));
   assert(value.empty() || !StartsIn(value, _pData, rhs.size()));

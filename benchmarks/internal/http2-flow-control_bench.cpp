@@ -27,6 +27,7 @@
 #include "aeronet/http2-event-sink.hpp"
 #include "aeronet/http2-frame-types.hpp"
 #include "aeronet/http2-frame.hpp"
+#include "aeronet/http2-stream-table.hpp"
 #include "aeronet/http2-stream.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/memory-utils.hpp"
@@ -895,10 +896,11 @@ void BM_ConnectionStreamChurn(benchmark::State& state) {
 BENCHMARK(BM_ConnectionStreamChurn)->Arg(1)->Arg(100)->Arg(1000)->Arg(10000)->ArgName("active");
 
 // ---------------------------------------------------------------------------
-// Stream table candidates: the flat hash map of Http2Connection, with a cache of the last stream, or a dense table
+// Stream table candidates: the direct-mapped table of Http2Connection, a flat hash map, with a cache of the last stream
+// or its cold fields apart, or a dense table
 // ---------------------------------------------------------------------------
 
-// The table of Http2Connection.
+// A flat hash map.
 class FlatMapStreamTable {
  public:
   [[nodiscard]] Http2Stream* find(uint32_t streamId) noexcept {
@@ -972,6 +974,73 @@ class SortedVectorStreamTable {
   vector<Http2Stream> _streams;
 };
 
+// The table of Http2Connection: the streams in the slots of their ids, found without hashing nor probing.
+class DirectMappedStreamTable {
+ public:
+  [[nodiscard]] Http2Stream* find(uint32_t streamId) noexcept { return _streams.find(streamId); }
+
+  Http2Stream& open(uint32_t streamId) {
+    return _streams.open(streamId, kDefaultInitialWindowSize, kDefaultInitialWindowSize);
+  }
+
+  void erase(uint32_t streamId) {
+    if (Http2Stream* pStream = _streams.find(streamId); pStream != nullptr) {
+      _streams.erase(*pStream);
+    }
+  }
+
+ private:
+  Http2StreamTable _streams;
+};
+
+// The fields used by each frame in the hash map, the other ones in an array: smaller entries to look up.
+class HotColdStreamTable {
+ public:
+  struct HotStream {
+    int32_t sendWindow;
+    int32_t recvWindow;
+    uint32_t coldPos;
+    uint32_t state;
+  };
+
+  [[nodiscard]] HotStream* find(uint32_t streamId) noexcept {
+    const auto it = _streams.find(streamId);
+    return it == _streams.end() ? nullptr : &it->second;
+  }
+
+  HotStream& open(uint32_t streamId) {
+    uint32_t coldPos;
+    if (_freeColdStreams.empty()) {
+      coldPos = static_cast<uint32_t>(_coldStreams.size());
+      _coldStreams.emplace_back(kDefaultInitialWindowSize, 0U, 0U, 0U);
+    } else {
+      coldPos = _freeColdStreams.pop_back_val();
+      _coldStreams[coldPos] = {kDefaultInitialWindowSize, 0U, 0U, 0U};
+    }
+    return _streams.try_emplace(streamId, HotStream(65535, 65535, coldPos, 0U)).first->second;
+  }
+
+  void erase(uint32_t streamId) {
+    const auto it = _streams.find(streamId);
+    if (it != _streams.end()) {
+      _freeColdStreams.push_back(it->second.coldPos);
+      _streams.erase(it);
+    }
+  }
+
+ private:
+  struct ColdStream {
+    uint32_t initialSendWindow;
+    uint32_t dependency;
+    uint32_t errorCode;
+    uint32_t priority;
+  };
+
+  FlatHashMap<uint32_t, HotStream> _streams;
+  vector<ColdStream> _coldStreams;
+  vector<uint32_t> _freeColdStreams;
+};
+
 // Lookup of a random stream among 'active' ones, 'burst' times in a row.
 template <class StreamTable>
 void BM_StreamTableLookup(benchmark::State& state) {
@@ -987,7 +1056,7 @@ void BM_StreamTableLookup(benchmark::State& state) {
     uint32_t streamId = ids.next();
     for (uint32_t idx = 0; idx < burst; ++idx) {
       benchmark::DoNotOptimize(streamId);
-      Http2Stream* pStream = table.find(streamId);
+      auto* pStream = table.find(streamId);
       benchmark::DoNotOptimize(pStream);
     }
   }
@@ -1011,7 +1080,7 @@ void BM_StreamTableRequest(benchmark::State& state) {
   uint32_t prunedStreamId = 1U + (2U * nbActiveStreams);
 
   for ([[maybe_unused]] auto iter : state) {
-    Http2Stream* pStream = &table.open(streamId);
+    auto* pStream = &table.open(streamId);
     benchmark::DoNotOptimize(pStream);
     for (uint32_t idx = 0; idx < kNbLookups; ++idx) {
       benchmark::DoNotOptimize(streamId);
@@ -1037,6 +1106,12 @@ BENCHMARK_TEMPLATE(BM_StreamTableLookup, CachedFlatMapStreamTable)
 BENCHMARK_TEMPLATE(BM_StreamTableLookup, SortedVectorStreamTable)
     ->ArgsProduct({{1, 100, 1000, 10000}, {1, 8}})
     ->ArgNames({"active", "burst"});
+BENCHMARK_TEMPLATE(BM_StreamTableLookup, DirectMappedStreamTable)
+    ->ArgsProduct({{1, 100, 1000, 10000}, {1, 8}})
+    ->ArgNames({"active", "burst"});
+BENCHMARK_TEMPLATE(BM_StreamTableLookup, HotColdStreamTable)
+    ->ArgsProduct({{1, 100, 1000, 10000}, {1, 8}})
+    ->ArgNames({"active", "burst"});
 
 BENCHMARK_TEMPLATE(BM_StreamTableRequest, FlatMapStreamTable)
     ->Arg(1)
@@ -1051,6 +1126,18 @@ BENCHMARK_TEMPLATE(BM_StreamTableRequest, CachedFlatMapStreamTable)
     ->Arg(10000)
     ->ArgName("active");
 BENCHMARK_TEMPLATE(BM_StreamTableRequest, SortedVectorStreamTable)
+    ->Arg(1)
+    ->Arg(100)
+    ->Arg(1000)
+    ->Arg(10000)
+    ->ArgName("active");
+BENCHMARK_TEMPLATE(BM_StreamTableRequest, DirectMappedStreamTable)
+    ->Arg(1)
+    ->Arg(100)
+    ->Arg(1000)
+    ->Arg(10000)
+    ->ArgName("active");
+BENCHMARK_TEMPLATE(BM_StreamTableRequest, HotColdStreamTable)
     ->Arg(1)
     ->Arg(100)
     ->Arg(1000)

@@ -12,17 +12,22 @@
 #include <string_view>
 #include <utility>
 
+#include "aeronet/asan-poison.hpp"
 #include "aeronet/city-hash.hpp"
 #include "aeronet/compiler-config.hpp"
 #include "aeronet/endian.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-header-view.hpp"
-#include "aeronet/http-header.hpp"
+#include "aeronet/http-status-code.hpp"
 #include "aeronet/memory-utils-sv.hpp"
 #include "aeronet/mergeable-headers.hpp"
 #include "aeronet/raw-bytes.hpp"
+#include "aeronet/raw-chars.hpp"
 #include "aeronet/reserved-headers.hpp"
+#include "aeronet/simple-charconv.hpp"
+#include "aeronet/sv-to-sv-map.hpp"
 #include "aeronet/toupperlower.hpp"
+#include "aeronet/vector.hpp"
 #include "http2-header-is-valid.hpp"
 
 namespace aeronet::http2 {
@@ -200,6 +205,76 @@ constexpr auto kStaticNameHashTable = [] {
 // kStaticNameHashMultiplier that is collision-free again (any odd 32-bit constant can be searched for).
 static_assert(kStaticNameHashTable.perfect,
               "kStaticNameHashMultiplier is no longer a perfect hash over the static table names");
+
+// The lowest index (1-based) of the entries of the static table with this name, 0 if there is none.
+constexpr uint8_t StaticNameIndex(std::string_view name) noexcept {
+  if (name.size() < kStaticHeaderNameMinLen || name.size() > kStaticHeaderNameMaxLen) {
+    return 0;
+  }
+  const StaticNameHashEntry& hashEntry = kStaticNameHashTable.slots[StaticNameSlot(name)];
+  return hashEntry.name == name ? static_cast<uint8_t>(kStaticTableByName.entries[hashEntry.sortedStart].index + 1U)
+                                : uint8_t{0};
+}
+
+// ============================
+// Field tags of the decoder
+// ============================
+// What HpackDecoder::storeField() finds out about a field when it is received is kept with its entry of the dynamic
+// table, as its tag:
+//  - 0 for a field to check again each time: the malformed fields, the connection-specific ones, and content-encoding,
+//    whose value is not stored as received.
+//  - the index (1-based) of the first entry of the static table with the name of the field, if any. The rest is in
+//    kStaticNames: neither the hash of its name nor what its name means is computed again.
+//  - the hash of the name of the field otherwise: a regular field.
+
+constexpr std::size_t kNoFieldTag = 0;
+constexpr std::size_t kMaxStaticNameTag = std::size(kStaticTable);
+
+constexpr uint8_t kNotPseudoHeader = static_cast<uint8_t>(std::size(kPseudoHeaderNames));
+
+// The names of the recorded fields, indexed by RecordedField.
+constexpr std::string_view kRecordedFieldNames[kNbRecordedFields]{
+    http::AcceptEncoding,
+    http::ContentLength,
+    http::Expect,
+    http::Host,
+};
+
+struct StaticName {
+  [[nodiscard]] constexpr bool isPseudoHeader() const noexcept { return pseudoHeader != kNotPseudoHeader; }
+
+  std::string_view name;
+  std::size_t hash;       // The one of the keys of DecodedHeaders::headers
+  uint8_t tag;            // The tag of the fields with this name (when they are valid)
+  uint8_t pseudoHeader;   // Its PseudoHeader, or kNotPseudoHeader
+  uint8_t recordedField;  // Its RecordedField, or kNbRecordedFields
+};
+
+// Same indices as kStaticTable
+constexpr auto kStaticNames = [] {
+  struct Names {
+    StaticName data[std::size(kStaticTable)]{};
+  };
+  Names ret;
+  for (std::size_t idx = 0; idx < std::size(kStaticTable); ++idx) {
+    const std::string_view name = kStaticTable[idx].name;
+    const bool checkedEachTime = name == http::TransferEncoding || name == http::ContentEncoding;
+    ret.data[idx] = {
+        name,
+        CityHash{}(name),
+        checkedEachTime ? uint8_t{0} : StaticNameIndex(name),
+        static_cast<uint8_t>(std::ranges::find(kPseudoHeaderNames, name) - kPseudoHeaderNames),
+        static_cast<uint8_t>(std::ranges::find(kRecordedFieldNames, name) - kRecordedFieldNames),
+    };
+  }
+  return ret;
+}();
+
+// The name of a static name tag.
+[[nodiscard]] constexpr const StaticName& StaticNameOf(std::size_t tag) noexcept { return kStaticNames.data[tag - 1U]; }
+
+static_assert(std::ranges::all_of(kRecordedFieldNames,
+                                  [](std::string_view name) { return StaticNameIndex(name) != 0; }));
 
 // Huffman encoding table (symbol -> code, length)
 struct HuffmanCode {
@@ -737,28 +812,40 @@ std::span<const http::HeaderView> GetHpackStaticTable() noexcept { return kStati
 // ============================
 
 bool HpackDynamicTable::add(std::string_view name, std::string_view value, std::size_t tag) {
-  const std::size_t entrySize = name.size() + value.size() + kHpackOverhead;
+  const std::size_t stringsSize = name.size() + value.size();
+  const std::size_t entrySize = stringsSize + kHpackOverhead;
 
-  if (_maxSizeBytes < _currentSizeBytes + entrySize) {
+  if (_maxSizeBytes < entrySize) {
     // If entry is larger than max size, clear the table (RFC 7541 §4.4)
-    if (_maxSizeBytes < entrySize) {
-      clear();
-      return false;
-    }
-
-    // The new entry reuses the buffer of the oldest one, avoiding a malloc / free pair (name may be its name: a literal
-    // field whose name refers to the oldest entry). It is built before the other evictions, which free buffers that
-    // name may point into (RFC 7541 §4.4), and that never reach it: it fits in the table on its own.
-    _entries.emplace_back(evict(), name, value, tag);
-    _currentSizeBytes += entrySize;
-    while (_maxSizeBytes < _currentSizeBytes) {
-      evict();
-    }
-  } else {
-    _entries.emplace_back(name, value, tag);
-    _currentSizeBytes += entrySize;
+    clear();
+    return false;
   }
 
+  // The strings of the evicted entries stay in place until the ones of the new entry overwrite them: name may still be
+  // the name of one of them (RFC 7541 §4.4).
+  while (_maxSizeBytes < _currentSizeBytes + entrySize) {
+    evict();
+  }
+
+  uint32_t offset = roomForStrings(stringsSize);
+  if (offset == kNoRoom) [[unlikely]] {
+    name = relocateStrings(name, value.size());
+    offset = _strings.size();
+  }
+
+  char* const pStrings = _strings.data() + offset;
+  AsanUnpoison(pStrings, stringsSize);
+  if (!name.empty()) {
+    // The name first, as the strings of an evicted entry, which it may point to, are possibly where the new ones go.
+    std::memmove(pStrings, name.data(), name.size());
+  }
+  Copy(value, pStrings + name.size());
+
+  _entries.push_back(Entry(pStrings, static_cast<uint32_t>(name.size()), static_cast<uint32_t>(value.size()), tag));
+  _strings.setSize(offset + static_cast<uint32_t>(stringsSize));
+  _currentSizeBytes += static_cast<uint32_t>(entrySize);
+
+  poisonUnusedStrings();
   return true;
 }
 
@@ -769,7 +856,7 @@ uint32_t HpackDynamicTable::findTag(uint32_t index, uint32_t endIndex, std::size
   const Entry* const pFirst = pEntriesEnd - endIndex;
   for (const Entry* pEntry = pEntriesEnd - index; pEntry != pFirst;) {
     --pEntry;
-    if (((pEntry->tag ^ tag) & mask) == 0) {
+    if (((pEntry->_tag ^ tag) & mask) == 0) {
       return static_cast<uint32_t>(pEntriesEnd - 1 - pEntry);
     }
   }
@@ -783,20 +870,31 @@ void HpackDynamicTable::setMaxSize(uint32_t maxSize) {
   while (_maxSizeBytes < _currentSizeBytes) {
     evict();
   }
+
+  // The memory of a table that the peer or the configuration reduced is released. Not for each slight reduction: a
+  // header block may start with many of them.
+  if (_entries.empty()) {
+    _strings = {};
+    _entries = decltype(_entries){};  // '= {}' keeps the capacity
+  } else if (_strings.capacity() > uint64_t{4} * maxSize) {
+    moveStringsTo(RawChars32(uint64_t{2} * maxSize));
+  }
+  poisonUnusedStrings();
 }
 
 void HpackDynamicTable::clear() noexcept {
   _entries.clear();
-  _firstLive = 0;
+  _strings.setSize(0);
   _currentSizeBytes = 0;
+  _firstLive = 0;
+  poisonUnusedStrings();
 }
 
-http::Header HpackDynamicTable::evict() {
+void HpackDynamicTable::evict() noexcept {
   assert(_firstLive < _entries.size());
 
-  // The oldest entry sits at the cursor; retiring it is a move plus a cursor bump.
-  http::Header evictedEntry = std::move(_entries[_firstLive].header);
-  _currentSizeBytes -= evictedEntry.size() + kHpackOverhead;
+  // The oldest entry sits at the cursor; retiring it is a cursor bump.
+  _currentSizeBytes -= static_cast<uint32_t>(_entries[_firstLive].stringsSize() + kHpackOverhead);
   ++_firstLive;
 
   if (_firstLive == _entries.size()) {
@@ -810,8 +908,65 @@ http::Header HpackDynamicTable::evict() {
     _entries.erase(_entries.begin(), _entries.begin() + _firstLive);
     _firstLive = 0;
   }
+}
 
-  return evictedEntry;
+uint32_t HpackDynamicTable::roomForStrings(std::size_t size) const noexcept {
+  if (_entries.empty()) {
+    return size < _strings.capacity() ? 0U : kNoRoom;
+  }
+  // The strings of the oldest entry are after the end of the newest ones only if the newest ones went back to the
+  // beginning of the buffer. This holds because a byte always stays free between them, and it takes a capacity of
+  // twice the size of all the strings, the new ones included, plus one byte, to always have room (see
+  // relocateStrings()): what may be lost at the end of the buffer is less than the strings that did not fit there.
+  const uint32_t newestEnd = _strings.size();
+  const auto oldestBegin = static_cast<uint32_t>(_entries[_firstLive]._pStrings - _strings.data());
+  if (oldestBegin > newestEnd) {
+    return size < oldestBegin - newestEnd ? newestEnd : kNoRoom;
+  }
+  if (size < _strings.capacity() - newestEnd) {
+    return newestEnd;
+  }
+  return size < oldestBegin ? 0U : kNoRoom;
+}
+
+std::string_view HpackDynamicTable::relocateStrings(std::string_view name, std::size_t valueSize) {
+  // Enough for the request headers of a browser, or for the response headers of a server, to take a few allocations.
+  static constexpr uint64_t kMinCapacity = 256;
+
+  // Twice the size of the strings, plus one byte, guarantees the room of the new entry (see roomForStrings()), and any
+  // other one of the same table size would then have room as well: at most a few relocations happen in the life of the
+  // table. The overhead of the entries leaves the capacity below twice the maximum size.
+  const uint64_t stringsSize = _currentSizeBytes - (kHpackOverhead * entryCount()) + name.size() + valueSize;
+  const uint64_t capacity = std::min({
+      std::max({(2U * stringsSize) + 1U, uint64_t{2} * _strings.capacity(), kMinCapacity}),
+      uint64_t{2} * _maxSizeBytes,
+      uint64_t{std::numeric_limits<uint32_t>::max()},
+  });
+
+  const RawChars32 previousStrings = moveStringsTo(RawChars32(capacity));
+  assert(name.size() + valueSize < _strings.capacity() - _strings.size());
+  char* const pName = _strings.data() + _strings.size();
+  Copy(name, pName);
+  return {pName, name.size()};
+}
+
+RawChars32 HpackDynamicTable::moveStringsTo(RawChars32 strings) noexcept {
+  for (auto it = _entries.begin() + _firstLive; it != _entries.end(); ++it) {
+    const char* const pStrings = strings.data() + strings.size();
+    strings.unchecked_append(it->_pStrings, it->stringsSize());
+    it->_pStrings = pStrings;
+  }
+  _strings.swap(strings);
+  return strings;
+}
+
+void HpackDynamicTable::poisonUnusedStrings() const noexcept {
+#if AERONET_ASAN_ENABLED
+  AsanPoison(_strings.data(), _strings.capacity());
+  for (auto it = _entries.begin() + _firstLive; it != _entries.end(); ++it) {
+    AsanUnpoison(it->_pStrings, it->stringsSize());
+  }
+#endif
 }
 
 // ============================
@@ -881,17 +1036,13 @@ DecodedIndex DecodeInteger(std::span<const std::byte> data, uint8_t prefixBits) 
   return ret;
 }
 
-// The PseudoHeader of a pseudo-header field name, or std::size(kPseudoHeaderNames) for an undefined one.
-[[nodiscard]] std::size_t PseudoHeaderIndex(std::string_view name) noexcept {
-  return static_cast<std::size_t>(std::ranges::find(kPseudoHeaderNames, name) - kPseudoHeaderNames);
-}
-
 }  // namespace
 
 void DecodedHeaders::clear() noexcept {
   headers.clear();
   storage.clear();
   std::ranges::fill(pseudoHeaders, std::string_view());
+  std::ranges::fill(recordedFields, std::string_view());
   namesAndValuesSize = 0;
   pseudoHeadersMask = 0;
   hasConnectionSpecificField = false;
@@ -933,19 +1084,12 @@ HpackDecoder::DecodeResult HpackDecoder::decode(std::span<const std::byte> data)
   // A refused block leaves the storage no larger than it found it (see releaseGrownStorage()).
   const DecodedHeaders::Storage::size_type storageCapacity = _decodedHeaders.storage.capacity();
 
-  // The fields beyond the header list size limit are not stored, the block being refused: storing them could take far
-  // more memory than the block itself, each of its bytes possibly referencing a large field of the dynamic table.
-  // plainNameHash: see storeHeader(). It is set to 0 for a field that is not stored, which is not checked.
-  // Returns whether the field is within the limit.
-  const auto storeField = [&](std::string_view name, Source nameSource, std::string_view value, Source valueSource,
-                              std::size_t& plainNameHash) {
+  // Add a field to the size of the header list. Returns whether the list is within its limit: the fields beyond it are
+  // not stored, the block being refused, as storing them could take far more memory than the block itself, each of its
+  // bytes possibly referencing a large field of the dynamic table.
+  const auto withinHeaderListLimit = [&](std::string_view name, std::string_view value) {
     res.headerListSize += name.size() + value.size() + kHpackOverhead;
-    if (res.headerListSize <= _maxHeaderListSize) {
-      recordFieldError(storeHeader(name, nameSource, value, valueSource, seenRegularHeader, plainNameHash));
-      return true;
-    }
-    plainNameHash = 0;
-    return false;
+    return res.headerListSize <= _maxHeaderListSize;
   };
 
   while (pos < data.size()) {
@@ -965,21 +1109,21 @@ HpackDecoder::DecodeResult HpackDecoder::decode(std::span<const std::byte> data)
         return res;
       }
 
-      auto [header, plainNameHash, source] = lookupIndex(indexResult.index);
-      if (header.name.data() == nullptr) {
+      const IndexedField field = lookupIndex(indexResult.index);
+      if (field.header.name.data() == nullptr) {
         res.error = DecodeResult::Error::IndexOutOfBoundsInIndexedHeaderField;
         return res;
       }
 
-      if (plainNameHash != 0) {
-        // The common case on an established connection: a field that the peer sent before, and indexed.
-        res.headerListSize += header.name.size() + header.value.size() + kHpackOverhead;
-        if (res.headerListSize <= _maxHeaderListSize) {
-          seenRegularHeader = true;
-          recordFieldError(storePlainField(header.name, header.value, plainNameHash));
+      if (withinHeaderListLimit(field.header.name, field.header.value)) {
+        if (field.tag != kNoFieldTag) [[likely]] {
+          // The common case on an established connection: a field that the peer sent before, and indexed.
+          recordFieldError(storeTaggedField(field, seenRegularHeader));
+        } else {
+          std::size_t tag = kNoFieldTag;
+          recordFieldError(
+              storeField(field.header.name, field.source, field.header.value, field.source, seenRegularHeader, tag));
         }
-      } else {
-        storeField(header.name, source, header.value, source, plainNameHash);
       }
 
     } else if ((firstByte & 0xE0U) == 0x20U) {
@@ -1010,7 +1154,7 @@ HpackDecoder::DecodeResult HpackDecoder::decode(std::span<const std::byte> data)
 
       std::string_view name;
       Source nameSource;
-      std::size_t plainNameHash = 0;
+      std::size_t tag = kNoFieldTag;
       if (indexResult.index == 0) {
         // New literal name
         const auto nameResult = decodeString(data.subspan(pos));
@@ -1030,7 +1174,7 @@ HpackDecoder::DecodeResult HpackDecoder::decode(std::span<const std::byte> data)
         }
         name = indexedField.header.name;
         nameSource = indexedField.source;
-        plainNameHash = indexedField.plainNameHash;
+        tag = indexedField.tag;
       }
 
       const auto valueResult = decodeString(data.subspan(pos));
@@ -1040,14 +1184,17 @@ HpackDecoder::DecodeResult HpackDecoder::decode(std::span<const std::byte> data)
       }
       pos += valueResult.consumed;
 
-      const bool stored = storeField(name, nameSource, valueResult.str, valueResult.source, plainNameHash);
+      const bool stored = withinHeaderListLimit(name, valueResult.str);
+      if (stored) [[likely]] {
+        recordFieldError(storeField(name, nameSource, valueResult.str, valueResult.source, seenRegularHeader, tag));
+      } else {
+        tag = kNoFieldTag;  // Not checked
+      }
 
       if (withIndexing) {
-        // The name may point into an entry that add() evicts, even into the oldest one whose buffer it reuses for the
-        // new entry: add() supports it. Dynamic table must be updated even in case of header validation issue - cf. RFC
-        // 9113 §4.3. The entry is tagged with the hash of its name if it is a plain field (see storePlainField()), and
-        // with 0 otherwise.
-        _dynamicTable.add(name, valueResult.str, plainNameHash);
+        // The name may point into an entry that add() evicts: add() supports it. Dynamic table must be updated even in
+        // case of header validation issue - cf. RFC 9113 §4.3.
+        _dynamicTable.add(name, valueResult.str, tag);
       }
 
       if (!stored) [[unlikely]] {
@@ -1152,7 +1299,7 @@ HpackDecoder::IndexedField HpackDecoder::lookupIndex(uint32_t index) const {
 
   // Static table: indices 1-61
   if (index <= std::size(kStaticTable)) {
-    return {kStaticTable[index - 1U], 0, Source::StaticTable};
+    return {kStaticTable[index - 1U], kStaticNames.data[index - 1U].tag, Source::StaticTable};
   }
 
   // Dynamic table: indices 62+. Its entries may be evicted while the decoded headers are still in use.
@@ -1173,52 +1320,65 @@ std::string_view HpackDecoder::stableString(std::string_view str, Source source)
   return {pStr, str.size()};
 }
 
-HpackDecoder::DecodeResult::Error HpackDecoder::storeHeader(std::string_view name, Source nameSource,
-                                                            std::string_view value, Source valueSource,
-                                                            bool& seenRegularHeader, std::size_t& plainNameHash) {
-  // The hash of the name when it is already known: the name is then the one of a plain field.
-  const std::size_t knownNameHash = plainNameHash;
-  plainNameHash = 0;
-
-  // The fields of the static table are valid, like the names of the plain fields.
-  if (nameSource != Source::StaticTable && knownNameHash == 0 && !IsValidHTTP2HeaderName(name)) {
-    return DecodeResult::Error::MalformedFieldName;
+HpackDecoder::DecodeResult::Error HpackDecoder::storeField(std::string_view name, Source nameSource,
+                                                           std::string_view value, Source valueSource,
+                                                           bool& seenRegularHeader, std::size_t& tag) {
+  std::size_t nameTag = tag;
+  tag = kNoFieldTag;
+  if (nameTag == kNoFieldTag) {
+    // The names of the static table are valid.
+    if (nameSource != Source::StaticTable && !IsValidHTTP2HeaderName(name)) {
+      return DecodeResult::Error::MalformedFieldName;
+    }
+    // A literal name may be one of the static table: an encoder is free not to refer to it.
+    const std::size_t staticNameIndex = StaticNameIndex(name);
+    if (staticNameIndex != 0) {
+      nameTag = StaticNameOf(staticNameIndex).tag;
+    }
   }
   assert(IsValidHTTP2HeaderName(name));
-  assert(knownNameHash == 0 || (name.front() != ':' && knownNameHash == CityHash{}(name)));
 
-  if (name.front() == ':') {  // pseudo header
-    if (seenRegularHeader) {
-      return DecodeResult::Error::PseudoHeaderFieldAfterRegularField;
+  const bool checkValue = valueSource != Source::StaticTable;
+
+  if (nameTag != kNoFieldTag && nameTag <= kMaxStaticNameTag) {
+    const StaticName& staticName = StaticNameOf(nameTag);
+    assert(staticName.name == name);
+    if (staticName.isPseudoHeader()) {
+      const DecodeResult::Error err = storePseudoHeader(static_cast<PseudoHeader>(staticName.pseudoHeader), value,
+                                                        valueSource, checkValue, seenRegularHeader);
+      if (err == DecodeResult::Error::None) {
+        tag = nameTag;
+      }
+      return err;
     }
-    const std::size_t pseudoHeaderIdx = PseudoHeaderIndex(name);
-    if (pseudoHeaderIdx == std::size(kPseudoHeaderNames)) {
-      return DecodeResult::Error::UndefinedPseudoHeaderField;
-    }
-    const auto pseudoHeader = static_cast<PseudoHeader>(pseudoHeaderIdx);
-    if (_decodedHeaders.hasPseudoHeader(pseudoHeader)) {
-      return DecodeResult::Error::DuplicatePseudoHeaderField;
-    }
-    if (valueSource != Source::StaticTable && !IsValidHTTP2HeaderValue(value)) {
+    seenRegularHeader = true;
+    if (checkValue && !IsValidHTTP2HeaderValue(value)) {
       return DecodeResult::Error::MalformedFieldValue;
     }
-    // The server decodes the :path value in place: it must not stay in the static table ('/' or '/index.html').
-    if (pseudoHeader == PseudoHeader::Path) {
-      valueSource = Source::Transient;
+    const DecodeResult::Error err =
+        storeStableField(staticName.name, staticName.hash, stableString(value, valueSource), staticName.recordedField);
+    if (err == DecodeResult::Error::None) {
+      tag = nameTag;
     }
-    _decodedHeaders.pseudoHeaders[pseudoHeaderIdx] = stableString(value, valueSource);
-    _decodedHeaders.pseudoHeadersMask |= DecodedHeaders::PseudoHeaderBit(pseudoHeader);
-    _decodedHeaders.namesAndValuesSize += name.size() + value.size();
-    return DecodeResult::Error::None;
+    return err;
+  }
+
+  if (name.front() == ':') {
+    // The only pseudo-header field that is not in the static table (RFC 8441 §4). It is checked each time.
+    if (name == http::PseudoHeaderProtocol) {
+      return storePseudoHeader(PseudoHeader::Protocol, value, valueSource, checkValue, seenRegularHeader);
+    }
+    return seenRegularHeader ? DecodeResult::Error::PseudoHeaderFieldAfterRegularField
+                             : DecodeResult::Error::UndefinedPseudoHeaderField;
   }
 
   seenRegularHeader = true;
 
-  if (valueSource != Source::StaticTable && !IsValidHTTP2HeaderValue(value)) {
+  if (checkValue && !IsValidHTTP2HeaderValue(value)) {
     return DecodeResult::Error::MalformedFieldValue;
   }
 
-  bool isPlainField = true;
+  bool isStoredAsReceived = true;
   if (http::IsConnectionSpecificField(name, value)) [[unlikely]] {
     // A handler forwarding such a request to an HTTP/1.1 backend would open a request smuggling path
     // (transfer-encoding).
@@ -1226,7 +1386,7 @@ HpackDecoder::DecodeResult::Error HpackDecoder::storeHeader(std::string_view nam
       return DecodeResult::Error::ConnectionSpecificField;
     }
     _decodedHeaders.hasConnectionSpecificField = true;
-    isPlainField = false;
+    isStoredAsReceived = false;
   }
 
   const bool isContentEncoding = name == http::ContentEncoding;
@@ -1235,11 +1395,12 @@ HpackDecoder::DecodeResult::Error HpackDecoder::storeHeader(std::string_view nam
     // copied for this, as a decoded Huffman string may also be added to the dynamic table, which keeps the received
     // value.
     valueSource = Source::Transient;
-    isPlainField = false;
+    isStoredAsReceived = false;
   }
   // The name is hashed where it is, before its copy to the storage: a load from bytes that were just copied waits for
   // them.
-  const std::size_t nameHash = knownNameHash != 0 ? knownNameHash : CityHash{}(name);
+  const std::size_t nameHash = nameTag != kNoFieldTag ? nameTag : CityHash{}(name);
+  assert(nameHash == CityHash{}(name));
   const std::string_view storedValue = stableString(value, valueSource);
   if (isContentEncoding) {
     // A plain loop is enough for these few bytes (the vectorized tolower() of tolower-str.hpp would bring
@@ -1248,44 +1409,84 @@ HpackDecoder::DecodeResult::Error HpackDecoder::storeHeader(std::string_view nam
     std::transform(pValue, pValue + storedValue.size(), pValue, [](char ch) { return tolower(ch); });
   }
 
-  const auto [it, inserted] =
-      _decodedHeaders.headers.try_emplace_hashed(nameHash, stableString(name, nameSource), storedValue);
-  if (!inserted) [[unlikely]] {
-    const DecodeResult::Error err = mergeRepeatedField(it, storedValue);
-    if (err != DecodeResult::Error::None) {
-      return err;
-    }
+  const DecodeResult::Error err =
+      storeStableField(stableString(name, nameSource), nameHash, storedValue, kNbRecordedFields);
+  // A hash that reads as the tag of a static name, however unlikely, is not kept.
+  if (err == DecodeResult::Error::None && isStoredAsReceived && nameHash > kMaxStaticNameTag) [[likely]] {
+    tag = nameHash;
   }
+  return err;
+}
 
-  _decodedHeaders.namesAndValuesSize += name.size() + value.size();
-  if (isPlainField) {
-    plainNameHash = nameHash;
+HpackDecoder::DecodeResult::Error HpackDecoder::storeTaggedField(const IndexedField& field, bool& seenRegularHeader) {
+  const auto [name, value] = field.header;
+  assert(IsValidHTTP2HeaderName(name) && IsValidHTTP2HeaderValue(value));
+  assert(!http::IsConnectionSpecificField(name, value) && name != http::ContentEncoding);
+
+  // The entry of the dynamic table may be evicted while the decoded headers are in use: its value is copied to the
+  // storage, with its name unless it is in the static table, in one allocation.
+  std::string_view storedName;
+  std::string_view storedValue;
+  std::size_t nameHash;
+  std::size_t recordedField = kNbRecordedFields;
+  if (field.tag <= kMaxStaticNameTag) {
+    const StaticName& staticName = StaticNameOf(field.tag);
+    assert(staticName.name == name);
+    if (staticName.isPseudoHeader()) {
+      return storePseudoHeader(static_cast<PseudoHeader>(staticName.pseudoHeader), value, field.source,
+                               /*checkValue=*/false, seenRegularHeader);
+    }
+    storedName = staticName.name;
+    storedValue = stableString(value, field.source);
+    nameHash = staticName.hash;
+    recordedField = staticName.recordedField;
+  } else {
+    char* pName = _decodedHeaders.storage.allocateAndDefaultConstruct(name.size() + value.size());
+    char* pValue = Append(name, pName);
+    Copy(value, pValue);
+    storedName = {pName, name.size()};
+    storedValue = {pValue, value.size()};
+    nameHash = field.tag;
   }
+  assert(nameHash == CityHash{}(name));
+  seenRegularHeader = true;
+  return storeStableField(storedName, nameHash, storedValue, recordedField);
+}
+
+HpackDecoder::DecodeResult::Error HpackDecoder::storePseudoHeader(PseudoHeader pseudoHeader, std::string_view value,
+                                                                  Source valueSource, bool checkValue,
+                                                                  bool seenRegularHeader) {
+  if (seenRegularHeader) {
+    return DecodeResult::Error::PseudoHeaderFieldAfterRegularField;
+  }
+  if (_decodedHeaders.hasPseudoHeader(pseudoHeader)) {
+    return DecodeResult::Error::DuplicatePseudoHeaderField;
+  }
+  if (checkValue && !IsValidHTTP2HeaderValue(value)) {
+    return DecodeResult::Error::MalformedFieldValue;
+  }
+  // The server decodes the :path value in place: it must not stay in the static table ('/' or '/index.html').
+  if (pseudoHeader == PseudoHeader::Path && valueSource == Source::StaticTable) {
+    valueSource = Source::Transient;
+  }
+  const auto pseudoHeaderIdx = static_cast<std::size_t>(pseudoHeader);
+  _decodedHeaders.pseudoHeaders[pseudoHeaderIdx] = stableString(value, valueSource);
+  _decodedHeaders.pseudoHeadersMask |= DecodedHeaders::PseudoHeaderBit(pseudoHeader);
+  _decodedHeaders.namesAndValuesSize += kPseudoHeaderNames[pseudoHeaderIdx].size() + value.size();
   return DecodeResult::Error::None;
 }
 
-HpackDecoder::DecodeResult::Error HpackDecoder::storePlainField(std::string_view name, std::string_view value,
-                                                                std::size_t nameHash) {
-  assert(IsValidHTTP2HeaderName(name) && name.front() != ':' && IsValidHTTP2HeaderValue(value));
-  assert(!http::IsConnectionSpecificField(name, value) && name != http::ContentEncoding);
-  assert(nameHash == CityHash{}(name));
-
-  // The entry of the dynamic table may be evicted while the decoded headers are in use: its name and its value are
-  // copied to the storage, in one allocation.
-  char* pName = _decodedHeaders.storage.allocateAndDefaultConstruct(name.size() + value.size());
-  char* pValue = Append(name, pName);
-  Copy(value, pValue);
-  const std::string_view storedValue(pValue, value.size());
-
-  const auto [it, inserted] =
-      _decodedHeaders.headers.try_emplace_hashed(nameHash, std::string_view(pName, name.size()), storedValue);
-  if (!inserted) [[unlikely]] {
-    const DecodeResult::Error err = mergeRepeatedField(it, storedValue);
+HpackDecoder::DecodeResult::Error HpackDecoder::storeStableField(std::string_view name, std::size_t nameHash,
+                                                                 std::string_view value, std::size_t recordedField) {
+  const auto [it, inserted] = _decodedHeaders.headers.try_emplace_hashed(nameHash, name, value);
+  if (inserted) [[likely]] {
+    _decodedHeaders.recordedFields[recordedField] = value;
+  } else {
+    const DecodeResult::Error err = mergeRepeatedField(it, value);
     if (err != DecodeResult::Error::None) {
       return err;
     }
   }
-
   _decodedHeaders.namesAndValuesSize += name.size() + value.size();
   return DecodeResult::Error::None;
 }
@@ -1312,6 +1513,7 @@ HpackDecoder::DecodeResult::Error HpackDecoder::mergeRepeatedField(SvToSvMap::it
   if (it->second.empty()) {
     // The first value is empty: keep the last one
     it->second = storedValue;
+    recordMergedField(it->first, storedValue);
   } else if (!storedValue.empty()) {
     // Joined once the whole block is decoded: joining each value as it comes would copy the previous ones again each
     // time, a quadratic cost for a block repeating a field.
@@ -1347,8 +1549,13 @@ void HpackDecoder::joinRepeatedFields() {
       pData = Append(it->value, http::AppendMergeSeparator(it->separator, pData));
     }
     value = std::string_view(pJoined, joinedSize);
+    recordMergedField(first->name, value);
     first = last;
   }
+}
+
+void HpackDecoder::recordMergedField(std::string_view name, std::string_view value) noexcept {
+  _decodedHeaders.recordedFields[std::ranges::find(kRecordedFieldNames, name) - kRecordedFieldNames] = value;
 }
 
 // ============================
@@ -1407,7 +1614,7 @@ constexpr std::size_t kNameFingerprintMask = ~std::size_t{0} << 32U;
                                                         std::string_view value) {
   HpackLookupResult result;
   for (std::size_t tableIdx = 0; tableIdx < table.entryCount(); ++tableIdx) {
-    const http::Header& entry = table[static_cast<uint32_t>(tableIdx)];
+    const HpackDynamicTable::Entry& entry = table[static_cast<uint32_t>(tableIdx)];
     if (entry.name() != name) {
       continue;
     }
@@ -1618,6 +1825,11 @@ std::size_t EncodeHuffmanIfShorter(std::string_view str, std::byte* out) noexcep
 
 // Encode a string literal (RFC 7541 §5.2): as a Huffman string if it is shorter, as a raw one otherwise.
 void EncodeString(RawBytes& output, std::string_view str) {
+  // The size of the longest strings that are never shorter once Huffman encoded, whatever their characters.
+  static constexpr std::size_t kMaxRawSize = 2;
+  static_assert(((kMaxRawSize * kHuffmanMinBits) + 7U) / 8U == kMaxRawSize &&
+                (((kMaxRawSize + 1U) * kHuffmanMinBits) + 7U) / 8U <= kMaxRawSize);
+
   // The length of a Huffman string is only known once encoded: it is encoded after the room of its longest possible
   // length prefix, the one of the raw string.
   const std::size_t rawPrefixSize = IntegerSize(str.size(), 7);
@@ -1626,7 +1838,7 @@ void EncodeString(RawBytes& output, std::string_view str) {
   std::byte* const pPrefix = output.data() + output.size();
   std::byte* pString = pPrefix + rawPrefixSize;
 
-  const std::size_t huffmanSize = EncodeHuffmanIfShorter(str, pString);
+  const std::size_t huffmanSize = str.size() <= kMaxRawSize ? 0 : EncodeHuffmanIfShorter(str, pString);
   if (huffmanSize != 0) {
     std::byte* const pHuffman = WriteInteger(pPrefix, huffmanSize, 7, 0x80);
     if (pHuffman != pString) {
@@ -1692,15 +1904,8 @@ HpackEncoder::IndexingMode HpackEncoder::IndexingModeOf(std::string_view name, s
 }
 
 uint64_t HpackEncoder::encode(RawBytes& output, std::string_view name, std::string_view value, IndexingMode mode) {
-  if (hasPendingTableSizeUpdate()) {
-    // The smallest size first: the decoder may already have evicted down to it, so this table has to as well, even if
-    // the size was raised again since (RFC 7541 §4.2).
-    if (_smallestPendingTableSize != _lastPendingTableSize) {
-      encodeDynamicTableSizeUpdate(output, _smallestPendingTableSize);
-    }
-    encodeDynamicTableSizeUpdate(output, _lastPendingTableSize);
-    _smallestPendingTableSize = kNoPendingTableSize;
-    _lastPendingTableSize = 0;
+  if (hasPendingTableSizeUpdate()) [[unlikely]] {
+    signalPendingTableSizes(output);
   }
 
   // Compute the size of the header field as it would be represented in the HPACK dynamic table (32 bytes of overhead)
@@ -1748,6 +1953,79 @@ uint64_t HpackEncoder::encode(RawBytes& output, std::string_view name, std::stri
   return headerFieldSize;
 }
 
+uint64_t HpackEncoder::encodeStatus(RawBytes& output, http::StatusCode statusCode) {
+  // The index of a :status field of the static table.
+  static constexpr auto kStaticIndex = [](std::string_view status) consteval {
+    const auto it = std::ranges::find_if(kStaticTable, [status](const http::HeaderView& field) {
+      return field.name == http::PseudoHeaderStatus && field.value == status;
+    });
+    return static_cast<uint8_t>(it - std::begin(kStaticTable) + 1);
+  };
+
+  uint8_t staticIndex;
+  switch (statusCode) {
+    case http::StatusCodeOK:
+      staticIndex = kStaticIndex("200");
+      break;
+    case http::StatusCodeNoContent:
+      staticIndex = kStaticIndex("204");
+      break;
+    case http::StatusCodePartialContent:
+      staticIndex = kStaticIndex("206");
+      break;
+    case http::StatusCodeNotModified:
+      staticIndex = kStaticIndex("304");
+      break;
+    case http::StatusCodeBadRequest:
+      staticIndex = kStaticIndex("400");
+      break;
+    case http::StatusCodeNotFound:
+      staticIndex = kStaticIndex("404");
+      break;
+    case http::StatusCodeInternalServerError:
+      staticIndex = kStaticIndex("500");
+      break;
+    default: {
+      char status[http::StatusCodeLen];
+      writeStatusCode(status, statusCode);
+      return encode(output, http::PseudoHeaderStatus, std::string_view(status, sizeof(status)));
+    }
+  }
+  if (hasPendingTableSizeUpdate()) [[unlikely]] {
+    signalPendingTableSizes(output);
+  }
+  output.push_back(static_cast<std::byte>(0x80U | staticIndex));
+  return http::PseudoHeaderStatus.size() + http::StatusCodeLen + kHpackOverhead;
+}
+
+uint64_t HpackEncoder::encodeDate(RawBytes& output, std::string_view date) {
+  const uint32_t idx = _nbAdded - _dateMemo;
+  if (idx < _dynamicTable.entryCount() && !hasPendingTableSizeUpdate()) [[likely]] {
+    const HpackDynamicTable::Entry& entry = _dynamicTable[idx];
+    if (entry.name() == http::Date && entry.value() == date) [[likely]] {
+      EncodeInteger(output, HpackDynamicTableIndex(idx), 7, 0x80U);
+      return http::Date.size() + date.size() + kHpackOverhead;
+    }
+  }
+  const uint32_t nbAddedBefore = _nbAdded;
+  const uint64_t fieldSize = encode(output, http::Date, date);
+  if (_nbAdded != nbAddedBefore) {
+    _dateMemo = _nbAdded;  // The newest entry. Otherwise, a date found after a table size update did not move
+  }
+  return fieldSize;
+}
+
+void HpackEncoder::signalPendingTableSizes(RawBytes& output) {
+  // The smallest size first: the decoder may already have evicted down to it, so this table has to as well, even if
+  // the size was raised again since (RFC 7541 §4.2).
+  if (_smallestPendingTableSize != _lastPendingTableSize) {
+    encodeDynamicTableSizeUpdate(output, _smallestPendingTableSize);
+  }
+  encodeDynamicTableSizeUpdate(output, _lastPendingTableSize);
+  _smallestPendingTableSize = kNoPendingTableSize;
+  _lastPendingTableSize = 0;
+}
+
 void HpackEncoder::encodeDynamicTableSizeUpdate(RawBytes& output, uint32_t newSize) {
   // Dynamic Table Size Update (RFC 7541 §6.3). Format: 001xxxxx
   EncodeInteger(output, newSize, 5, 0x20);
@@ -1782,7 +2060,7 @@ uint32_t HpackEncoder::foundMemoIndex(uint32_t slot, std::string_view name, std:
   const uint32_t idx = _nbAdded - _foundMemo[slot];
   const auto entryCount = static_cast<uint32_t>(_dynamicTable.entryCount());
   if (idx < entryCount) {
-    const http::Header& entry = _dynamicTable[idx];
+    const HpackDynamicTable::Entry& entry = _dynamicTable[idx];
     if (entry.name() == name && entry.value() == value) {
       return idx;
     }
@@ -1837,7 +2115,7 @@ HpackEncoder::FieldLookup HpackEncoder::lookUpField(std::string_view name, std::
   // entries first: all of them on a new connection, and the field values that just changed (the date of the second).
   if (_dynamicIndex.empty()) {
     for (const uint32_t endIdx = std::min(entryCount, kNbNewestEntriesScannedFirst); idx < endIdx; ++idx) {
-      const http::Header& entry = _dynamicTable[idx];
+      const HpackDynamicTable::Entry& entry = _dynamicTable[idx];
       if (entry.name() == name) {
         if (entry.value() == value) {
           return {{HpackLookupResult::Match::Full, HpackDynamicTableIndex(idx)}, 0};
@@ -1892,7 +2170,7 @@ HpackEncoder::FieldLookup HpackEncoder::lookUpOlderEntries(std::string_view name
     if (idx == entryCount) {
       return {result, fingerprint};
     }
-    const http::Header& entry = _dynamicTable[idx];
+    const HpackDynamicTable::Entry& entry = _dynamicTable[idx];
     if (_dynamicTable.tag(idx) == fingerprint && entry.name() == name && entry.value() == value) {
       rememberFound(memoSlots, idx);
       return {{HpackLookupResult::Match::Full, HpackDynamicTableIndex(idx)}, fingerprint};

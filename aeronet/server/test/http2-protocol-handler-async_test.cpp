@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <coroutine>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -267,6 +268,61 @@ TEST(Http2ProtocolHandler, AsyncHandlerDeferWorkSuspendsAndResumes) {
 
   EXPECT_EQ(loop.status(1), "200");
   EXPECT_EQ(loop.receivedData(1), "42");
+}
+
+// A body received in a single DATA frame is read from the input (see SingleFrameBodyIsReadFromTheInput), which does not
+// outlive the suspension of an async handler: it reads a copy, from the position left by the request middleware.
+TEST(Http2ProtocolHandler, AsyncHandlerBodyOutlivesTheInput) {
+  static constexpr std::size_t kMiddlewareReadSize = 100;
+  static constexpr std::size_t kHandlerReadSize = 1000;
+  const std::string body = MakePatternedBody(5000);
+
+  Router router;
+  router.setPath(http::Method::POST, "/body", [](HttpRequestView& req) -> RequestTask<HttpResponse> {
+    const std::string_view bodyBefore = req.body();
+    co_await req.deferWork([] { return 1; });
+    co_return HttpResponse(200, std::string(bodyBefore) + std::string(req.body()));
+  });
+  router
+      .setPath(http::Method::POST, "/chunks",
+               [](HttpRequestView& req) -> RequestTask<HttpResponse> {
+                 const std::string_view first = co_await req.readBodyAsync(kHandlerReadSize);
+                 co_await req.deferWork([] { return 1; });
+                 std::string received(first);
+                 while (req.hasMoreBody()) {
+                   received += co_await req.readBodyAsync(kHandlerReadSize);
+                 }
+                 co_return HttpResponse(200, received);
+               })
+      .before([](HttpRequestView& req) {
+        EXPECT_EQ(req.readBody(kMiddlewareReadSize).size(), kMiddlewareReadSize);
+        return MiddlewareResult::Continue();
+      });
+
+  for (const auto& [path, expected] : {
+           std::pair<std::string_view, std::string>{"/body", body + body},
+           std::pair<std::string_view, std::string>{"/chunks", body.substr(kMiddlewareReadSize)},
+       }) {
+    for (const bool singleFrame : {true, false}) {
+      Http2ProtocolLoopback loop(router);
+      AsyncResumeRecorder resumes(loop);
+      loop.connect();
+      loop.sendHeaders(1, MakeRequestHeaders("POST", path), false);
+      if (!singleFrame) {
+        loop.sendData(1, std::string_view(body).substr(0, 10), false);
+      }
+      loop.sendData(1, std::string_view(body).substr(singleFrame ? 0 : 10), true);
+      auto input = DrainPendingOutput(loop.client);
+      loop.feedHandler(input);
+      std::ranges::fill(input, std::byte{'X'});
+
+      ASSERT_TRUE(resumes.waitForPosts(1));
+      ASSERT_TRUE(loop.handler.resumeAsyncTaskByHandle(resumes.handle()));
+      loop.pumpServerToClient();
+      EXPECT_EQ(loop.status(1), "200");
+      EXPECT_EQ(loop.receivedData(1), expected) << path << ' ' << singleFrame;
+    }
+  }
 }
 
 // CORS and response middleware are applied on async completion.

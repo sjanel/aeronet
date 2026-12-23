@@ -29,89 +29,18 @@
 
 #pragma once
 
-#include <array>
 #include <bit>
 #include <cstddef>
-#include <cstring>  // for memcpy
 #include <utility>
 
-#ifdef _MSC_VER
-
-#include <cstdlib>
-#define bswap_32(x) _byteswap_ulong(x)
-#define bswap_64(x) _byteswap_uint64(x)
-
-#elif defined(AERONET_MACOS)
-
-// Mac OS X / Darwin features
-#include <libkern/OSByteOrder.h>
-#define bswap_32(x) OSSwapInt32(x)
-#define bswap_64(x) OSSwapInt64(x)
-
-#elif defined(__sun) || defined(sun)
-
-#include <sys/byteorder.h>
-#define bswap_32(x) BSWAP_32(x)
-#define bswap_64(x) BSWAP_64(x)
-
-#elif defined(__FreeBSD__)
-
-#include <sys/endian.h>
-#define bswap_32(x) bswap32(x)
-#define bswap_64(x) bswap64(x)
-
-#elif defined(__OpenBSD__)
-
-#include <sys/types.h>
-#define bswap_32(x) swap32(x)
-#define bswap_64(x) swap64(x)
-
-#elif defined(__NetBSD__)
-
-#include <machine/bswap.h>
-#include <sys/types.h>
-#if defined(__BSWAP_RENAME) && !defined(__bswap_32)
-#define bswap_32(x) bswap32(x)
-#define bswap_64(x) bswap64(x)
-#endif
-
-#else
-
-#include <byteswap.h>
-
-#endif
-
-#ifdef WORDS_BIGENDIAN
-#define uint32_in_expected_order(x) (bswap_32(x))
-#define uint64_in_expected_order(x) (bswap_64(x))
-#else
-#define uint32_in_expected_order(x) (x)
-#define uint64_in_expected_order(x) (x)
-#endif
+#include "aeronet/endian.hpp"
 
 namespace City {
 
-constexpr uint64 UNALIGNED_LOAD64(const char* p) {
-  if consteval {
-    return std::bit_cast<uint64>(std::array<char, 8>{p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]});
-  }
-  uint64 result;
-  std::memcpy(&result, p, sizeof(result));
-  return result;
-}
+// Same hashes on all platforms, at compile time too.
+constexpr uint64 Fetch64(const char* p) { return aeronet::ReadLE<uint64>(p); }
 
-constexpr uint32 UNALIGNED_LOAD32(const char* p) {
-  if consteval {
-    return std::bit_cast<uint32>(std::array<char, 4>{p[0], p[1], p[2], p[3]});
-  }
-  uint32 result;
-  std::memcpy(&result, p, sizeof(result));
-  return result;
-}
-
-constexpr uint64 Fetch64(const char* p) { return uint64_in_expected_order(UNALIGNED_LOAD64(p)); }
-
-constexpr uint32 Fetch32(const char* p) { return uint32_in_expected_order(UNALIGNED_LOAD32(p)); }
+constexpr uint32 Fetch32(const char* p) { return aeronet::ReadLE<uint32>(p); }
 
 // Some primes between 2^63 and 2^64 for various uses.
 inline constexpr uint64 k0 = 0xc3a5c85c97cb3127ULL;
@@ -154,8 +83,8 @@ constexpr uint32 Mur(uint32 a, uint32 h) {
   return h * 5 + 0xe6546b64;
 }
 
-inline uint32 Hash32Len13to24(const char* s, size_t len) {
-  uint32 a = Fetch32(s - 4 + (len >> 1));
+constexpr uint32 Hash32Len13to24(const char* s, size_t len) {
+  uint32 a = Fetch32(s + (len >> 1) - 4);
   uint32 b = Fetch32(s + 4);
   uint32 c = Fetch32(s + len - 8);
   uint32 d = Fetch32(s + (len >> 1));
@@ -177,7 +106,7 @@ constexpr uint32 Hash32Len0to4(const char* s, size_t len) {
   return fmix(Mur(b, Mur(static_cast<uint32>(len), c)));
 }
 
-inline uint32 Hash32Len5to12(const char* s, size_t len) {
+constexpr uint32 Hash32Len5to12(const char* s, size_t len) {
   uint32 a = static_cast<uint32>(len), b = a * 5, c = 9, d = b;
   a += Fetch32(s);
   b += Fetch32(s + len - 4);
@@ -185,7 +114,7 @@ inline uint32 Hash32Len5to12(const char* s, size_t len) {
   return fmix(Mur(c, Mur(b, Mur(a, d))));
 }
 
-inline uint32 CityHash32(const char* s, size_t len) {
+constexpr uint32 CityHash32(const char* s, size_t len) {
   if (len <= 24) {
     return len <= 12 ? (len <= 4 ? Hash32Len0to4(s, len) : Hash32Len5to12(s, len)) : Hash32Len13to24(s, len);
   }
@@ -232,9 +161,9 @@ inline uint32 CityHash32(const char* s, size_t len) {
     h = Rotate32(h, 19);
     h = h * 5 + 0xe6546b64;
     g ^= a4;
-    g = bswap_32(g) * 5;
+    g = std::byteswap(g) * 5;
     h += a4 * 5;
-    h = bswap_32(h);
+    h = std::byteswap(h);
     f += a0;
     PERMUTE3(f, h, g);
     s += 20;
@@ -337,12 +266,12 @@ constexpr std::pair<uint64, uint64> WeakHashLen32WithSeeds(uint64 w, uint64 x, u
 }
 
 // Return a 16-byte hash for s[0] ... s[31], a, and b.  Quick and dirty.
-inline std::pair<uint64, uint64> WeakHashLen32WithSeeds(const char* s, uint64 a, uint64 b) {
+constexpr std::pair<uint64, uint64> WeakHashLen32WithSeeds(const char* s, uint64 a, uint64 b) {
   return WeakHashLen32WithSeeds(Fetch64(s), Fetch64(s + 8), Fetch64(s + 16), Fetch64(s + 24), a, b);
 }
 
 // Return an 8-byte hash for 33 to 64 bytes.
-inline uint64 HashLen33to64(const char* s, size_t len) {
+constexpr uint64 HashLen33to64(const char* s, size_t len) {
   uint64 mul = k2 + len * 2;
   uint64 a = Fetch64(s) * k2;
   uint64 b = Fetch64(s + 8);
@@ -354,16 +283,16 @@ inline uint64 HashLen33to64(const char* s, size_t len) {
   uint64 h = Fetch64(s + len - 16) * mul;
   uint64 u = Rotate(a + g, 43) + (Rotate(b, 30) + c) * 9;
   uint64 v = ((a + g) ^ d) + f + 1;
-  uint64 w = bswap_64((u + v) * mul) + h;
+  uint64 w = std::byteswap((u + v) * mul) + h;
   uint64 x = Rotate(e + f, 42) + c;
-  uint64 y = (bswap_64((v + w) * mul) + g) * mul;
+  uint64 y = (std::byteswap((v + w) * mul) + g) * mul;
   uint64 z = e + f + c;
-  a = bswap_64((x + z) * mul + y) + b;
+  a = std::byteswap((x + z) * mul + y) + b;
   b = ShiftMix((z + a) * mul + d + h) * mul;
   return b + x;
 }
 
-inline uint64 CityHash64(const char* s, size_t len) {
+constexpr uint64 CityHash64(const char* s, size_t len) {
   if (len <= 32) {
     if (len <= 16) {
       return HashLen0to16(s, len);

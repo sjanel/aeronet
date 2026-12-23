@@ -717,9 +717,13 @@ TEST(TlsContextTest, ConfigureTlsProtocolBoundsAppliesAndValidatesBounds) {
   SslCtxPtr ctx(::SSL_CTX_new(::TLS_method()), &::SSL_CTX_free);
   ASSERT_NE(ctx, nullptr);
 
-  ConfigureTlsProtocolBounds(ctx.get(), TLSConfig::Version{}, TLSConfig::Version{});
-  EXPECT_EQ(::SSL_CTX_get_min_proto_version(ctx.get()), TLS1_2_VERSION);
-  EXPECT_EQ(::SSL_CTX_get_max_proto_version(ctx.get()), 0);
+  // An unset maximum keeps the one of the context, that the OpenSSL configuration of the system may set (0: none).
+  for (const int maxProto : {0, TLS1_2_VERSION}) {
+    ASSERT_EQ(::SSL_CTX_set_max_proto_version(ctx.get(), maxProto), 1);
+    ConfigureTlsProtocolBounds(ctx.get(), TLSConfig::Version{}, TLSConfig::Version{});
+    EXPECT_EQ(::SSL_CTX_get_min_proto_version(ctx.get()), TLS1_2_VERSION);
+    EXPECT_EQ(::SSL_CTX_get_max_proto_version(ctx.get()), maxProto);
+  }
 
   ConfigureTlsProtocolBounds(ctx.get(), TLSConfig::TLS_1_2, TLSConfig::TLS_1_2);
   EXPECT_EQ(::SSL_CTX_get_min_proto_version(ctx.get()), TLS1_2_VERSION);

@@ -3,6 +3,7 @@
 // encoding, as done for each stream of a connection.
 #include <benchmark/benchmark.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -14,10 +15,12 @@
 #include <utility>
 
 #include "aeronet/connection-state.hpp"
+#include "aeronet/file.hpp"
 #include "aeronet/format-lite.hpp"
 #include "aeronet/hpack.hpp"
 #include "aeronet/http-header-view.hpp"
 #include "aeronet/http-request-view.hpp"
+#include "aeronet/http-response-writer.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/http-status-code.hpp"
@@ -30,6 +33,8 @@
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/router.hpp"
 #include "aeronet/sv-buffer.hpp"
+#include "aeronet/temp-file.hpp"
+#include "aeronet/vector.hpp"
 
 namespace aeronet::http2 {
 namespace {
@@ -73,18 +78,89 @@ constexpr http::HeaderView kRegularFields[]{
 class Http2RequestBench {
  public:
   explicit Http2RequestBench(std::size_t nbRegularFields, std::size_t responseBodySize = 2)
-      : _ctx(MakeConfig(), Router{}),
-        _handler(_ctx, _connectionState, kInvalidHandle),
-        _responseBody(responseBodySize, 'x') {
-    _ctx.config.validate();
+      : Http2RequestBench(std::string(responseBodySize, 'x')) {
     _ctx.router.setDefault([body = std::string_view(_responseBody)](const HttpRequestView&) {
       return HttpResponse(http::StatusCodeOK, body);
     });
+    start(nbRegularFields);
+  }
 
-    // Connection preface and SETTINGS exchange.
+  // The responses are the file 'filePath', of 'fileSize' bytes, opened for each of them.
+  Http2RequestBench(const std::string& filePath, std::size_t fileSize) : Http2RequestBench(std::string(fileSize, 'x')) {
+    _ctx.router.setDefault(
+        [filePath](const HttpRequestView&) { return HttpResponse(http::StatusCodeOK).file(File(filePath)); });
+    start(1);
+  }
+
+  // The responses are written by a streaming handler, in 'nbWrites' writes of 'writeSize' bytes.
+  struct StreamedResponse {
+    std::size_t nbWrites;
+    std::size_t writeSize;
+  };
+  explicit Http2RequestBench(StreamedResponse response)
+      : Http2RequestBench(std::string(response.nbWrites * response.writeSize, 'x')) {
+    _ctx.router.setDefault(
+        [response, body = std::string_view(_responseBody)](const HttpRequestView&, HttpResponseWriter& writer) {
+          for (std::size_t idx = 0; idx < response.nbWrites; ++idx) {
+            writer.writeBody(body.substr(idx * response.writeSize, response.writeSize));
+          }
+        });
+    start(1);
+  }
+
+  // The next requests have a body of 'bodySize' bytes (not 0), in DATA frames of at most kMaxDataFrameSize bytes.
+  void setRequestBody(std::size_t bodySize) {
+    for (std::size_t pos = 0; pos < bodySize; pos += kMaxDataFrameSize) {
+      const std::size_t frameSize = std::min(bodySize - pos, kMaxDataFrameSize);
+      _dataFramePositions.push_back(_frame.size());
+      WriteFrame(_frame, FrameType::Data, pos + frameSize == bodySize ? FrameFlags::DataEndStream : FrameFlags::None, 0,
+                 static_cast<uint32_t>(frameSize));
+      const std::string payload(frameSize, 'b');
+      _frame.append(std::as_bytes(std::span<const char>(payload)));
+    }
+  }
+
+  // Send the request in a new stream and consume its response.
+  void sendRequest() {
+    WriteFrameHeader(_frame.data(),
+                     FrameHeader(static_cast<uint32_t>(_headersFrameSize - FrameHeader::kSize), FrameType::Headers,
+                                 ComputeHeaderFrameFlags(_dataFramePositions.empty(), true), _streamId));
+    for (const std::size_t pos : _dataFramePositions) {
+      const FrameHeader header = ParseFrameHeader({_frame.data() + pos, FrameHeader::kSize});
+      WriteFrameHeader(_frame.data() + pos, FrameHeader(header.length(), header.type(), header.flags(), _streamId));
+    }
+    _streamId += 2;
+    if (feed(_frame) < _responseBody.size()) [[unlikely]] {
+      // The benchmark would go on, reporting the cost of requests that are only decoded, or refused.
+      std::fputs(Format("HTTP/2 request on stream {} was not answered\n", _streamId - 2U).c_str(), stderr);
+      std::abort();
+    }
+
+    // Give back the connection credit taken by the response bodies, as a client reading them does: once it is used
+    // up (after 2 GiB of bodies), the responses wait for it and the next streams are refused.
+    _usedConnectionCredit += _responseBody.size();
+    if (_usedConnectionCredit >= kConnectionCreditStep) [[unlikely]] {
+      _creditFrame.clear();
+      WriteWindowUpdateFrame(_creditFrame, 0, static_cast<uint32_t>(_usedConnectionCredit));
+      _usedConnectionCredit = 0;
+      feed(_creditFrame);
+    }
+  }
+
+ private:
+  explicit Http2RequestBench(std::string responseBody)
+      : _ctx(MakeConfig(), Router{}),
+        _handler(_ctx, _connectionState, kInvalidHandle),
+        _responseBody(std::move(responseBody)) {
+    _ctx.config.validate();
+  }
+
+  void start(std::size_t nbRegularFields) {
+    // Connection preface and SETTINGS exchange. The windows never limit the responses.
     RawBytes setup;
     setup.append(std::as_bytes(std::span<const char>(kConnectionPreface)));
-    WriteSettingsFrame(setup, {});
+    const SettingsEntry settings[]{{SettingsParameter::InitialWindowSize, kMaxWindowSize}};
+    WriteSettingsFrame(setup, settings);
     feed(setup);
     setup.clear();
     WriteSettingsAckFrame(setup);
@@ -107,39 +183,16 @@ class Http2RequestBench {
       }
     }
 
-    _frame = makeHeadersFrame(firstBlock);
+    setHeaderBlock(firstBlock);
     sendRequest();
-    _frame = makeHeadersFrame(block);
+    setHeaderBlock(block);
   }
 
-  // Send the request in a new stream and consume its response.
-  void sendRequest() {
-    WriteFrameHeader(_frame.data(), FrameHeader(static_cast<uint32_t>(_frame.size() - FrameHeader::kSize),
-                                                FrameType::Headers, ComputeHeaderFrameFlags(true, true), _streamId));
-    _streamId += 2;
-    if (feed(_frame) < _responseBody.size()) [[unlikely]] {
-      // The benchmark would go on, reporting the cost of requests that are only decoded, or refused.
-      std::fputs(Format("HTTP/2 request on stream {} was not answered\n", _streamId - 2U).c_str(), stderr);
-      std::abort();
-    }
-
-    // Give back the connection credit taken by the response bodies, as a client reading them does: once it is used
-    // up (after 2 GiB of bodies), the responses wait for it and the next streams are refused.
-    _usedConnectionCredit += _responseBody.size();
-    if (_usedConnectionCredit >= kConnectionCreditStep) [[unlikely]] {
-      _creditFrame.clear();
-      WriteWindowUpdateFrame(_creditFrame, 0, static_cast<uint32_t>(_usedConnectionCredit));
-      _usedConnectionCredit = 0;
-      feed(_creditFrame);
-    }
-  }
-
- private:
-  [[nodiscard]] static RawBytes makeHeadersFrame(const RawBytes& block) {
-    RawBytes frame(FrameHeader::kSize + block.size());
-    frame.setSize(FrameHeader::kSize);
-    frame.unchecked_append(block);
-    return frame;
+  void setHeaderBlock(const RawBytes& block) {
+    _headersFrameSize = FrameHeader::kSize + block.size();
+    _frame = RawBytes(_headersFrameSize);
+    _frame.setSize(FrameHeader::kSize);
+    _frame.unchecked_append(block);
   }
 
   // The streams of a connection are not limited: a benchmark opens millions of them, and the requests received after
@@ -177,6 +230,8 @@ class Http2RequestBench {
     return outputSize;
   }
 
+  static constexpr std::size_t kMaxDataFrameSize = 16384;
+
   // Connection credit granted again at once (a quarter of the largest window).
   static constexpr std::size_t kConnectionCreditStep = 1UL << 29U;
 
@@ -185,7 +240,10 @@ class Http2RequestBench {
   Http2ProtocolHandler _handler;
   std::string _responseBody;
   StringViewBuffer _fragments;
+  // The HEADERS frame of a request, then its DATA frames.
   RawBytes _frame;
+  std::size_t _headersFrameSize{0};
+  vector<std::size_t> _dataFramePositions;
   RawBytes _creditFrame;
   std::size_t _usedConnectionCredit{0};
   uint32_t _streamId{1};
@@ -213,6 +271,46 @@ void BM_Http2GetResponseBody(benchmark::State& state) {
   state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) * static_cast<int64_t>(bodySize));
 }
 BENCHMARK(BM_Http2GetResponseBody)->Arg(16)->Arg(256)->Arg(1024)->Arg(4096)->Arg(16384);
+
+// One GET request per stream, answered with a file of the given size.
+void BM_Http2GetFile(benchmark::State& state) {
+  const auto fileSize = static_cast<std::size_t>(state.range(0));
+  const test::ScopedTempDir tmpDir;
+  const test::ScopedTempFile file(tmpDir, std::string(fileSize, 'f'));
+  Http2RequestBench bench(file.filePath().string(), fileSize);
+  for ([[maybe_unused]] auto iter : state) {
+    bench.sendRequest();
+  }
+  state.SetItemsProcessed(state.iterations());
+  state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) * static_cast<int64_t>(fileSize));
+}
+BENCHMARK(BM_Http2GetFile)->Arg(100)->Arg(1000)->Arg(16384)->Arg(262144)->Arg(1 << 20)->Arg(16 << 20);
+
+// One GET request per stream, answered by a streaming handler. Arguments: its number of writes, and the size of each.
+void BM_Http2StreamedResponse(benchmark::State& state) {
+  const Http2RequestBench::StreamedResponse response{static_cast<std::size_t>(state.range(0)),
+                                                     static_cast<std::size_t>(state.range(1))};
+  Http2RequestBench bench(response);
+  for ([[maybe_unused]] auto iter : state) {
+    bench.sendRequest();
+  }
+  state.SetItemsProcessed(state.iterations());
+  state.SetBytesProcessed(state.iterations() * state.range(0) * state.range(1));
+}
+BENCHMARK(BM_Http2StreamedResponse)->Args({4, 100})->Args({16, 4096})->Args({4, 16384})->Args({16, 65536});
+
+// One POST request per stream, whose body has the given size, in frames of at most 16 KiB.
+void BM_Http2PostBody(benchmark::State& state) {
+  const auto bodySize = static_cast<std::size_t>(state.range(0));
+  Http2RequestBench bench(1);
+  bench.setRequestBody(bodySize);
+  for ([[maybe_unused]] auto iter : state) {
+    bench.sendRequest();
+  }
+  state.SetItemsProcessed(state.iterations());
+  state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) * static_cast<int64_t>(bodySize));
+}
+BENCHMARK(BM_Http2PostBody)->Arg(100)->Arg(4096)->Arg(16384)->Arg(65536)->Arg(1 << 20);
 
 // Responses downloaded in parallel by a client giving as little credit to the connection as by default: they compete
 // for it, each flush of the pending responses (see Http2ProtocolHandler::flushPendingSends()) sending on one or two

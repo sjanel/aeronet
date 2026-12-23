@@ -10,6 +10,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "aeronet/cors-policy.hpp"
 #include "aeronet/hpack.hpp"
@@ -837,6 +838,89 @@ TEST(Http2ProtocolHandler, DeclaredContentLengthBodiesAreReceivedWhole) {
     streamId += 2;
   }
   EXPECT_EQ(receivedBodies.size(), 5U);
+}
+
+// A body received in a single DATA frame, possibly with other frames in the same read, is not copied: the handler reads
+// it from the input.
+TEST(Http2ProtocolHandler, SingleFrameBodyIsReadFromTheInput) {
+  Router router;
+  vector<std::string_view> receivedBodies;
+  router.setPath(http::Method::POST, "/body", [&receivedBodies](const HttpRequestView& req) {
+    EXPECT_FALSE(req.body().empty());
+    receivedBodies.push_back(req.body());
+    return HttpResponse(200);
+  });
+  router.setPath(http::Method::POST, "/writer", [&receivedBodies](const HttpRequestView& req, HttpResponseWriter&) {
+    receivedBodies.push_back(req.body());
+  });
+
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+
+  uint32_t streamId = 1;
+  for (const std::string_view path : {"/body", "/writer"}) {
+    const std::string body = MakePatternedBody(5000);
+    // Whether the body is in the input it was received with, for the same bytes in one then in two frames.
+    for (const bool singleFrame : {true, false}) {
+      for (const uint32_t id : {streamId, streamId + 2U}) {
+        loop.sendHeaders(id, MakeRequestHeaders("POST", path), false);
+        if (!singleFrame) {
+          loop.sendData(id, std::string_view(body).substr(0, 1), false);
+        }
+        loop.sendData(id, std::string_view(body).substr(singleFrame ? 0 : 1), true);
+      }
+      const auto input = DrainPendingOutput(loop.client);
+      const std::string_view inputView(reinterpret_cast<const char*>(input.data()), input.size());
+      receivedBodies.clear();
+      loop.feedHandler(input);
+      ASSERT_EQ(receivedBodies.size(), 2U);
+      for (const std::string_view receivedBody : receivedBodies) {
+        const auto pos =
+            reinterpret_cast<std::uintptr_t>(receivedBody.data()) - reinterpret_cast<std::uintptr_t>(inputView.data());
+        EXPECT_EQ(pos < inputView.size(), singleFrame) << path;
+        EXPECT_EQ(receivedBody.size(), body.size());
+        if (singleFrame) {
+          EXPECT_EQ(receivedBody, body);
+        }
+      }
+      loop.pumpServerToClient();
+      EXPECT_EQ(loop.status(streamId), "200");
+      EXPECT_EQ(loop.status(streamId + 2U), "200");
+      streamId += 4;
+    }
+  }
+}
+
+// The empty DATA frames around the body, or making an empty one, change nothing to it.
+TEST(Http2ProtocolHandler, EmptyDataFramesAroundTheBody) {
+  Router router;
+  router.setDefault([](const HttpRequestView& req) { return HttpResponse(200, "<" + std::string(req.body()) + ">"); });
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+
+  static constexpr std::string_view kFrames[][3]{
+      {"", "", ""}, {"abc", "", ""}, {"", "abc", ""}, {"", "", "abc"}, {"a", "", "bc"}, {"ab", "c", ""},
+  };
+  uint32_t streamId = 1;
+  for (const auto& frames : kFrames) {
+    std::string body;
+    for (const std::string_view frame : frames) {
+      body += frame;
+    }
+    for (const bool declared : {false, true}) {
+      RawChars headers = MakeRequestHeaders("POST", "/");
+      if (declared) {
+        headers.append(MakeHttp1HeaderLine("content-length", std::to_string(body.size())));
+      }
+      loop.sendHeaders(streamId, headers, false);
+      loop.sendData(streamId, frames[0], false);
+      loop.sendData(streamId, frames[1], false);
+      loop.sendData(streamId, frames[2], true);
+      loop.roundTrip();
+      EXPECT_EQ(loop.receivedData(streamId), "<" + body + ">");
+      streamId += 2;
+    }
+  }
 }
 
 // RFC 9113 §8.1.1: a content-length that is not a number, or that differs from the sum of the DATA frame lengths

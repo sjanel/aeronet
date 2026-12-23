@@ -1,20 +1,18 @@
 #pragma once
 
-#include <amc/type_traits.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string_view>
-#include <type_traits>
-#include <utility>
 
 #include "aeronet/compiler-config.hpp"
 #include "aeronet/hash-map.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-header-view.hpp"
-#include "aeronet/http-header.hpp"
+#include "aeronet/http-status-code.hpp"
 #include "aeronet/object-array-pool.hpp"
 #include "aeronet/raw-bytes.hpp"
+#include "aeronet/raw-chars.hpp"
 #include "aeronet/sv-to-sv-map.hpp"
 #include "aeronet/vector.hpp"
 
@@ -32,26 +30,59 @@ namespace aeronet::http2 {
 /// Indexing follows RFC 7541 §2.3.3:
 /// - Static table indices: 1-61
 /// - Dynamic table indices: 62+ (62 = most recently added entry)
+///
+/// The names and values of the entries are kept in a circular buffer, allocated by the first ones and bounded by the
+/// maximum size of the table: adding an entry to a full table does not allocate memory.
 class HpackDynamicTable {
  public:
+  /// An entry of the table. Its name and its value are only valid until the next change of the table.
+  class Entry {
+   public:
+    [[nodiscard]] std::string_view name() const noexcept { return {_pStrings, _nameSize}; }
+
+    [[nodiscard]] std::string_view value() const noexcept { return {_pStrings + _nameSize, _valueSize}; }
+
+   private:
+    friend class HpackDynamicTable;
+
+    Entry(const char* pStrings, uint32_t nameSize, uint32_t valueSize, std::size_t tag) noexcept
+        : _pStrings(pStrings), _nameSize(nameSize), _valueSize(valueSize), _tag(tag) {}
+
+    [[nodiscard]] std::size_t stringsSize() const noexcept { return static_cast<std::size_t>(_nameSize) + _valueSize; }
+
+    const char* _pStrings;  // The name, followed by the value. Never null, even if both are empty
+    uint32_t _nameSize;
+    uint32_t _valueSize;
+    std::size_t _tag;
+  };
+
   /// Create a dynamic table with the specified maximum size in bytes.
   explicit HpackDynamicTable(uint32_t maxSizeBytes) noexcept : _maxSizeBytes(maxSizeBytes) {}
+
+  // HpackDynamicTable is non copyable because entries point to its internal buffer
+  HpackDynamicTable(const HpackDynamicTable&) = delete;
+  HpackDynamicTable(HpackDynamicTable&&) noexcept = default;
+  HpackDynamicTable& operator=(const HpackDynamicTable&) = delete;
+  HpackDynamicTable& operator=(HpackDynamicTable&&) noexcept = default;
+
+  ~HpackDynamicTable() = default;
 
   /// Add a new entry to the front of the table.
   /// May trigger eviction of old entries if the new entry doesn't fit.
   /// Returns true if the entry was added, false if it's too large for the table.
+  /// 'name' may be the name of an entry of the table, even of an evicted one, but 'value' must not point to the table.
   /// 'tag' is a value of the caller kept with the entry (see tag()).
   bool add(std::string_view name, std::string_view value, std::size_t tag = 0);
 
   /// Get entry at the specified dynamic table index (0 = most recent).
   /// Index must be lower than entryCount().
-  [[nodiscard]] const http::Header& operator[](uint32_t index) const noexcept {
-    return _entries[_entries.size() - 1U - index].header;
+  [[nodiscard]] const Entry& operator[](uint32_t index) const noexcept {
+    return _entries[_entries.size() - 1U - index];
   }
 
   /// Get the tag given to the entry at the specified dynamic table index (0 = most recent) when it was added.
   /// Index must be lower than entryCount().
-  [[nodiscard]] std::size_t tag(uint32_t index) const noexcept { return _entries[_entries.size() - 1U - index].tag; }
+  [[nodiscard]] std::size_t tag(uint32_t index) const noexcept { return (*this)[index]._tag; }
 
   /// Get the index of the first entry from 'index' to 'endIndex' (excluded, at most entryCount()), the most recent
   /// first, whose tag has the bits of 'tag' selected by 'mask', or 'endIndex' if there is none.
@@ -66,6 +97,10 @@ class HpackDynamicTable {
   /// Get the maximum size of the dynamic table in bytes.
   [[nodiscard]] std::size_t maxSizeBytes() const noexcept { return _maxSizeBytes; }
 
+  /// Get the capacity in bytes of the buffer of the names and values: at most twice the maximum size, or four times
+  /// once setMaxSize() reduced it.
+  [[nodiscard]] std::size_t stringsCapacity() const noexcept { return _strings.capacity(); }
+
   /// Update the maximum size of the dynamic table.
   /// May trigger eviction if the new size is smaller than the current size.
   void setMaxSize(uint32_t maxSize);
@@ -74,35 +109,37 @@ class HpackDynamicTable {
   void clear() noexcept;
 
  private:
-  http::Header evict();
+  static constexpr uint32_t kNoRoom = ~0U;
+
+  void evict() noexcept;
+
+  // The offset in _strings where the strings of a new entry of this size go, or kNoRoom.
+  [[nodiscard]] uint32_t roomForStrings(std::size_t size) const noexcept;
+
+  // Move the strings of the entries, in order, to the beginning of a buffer that has room behind them for a new entry
+  // of this name (which may point to the current buffer) and this value size. Returns the name, copied to its place.
+  AERONET_NOINLINE std::string_view relocateStrings(std::string_view name, std::size_t valueSize);
+
+  // Move the strings of the entries, in order, to the beginning of a new buffer. Returns the previous one.
+  RawChars32 moveStringsTo(RawChars32 strings) noexcept;
+
+  // With AddressSanitizer, make the bytes of _strings that belong to no entry unaddressable, so that an access to an
+  // evicted entry is reported.
+  void poisonUnusedStrings() const noexcept;
 
   // Live entries occupy [_firstLive, _entries.size()) in chronological order: _entries[_firstLive] is the oldest, so
   // the next to be evicted, and _entries.back() is the newest. RFC 7541 numbers the dynamic table newest-first, which
   // is why operator[] reverses the index.
   //
-  // Storing it this way makes add() an amortised push_back and evict() a cursor bump. Keeping the RFC order in memory
-  // instead would mean inserting at the front, which relocates every live entry on every single add.
-  // Only the 16-byte Header handles move (with their tag); the name/value buffers they point at never do, so
-  // string_views handed out by the decoder stay valid across add(), evict() and compact().
-  //
-  // add() constructs the new entry in place, in _entries: a Header built aside and moved there is read back right after
-  // its constructor wrote it, and the 64-bit load of its two 32-bit lengths cannot be forwarded from their two stores
-  // (store-to-load forwarding failure: the load waits until they reach the cache).
-  struct Entry {
-    using trivially_relocatable = amc::is_trivially_relocatable<http::Header>::type;
-
-    Entry(std::string_view name, std::string_view value, std::size_t tag) : header(name, value), tag(tag) {}
-
-    // Takes over the buffer of 'evicted' (see http::Header(Header&&, std::string_view, std::string_view)).
-    Entry(http::Header&& evicted, std::string_view name, std::string_view value, std::size_t tag)
-        : header(std::move(evicted), name, value), tag(tag) {}
-
-    http::Header header;
-    std::size_t tag;
-  };
-
+  // Storing it this way makes add() an amortised push_back and evict() a cursor bump, and keeps the live entries
+  // contiguous: the lookups of the encoder scan them. A circular buffer would only spare the relocation of 24 bytes per
+  // add(), its scans being 10 to 20 % slower (see hpack_bench).
   vector<Entry> _entries;
-  std::size_t _currentSizeBytes{0};
+  // The strings of the live entries, in the same order: the ones of an entry follow the ones of the previous entry, or
+  // are at the beginning of the buffer if they do not fit between them and its end. Its size is the end of the newest
+  // ones.
+  RawChars32 _strings;
+  uint32_t _currentSizeBytes{0};
   uint32_t _maxSizeBytes;
   decltype(_entries)::size_type _firstLive{0};
 };
@@ -127,6 +164,12 @@ inline constexpr std::string_view kPseudoHeaderNames[]{
     http::PseudoHeaderMethod, http::PseudoHeaderScheme, http::PseudoHeaderAuthority,
     http::PseudoHeaderPath,   http::PseudoHeaderStatus, http::PseudoHeaderProtocol,
 };
+
+/// The regular fields recorded while decoding (see DecodedHeaders::field()): the ones that the server looks for in each
+/// request. Their names are in the static table.
+enum class RecordedField : uint8_t { AcceptEncoding, ContentLength, Expect, Host };
+
+inline constexpr std::size_t kNbRecordedFields = 4;
 
 /// A header block (headers or trailers of a message) decoded by HpackDecoder.
 ///
@@ -158,6 +201,16 @@ struct DecodedHeaders {
     return pseudoHeaders[static_cast<std::size_t>(pseudoHeader)];
   }
 
+  /// Tell whether the block has the given regular field, without looking for it in 'headers'.
+  [[nodiscard]] bool hasField(RecordedField recordedField) const noexcept {
+    return field(recordedField).data() != nullptr;
+  }
+
+  /// The value of the given regular field, null if absent, without looking for it in 'headers'.
+  [[nodiscard]] std::string_view field(RecordedField recordedField) const noexcept {
+    return recordedFields[static_cast<std::size_t>(recordedField)];
+  }
+
   /// Forget the decoded fields, keeping the capacity of the map and of the storage.
   void clear() noexcept;
 
@@ -168,6 +221,8 @@ struct DecodedHeaders {
   SvToSvMap headers;  // Regular fields, the duplicates merged (see HpackDecoder())
   Storage storage{kStorageInitialCapacity};
   std::string_view pseudoHeaders[std::size(kPseudoHeaderNames)];
+  // Indexed by RecordedField. The last one is written, but not read, for the fields with another name.
+  std::string_view recordedFields[kNbRecordedFields + 1U];
   // Total size of the names and values of the fields as received (duplicates not merged), pseudo-headers included.
   std::size_t namesAndValuesSize{0};
   uint8_t pseudoHeadersMask{0};
@@ -274,10 +329,9 @@ class HpackDecoder {
 
   struct IndexedField {
     // A null name if the index is out of bounds. An entry of the dynamic table may have an empty name (a malformed
-    // field, added all the same, RFC 9113 §4.3), but never a null one (see http::Header::empty()).
+    // field, added all the same, RFC 9113 §4.3), but never a null one.
     http::HeaderView header;
-    // The hash of the name if the field is a plain field of the dynamic table (see storePlainField()), 0 otherwise.
-    std::size_t plainNameHash{0};
+    std::size_t tag{0};  // See storeTaggedField()
     Source source{Source::Transient};
   };
 
@@ -297,23 +351,34 @@ class HpackDecoder {
   [[nodiscard]] std::string_view stableString(std::string_view str, Source source);
 
   // Store a decoded header field into the decoded headers.
-  // plainNameHash is, if not 0, the hash of the name of a plain field of the dynamic table (see storePlainField()),
-  // whose name is thus a valid regular one. It is set to the hash of the name if the stored field is itself a plain
-  // one, and to 0 otherwise.
-  DecodeResult::Error storeHeader(std::string_view name, Source nameSource, std::string_view value, Source valueSource,
-                                  bool& seenRegularHeader, std::size_t& plainNameHash);
+  // 'tag' is the one of an entry with this name, 0 if there is none. It is set to the tag of the field (see
+  // storeTaggedField()), 0 if it is not a valid field to be stored as received.
+  DecodeResult::Error storeField(std::string_view name, Source nameSource, std::string_view value, Source valueSource,
+                                 bool& seenRegularHeader, std::size_t& tag);
 
-  // Store a plain field of the dynamic table: a regular field that storeHeader() accepted with this name and this
-  // value when it was added to the table, and that is stored as received (it is not connection-specific, and has no
-  // content coding to lower-case). What storeHeader() checks on a field only depends on its name and its value: these
-  // checks are not made again each time the field is referenced, and neither is the hash of its name computed again.
-  DecodeResult::Error storePlainField(std::string_view name, std::string_view value, std::size_t nameHash);
+  // Store a field of the static table, or of an entry of the dynamic table that storeField() gave a tag, not 0, when it
+  // was added: what storeField() checks on a field only depends on its name and on its value, so that these checks are
+  // not made again each time the field is referenced. The tag also tells what is needed to store it: the entry of its
+  // name in the static table, or else the hash of its name.
+  DecodeResult::Error storeTaggedField(const IndexedField& field, bool& seenRegularHeader);
+
+  // Store a pseudo-header field whose value is valid or, if checkValue, to be checked.
+  DecodeResult::Error storePseudoHeader(PseudoHeader pseudoHeader, std::string_view value, Source valueSource,
+                                        bool checkValue, bool seenRegularHeader);
+
+  // Store a regular field whose name and value are in the static table or in the storage of the decoded headers.
+  // recordedField is its RecordedField, or kNbRecordedFields.
+  AERONET_ALWAYS_INLINE DecodeResult::Error storeStableField(std::string_view name, std::size_t nameHash,
+                                                             std::string_view value, std::size_t recordedField);
 
   // Merge a value of a field with the ones already decoded for it (see HpackDecoder()).
   DecodeResult::Error mergeRepeatedField(SvToSvMap::iterator it, std::string_view storedValue);
 
-  // Join the values of the repeated fields recorded in _deferredJoins to their first one, once the block is decoded.
+  // Join the values of the repeated fields kept in _deferredJoins to their first one, once the block is decoded.
   void joinRepeatedFields();
+
+  // Record the value of a repeated field, if it is a RecordedField, once merged.
+  void recordMergedField(std::string_view name, std::string_view value) noexcept;
 
   // The rare steps of decode(), out of its loop. They return their outcome rather than writing it through references,
   // which would keep the state of the loop in memory.
@@ -388,6 +453,14 @@ class HpackEncoder {
   uint64_t encode(RawBytes& output, std::string_view name, std::string_view value,
                   IndexingMode mode = IndexingMode::Indexed);
 
+  /// Same as encode(), for the :status pseudo-header field of a response: the most frequent ones take a single byte,
+  /// without any lookup.
+  uint64_t encodeStatus(RawBytes& output, http::StatusCode statusCode);
+
+  /// Same as encode(), for the date field of a response: the value of the previous one, once a second excepted, whose
+  /// entry in the dynamic table is found again without any lookup.
+  uint64_t encodeDate(RawBytes& output, std::string_view date);
+
   /// Encode a dynamic table size update.
   void encodeDynamicTableSizeUpdate(RawBytes& output, uint32_t newSize);
 
@@ -423,6 +496,9 @@ class HpackEncoder {
   [[nodiscard]] bool hasPendingTableSizeUpdate() const noexcept {
     return _smallestPendingTableSize <= _lastPendingTableSize;
   }
+
+  // Signal the table sizes set since the previous header block.
+  AERONET_NOINLINE void signalPendingTableSizes(RawBytes& output);
 
   void addToDynamicIndex(std::string_view name, std::string_view value);
   [[nodiscard]] static std::size_t dynamicFullHash(std::size_t nameHash, std::string_view value) noexcept;
@@ -470,7 +546,8 @@ class HpackEncoder {
   // as the date of each second). Each slot is the value of _nbAdded when its entry was the newest one of the table
   // (the entry is checked before use: a slot may refer to an evicted or to another entry).
   uint32_t _foundMemo[1U << kFoundMemoBits]{};
-  uint32_t _nbAdded{0};  // Number of entries added to the dynamic table, modulo 2^32
+  uint32_t _nbAdded{0};   // Number of entries added to the dynamic table, modulo 2^32
+  uint32_t _dateMemo{0};  // Same as a slot of _foundMemo, for the last field of encodeDate()
 };
 
 }  // namespace aeronet::http2

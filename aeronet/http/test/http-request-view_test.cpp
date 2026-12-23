@@ -40,6 +40,7 @@
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/compression-config.hpp"
 #include "aeronet/compression-test-helpers.hpp"
+#include "aeronet/concatenated-headers.hpp"
 #include "aeronet/connection-info.hpp"
 #include "aeronet/encoding.hpp"
 #include "aeronet/format-lite.hpp"
@@ -56,6 +57,7 @@
 #include "aeronet/lower-ascii-key.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/sanitizer-test-support.hpp"
+#include "aeronet/sv-to-sv-map.hpp"
 #include "aeronet/sys-test-support.hpp"
 #include "aeronet/telemetry-config.hpp"
 #include "aeronet/tracing/tracer.hpp"
@@ -183,6 +185,91 @@ class HttpRequestViewTest : public ::testing::Test {
   void rehash(uint32_t capacity) { req._headers.rehash(capacity); }
 
   void shrinkAndMaybeClear() { req.shrinkAndMaybeClear(); }
+
+#ifdef AERONET_ENABLE_HTTP2
+  static constexpr std::size_t kMaxKeptBuckets = 64;
+
+  // Gives a value that a new request does not have to each field of 'req', then resets it, and checks that it is a new
+  // one again, whose maps have kept their buckets or not.
+  void checkReset(uint32_t nbMapEntries, bool keepsBuckets) {
+    vector<std::string> names;
+    for (uint32_t idx = 0; idx < nbMapEntries; ++idx) {
+      names.push_back("name-" + std::to_string(idx));
+    }
+    SvToSvMap HttpRequestView::* const maps[]{&HttpRequestView::_headers, &HttpRequestView::_trailers,
+                                              &HttpRequestView::_pathParams, &HttpRequestView::_queryParams};
+    for (const auto pMap : maps) {
+      for (const std::string& name : names) {
+        (req.*pMap).emplace(name, "value");
+      }
+    }
+    static constexpr std::string_view kText = "text";
+    req._pPath = req._pAuthority = req._pScheme = req._pDecodedQueryParams = kText.data();
+    req._pathLength = req._authorityLength = req._schemeLength = req._decodedQueryParamsLength = kText.size();
+    req._pGlobalHeaders = &globalHeaders;
+    req._pRecycledBuffer = &recycledBuffer;
+    req._body = req._activeStreamingChunk = kText;
+    HttpRequestView::AggregatedBodyContext bodyContext;
+    req.installAggregatedBodyBridge(bodyContext);
+    req._pConnectionInfo = &connectionInfo;
+    req._pCompressionState = &compressionState;
+    req._reqStart = std::chrono::steady_clock::now();
+    req._headSpanSize = 1;
+    req._traceSpan = MakeFakeSpan();
+    req._streamId = 1;
+    req._method = http::Method::POST;
+    req._version = http::HTTP_1_0;
+    req._bodyAccessMode = HttpRequestView::BodyAccessMode::Aggregated;
+    req._responsePossibleEncoding = Encoding::gzip;
+    req._framingFields = 1;
+    req._headPinned = req._addTrailerHeader = req._addVaryAcceptEncoding = req._doNotSendContentLengthHeader = true;
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+    AsyncAwaitState asyncAwait;
+    req._pAsyncAwait = &asyncAwait;
+#endif
+
+    req.reset(kMaxKeptBuckets);
+
+    const HttpRequestView newRequest;
+    for (const auto pMap : maps) {
+      EXPECT_TRUE((req.*pMap).empty());
+      EXPECT_EQ((req.*pMap).bucket_count() != 0, keepsBuckets);
+    }
+    EXPECT_EQ(req._pPath, newRequest._pPath);
+    EXPECT_EQ(req._pAuthority, newRequest._pAuthority);
+    EXPECT_EQ(req._pScheme, newRequest._pScheme);
+    EXPECT_EQ(req._pDecodedQueryParams, newRequest._pDecodedQueryParams);
+    EXPECT_EQ(req._pGlobalHeaders, newRequest._pGlobalHeaders);
+    EXPECT_EQ(req._pRecycledBuffer, newRequest._pRecycledBuffer);
+    EXPECT_EQ(req._body.data(), newRequest._body.data());
+    EXPECT_EQ(req._body.size(), newRequest._body.size());
+    EXPECT_EQ(req._activeStreamingChunk.size(), newRequest._activeStreamingChunk.size());
+    EXPECT_EQ(req._pBodyAccessBridge, newRequest._pBodyAccessBridge);
+    EXPECT_EQ(req._pBodyAccessContext, newRequest._pBodyAccessContext);
+    EXPECT_EQ(req._pConnectionInfo, newRequest._pConnectionInfo);
+    EXPECT_EQ(req._pCompressionState, newRequest._pCompressionState);
+    EXPECT_EQ(req._reqStart, newRequest._reqStart);
+    EXPECT_EQ(req._headSpanSize, newRequest._headSpanSize);
+    EXPECT_EQ(req._traceSpan, newRequest._traceSpan);
+    EXPECT_EQ(req._pathLength, newRequest._pathLength);
+    EXPECT_EQ(req._authorityLength, newRequest._authorityLength);
+    EXPECT_EQ(req._streamId, newRequest._streamId);
+    EXPECT_EQ(req._schemeLength, newRequest._schemeLength);
+    EXPECT_EQ(req._decodedQueryParamsLength, newRequest._decodedQueryParamsLength);
+    EXPECT_EQ(req._method, newRequest._method);
+    EXPECT_EQ(req._version, newRequest._version);
+    EXPECT_EQ(req._bodyAccessMode, newRequest._bodyAccessMode);
+    EXPECT_EQ(req._responsePossibleEncoding, newRequest._responsePossibleEncoding);
+    EXPECT_EQ(req._framingFields, newRequest._framingFields);
+    EXPECT_EQ(req._headPinned, newRequest._headPinned);
+    EXPECT_EQ(req._addTrailerHeader, newRequest._addTrailerHeader);
+    EXPECT_EQ(req._addVaryAcceptEncoding, newRequest._addVaryAcceptEncoding);
+    EXPECT_EQ(req._doNotSendContentLengthHeader, newRequest._doNotSendContentLengthHeader);
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+    EXPECT_EQ(req._pAsyncAwait, newRequest._pAsyncAwait);
+#endif
+  }
+#endif
 
   // Appends 'bytes' to the bytes received so far (modified by their parsing) in a new buffer, as when the connection
   // buffer grows. The previous buffer is kept until the next call, overwritten: views not moved to the new buffer read
@@ -1809,6 +1896,18 @@ TEST_F(HttpRequestViewTest, ShrinkToFit) {
 
   EXPECT_TRUE(req.headers().empty());
 }
+
+#ifdef AERONET_ENABLE_HTTP2
+// The requests of the HTTP/2 streams are recycled.
+TEST_F(HttpRequestViewTest, ResetMakesANewRequest) {
+  checkReset(3, /*keepsBuckets=*/true);
+  checkReset(30, /*keepsBuckets=*/true);
+  checkReset(3, /*keepsBuckets=*/true);
+  // Too large to be kept.
+  checkReset(500, /*keepsBuckets=*/false);
+  checkReset(3, /*keepsBuckets=*/true);
+}
+#endif
 
 TEST_F(HttpRequestViewTest, MergeConsecutiveHeadersWithSpaces) {
   auto st = reqSet(BuildRaw("GET", "/p", "HTTP/1.1",

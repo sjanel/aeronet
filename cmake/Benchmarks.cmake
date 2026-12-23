@@ -372,7 +372,7 @@ if(AERONET_ENABLE_HTTP2)
   if(AERONET_ENABLE_HTTP_SERVER)
     set(AERONET_BENCH_INTERNAL_H2_REQUEST ${AERONET_BENCH_ROOT}/internal/http2-request_bench.cpp)
     AeronetAddProjectBenchmark(http2-request_bench ${AERONET_BENCH_INTERNAL_H2_REQUEST}
-                               LIBRARIES aeronet_server
+                               LIBRARIES aeronet_server aeronet_test_support
                                FOLDER "benchmarks/internal")
   endif()
 endif()
