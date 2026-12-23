@@ -114,4 +114,34 @@ TEST(DecompressionConfigTest, InvalidMaxCompressedBytes) {
   EXPECT_THROW(cfg.validate(), std::invalid_argument);
 }
 
+TEST(DecompressionConfigTest, PlainBytesLimitIsTheTighterOne) {
+  DecompressionConfig cfg;
+  cfg.maxDecompressedBytes = 1000;
+  cfg.maxExpansionRatio = 10.0;
+
+  EXPECT_EQ(cfg.computePlainBytesLimit(0), 0U);
+  EXPECT_EQ(cfg.computePlainBytesLimit(1), 10U);
+  EXPECT_EQ(cfg.computePlainBytesLimit(99), 990U);
+  EXPECT_EQ(cfg.computePlainBytesLimit(100), 1000U);
+  EXPECT_EQ(cfg.computePlainBytesLimit(101), 1000U);
+
+  // Rounded down: a fraction of a byte is not allowed.
+  cfg.maxExpansionRatio = 1.5;
+  EXPECT_EQ(cfg.computePlainBytesLimit(3), 4U);
+}
+
+TEST(DecompressionConfigTest, PlainBytesLimitDoesNotOverflow) {
+  static constexpr std::size_t kMax = std::numeric_limits<std::size_t>::max();
+  DecompressionConfig cfg;
+  cfg.maxExpansionRatio = 1e30;
+  EXPECT_EQ(cfg.computePlainBytesLimit(1), cfg.maxDecompressedBytes);
+  EXPECT_EQ(cfg.computePlainBytesLimit(kMax), cfg.maxDecompressedBytes);
+
+  // No absolute limit: only the ratio bounds the decoded size.
+  cfg.maxDecompressedBytes = kMax;
+  EXPECT_EQ(cfg.computePlainBytesLimit(1), kMax);
+  cfg.maxExpansionRatio = 2.0;
+  EXPECT_EQ(cfg.computePlainBytesLimit(21), 42U);
+}
+
 }  // namespace aeronet

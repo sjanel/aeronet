@@ -33,26 +33,6 @@
 
 namespace aeronet::internal {
 
-namespace {
-
-// Whether `coding` (a single token of a Content-Encoding value) can be decoded by this build. An empty element is
-// ignored (RFC 9110 §5.6.1.2).
-bool IsSupportedCoding(std::string_view coding) noexcept {
-  return coding.empty() || coding == http::identity
-#ifdef AERONET_ENABLE_ZLIB
-         || IsGzipCoding(coding) || coding == http::deflate
-#endif
-#ifdef AERONET_ENABLE_ZSTD
-         || coding == http::zstd
-#endif
-#ifdef AERONET_ENABLE_BROTLI
-         || coding == http::br
-#endif
-      ;
-}
-
-}  // namespace
-
 void ResponseStreamer::beginRequest(ResponseBodySink* sink, const HttpClientConfig& config,
                                     HttpClientCodec& codec) noexcept {
   _pSink = sink;
@@ -82,40 +62,43 @@ ResponseStreamer::Coding ResponseStreamer::selectDecoder(std::string_view conten
   if (contentEncoding.contains(',')) {
     // Stacked codings are decoded whole, once buffered: they must all be supported.
     for (http::HeaderValueReverseTokensIterator it(contentEncoding); it.hasNext();) {
-      if (!IsSupportedCoding(it.next())) {
+      if (ParseSupportedContentCoding(it.next()) == kUnsupportedEncoding) {
         return Coding::Unsupported;
       }
     }
     return Coding::Buffered;
   }
-  if (contentEncoding == http::identity) {
-    return Coding::Streamed;
+  const Encoding encoding = ParseSupportedContentCoding(contentEncoding);
+  if (encoding == kUnsupportedEncoding) {
+    return Coding::Unsupported;
   }
+  switch (encoding) {
 #ifdef AERONET_ENABLE_ZLIB
-  const bool isGzip = IsGzipCoding(contentEncoding);
-  if (isGzip || contentEncoding == http::deflate) {
-    ZlibDecoder& decoder = _pCodec->decompressionState.zlibDecoder;
-    decoder.setVariant(isGzip ? ZlibVariant::gzip : ZlibVariant::deflate);
-    _decoder = decoder.makeContext();
-    _encoding = isGzip ? Encoding::gzip : Encoding::deflate;
-    return Coding::Streamed;
-  }
+    case Encoding::gzip:
+      [[fallthrough]];
+    case Encoding::deflate: {
+      ZlibDecoder& decoder = _pCodec->decompressionState.zlibDecoder;
+      decoder.setVariant(encoding == Encoding::gzip ? ZlibVariant::gzip : ZlibVariant::deflate);
+      _decoder = decoder.makeContext();
+      break;
+    }
 #endif
 #ifdef AERONET_ENABLE_ZSTD
-  if (contentEncoding == http::zstd) {
-    _decoder = _pCodec->decompressionState.zstdDecoder.makeContext();
-    _encoding = Encoding::zstd;
-    return Coding::Streamed;
-  }
+    case Encoding::zstd:
+      _decoder = _pCodec->decompressionState.zstdDecoder.makeContext();
+      break;
 #endif
 #ifdef AERONET_ENABLE_BROTLI
-  if (contentEncoding == http::br) {
-    _decoder = _pCodec->decompressionState.brotliDecoder.makeContext();
-    _encoding = Encoding::br;
-    return Coding::Streamed;
-  }
+    case Encoding::br:
+      _decoder = _pCodec->decompressionState.brotliDecoder.makeContext();
+      break;
 #endif
-  return Coding::Unsupported;
+    default:
+      assert(encoding == Encoding::none);
+      break;
+  }
+  _encoding = encoding;
+  return Coding::Streamed;
 }
 
 HttpClientErrc ResponseStreamer::startResponse(HttpResponse& head, ResponseBodyInfo body, bool& stream) {
@@ -179,15 +162,10 @@ bool ResponseStreamer::decode(std::string_view chunk, bool finalChunk) {
   const std::size_t compressedBytes = _compressedBytes + chunk.size();
   const std::size_t ratioBase =
       finalChunk ? compressedBytes : std::max<std::size_t>(compressedBytes, cfg.decoderChunkSize);
-  const double ratioBound = static_cast<double>(ratioBase) * cfg.maxExpansionRatio;
-  // The decoders stop at the smaller limit, so that a bomb is not inflated by a single call before being refused.
-  const std::size_t maxDecodedBytes = ratioBound < static_cast<double>(cfg.maxDecompressedBytes)
-                                          ? static_cast<std::size_t>(ratioBound)
-                                          : cfg.maxDecompressedBytes;
-  // A zero limit means none for the decoders: always leave them at least one byte of budget.
-  // Unused when no decoder is compiled in.
-  [[maybe_unused]] const std::size_t budget =
-      maxDecodedBytes > _decodedBytes ? std::max<std::size_t>(maxDecodedBytes - _decodedBytes, 1) : 1;
+  const std::size_t maxDecodedBytes = cfg.computePlainBytesLimit(ratioBase);
+  // The decoders stop at the limit, so that a bomb is not inflated by a single call before being refused. The limit of
+  // the final chunk may be below the bytes decoded already. Unused when no decoder is compiled in.
+  [[maybe_unused]] const std::size_t budget = maxDecodedBytes - std::min(maxDecodedBytes, _decodedBytes);
   const std::size_t sizeBefore = out.size();
   bool decoded = false;
   switch (_encoding) {
@@ -216,12 +194,8 @@ bool ResponseStreamer::decode(std::string_view chunk, bool finalChunk) {
   }
   _compressedBytes = compressedBytes;
   _decodedBytes += out.size() - sizeBefore;
-  // The decoders fail on corrupt input as when reaching their budget: being within one decoder chunk of the limit
-  // tells the latter (like for a buffered body). An empty chunk decodes nothing, so it can only fail on a truncated
-  // stream.
-
-  if (_decodedBytes > cfg.maxDecompressedBytes || static_cast<double>(_decodedBytes) > ratioBound ||
-      (!decoded && !chunk.empty() && _decodedBytes + cfg.decoderChunkSize > cfg.maxDecompressedBytes)) {
+  // A decoder exceeding its budget fails with more bytes decoded, any other failure is a corrupt or truncated body.
+  if (_decodedBytes > maxDecodedBytes) {
     log::error("HTTP client: streamed {} response body exceeds the decompression limits ({} bytes decoded from {})",
                GetEncodingStr(_encoding), _decodedBytes, _compressedBytes);
     _error = HttpClientErrc::responseTooLarge;

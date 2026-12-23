@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <string_view>
 #include <type_traits>
 
 #include "aeronet/features.hpp"
@@ -58,6 +59,27 @@ TEST(EncodingTest, IsEncodingEnabledReflectsBuildConfiguration) {
 #endif
 
   EXPECT_TRUE(IsEncodingEnabled(Encoding::none));
+}
+
+TEST(EncodingTest, ParseSupportedContentCodingRoundTripsEnabledEncodings) {
+  for (std::underlying_type_t<Encoding> i = 0; i < kNbContentEncodings; ++i) {
+    const auto enc = static_cast<Encoding>(i);
+    EXPECT_NE(enc, kUnsupportedEncoding);
+    EXPECT_EQ(ParseSupportedContentCoding(GetEncodingStr(enc)), IsEncodingEnabled(enc) ? enc : kUnsupportedEncoding)
+        << GetEncodingStr(enc);
+  }
+}
+
+TEST(EncodingTest, ParseSupportedContentCodingAliases) {
+  // RFC 9110 §8.4.1.3: x-gzip is gzip. §5.6.1.2: an empty element is ignored.
+  EXPECT_EQ(ParseSupportedContentCoding(http::xgzip), zlibEnabled() ? Encoding::gzip : kUnsupportedEncoding);
+  EXPECT_EQ(ParseSupportedContentCoding(""), Encoding::none);
+}
+
+TEST(EncodingTest, ParseSupportedContentCodingRejectsUnknownCodings) {
+  for (std::string_view coding : {"compress", "x-compress", "gzi", "gzipp", "brr", "b", "zstd ", "*", "GZIP"}) {
+    EXPECT_EQ(ParseSupportedContentCoding(coding), kUnsupportedEncoding) << coding;
+  }
 }
 
 }  // namespace aeronet

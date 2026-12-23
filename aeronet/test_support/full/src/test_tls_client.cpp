@@ -10,13 +10,6 @@
 #include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
 
-#ifdef AERONET_POSIX
-#include <fcntl.h>
-#elifdef AERONET_WINDOWS
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#endif
-
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
@@ -24,7 +17,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <utility>
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/event.hpp"
@@ -33,6 +25,7 @@
 #include "aeronet/log.hpp"
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/sigpipe-blocker.hpp"
+#include "aeronet/socket-ops.hpp"
 #include "aeronet/test-tls-helper.hpp"
 #include "aeronet/test_util.hpp"
 #include "aeronet/tls-raii.hpp"
@@ -84,84 +77,91 @@ bool TlsClient::writeAll(std::string_view data) {
   // budget, so we never actually give up.  Using one shared deadline guarantees
   // that the function eventually returns false if the write truly cannot make
   // progress.
-  using Clock = std::chrono::steady_clock;
-  const auto wantWriteDeadline = Clock::now() + std::chrono::seconds(8);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
 
   while (remaining > 0) {
-    int written = ::SSL_write(_ssl.get(), cursor, static_cast<int>(remaining));
+    const int written = ::SSL_write(_ssl.get(), cursor, static_cast<int>(remaining));
     if (written > 0) {
       cursor += written;
       remaining -= static_cast<std::size_t>(written);
       continue;
     }
 
-    int err = ::SSL_get_error(_ssl.get(), written);
+    const int err = ::SSL_get_error(_ssl.get(), written);
     if (err == SSL_ERROR_WANT_READ) {
-      // SSL needs to read before it can write.  This can happen when OpenSSL
-      // has already read TLS data off the socket into its internal buffer
-      // during a previous operation (e.g., after the TLS handshake, the peer
-      // sends its initial frames before we send ours).  In that case the
-      // kernel socket buffer is empty so select/poll reports not-readable even
-      // though data is available via SSL_read.  Always attempt SSL_read first
-      // to drain any OpenSSL-buffered bytes; only block on the socket if
-      // SSL_pending is zero (i.e., no data in OpenSSL's internal buffer).
-      if (SslReadAppend(_ssl.get(), _drainedDuringWrite) != 0) {
-        continue;  // retry SSL_write
-      }
-      if (::SSL_get_error(_ssl.get(), 0) == SSL_ERROR_WANT_READ) {
-        // Nothing buffered in OpenSSL; wait for kernel socket to become readable.
-        if (!waitForSslWant(SSL_ERROR_WANT_READ)) {
-          return false;
-        }
-      }
-      // For any other error (WANT_WRITE etc.), just retry SSL_write.
-      continue;
-    }
-    if (err == SSL_ERROR_WANT_WRITE) {
-      // SSL cannot flush to the socket yet. Wait for both EventIn and EventOut:
-      // if the peer is also blocked writing because our TCP receive buffer is
-      // full, reading from the socket frees window and eventually unblocks our
-      // send (breaking a bidirectional TCP deadlock).
-      // SSL_read here is safe in TLS 1.3 — read/write paths are independent
-      // and we always retry SSL_write with the same cursor/remaining below.
-      //
-      // Eagerly drain all available incoming data before polling.  Draining
-      // frees TCP receive-window space so the peer can flush its send buffer,
-      // which in turn lets the peer read our blocked bytes and free our TCP
-      // send buffer.
-      while (SslReadAppend(_ssl.get(), _drainedDuringWrite) != 0) {
-      }
-      // Check the shared deadline AFTER draining so that as long as data
-      // keeps flowing (drain succeeds) we don't give up prematurely.
-      const auto timeLeft = std::chrono::ceil<std::chrono::milliseconds>(wantWriteDeadline - Clock::now());
-      if (timeLeft <= std::chrono::milliseconds{0}) {
+      if (!waitWriteWantingRead()) {
         return false;
       }
-      // Wait for readability OR writability with a short timeout.
-      // On Windows loopback, select() may spuriously report write-readiness;
-      // we therefore do not exit the wait immediately on EventOut alone - we
-      // always at least drain readable bytes first to help the peer make
-      // progress before we try the write again.
-      const EventBmp ready =
-          PollSocket(_cnx.fd(), EventIn | EventOut, std::min(timeLeft, std::chrono::milliseconds{100}));
-      if ((ready & EventIn) != 0) {
-        // Drain the newly arrived data to further free TCP receive window.
-        while (SslReadAppend(_ssl.get(), _drainedDuringWrite) != 0) {
-        }
+    } else if (err == SSL_ERROR_WANT_WRITE) {
+      if (!waitWriteWantingWrite(deadline)) {
+        return false;
       }
-      // Fall through to retry SSL_write regardless of whether PollSocket() reported
-      // EventOut.  On platforms where its reporting is reliable this avoids
-      // an unnecessary extra 100 ms wait; on Windows loopback the retry is
-      // harmless because another WANT_WRITE will simply bring us back here.
-      continue;
+    } else {
+      // Fatal error
+      char errBuf[256];
+      ERR_error_string_n(ERR_get_error(), errBuf, sizeof(errBuf));
+      log::error("SSL_write fatal error: {}, err={}", errBuf, err);
+      return false;
     }
-    // Fatal error
-    char errBuf[256];
-    ERR_error_string_n(ERR_get_error(), errBuf, sizeof(errBuf));
-    log::error("SSL_write fatal error: {}, err={}", errBuf, err);
-    return false;
   }
   return true;
+}
+
+bool TlsClient::waitWriteWantingRead() {
+  // SSL needs to read before it can write.  This can happen when OpenSSL
+  // has already read TLS data off the socket into its internal buffer
+  // during a previous operation (e.g., after the TLS handshake, the peer
+  // sends its initial frames before we send ours).  In that case the
+  // kernel socket buffer is empty so select/poll reports not-readable even
+  // though data is available via SSL_read.  Always attempt SSL_read first
+  // to drain any OpenSSL-buffered bytes; only block on the socket if
+  // SSL_pending is zero (i.e., no data in OpenSSL's internal buffer).
+  if (SslReadAppend(_ssl.get(), _drainedDuringWrite) != 0 || ::SSL_get_error(_ssl.get(), 0) != SSL_ERROR_WANT_READ) {
+    return true;
+  }
+  // Nothing buffered in OpenSSL; wait for kernel socket to become readable.
+  return waitForSslWant(SSL_ERROR_WANT_READ);
+}
+
+bool TlsClient::waitWriteWantingWrite(std::chrono::steady_clock::time_point deadline) {
+  // SSL cannot flush to the socket yet. Wait for both EventIn and EventOut:
+  // if the peer is also blocked writing because our TCP receive buffer is
+  // full, reading from the socket frees window and eventually unblocks our
+  // send (breaking a bidirectional TCP deadlock).
+  // SSL_read here is safe in TLS 1.3 - read/write paths are independent
+  // and writeAll() always retries SSL_write with the same data.
+  //
+  // Eagerly drain all available incoming data before polling.  Draining
+  // frees TCP receive-window space so the peer can flush its send buffer,
+  // which in turn lets the peer read our blocked bytes and free our TCP
+  // send buffer.
+  drainDuringWrite();
+  // Check the shared deadline AFTER draining so that as long as data
+  // keeps flowing (drain succeeds) we don't give up prematurely.
+  const auto timeLeft = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+  if (timeLeft <= std::chrono::milliseconds{0}) {
+    return false;
+  }
+  // Wait for readability OR writability with a short timeout.
+  // On Windows loopback, select() may spuriously report write-readiness;
+  // we therefore do not exit the wait immediately on EventOut alone - we
+  // always at least drain readable bytes first to help the peer make
+  // progress before we try the write again.
+  const EventBmp ready = PollSocket(_cnx.fd(), EventIn | EventOut, std::min(timeLeft, std::chrono::milliseconds{100}));
+  if ((ready & EventIn) != 0) {
+    // Drain the newly arrived data to further free TCP receive window.
+    drainDuringWrite();
+  }
+  // Retry SSL_write regardless of whether PollSocket() reported
+  // EventOut.  On platforms where its reporting is reliable this avoids
+  // an unnecessary extra 100 ms wait; on Windows loopback the retry is
+  // harmless because another WANT_WRITE will simply bring us back here.
+  return true;
+}
+
+void TlsClient::drainDuringWrite() {
+  while (SslReadAppend(_ssl.get(), _drainedDuringWrite) != 0) {
+  }
 }
 
 std::string TlsClient::readAll() {
@@ -315,110 +315,107 @@ void TlsClient::init() {
 
   ::SSL_library_init();
   ::SSL_load_error_strings();
-  SSL_CTXUniquePtr localCtx(::SSL_CTX_new(TLS_client_method()), ::SSL_CTX_free);
-  if (!localCtx) {
+  _ctx = createContext();
+  if (!_ctx) {
     return;
-  }
-
-  // Ensure TLS session resumption works consistently across OpenSSL builds.
-  // Some libssl configurations default to a disabled/limited client-side session cache,
-  // which prevents TLS 1.3 NewSessionTicket from being retained for later reuse.
-  ::SSL_CTX_set_session_cache_mode(localCtx.get(), SSL_SESS_CACHE_CLIENT);
-
-  if (_opts.verifyPeer) {
-    ::SSL_CTX_set_verify(localCtx.get(), SSL_VERIFY_PEER, nullptr);
-    if (!_opts.trustedServerCertPem.empty()) {
-      loadTrustedServerCert(localCtx.get());
-    }
-  } else {
-    ::SSL_CTX_set_verify(localCtx.get(), SSL_VERIFY_NONE, nullptr);
-  }
-  if (!_opts.clientCertPem.empty() && !_opts.clientKeyPem.empty()) {
-    loadClientCertKey(localCtx.get());
-  }
-  if (!_opts.alpn.empty()) {
-    auto wire = BuildAlpnWire(_opts.alpn);
-    if (!wire.empty()) {
-      ::SSL_CTX_set_alpn_protos(localCtx.get(), reinterpret_cast<const unsigned char*>(wire.data()),
-                                static_cast<unsigned int>(wire.size()));
-    }
   }
 
   // Set socket to non-blocking mode for poll()-based I/O
-  auto fd = _cnx.fd();
-#ifdef AERONET_WINDOWS
-  u_long nonBlock = 1;
-  ::ioctlsocket(fd, FIONBIO, &nonBlock);
-#else
-  int flags = ::fcntl(fd, F_GETFL, 0);
-  if (flags >= 0) {
-    // NOLINTNEXTLINE(bugprone-signed-bitwise)
-    ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+  if (!SetNonBlocking(_cnx.fd())) {
+    throw std::runtime_error("Unable to set the socket non-blocking");
   }
-#endif
+  _ssl = createSsl();
 
-  SSLUniquePtr localSsl(::SSL_new(localCtx.get()), ::SSL_free);
-  if (!localSsl) {
-    throw std::runtime_error("Unable to allocate SSL");
-  }
-  // OpenSSL's SSL_set_fd takes int; on Windows NativeHandle is SOCKET (UINT_PTR) but the
-  // value round-trips safely through int for sockets allocated by the OS.
-  ::SSL_set_fd(localSsl.get(), static_cast<int>(fd));
-  if (!_opts.serverName.empty()) {
-    ::SSL_set_tlsext_host_name(localSsl.get(), _opts.serverName.c_str());
-  }
-  if (_opts.reuseSession != nullptr) {
-    // Best-effort: if it fails, handshake will proceed as full.
-    (void)::SSL_set_session(localSsl.get(), _opts.reuseSession);
-  }
-
-  _ctx = std::move(localCtx);
-  _ssl = std::move(localSsl);
-
-  // Perform SSL handshake with non-blocking socket
-  for (;;) {
-    int rc = ::SSL_connect(_ssl.get());
-    if (rc == 1) {
-      // Handshake successful
-      break;
-    }
-
-    int err = ::SSL_get_error(_ssl.get(), rc);
-    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
-      if (!waitForSslWant(err)) {
-        _handshakeOk = false;
-        return;
-      }
-      continue;
-    }
-    // Fatal error
-    // Log OpenSSL error queue for diagnostics
-    auto err2 = ERR_get_error();
-    if (err2 != 0) {
-      char buf[256];
-      ERR_error_string_n(err2, buf, sizeof(buf));
-      log::error("Client TLS handshake fatal error: {}", buf);
-      while ((err2 = ERR_get_error()) != 0) {
-        ERR_error_string_n(err2, buf, sizeof(buf));
-        log::error("Client TLS handshake fatal error: {}", buf);
-      }
-    }
-    _handshakeOk = false;
+  _handshakeOk = handshake();
+  if (!_handshakeOk) {
     return;
   }
+
   const unsigned char* proto = nullptr;
   unsigned int protoLen = 0;
   ::SSL_get0_alpn_selected(_ssl.get(), &proto, &protoLen);
   if (proto != nullptr) {
     _negotiatedAlpn.assign(reinterpret_cast<const char*>(proto), protoLen);
   }
-  _handshakeOk = true;
   // Log negotiated values for debugging
-  {
-    const char* ver = ::SSL_get_version(_ssl.get());
-    const char* cipher = ::SSL_get_cipher_name(_ssl.get());
-    log::info("Client negotiated TLS ver={} cipher={} alpn={}", (ver != nullptr) ? ver : "?",
-              (cipher != nullptr) ? cipher : "?", _negotiatedAlpn.empty() ? "-" : _negotiatedAlpn);
+  const char* ver = ::SSL_get_version(_ssl.get());
+  const char* cipher = ::SSL_get_cipher_name(_ssl.get());
+  log::info("Client negotiated TLS ver={} cipher={} alpn={}", (ver != nullptr) ? ver : "?",
+            (cipher != nullptr) ? cipher : "?", _negotiatedAlpn.empty() ? "-" : _negotiatedAlpn);
+}
+
+TlsClient::SSL_CTXUniquePtr TlsClient::createContext() const {
+  SSL_CTXUniquePtr ctx(::SSL_CTX_new(TLS_client_method()), ::SSL_CTX_free);
+  if (!ctx) {
+    return ctx;
+  }
+
+  // Ensure TLS session resumption works consistently across OpenSSL builds.
+  // Some libssl configurations default to a disabled/limited client-side session cache,
+  // which prevents TLS 1.3 NewSessionTicket from being retained for later reuse.
+  ::SSL_CTX_set_session_cache_mode(ctx.get(), SSL_SESS_CACHE_CLIENT);
+
+  if (_opts.verifyPeer) {
+    ::SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
+    if (!_opts.trustedServerCertPem.empty()) {
+      loadTrustedServerCert(ctx.get());
+    }
+  } else {
+    ::SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_NONE, nullptr);
+  }
+  if (!_opts.clientCertPem.empty() && !_opts.clientKeyPem.empty()) {
+    loadClientCertKey(ctx.get());
+  }
+  if (!_opts.alpn.empty()) {
+    auto wire = BuildAlpnWire(_opts.alpn);
+    if (!wire.empty()) {
+      ::SSL_CTX_set_alpn_protos(ctx.get(), reinterpret_cast<const unsigned char*>(wire.data()),
+                                static_cast<unsigned int>(wire.size()));
+    }
+  }
+  return ctx;
+}
+
+TlsClient::SSLUniquePtr TlsClient::createSsl() const {
+  SSLUniquePtr ssl(::SSL_new(_ctx.get()), ::SSL_free);
+  if (!ssl) {
+    throw std::runtime_error("Unable to allocate SSL");
+  }
+  // OpenSSL's SSL_set_fd takes int; on Windows NativeHandle is SOCKET (UINT_PTR) but the
+  // value round-trips safely through int for sockets allocated by the OS.
+  ::SSL_set_fd(ssl.get(), static_cast<int>(_cnx.fd()));
+  if (!_opts.serverName.empty()) {
+    ::SSL_set_tlsext_host_name(ssl.get(), _opts.serverName.c_str());
+  }
+  if (_opts.reuseSession != nullptr) {
+    // Best-effort: if it fails, handshake will proceed as full.
+    (void)::SSL_set_session(ssl.get(), _opts.reuseSession);
+  }
+  return ssl;
+}
+
+bool TlsClient::handshake() {
+  for (;;) {
+    const int rc = ::SSL_connect(_ssl.get());
+    if (rc == 1) {
+      return true;
+    }
+
+    const int err = ::SSL_get_error(_ssl.get(), rc);
+    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+      if (!waitForSslWant(err)) {
+        return false;
+      }
+      continue;
+    }
+    // Fatal error
+    // Log OpenSSL error queue for diagnostics
+    for (auto queued = ::ERR_get_error(); queued != 0; queued = ::ERR_get_error()) {
+      char buf[256];
+      ::ERR_error_string_n(queued, buf, sizeof(buf));
+      log::error("Client TLS handshake fatal error: {}", buf);
+    }
+    return false;
   }
 }
 
@@ -430,7 +427,7 @@ TlsClient::SessionUniquePtr TlsClient::get1Session() const {
   return {sess, ::SSL_SESSION_free};
 }
 
-void TlsClient::loadClientCertKey(SSL_CTX* ctx) {
+void TlsClient::loadClientCertKey(SSL_CTX* ctx) const {
   BioPtr certBio(BIO_new_mem_buf(_opts.clientCertPem.data(), static_cast<int>(_opts.clientCertPem.size())), ::BIO_free);
   BioPtr keyBio(BIO_new_mem_buf(_opts.clientKeyPem.data(), static_cast<int>(_opts.clientKeyPem.size())), ::BIO_free);
   if (!certBio || !keyBio) {
@@ -444,7 +441,7 @@ void TlsClient::loadClientCertKey(SSL_CTX* ctx) {
   }
 }
 
-void TlsClient::loadTrustedServerCert(SSL_CTX* ctx) {
+void TlsClient::loadTrustedServerCert(SSL_CTX* ctx) const {
   BioPtr caBio(BIO_new_mem_buf(_opts.trustedServerCertPem.data(), static_cast<int>(_opts.trustedServerCertPem.size())),
                ::BIO_free);
   if (!caBio) {

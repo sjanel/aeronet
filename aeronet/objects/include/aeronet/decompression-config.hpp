@@ -14,6 +14,15 @@ namespace aeronet {
 struct DecompressionConfig {
   void validate() const;
 
+  // Maximum decoded size of a body of 'compressedBytes' bytes: maxDecompressedBytes, or strictly less when
+  // maxExpansionRatio is the tighter limit.
+  [[nodiscard]] std::size_t computePlainBytesLimit(std::size_t compressedBytes) const noexcept {
+    const double ratioBound = static_cast<double>(compressedBytes) * maxExpansionRatio;
+    // Compared in double: the product may not be representable as a std::size_t.
+    return ratioBound < static_cast<double>(maxDecompressedBytes) ? static_cast<std::size_t>(ratioBound)
+                                                                  : maxDecompressedBytes;
+  }
+
 // Master enable flag. When false the server performs NO automatic decompression. Bodies with
 // Content-Encoding remain compressed and are delivered verbatim to handlers (pass-through).
 // No 415 is generated solely due to compression; application code may inspect/decode manually.

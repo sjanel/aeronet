@@ -195,6 +195,14 @@ AeronetAddUnitTest(
 )
 
 AeronetAddUnitTest(
+    response-streamer_test
+    test/response-streamer_test.cpp
+    LIBRARIES
+    aeronet_client
+    aeronet_test_support
+)
+
+AeronetAddUnitTest(
     retry-config_test
     test/retry-config_test.cpp
     LIBRARIES

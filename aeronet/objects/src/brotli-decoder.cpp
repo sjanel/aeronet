@@ -85,10 +85,12 @@ bool BrotliDecoderContext::decompressChunk(std::string_view chunk, bool finalChu
     if (res == BROTLI_DECODER_RESULT_SUCCESS) {
       return availIn == 0;
     }
-    if (res == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT) {
+    // More input is also asked for while decoded bytes that did not fit in the room are pending: the next iterations
+    // flush them.
+    if (res == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT && BrotliDecoderHasMoreOutput(pState) == BROTLI_FALSE) {
       return !finalChunk;
     }
-    assert(res == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT);
+    assert(availOut == 0);
   }
 }
 

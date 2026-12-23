@@ -65,6 +65,7 @@ The hooks are compiled when `AERONET_ENABLE_TEST_HOOKS` is `ON`, which is the de
 | `TestPipe` | `aeronet/test-pipe.hpp` | In-memory bidirectional byte channel, for tests without sockets or event loop. |
 | `TestTransport` | `aeronet/test-transport.hpp` | In-memory `Transport` over a `TestPipe`, with a `FaultPolicy` applied, for unit tests of protocol handlers. |
 | `FaultInjectingTransport` | `aeronet/fault-injecting-transport.hpp` | Decorator applying a `FaultPolicy` to a real transport, such as a plain socket. |
+| `FaultPolicyTracker` | `aeronet/fault-policy-tracker.hpp` | Base class of the two transports above: applies the `FaultPolicy` to their reads and writes, and counts their calls and bytes. |
 | `ScopedTransportDecorator` | `aeronet/transport-test-hook.hpp` | Installs a decorator that the server applies to every transport it accepts, for integration tests with real sockets and the full event loop. |
 
 Unit tests of the components are in [test-transport_test.cpp](../../aeronet/sys/test/test-transport_test.cpp). Integration tests in [tests/network-fault-injection_test.cpp](../../tests/network-fault-injection_test.cpp) exercise partial reads and writes, simulated `EAGAIN`, connection resets, combined faults, TLS read-ahead, and pipelining under faults, against the full server.

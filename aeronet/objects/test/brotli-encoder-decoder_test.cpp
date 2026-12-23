@@ -800,6 +800,45 @@ TEST(BrotliEncoderDecoderTest, FinalChunkFlushesTheWholeOutput) {
   }
 }
 
+// What a flushed encoder sent is decoded whole by the call receiving it, even when it does not fit in the output room
+// at first: the next chunk may come much later.
+TEST(BrotliEncoderDecoderTest, FlushedDataIsDecodedWithoutTheNextChunk) {
+  const std::string payload = test::MakeDigitsPayload(300000);
+  auto* pEncoder = BrotliEncoderCreateInstance(nullptr, nullptr, nullptr);
+  ASSERT_NE(pEncoder, nullptr);
+  RawChars flushed(BrotliEncoderMaxCompressedSize(payload.size()) + 64U);
+  const auto* nextIn = reinterpret_cast<const uint8_t*>(payload.data());
+  std::size_t availIn = payload.size();
+  auto* nextOut = reinterpret_cast<uint8_t*>(flushed.data());
+  std::size_t availOut = flushed.capacity();
+  const bool encoded = BrotliEncoderCompressStream(pEncoder, BROTLI_OPERATION_FLUSH, &availIn, &nextIn, &availOut,
+                                                   &nextOut, nullptr) == BROTLI_TRUE &&
+                       BrotliEncoderHasMoreOutput(pEncoder) == BROTLI_FALSE;
+  BrotliEncoderDestroyInstance(pEncoder);
+  ASSERT_TRUE(encoded);
+  flushed.setSize(flushed.capacity() - availOut);
+
+  static constexpr std::string_view kEmptyLastMetaBlock = "\x03";
+  for (const uint32_t decoderChunkSize : {1U, 512U, 32768U, 1U << 20U}) {
+    BrotliDecoder decoder;
+    auto* ctx = decoder.makeContext();
+    RawChars decompressed;
+    ASSERT_TRUE(ctx->decompressChunk(flushed, false, payload.size(), decoderChunkSize, decompressed));
+    EXPECT_TRUE(std::string_view(decompressed) == payload) << decoderChunkSize << ' ' << decompressed.size();
+    EXPECT_TRUE(ctx->decompressChunk(kEmptyLastMetaBlock, true, 0, decoderChunkSize, decompressed));
+    EXPECT_EQ(decompressed.size(), payload.size());
+
+    // The limit is checked by the same call, and so is a truncated stream.
+    ctx = decoder.makeContext();
+    decompressed.clear();
+    EXPECT_FALSE(ctx->decompressChunk(flushed, false, payload.size() - 1U, decoderChunkSize, decompressed));
+    EXPECT_EQ(decompressed.size(), payload.size());
+    ctx = decoder.makeContext();
+    decompressed.clear();
+    EXPECT_FALSE(ctx->decompressChunk(flushed, true, payload.size(), decoderChunkSize, decompressed));
+  }
+}
+
 // A stream fed in pieces whose decoded size comes within one decoder chunk of maxDecompressedBytes is accepted: the
 // limit only stops an output that would exceed it.
 TEST(BrotliEncoderDecoderTest, StreamingDecodeCloseToTheLimitIsAccepted) {
