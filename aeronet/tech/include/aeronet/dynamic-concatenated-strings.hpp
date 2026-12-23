@@ -110,6 +110,16 @@ class DynamicConcatenatedStrings {
     _buf.setEnd(pData);
   }
 
+  // Replace all the parts with those of a range, whose elements convert to std::string_view.
+  // The range must not refer to the content of this object.
+  template <class R>
+  void assign(R&& parts) {
+    clear();
+    for (auto&& part : parts) {
+      append(std::string_view(part));
+    }
+  }
+
   // Insert one element for native Glaze readable array support.
   void emplace(value_type str) { append(str); }
 

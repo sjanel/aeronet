@@ -7,12 +7,14 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/decompression-config.hpp"
 #include "aeronet/http-constants.hpp"
+#include "aeronet/http-header-view.hpp"
 #include "aeronet/http-header.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/tcp-no-delay-mode.hpp"
@@ -34,6 +36,27 @@ TEST(HttpServerConfigTest, WithGlobalHeadersShouldReplaceAllList) {
   EXPECT_TRUE(config.globalHeaders.empty());
 
   EXPECT_NO_THROW(config.validate());
+}
+
+TEST(HttpServerConfigTest, WithGlobalHeadersFromRangeAndIteratorPair) {
+  const http::Header headers[]{{"x-first", "1"}, {"x-second", ""}, {"x-third", "3"}};
+  HttpServerConfig config;
+
+  config.withGlobalHeaders(headers);
+  EXPECT_EQ(config.globalHeaders.fullString(), "x-first: 1\r\nx-second: \r\nx-third: 3");
+
+  config.withGlobalHeaders(std::begin(headers) + 1, std::end(headers));
+  EXPECT_EQ(config.globalHeaders.fullString(), "x-second: \r\nx-third: 3");
+
+  // Each element is a temporary http::Header, which must outlive its copy.
+  config.withGlobalHeaders(std::views::iota(1, 3) | std::views::transform([](int nb) {
+                             return http::Header("x-temporary-" + std::to_string(nb), std::string(100, 'v'));
+                           }));
+  const std::string value(100, 'v');
+  EXPECT_EQ(config.globalHeaders.fullString(), "x-temporary-1: " + value + "\r\nx-temporary-2: " + value);
+
+  const http::HeaderView invalid[]{{"x-valid", "1"}, {"x-invalid", "1\r\nx-injected: 1"}};
+  EXPECT_THROW(config.withGlobalHeaders(invalid), std::invalid_argument);
 }
 
 TEST(HttpServerConfigTest, NoGlobalHeadersIsValidAndShouldNotAddDefaultOnes) {

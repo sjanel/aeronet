@@ -172,7 +172,6 @@ Goals: reduce duplicated code, split oversized multi-responsibility functions, a
 
 | Module | Target | Debt and performance-safe fix |
 | --- | --- | --- |
-| Cross-module (`client` / `objects` / `tls` / `websocket`) | `http-client-config.hpp`, `http-server-config.hpp`, `tls-config.hpp`, `websocket-endpoint.hpp` | ~50 LOC of range-assignment boilerplate: add `DynamicConcatenatedStrings::assign(R&&)` in `tech` and `AssignHttp1Headers(ConcatenatedHeaders&, R&&)` in `objects`. |
 | `server` | `http1-pipeline.cpp` / `http2-protocol-handler.cpp`, `multi-http-server.cpp`, `rate-limit.cpp`, `http2-writer-transport.hpp` | Factor shared non-virtual streaming-handler invocation helper (~40 LOC dup); deduplicate 4 stats merge loops, 2 shard eviction passes, and duplicate empty-DATA `END_STREAM` branches. |
 | `server` | `multipart-form-data.cpp`, `static-file-handler.cpp`, `async-handlers.cpp`, `http2-protocol-handler.cpp`, `server-updates.cpp` | Split `MultipartFormData::parse()` (116 LOC) and `CollectDirectoryListing()` (107 LOC); flatten `processAsyncCallbacks()` (depth 6) and `flushPendingSends()`; add a stack RAII rollback guard in `applyPendingConfigUpdates()`. |
 | `http` | `router.cpp`, `route-constraint.cpp` | Split cold `insertChild()` (138 LOC); share `AERONET_ALWAYS_INLINE` trailing-slash resolver; apply CFG-preserving guard inversions in `matchImpl()` (depth 7 -> 3); collapse 20-LOC duplicated greedy loop + 2 `goto`s in `FastPattern::matches()`. |
@@ -192,22 +191,6 @@ Goals: reduce duplicated code, split oversized multi-responsibility functions, a
 - **`websocket` / `html`**: extract `#ifdef AERONET_ENABLE_ZLIB` from `WebSocketHandler::sendData()` into `trySendCompressed()`; extract `ParseOrThrow()` in `html-parent-node.cpp`.
 - **`objects` / `jwt`**: expose `BufferCache::AllocCallback` / `FreeCallback` to remove 4 codec allocator trampolines; extract `IsFatalSocketPathError()` in `dogstatsd.cpp`; split `JwtKey::FromJwkDoc()` per `kty` with a `constexpr` EC curve table.
 - **`tech` / `sys`**: forward `JoinStringView` to `JoinStringViewWithSep` (`static-string-view-helpers.hpp`); forward `CreateFileBaseFd(std::string_view)` to the `const char*` overload (`file.cpp`); extract `HostResolver::tryStartThreadLocked()` (`host-resolver.cpp`).
-
-### Audited hot paths (leave untouched)
-
-Inspected during the audit and intentionally excluded because restructuring risks regressions in latency, throughput, allocations, or I-cache:
-
-- **`server`**: `SingleHttpServer::eventLoop`, `acceptNewConnections`, `handleReadableClient`; `Http1Pipeline::readHead`; `decodeChunkedBody` / `decodeTrailers`; `ConnectionIo::queueData`; `ConnectionState::transportFile`; `ProtocolDispatch::processSpecialProtocolHandler`; `ServerStats::json_str`; `TunnelManager::relayToStream` / `forward`.
-- **`http` / `objects`**: `HttpRequestView::initTrySetHead`; `HttpMessage::bodyInlineSet` / `bodyInlineAppend`; `HttpResponseWriter::writeBody` / `end`; `DualBufferDecodeLoop`; `RouteConstraint::TryCompileFast`; `ParseChunkSizeLine`; `IsIPv4Address` / `IsIPv6Address`; `HeaderValueReverseTokensIterator::next`; `DogStatsD::appendMetric`; streaming codec `decompressChunk` and `BrotliScratch::Alloc`; declarative `*-glaze.hpp`.
-- **`client`**: `Http1ResponseParser::parseResponse` / `parseChunkedBody` / `parseBody`; `WebSocketConnection::read`; `HttpClient::buildCacheKey`; `CookieJar::AppendCookies`; `HttpRequest::method` / `methodLen`.
-- **`http2` / `websocket`**: HPACK Huffman encode/decode, `HpackEncoder` lookup/encode, `HpackDecoder::decode` core dispatch, `Http2Connection` gather-write output blocks; SIMD UTF-8 (`ValidateSsse3`/`Avx2`/`Neon`), SIMD masking (`MaskBytes`), unrolled `SHA1::transform`, `IsValidHTTP2HeaderValue` (RFC 9113 SWAR loop).
-- **`http2`, benchmarked and not adopted** (`benchmarks/internal`, Release with LTO):
-  - streams split in hot and cold parts (3.9 to 5.4 ns per lookup, as the flat hash map, against 1.9 to 2.4 ns with the table indexed by stream id), a recent-stream cache (slower as soon as lookups are scattered), a sorted vector (30 to 300 ns);
-  - circular entries in the HPACK dynamic table: scans 10 to 20% slower than contiguous ones, for 24 bytes per field to relocate now and then. Only its strings are circular;
-  - buffers of `Http2WriterTransport::emitData()` taken from a pool: `malloc` and `free` take about 0.5 µs per 64 KiB written in blocks of 4 KiB;
-  - DATA frames of 16,375 bytes, to end with the TLS records: same time as frames of 16,384 bytes (within 2%) from 16 KB to 1 MiB, as `TlsTransport::write()` already fills its records across the frames. The number of records only depends on the size of the response: only a response whose body and headers fit in one record has a single one.
-- **`web` / `html`**: `HtmlInterfaceOfTag` switch table; `LocaleCompare` ASCII fast path; C++ `SplitUrl` (avoids loading JS `kNetworkPrelude`); `ForEachOption`; Lexbor token/DOM-limit/subtree-walk/equality/JSON-scan/CSS-prepare hot paths.
-- **`tech` / `sys` / `tls` / `jwt`**: `EventLoop::poll`; `format-lite`; `TryParseTimeRFC7231`; SIMD `CaseInsensitiveEqual` / `tolower` / `ascii-lower-mask`; `Copy` / `ndigits` / `CityHash32` / `ObjectPool::Slot`; `TlsTransport::read` / `write`; `Jwt` two-pass JSON append and `sign` / `verify`; `TlsContext` handshake callbacks (`SelectAlpn`, `SelectSniRoute`, `processTicketUnlocked`).
 
 ## Tests and CI
 

@@ -6,7 +6,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <list>
+#include <ranges>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -300,6 +303,44 @@ TYPED_TEST(DynamicConcatenatedStringsTest, SizeEmptySingleMultipleClear) {
   EXPECT_EQ(pool.fullStringWithLastSep(), std::string_view{});
   EXPECT_EQ(pool.begin(), pool.end());
   EXPECT_GT(pool.internalBufferCapacity(), 0U);  // capacity remains after clear
+}
+
+TYPED_TEST(DynamicConcatenatedStringsTest, AssignReplacesParts) {
+  TypeParam pool({"old1", "old2", "old3"});
+
+  const std::list<std::string> parts{"one", "", std::string(1000, 'x')};
+  pool.assign(parts);
+  EXPECT_EQ(pool, TypeParam({"one", "", std::string(1000, 'x')}));
+
+  const char* const literals[]{"two", "three"};
+  pool.assign(literals);
+  EXPECT_EQ(pool, TypeParam({"two", "three"}));
+
+  pool.assign(std::initializer_list<std::string_view>{});
+  EXPECT_TRUE(pool.empty());
+}
+
+// Each element is a temporary std::string, which must outlive its copy.
+TYPED_TEST(DynamicConcatenatedStringsTest, AssignFromTemporaries) {
+  TypeParam pool;
+  pool.assign(std::views::iota(1, 4) |
+              std::views::transform([](int nb) { return std::string(100, 'a') += char('0' + nb); }));
+
+  const std::string prefix(100, 'a');
+  EXPECT_EQ(pool, TypeParam({prefix + '1', prefix + '2', prefix + '3'}));
+}
+
+TYPED_TEST(DynamicConcatenatedStringsTest, AssignFromSinglePassRange) {
+  std::istringstream input("one two three");
+  TypeParam pool;
+  pool.assign(std::views::istream<std::string>(input));
+  EXPECT_EQ(pool, TypeParam({"one", "two", "three"}));
+}
+
+TYPED_TEST(DynamicConcatenatedStringsTest, AssignPartContainingSeparator) {
+  TypeParam pool({"old"});
+  const std::string parts[]{"one", std::string("two").append(TypeParam::kSep)};
+  EXPECT_THROW(pool.assign(parts), std::invalid_argument);
 }
 
 TYPED_TEST(DynamicConcatenatedStringsTest, EqualityOperator) {
