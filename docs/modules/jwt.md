@@ -130,6 +130,7 @@ Verification runs on the event-loop thread. RSA and ECDSA signatures cost much m
 - The signature is verified before any claim is parsed or trusted.
 - A `crit` header that names an extension aeronet does not implement is rejected (RFC 7515 §4.1.11). The other header parameters that aeronet does not use (`x5t`, `cty`...) are ignored (RFC 7515 §4).
 - HMAC signatures are compared in constant time (`CRYPTO_memcmp`).
+- A `JwtKey` overwrites its copy of an HMAC secret before releasing it, when it is destroyed or assigned another key. The string or JWK that it was built from is not cleared: this is up to the application.
 
 ## Error model
 
@@ -152,4 +153,4 @@ The module never throws. `JwtKey` factories return an invalid key, `Jwt::encode(
 
 ## Tests
 
-[aeronet/jwt/test/](../../aeronet/jwt/test/): [jwt-roundtrip_test.cpp](../../aeronet/jwt/test/jwt-roundtrip_test.cpp) covers every algorithm, [jwt-claims_test.cpp](../../aeronet/jwt/test/jwt-claims_test.cpp) the claim checks, [jwt-decode-errors_test.cpp](../../aeronet/jwt/test/jwt-decode-errors_test.cpp) the rejection paths (`alg: none`, `crit`, algorithm and key mismatch), and [jwt-jwk_test.cpp](../../aeronet/jwt/test/jwt-jwk_test.cpp) JWK and JWKS parsing. [jwt_fuzz.cpp](../../fuzz/jwt/jwt_fuzz.cpp) checks any token against a model of RFC 7515, 7518 and 7519, and that no edit of a signed token verifies.
+[aeronet/jwt/test/](../../aeronet/jwt/test/): [jwt-roundtrip_test.cpp](../../aeronet/jwt/test/jwt-roundtrip_test.cpp) covers every algorithm, [jwt-claims_test.cpp](../../aeronet/jwt/test/jwt-claims_test.cpp) the claim checks, [jwt-decode-errors_test.cpp](../../aeronet/jwt/test/jwt-decode-errors_test.cpp) the rejection paths (`alg: none`, `crit`, algorithm and key mismatch), and [jwt-jwk_test.cpp](../../aeronet/jwt/test/jwt-jwk_test.cpp) JWK and JWKS parsing, and the release of the keys. [jwt_fuzz.cpp](../../fuzz/jwt/jwt_fuzz.cpp) checks any token against a model of RFC 7515, 7518 and 7519, and that no edit of a signed token verifies.

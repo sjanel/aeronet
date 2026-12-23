@@ -913,17 +913,14 @@ bool InstallStorages(JSContext* pCtx, JSValueConst global, WebSession& session) 
 
 // Replaces the methods of the built-ins that format with Intl, a lazy part of the prelude.
 bool InstallIntlMethods(JSContext* pCtx, JSValueConst global) {
-  for (const BuiltInMethod& method : kIntlMethods) {
+  return std::ranges::all_of(kIntlMethods, [pCtx, global](const BuiltInMethod& method) {
     const JsValue constructor(pCtx, JS_GetPropertyStr(pCtx, global, method.constructor));
     const JsValue prototype(pCtx, JS_GetPropertyStr(pCtx, constructor.get(), "prototype"));
-    if (JS_IsException(prototype.get()) ||
-        !Define(pCtx, prototype.get(), method.name,
-                JS_NewCFunction2(pCtx, method.function, method.name, method.length, JS_CFUNC_generic, 0),
-                kWritableConfigurable)) {
-      return false;
-    }
-  }
-  return true;
+    return !JS_IsException(prototype.get()) &&
+           Define(pCtx, prototype.get(), method.name,
+                  JS_NewCFunction2(pCtx, method.function, method.name, method.length, JS_CFUNC_generic, 0),
+                  kWritableConfigurable);
+  });
 }
 
 // The native helpers of the prelude, owned, or JS_EXCEPTION on memory exhaustion. Gives the object of the lazy globals,

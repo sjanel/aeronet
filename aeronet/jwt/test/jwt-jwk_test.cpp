@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 #include <openssl/err.h>
 
+#include <cstddef>
+#include <cstdlib>
 #include <new>
 #include <string>
 #include <string_view>
@@ -43,6 +45,66 @@ TEST(JwtKey, SelfMoveAssignmentOperatorDoesNothing) {
   EXPECT_EQ(&key, &ref);
   EXPECT_TRUE(key.valid());
 }
+
+// The leak detector of ASAN checks that the replaced asymmetric key is freed.
+TEST(JwtKey, MoveAssignmentReplacesAsymmetricKey) {
+  test::TestKey rsa = test::GenerateRsa();
+  test::TestKey ec = test::GenerateEc("P-256");
+  test::TestKey ed = test::GenerateEd25519();
+  std::string token = Jwt::encode(R"({"sub":"x"})", JwtKey::FromPem(ed.privatePem), JwtAlgorithm::EdDSA);
+
+  JwtKey key = JwtKey::FromPem(rsa.privatePem);
+  ASSERT_TRUE(key.valid());
+  key = JwtKey::FromJwk(ec.jwk);
+  ASSERT_TRUE(key.valid());
+  key = JwtKey::FromJwk(ed.jwk);
+  JwtError err = JwtError::None;
+  EXPECT_TRUE(Jwt::tryDecode(token, key, NoTemporal(), err).valid()) << ToString(err);
+
+  // By a key without EVP_PKEY.
+  key = JwtKey::Hmac("secret");
+  EXPECT_TRUE(key.valid());
+  EXPECT_FALSE(Jwt::tryDecode(token, key, NoTemporal(), err).valid());
+  EXPECT_EQ(err, JwtError::KeyMismatch);
+}
+
+#if AERONET_WANT_MALLOC_OVERRIDES
+// glibc without sanitizer: the next allocation of the same size gets the block just freed, with its first 16 bytes
+// overwritten.
+namespace {
+constexpr std::string_view kScrubbedSecret = "0123456789abcdefSECRET-0123456789-abcdefghijklmnopqrstuvwxyz-END";
+
+bool LastFreedBlockHoldsSecret() {
+  // Through a volatile pointer, for the compiler not to assume that the content is indeterminate.
+  void* (*volatile allocate)(std::size_t) = &std::malloc;
+  void* pBlock = allocate(kScrubbedSecret.size());
+  const bool ret = std::string_view(static_cast<const char*>(pBlock), kScrubbedSecret.size())
+                       .contains(kScrubbedSecret.substr(16, 32));
+  std::free(pBlock);
+  return ret;
+}
+}  // namespace
+
+TEST(JwtKey, MoveAssignmentScrubsHmacSecret) {
+  JwtKey key = JwtKey::Hmac(kScrubbedSecret);
+  key = JwtKey();
+  EXPECT_FALSE(LastFreedBlockHoldsSecret());
+}
+
+TEST(JwtKey, DestructorScrubsHmacSecret) {
+  {
+    const JwtKey key = JwtKey::Hmac(kScrubbedSecret);
+  }
+  EXPECT_FALSE(LastFreedBlockHoldsSecret());
+}
+
+TEST(JwtKey, InvalidOctJwkScrubsDecodedPart) {
+  std::string jwk = OctJwk("k1", kScrubbedSecret);
+  jwk[jwk.size() - 3] = '@';  // last character of "k"
+  EXPECT_FALSE(JwtKey::FromJwk(jwk).valid());
+  EXPECT_FALSE(LastFreedBlockHoldsSecret());
+}
+#endif
 
 TEST(Jwk, OctRoundTrip) {
   const std::string_view secret = "shared-hmac-secret-material";

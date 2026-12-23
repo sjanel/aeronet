@@ -31,6 +31,7 @@
 #include "aeronet/log.hpp"
 #include "aeronet/memory-utils.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/secure-zero.hpp"
 
 namespace aeronet {
 
@@ -361,6 +362,9 @@ class OpenSslErrorQueueCleaner {
   }
 };
 
+// To the capacity: the decoding of an invalid JWK leaves a part of the secret beyond the size.
+void ScrubSecret(RawChars& secret) noexcept { SecureZero(secret.data(), secret.capacity()); }
+
 }  // namespace
 
 JwtKey::JwtKey(JwtKey&& other) noexcept
@@ -372,14 +376,19 @@ JwtKey::JwtKey(JwtKey&& other) noexcept
 JwtKey& JwtKey::operator=(JwtKey&& other) noexcept {
   if (this != &other) {
     family = std::exchange(other.family, KeyFamily::Empty);
+    ScrubSecret(secret);
     secret = std::move(other.secret);
     kid = std::move(other.kid);
+    ::EVP_PKEY_free(static_cast<EVP_PKEY*>(pKey));
     pKey = std::exchange(other.pKey, nullptr);
   }
   return *this;
 }
 
-JwtKey::~JwtKey() { ::EVP_PKEY_free(static_cast<EVP_PKEY*>(pKey)); }
+JwtKey::~JwtKey() {
+  ScrubSecret(secret);
+  ::EVP_PKEY_free(static_cast<EVP_PKEY*>(pKey));
+}
 
 JwtKey JwtKey::Hmac(std::string_view secret) {
   if (secret.empty()) {
