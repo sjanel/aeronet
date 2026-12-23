@@ -1,7 +1,6 @@
 #include "aeronet/html-document.hpp"
 
 #include <lexbor/core/types.h>
-#include <lexbor/dom/interfaces/character_data.h>
 #include <lexbor/dom/interfaces/document.h>
 #include <lexbor/dom/interfaces/node.h>
 #include <lexbor/encoding/base.h>
@@ -130,9 +129,7 @@ std::string_view HtmlDocument::assignedJson(std::string_view variable) const noe
   internal::WalkDescendants(_pNode, [variable, &json](lxb_dom_node_t* pNode) {
     // The text of a <script> element is a single text node: the parser appends adjacent characters to it.
     if (internal::IsTextNode(pNode) && pNode->parent->local_name == LXB_TAG_SCRIPT) {
-      const lexbor_str_t& data = reinterpret_cast<lxb_dom_character_data_t*>(pNode)->data;
-      json =
-          internal::FindAssignedJson(std::string_view(reinterpret_cast<const char*>(data.data), data.length), variable);
+      json = internal::FindAssignedJson(internal::CharacterDataView(pNode), variable);
     }
     return json.empty();
   });

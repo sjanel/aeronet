@@ -541,12 +541,7 @@ bool Page::fetchScript(std::string_view url, std::string_view charset, RequestCr
   return true;
 }
 
-bool Page::connected(const lxb_dom_node_t* pNode) const noexcept {
-  while (pNode->parent != nullptr) {
-    pNode = pNode->parent;
-  }
-  return pNode == _pDocumentNode;
-}
+bool Page::connected(const lxb_dom_node_t* pNode) const noexcept { return RootNodeOf(pNode) == _pDocumentNode; }
 
 void Page::nodeCloned(const lxb_dom_node_t* pSource, lxb_dom_node_t* pCopy) {
   _scripts.cloned(pSource, pCopy);
@@ -570,10 +565,7 @@ bool Page::startInsertedScripts(lxb_dom_node_t* pFirst, lxb_dom_node_t* pEnd) {
     }
     return true;
   };
-  for (lxb_dom_node_t* pNode = pFirst; pNode != pEnd; pNode = pNode->next) {
-    visit(pNode);
-    WalkDescendants(pNode, visit);
-  }
+  WalkSubtrees(pFirst, pEnd, visit);
 
   visit(pParent);  // a node inserted into a script that was empty
 

@@ -1,12 +1,14 @@
 // The helpers of aeronet_web in aeronet_html: NodesMemory(), UrlResolver, the URL resolution of the pages (WHATWG URL
 // parser of lexbor), DecodeScript(), the decoding of their scripts, the selector queries without exception
-// (VisitMatches(), MatchSelector()), the insertion points of insertAdjacent*(), and the nodes that HtmlDocument does
-// not create (CloneNode(), NewDocumentFragment(), NewElementNs()).
+// (VisitMatches(), MatchSelector()), the insertion points of insertAdjacent*(), the nodes that HtmlDocument does not
+// create (CloneNode(), NewDocumentFragment(), NewElementNs()), and the walks of the tree (html-tree-walk.hpp).
 #include "../src/html-node-ops.hpp"
 
 #include <gtest/gtest.h>
 #include <lexbor/core/dobject.h>
 #include <lexbor/core/hash.h>
+#include <lexbor/core/str.h>
+#include <lexbor/dom/interfaces/character_data.h>
 #include <lexbor/dom/interfaces/document.h>
 #include <lexbor/dom/interfaces/document_fragment.h>
 #include <lexbor/dom/interfaces/node.h>
@@ -133,6 +135,180 @@ TEST(HtmlResolveUrlTest, ConcatenatedInput) {
   EXPECT_EQ(last, "https://example.com/b");
   // A part can view the last serialization: the parts are copied before it is replaced.
   EXPECT_EQ(resolver.resolve({}, {last, "?q"}), "https://example.com/b?q");
+}
+
+// What WalkSubtrees() visits from pFirst to pEnd, stopped at the node number 'limit': the names of the elements, the
+// data of the text nodes and comments, each followed by a space.
+std::string VisitedNodes(lxb_dom_node_t* pFirst, const lxb_dom_node_t* pEnd, std::size_t limit = 1000) {
+  std::string visited;
+  WalkSubtrees(pFirst, pEnd, [&](lxb_dom_node_t* pNode) {
+    visited.append(IsCharacterData(pNode) ? CharacterDataView(pNode) : HtmlNodeAccess::Element(pNode).tagName());
+    visited.push_back(' ');
+    return --limit != 0;
+  });
+  return visited;
+}
+
+constexpr std::string_view kWalkHtml =
+    "<div><p>1<b>2</b></p><!--3--><i></i><ul><li>4<li>5<u>6</u></ul></div><h1>7</h1>";
+
+TEST(HtmlTreeWalkTest, SubtreesOfSiblings) {
+  HtmlDocument doc(kWalkHtml);
+  lxb_dom_node_t* pDiv = NodeOf(doc, "div");
+  lxb_dom_node_t* pFirst = pDiv->first_child;
+  lxb_dom_node_t* pComment = pFirst->next;
+  lxb_dom_node_t* pList = pDiv->last_child;
+  EXPECT_EQ(VisitedNodes(pFirst, nullptr), "p 1 b 2 3 i ul li 4 li 5 u 6 ");
+  EXPECT_EQ(VisitedNodes(pFirst, pComment), "p 1 b 2 ");
+  EXPECT_EQ(VisitedNodes(pFirst, pList), "p 1 b 2 3 i ");
+  EXPECT_EQ(VisitedNodes(pComment, pList), "3 i ");
+  // The nodes after the parent are not visited.
+  EXPECT_EQ(VisitedNodes(pList, nullptr), "ul li 4 li 5 u 6 ");
+  EXPECT_EQ(VisitedNodes(pDiv, pDiv->next), "div p 1 b 2 3 i ul li 4 li 5 u 6 ");
+  EXPECT_EQ(VisitedNodes(pDiv, nullptr), "div p 1 b 2 3 i ul li 4 li 5 u 6 h1 7 ");
+}
+
+TEST(HtmlTreeWalkTest, NoSubtree) {
+  HtmlDocument doc(kWalkHtml);
+  lxb_dom_node_t* pDiv = NodeOf(doc, "div");
+  EXPECT_EQ(VisitedNodes(pDiv, pDiv), "");
+  EXPECT_EQ(VisitedNodes(nullptr, nullptr), "");
+}
+
+// A callback that returns false ends the whole walk, not only that of the current subtree.
+TEST(HtmlTreeWalkTest, StopsWhenTheCallbackReturnsFalse) {
+  HtmlDocument doc(kWalkHtml);
+  lxb_dom_node_t* pFirst = NodeOf(doc, "div")->first_child;
+  EXPECT_EQ(VisitedNodes(pFirst, nullptr, 1), "p ");          // at the first node
+  EXPECT_EQ(VisitedNodes(pFirst, nullptr, 3), "p 1 b ");      // at a descendant
+  EXPECT_EQ(VisitedNodes(pFirst, nullptr, 4), "p 1 b 2 ");    // at the last descendant of a subtree
+  EXPECT_EQ(VisitedNodes(pFirst, nullptr, 5), "p 1 b 2 3 ");  // at a sibling
+}
+
+// Nodes without parent, alone or with descendants.
+TEST(HtmlTreeWalkTest, SubtreeOutOfTheTree) {
+  HtmlDocument doc("<p>");
+  lxb_dom_node_t* pTop = HtmlNodeAccess::Node(doc.createElement("div"));
+  EXPECT_EQ(VisitedNodes(pTop, nullptr), "div ");
+  EXPECT_EQ(VisitedNodes(pTop, pTop->next), "div ");
+  lxb_dom_node_t* pChild = HtmlNodeAccess::Node(doc.createElement("b"));
+  InsertNode(pTop, pChild, nullptr);
+  InsertNode(pChild, NewTextNode(pTop, "x"), nullptr);
+  InsertNode(pTop, NewCommentNode(pTop, "y"), nullptr);
+  EXPECT_EQ(VisitedNodes(pTop, nullptr), "div b x y ");
+}
+
+TEST(HtmlTreeWalkTest, Descendants) {
+  HtmlDocument doc("<div><i></i><template><b>in</b></template>t</div><p>after</p>");
+  const auto descendants = [](lxb_dom_node_t* pRoot) {
+    std::string visited;
+    WalkDescendants(pRoot, [&visited](const lxb_dom_node_t* pNode) {
+      visited.append(IsTextNode(pNode) ? CharacterDataView(pNode) : std::string_view("e"));
+      return true;
+    });
+    return visited;
+  };
+  // Neither the root, nor the nodes after it, nor the contents of the templates, a tree of their own.
+  EXPECT_EQ(descendants(NodeOf(doc, "div")), "eet");
+  EXPECT_EQ(descendants(NodeOf(doc, "i")), "");
+  EXPECT_EQ(descendants(ChildrenParent(NodeOf(doc, "template"))), "ein");
+}
+
+// The walks are iterative: the elements that scripts nest have no depth limit.
+TEST(HtmlTreeWalkTest, DeeplyNestedElements) {
+  HtmlDocument doc("<p>");
+  constexpr std::size_t kDepth = 100000;
+  lxb_dom_node_t* pTop = HtmlNodeAccess::Node(doc.createElement("div"));
+  lxb_dom_node_t* pLast = pTop;
+  for (std::size_t depth = 1; depth < kDepth; ++depth) {
+    lxb_dom_node_t* pNested = HtmlNodeAccess::Node(doc.createElement("div"));
+    InsertNode(pLast, pNested, nullptr);
+    pLast = pNested;
+  }
+  std::size_t count = 0;
+  WalkSubtrees(pTop, nullptr, [&count](const lxb_dom_node_t*) {
+    ++count;
+    return true;
+  });
+  EXPECT_EQ(count, kDepth);
+  EXPECT_EQ(RootNodeOf(pLast), pTop);
+}
+
+TEST(HtmlTreeWalkTest, RootNode) {
+  HtmlDocument doc("<div><p>text</p><template><b>in</b></template></div>");
+  lxb_dom_node_t* pDocument = HtmlNodeAccess::Node(doc);
+  lxb_dom_node_t* pParagraph = NodeOf(doc, "p");
+  EXPECT_EQ(RootNodeOf(pDocument), pDocument);
+  EXPECT_EQ(RootNodeOf(pParagraph->first_child), pDocument);
+  const lxb_dom_node_t* pConstParagraph = pParagraph;
+  const lxb_dom_node_t* pConstRoot = RootNodeOf(pConstParagraph);
+  EXPECT_EQ(pConstRoot, pDocument);
+
+  lxb_dom_node_t* pContents = ChildrenParent(NodeOf(doc, "template"));
+  EXPECT_EQ(RootNodeOf(pContents->first_child->first_child), pContents);
+
+  RemoveNode(pParagraph);
+  EXPECT_EQ(RootNodeOf(pParagraph), pParagraph);
+  EXPECT_EQ(RootNodeOf(pParagraph->first_child), pParagraph);
+}
+
+TEST(HtmlTreeWalkTest, FirstElementNode) {
+  HtmlDocument doc("<div>1<b></b>2<!--3--><i></i>4</div>");
+  lxb_dom_node_t* pDiv = NodeOf(doc, "div");
+  lxb_dom_node_t* pBold = NodeOf(doc, "b");
+  lxb_dom_node_t* pItalic = NodeOf(doc, "i");
+  EXPECT_EQ(FirstElementNodeFrom<&lxb_dom_node_t::next>(pDiv->first_child), pBold);
+  EXPECT_EQ(FirstElementNodeFrom<&lxb_dom_node_t::next>(pBold), pBold);  // the node itself
+  EXPECT_EQ(FirstElementNodeFrom<&lxb_dom_node_t::next>(pBold->next), pItalic);
+  EXPECT_EQ(FirstElementNodeFrom<&lxb_dom_node_t::next>(pItalic->next), nullptr);
+  EXPECT_EQ(FirstElementNodeFrom<&lxb_dom_node_t::prev>(pDiv->last_child), pItalic);
+  EXPECT_EQ(FirstElementNodeFrom<&lxb_dom_node_t::prev>(pItalic->prev), pBold);
+  EXPECT_EQ(FirstElementNodeFrom<&lxb_dom_node_t::prev>(pBold->prev), nullptr);
+  EXPECT_EQ(FirstElementNodeFrom<&lxb_dom_node_t::next>(nullptr), nullptr);
+}
+
+TEST(HtmlTreeWalkTest, CharacterData) {
+  HtmlDocument doc("<div>text &amp; more<!-- note --></div>");
+  lxb_dom_node_t* pDiv = NodeOf(doc, "div");
+  lxb_dom_node_t* pText = pDiv->first_child;
+  EXPECT_TRUE(IsCharacterData(pText));
+  EXPECT_TRUE(IsCharacterData(pText->next));
+  EXPECT_FALSE(IsCharacterData(pDiv));
+  EXPECT_FALSE(IsCharacterData(HtmlNodeAccess::Node(doc)));
+  EXPECT_EQ(CharacterDataView(pText), "text & more");
+  EXPECT_EQ(CharacterDataView(pText->next), " note ");
+  EXPECT_EQ(CharacterDataView(NewTextNode(pDiv, {})), "");
+  const std::string large(100000, 'x');
+  SetNodeData(pText, large);
+  EXPECT_EQ(CharacterDataView(pText), large);
+  SetNodeData(pText, {});
+  EXPECT_EQ(CharacterDataView(pText), "");
+}
+
+// The capacity of the data of pNode, a character data node.
+std::size_t DataCapacity(lxb_dom_node_t* pNode) {
+  return lexbor_str_size(&reinterpret_cast<lxb_dom_character_data_t*>(pNode)->data);
+}
+
+// The null terminator that lexbor writes after the data stays in the buffer, also for data of exactly its capacity: it
+// would overwrite the size of the next text of the document.
+TEST(HtmlSetNodeDataTest, DataOfTheCapacityOfTheBuffer) {
+  HtmlDocument doc("<p>");
+  lxb_dom_node_t* pParagraph = NodeOf(doc, "p");
+  for (const std::size_t size : {0U, 1U, 7U, 8U, 15U, 100U, 4095U, 100000U}) {
+    lxb_dom_node_t* pText = NewTextNode(pParagraph, std::string(size, 'a'));
+    lxb_dom_node_t* pNext = NewTextNode(pParagraph, "next");
+    const std::size_t nextCapacity = DataCapacity(pNext);
+    // Each one grows the buffer of the former one.
+    for (int count = 0; count < 3; ++count) {
+      const std::string data(DataCapacity(pText), 'b');
+      SetNodeData(pText, data);
+      EXPECT_EQ(CharacterDataView(pText), data);
+      EXPECT_GT(DataCapacity(pText), data.size());
+    }
+    EXPECT_EQ(DataCapacity(pNext), nextCapacity);
+    EXPECT_EQ(CharacterDataView(pNext), "next");
+  }
 }
 
 std::string Decode(std::string_view bytes, std::string_view contentType, std::string_view charset = {},

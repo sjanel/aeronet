@@ -1,10 +1,8 @@
 #include "aeronet/html-element.hpp"
 
 #include <lexbor/core/base.h>
-#include <lexbor/core/str.h>
 #include <lexbor/core/types.h>
 #include <lexbor/dom/interfaces/attr.h>
-#include <lexbor/dom/interfaces/character_data.h>
 #include <lexbor/dom/interfaces/element.h>
 #include <lexbor/dom/interfaces/node.h>
 #include <lexbor/html/serialize.h>
@@ -13,7 +11,7 @@
 #include <string>
 #include <string_view>
 
-#include "aeronet/memory-utils.hpp"
+#include "aeronet/memory-utils-sv.hpp"
 #include "html-node-access.hpp"
 #include "html-tree-walk.hpp"
 #include "lexbor-utils.hpp"
@@ -31,17 +29,10 @@ std::string_view View(const lxb_char_t* pData, std::size_t size) noexcept {
   return {reinterpret_cast<const char*>(pData), size};
 }
 
-const lexbor_str_t& TextData(lxb_dom_node_t* pNode) noexcept {
-  return reinterpret_cast<lxb_dom_character_data_t*>(pNode)->data;
-}
-
-// The first element among pNode and its siblings in the direction of 'next', or an invalid element.
-template <lxb_dom_node_t* lxb_dom_node_t::* next>
+// The first element among pNode (can be null) and its siblings in the direction of kNext, or an invalid element.
+template <lxb_dom_node_t* lxb_dom_node_t::* kNext>
 HtmlElement FirstElementFrom(lxb_dom_node_t* pNode) noexcept {
-  while (pNode != nullptr && pNode->type != LXB_DOM_NODE_TYPE_ELEMENT) {
-    pNode = pNode->*next;
-  }
-  return HtmlNodeAccess::Element(pNode);
+  return HtmlNodeAccess::Element(internal::FirstElementNodeFrom<kNext>(pNode));
 }
 
 // The descendant text nodes of an element: the total size of their text, and the first one that is not empty.
@@ -54,11 +45,11 @@ TextNodes ScanTextNodes(lxb_dom_node_t* pRoot) noexcept {
   TextNodes text;
   internal::WalkDescendants(pRoot, [&text](lxb_dom_node_t* pNode) {
     if (internal::IsTextNode(pNode)) {
-      const lexbor_str_t& data = TextData(pNode);
+      const std::string_view data = internal::CharacterDataView(pNode);
       if (text.size == 0) {
-        text.first = View(data.data, data.length);
+        text.first = data;
       }
-      text.size += data.length;
+      text.size += data.size();
     }
     return true;
   });
@@ -71,8 +62,7 @@ void CopyTextNodes(lxb_dom_node_t* pRoot, std::size_t size, std::string& out) {
   out.resize_and_overwrite(size, [pRoot](char* pOut, std::size_t textSize) {
     internal::WalkDescendants(pRoot, [&pOut](lxb_dom_node_t* pNode) {
       if (internal::IsTextNode(pNode)) {
-        const lexbor_str_t& data = TextData(pNode);
-        pOut = Append(reinterpret_cast<const char*>(data.data), data.length, pOut);
+        pOut = Append(internal::CharacterDataView(pNode), pOut);
       }
       return true;
     });

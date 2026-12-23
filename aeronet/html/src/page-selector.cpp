@@ -12,6 +12,7 @@
 
 #include "html-node-access.hpp"
 #include "html-node-ops.hpp"
+#include "html-tree-walk.hpp"
 #include "lexbor-utils.hpp"
 
 namespace aeronet::internal {
@@ -66,13 +67,6 @@ void SetAfterLastAttribute(lxb_dom_node_t* pElement, lxb_dom_attr_t* pAttr) noex
   (pTarget->last_attr == nullptr ? pTarget->first_attr : pTarget->last_attr->next) = pAttr;
 }
 
-lxb_dom_node_t* TreeRootOf(lxb_dom_node_t* pNode) noexcept {
-  while (pNode->parent != nullptr) {
-    pNode = pNode->parent;
-  }
-  return pNode;
-}
-
 }  // namespace
 
 PageSelectorUse PreparePageSelector(lxb_css_selector_list_t* pList) noexcept {
@@ -101,7 +95,7 @@ PageSelectorUse PreparePageSelector(lxb_css_selector_list_t* pList) noexcept {
 PageSelectorScope::PageSelectorScope(const PageSelectorUse& use, lxb_dom_node_t* pNode,
                                      const CheckedControls& checkedControls) {
   if (use.checked) {
-    checkedControls.add(use.otherElements ? TreeRootOf(pNode) : pNode, checkedControls.pData, _checked);
+    checkedControls.add(use.otherElements ? RootNodeOf(pNode) : pNode, checkedControls.pData, _checked);
     _mark.node.owner_document = pNode->owner_document;
     CheckStatus(lxb_dom_attr_set_name(&_mark, Chars(kCheckedMark), kCheckedMark.size(), true));
   }

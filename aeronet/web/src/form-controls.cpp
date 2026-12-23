@@ -277,17 +277,13 @@ bool FormControls::attributeAdded(lxb_dom_node_t* pElement, std::string_view nam
 bool FormControls::optionsInserted(lxb_dom_node_t* pSelect, lxb_dom_node_t* pFirst, const lxb_dom_node_t* pEnd) {
   bool inserted = false;
   const lxb_dom_node_t* pSelected = nullptr;
-  const auto insert = [&](lxb_dom_node_t* pNode) {
+  WalkSubtrees(pFirst, pEnd, [&](lxb_dom_node_t* pNode) {
     if (IsHtmlTag<LXB_TAG_OPTION>(pNode) && SelectOf(pNode) == pSelect) {
       inserted = true;
       pSelected = isMarkedSelected(pNode) ? pNode : pSelected;
     }
     return true;
-  };
-  for (lxb_dom_node_t* pNode = pFirst; pNode != pEnd; pNode = pNode->next) {
-    insert(pNode);
-    WalkDescendants(pNode, insert);
-  }
+  });
   // One of them is selected by default when the others are not.
   return !inserted || (setNoneSelected(pSelect, false) &&
                        (pSelected == nullptr || IsMultiple(pSelect) || unselectOthers(pSelect, pSelected)));
@@ -298,16 +294,12 @@ bool FormControls::controlsInserted(lxb_dom_node_t* pFirst, const lxb_dom_node_t
     return optionsInserted(pSelect, pFirst, pEnd);
   }
   CheckedNodes radios;
-  const auto add = [&](lxb_dom_node_t* pNode) {
+  WalkSubtrees(pFirst, pEnd, [&](lxb_dom_node_t* pNode) {
     if (IsRadio(pNode) && isMarked(pNode, "checked")) {
       radios.push_back(pNode);
     }
     return true;
-  };
-  for (lxb_dom_node_t* pNode = pFirst; pNode != pEnd; pNode = pNode->next) {
-    add(pNode);
-    WalkDescendants(pNode, add);
-  }
+  });
   // The last one of a group unchecks the others, also those inserted with it.
   return std::ranges::all_of(radios | std::views::reverse, [this](lxb_dom_node_t* pRadio) {
     return !isMarked(pRadio, "checked") || uncheckOthers(pRadio);
@@ -331,7 +323,11 @@ void FormControls::AddChecked(lxb_dom_node_t* pScope, const void* pControls, Che
     nodes.push_back(pNode);
     return true;
   };
-  const auto visit = [&](lxb_dom_node_t* pNode) {
+  // An option is selected among those of its select.
+  if (lxb_dom_node_t* pSelect = SelectOf(pScope)) {
+    pScope = pSelect;
+  }
+  WalkSubtrees(pScope, pScope->next, [&](lxb_dom_node_t* pNode) {
     if (IsHtmlTag<LXB_TAG_SELECT>(pNode)) {
       controls.forEachSelected(pNode, add);
     } else if (IsHtmlTag<LXB_TAG_OPTION>(pNode)) {
@@ -342,13 +338,7 @@ void FormControls::AddChecked(lxb_dom_node_t* pScope, const void* pControls, Che
       add(pNode);
     }
     return true;
-  };
-  // An option is selected among those of its select.
-  if (lxb_dom_node_t* pSelect = SelectOf(pScope)) {
-    pScope = pSelect;
-  }
-  visit(pScope);
-  WalkDescendants(pScope, visit);
+  });
 }
 
 }  // namespace aeronet::internal

@@ -36,10 +36,6 @@ inline std::string_view AttributeOf(lxb_dom_node_t* pElement, std::string_view n
   return HtmlNodeAccess::Element(pElement).attribute(name);
 }
 
-inline bool IsCharacterData(const lxb_dom_node_t* pNode) noexcept {
-  return IsTextNode(pNode) || pNode->type == LXB_DOM_NODE_TYPE_COMMENT;
-}
-
 // The document of the page, or one that a script created (see NewInertDocument()).
 inline bool IsDocument(const lxb_dom_node_t* pNode) noexcept { return pNode->type == LXB_DOM_NODE_TYPE_DOCUMENT; }
 

@@ -44,16 +44,10 @@ void BaseElement::parsingHtml(std::string_view html) noexcept {
 }
 
 void BaseElement::inserted(lxb_dom_node_t* pFirst, const lxb_dom_node_t* pEnd) noexcept {
-  const auto visit = [this](const lxb_dom_node_t* pNode) {
+  WalkSubtrees(pFirst, pEnd, [this](const lxb_dom_node_t* pNode) {
     _changed = IsHtmlTag<LXB_TAG_BASE>(pNode);
     return !_changed;
-  };
-  for (lxb_dom_node_t* pNode = pFirst; pNode != pEnd && visit(pNode); pNode = pNode->next) {
-    WalkDescendants(pNode, visit);
-    if (_changed) {
-      return;
-    }
-  }
+  });
 }
 
 void BaseElement::update(lxb_dom_node_t* pDocumentNode, std::string_view documentUrl, UrlResolver& resolver) {

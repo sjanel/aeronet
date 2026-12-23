@@ -173,7 +173,6 @@ Goals: reduce duplicated code, split oversized multi-responsibility functions, a
 | Module | Target | Debt and performance-safe fix |
 | --- | --- | --- |
 | Cross-module (`client` / `objects` / `tls` / `websocket`) | `http-client-config.hpp`, `http-server-config.hpp`, `tls-config.hpp`, `websocket-endpoint.hpp` | ~50 LOC of range-assignment boilerplate: add `DynamicConcatenatedStrings::assign(R&&)` in `tech` and `AssignHttp1Headers(ConcatenatedHeaders&, R&&)` in `objects`. |
-| Cross-module (`web` / `html`) | `html-tree-walk.hpp`, `page.cpp`, `script-queue.cpp`, `form-controls.cpp`, `js-dom.cpp`, `page-selector.cpp` | Add inline `WalkSubtrees`, `RootNodeOf`, `FirstElementNodeFrom<kNext>`, and `CharacterDataView` in `html/src/html-tree-walk.hpp` (replaces 5 subtree walks, 3 root walks, and direct Lexbor `lxb_dom_character_data_t` casts in `web`). |
 | `server` | `http1-pipeline.cpp` / `http2-protocol-handler.cpp`, `multi-http-server.cpp`, `rate-limit.cpp`, `http2-writer-transport.hpp` | Factor shared non-virtual streaming-handler invocation helper (~40 LOC dup); deduplicate 4 stats merge loops, 2 shard eviction passes, and duplicate empty-DATA `END_STREAM` branches. |
 | `server` | `multipart-form-data.cpp`, `static-file-handler.cpp`, `async-handlers.cpp`, `http2-protocol-handler.cpp`, `server-updates.cpp` | Split `MultipartFormData::parse()` (116 LOC) and `CollectDirectoryListing()` (107 LOC); flatten `processAsyncCallbacks()` (depth 6) and `flushPendingSends()`; add a stack RAII rollback guard in `applyPendingConfigUpdates()`. |
 | `http` | `router.cpp`, `route-constraint.cpp` | Split cold `insertChild()` (138 LOC); share `AERONET_ALWAYS_INLINE` trailing-slash resolver; apply CFG-preserving guard inversions in `matchImpl()` (depth 7 -> 3); collapse 20-LOC duplicated greedy loop + 2 `goto`s in `FastPattern::matches()`. |
@@ -295,7 +294,8 @@ To propose upstream (aeronet works around them):
 
 - `lxb_css_parser_init` leaks its tokenizer on a later failure;
 - attribute lookup is linear per element, and name tables never grow and hash without a seed ([parsing limits](modules/html.md#parsing-limits));
-- `lxb_html_interface_clone()` truncates fragments and CDATA sections, copies `user` pointers and loses qualified names.
+- `lxb_html_interface_clone()` truncates fragments and CDATA sections, copies `user` pointers and loses qualified names;
+- `lxb_dom_character_data_replace()` writes its null terminator past the buffer when the new data has exactly its capacity.
 
 When a release has the master fixes:
 
