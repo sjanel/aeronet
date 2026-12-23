@@ -1,7 +1,6 @@
 #pragma once
 
 #ifdef AERONET_POSIX
-#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -12,7 +11,6 @@
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <initializer_list>
 #include <string>
 #include <string_view>
@@ -54,66 +52,6 @@ inline void SetFcntlErrors(std::string_view path, std::initializer_list<int> err
   gFcntlErrnos.setActions(std::string(path), errs);
 }
 
-inline ReadAction PopReadAction(int fd, bool& hasAction) {
-  const auto pathOpt = PathForFd(fd);
-  if (!pathOpt.has_value()) {
-    hasAction = false;
-    return {};
-  }
-  const auto action = gReadOverrides.pop(*pathOpt);
-  if (!action.has_value()) {
-    hasAction = false;
-    return {};
-  }
-  hasAction = true;
-  return *action;
-}
-
-inline int PopLseekErrno(int fd, bool& hasErr) {
-  const auto pathOpt = PathForFd(fd);
-  if (!pathOpt.has_value()) {
-    hasErr = false;
-    return 0;
-  }
-  const auto err = gLseekErrnos.pop(*pathOpt);
-  if (!err.has_value()) {
-    hasErr = false;
-    return 0;
-  }
-  hasErr = true;
-  return *err;
-}
-
-inline std::int64_t PopFstatSize(int fd, bool& hasSize) {
-  const auto pathOpt = PathForFd(fd);
-  if (!pathOpt.has_value()) {
-    hasSize = false;
-    return 0;
-  }
-  const auto val = gFstatSizes.pop(*pathOpt);
-  if (!val.has_value()) {
-    hasSize = false;
-    return 0;
-  }
-  hasSize = true;
-  return *val;
-}
-
-inline int PopFcntlErrno(int fd, bool& hasErr) {
-  const auto pathOpt = PathForFd(fd);
-  if (!pathOpt.has_value()) {
-    hasErr = false;
-    return 0;
-  }
-  const auto val = gFcntlErrnos.pop(*pathOpt);
-  if (!val.has_value()) {
-    hasErr = false;
-    return 0;
-  }
-  hasErr = true;
-  return *val;
-}
-
 class FileSyscallHookGuard {
  public:
   FileSyscallHookGuard() { ResetFsHooks(); }
@@ -137,15 +75,10 @@ class FileSyscallHookGuard {
 
 // NOLINTNEXTLINE(bugprone-reserved-identifier,clang-diagnostic-reserved-identifier)
 extern "C" ssize_t read(int __fd, void* __buf, size_t __nbytes) {
-  using ReadFn = ssize_t (*)(int, void*, size_t);
-  static ReadFn real_read = reinterpret_cast<ReadFn>(dlsym(RTLD_NEXT, "read"));
-  if (real_read == nullptr) {
-    std::abort();
-  }
-  bool hasAction = false;
-  aeronet::test::ReadAction action = aeronet::test::PopReadAction(__fd, hasAction);
-  if (hasAction && action.kind == aeronet::test::ReadAction::Kind::Error) {
-    errno = action.err;
+  static const auto real_read = aeronet::test::ResolveNext<ssize_t (*)(int, void*, size_t)>("read");
+  const auto action = aeronet::test::PopPathAction(aeronet::test::gReadOverrides, __fd);
+  if (action && action->kind == aeronet::test::ReadAction::Kind::Error) {
+    errno = action->err;
     return -1;
   }
   return real_read(__fd, __buf, __nbytes);
@@ -155,15 +88,9 @@ extern "C" ssize_t read(int __fd, void* __buf, size_t __nbytes) {
 // adding noexcept (it accepts one without it after the noexcept declaration of a C function in a system header).
 // NOLINTNEXTLINE(bugprone-reserved-identifier,clang-diagnostic-reserved-identifier)
 extern "C" off_t lseek(int __fd, off_t __offset, int __whence) {
-  using LseekFn = off_t (*)(int, off_t, int);
-  static LseekFn real_lseek = reinterpret_cast<LseekFn>(dlsym(RTLD_NEXT, "lseek"));
-  if (real_lseek == nullptr) {
-    std::abort();
-  }
-  bool hasErr = false;
-  const int err = aeronet::test::PopLseekErrno(__fd, hasErr);
-  if (hasErr) {
-    errno = err;
+  static const auto real_lseek = aeronet::test::ResolveNext<off_t (*)(int, off_t, int)>("lseek");
+  if (const auto err = aeronet::test::PopPathAction(aeronet::test::gLseekErrnos, __fd)) {
+    errno = *err;
     return static_cast<off_t>(-1);
   }
   return real_lseek(__fd, __offset, __whence);
@@ -171,23 +98,17 @@ extern "C" off_t lseek(int __fd, off_t __offset, int __whence) {
 
 // NOLINTNEXTLINE(bugprone-reserved-identifier,clang-diagnostic-reserved-identifier)
 extern "C" int fstat(int __fd, struct stat* __buf) {
-  using FstatFn = int (*)(int, struct stat*);
-  static FstatFn real_fstat = reinterpret_cast<FstatFn>(dlsym(RTLD_NEXT, "fstat"));
-  if (real_fstat == nullptr) {
-    std::abort();
-  }
-  bool hasSize = false;
-  const auto maybeSize = aeronet::test::PopFstatSize(__fd, hasSize);
-  if (hasSize) {
-    if (maybeSize < 0) {
+  static const auto real_fstat = aeronet::test::ResolveNext<int (*)(int, struct stat*)>("fstat");
+  if (const auto size = aeronet::test::PopPathAction(aeronet::test::gFstatSizes, __fd)) {
+    if (*size < 0) {
       // Negative value indicates an error code to return
-      const int err = static_cast<int>(-maybeSize);
+      const int err = static_cast<int>(-*size);
       errno = err == 0 ? EIO : err;
       return -1;
     }
     // Assume caller provided a valid buffer (fstat requires a non-null buffer).
     // Set the st_size to the requested value and report success
-    __buf->st_size = static_cast<off_t>(maybeSize);
+    __buf->st_size = static_cast<off_t>(*size);
     return 0;
   }
   return real_fstat(__fd, __buf);
@@ -195,15 +116,10 @@ extern "C" int fstat(int __fd, struct stat* __buf) {
 
 // NOLINTNEXTLINE(bugprone-reserved-identifier,clang-diagnostic-reserved-identifier)
 extern "C" int fcntl(int __fd, int __cmd, ...) {
-  using FcntlFn = int (*)(int, int, ...);
-  static FcntlFn real_fcntl = reinterpret_cast<FcntlFn>(dlsym(RTLD_NEXT, "fcntl"));
-  if (real_fcntl == nullptr) {
-    std::abort();
-  }
-  bool hasErr = false;
-  const int err = aeronet::test::PopFcntlErrno(__fd, hasErr);
-  if (hasErr && __cmd == F_DUPFD_CLOEXEC) {
-    errno = err == 0 ? EBADF : err;
+  static const auto real_fcntl = aeronet::test::ResolveNext<int (*)(int, int, ...)>("fcntl");
+  const auto err = aeronet::test::PopPathAction(aeronet::test::gFcntlErrnos, __fd);
+  if (err && __cmd == F_DUPFD_CLOEXEC) {
+    errno = *err == 0 ? EBADF : *err;
     return -1;
   }
 

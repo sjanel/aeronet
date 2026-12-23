@@ -160,18 +160,6 @@ class TimerfdOverrideGuard {
   ~TimerfdOverrideGuard() { gTimerfd.reset(); }
 };
 
-using TimerfdCreateFn = int (*)(int, int);
-using TimerfdSettimeFn = int (*)(int, int, const itimerspec*, itimerspec*);
-
-TimerfdCreateFn ResolveRealTimerfdCreate() {
-  static TimerfdCreateFn fn = nullptr;
-  if (fn != nullptr) {
-    return fn;
-  }
-  fn = aeronet::test::ResolveNext<TimerfdCreateFn>("timerfd_create");
-  return fn;
-}
-
 [[nodiscard]] std::string SysErrorWhat(const std::system_error& err) { return err.what(); }
 
 }  // namespace
@@ -189,7 +177,8 @@ extern "C" int timerfd_create(int clockid, int flags) {
   }
 
   // If no test action provided, fall back to real syscall.
-  return ResolveRealTimerfdCreate()(clockid, flags);
+  static const auto real = aeronet::test::ResolveNext<int (*)(int, int)>("timerfd_create");
+  return real(clockid, flags);
 }
 
 // NOLINTNEXTLINE

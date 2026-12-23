@@ -6,7 +6,7 @@
 
 namespace aeronet::test {
 
-/// Configuration for deterministic fault injection in TestTransport.
+/// Configuration for deterministic fault injection in TestTransport and FaultInjectingTransport.
 /// All fields default to "no faults" (unlimited bytes, no errors).
 struct FaultPolicy {
   /// Maximum bytes returned per read() call (simulates partial delivery).
@@ -41,8 +41,8 @@ struct FaultPolicy {
   bool readAhead{false};
 
   /// Seed for deterministic PRNG (used when randomized partial sizes are desired).
-  /// If maxBytesPerRead > 0, actual bytes returned per read is uniform in [1, maxBytesPerRead].
-  /// If seed is 0 and maxBytesPerRead > 0, always returns exactly maxBytesPerRead (no randomization).
+  /// If maxBytesPerRead > 0, the limit of each read is uniform in [1, maxBytesPerRead], and the same for
+  /// maxBytesPerWrite. If seed is 0, the limit is always exactly maxBytesPerRead (no randomization).
   uint64_t seed{0};
 };
 

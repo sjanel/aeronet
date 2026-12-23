@@ -261,6 +261,8 @@ __attribute__((no_sanitize("address"))) inline void ResetToSysRealloc() {
 
 // Portable resolver for RTLD_NEXT symbols. This is inline to allow inclusion
 // in test translation units. It aborts if symbol resolution fails.
+// The overrides keep the result in a static local, whose initialization is thread-safe: they are called from the server
+// event loops and the test threads.
 template <typename Fn>
 Fn ResolveNext(const char* name) {
   void* sym = dlsym(RTLD_NEXT, name);
@@ -834,103 +836,69 @@ inline void PushEpollWaitAction(EpollWaitAction action) { g_epoll_wait_actions.p
 #endif  // AERONET_WANT_SYS_OVERRIDES
 
 #ifdef AERONET_POSIX
-using SocketFn = int (*)(int, int, int);
-using SetsockoptFn = int (*)(int, int, int, const void*, socklen_t);  // NOLINT(misc-include-cleaner)
-using BindFn = int (*)(int, const struct sockaddr*, socklen_t);       // NOLINT(misc-include-cleaner)
-using ListenFn = int (*)(int, int);
-using AcceptFn = int (*)(int, struct sockaddr*, socklen_t*);       // NOLINT(misc-include-cleaner)
-using GetsocknameFn = int (*)(int, struct sockaddr*, socklen_t*);  // NOLINT(misc-include-cleaner)
-using ShutdownFn = int (*)(int, int);
-using SendFn = ssize_t (*)(int, const void*, size_t, int);
-using RecvFn = ssize_t (*)(int, void*, size_t, int);
-#if AERONET_WANT_SYS_OVERRIDES
-using Accept4Fn = int (*)(int, struct sockaddr*, socklen_t*, int);  // NOLINT(misc-include-cleaner)
-using EpollCtlFn = int (*)(int, int, int, struct epoll_event*);
-using EpollCreateFn = int (*)(int);
-using EpollWaitFn = int (*)(int, struct epoll_event*, int, int);
-#endif  // AERONET_WANT_SYS_OVERRIDES
-
-inline SocketFn ResolveRealSocket() {
-  // Thread-safe initialization: the hooks are called from the server event loops and the test threads.
-  static const SocketFn fn = aeronet::test::ResolveNext<SocketFn>("socket");
-  return fn;
+// The result of an override playing 'action': its return value, or -1 with its errno.
+inline int PlayAction(SyscallAction action) {
+  const auto [ret, err] = action;
+  if (ret < 0) {
+    errno = err;
+    return -1;
+  }
+  return ret;
 }
 
-inline SetsockoptFn ResolveRealSetsockopt() {
-  // Thread-safe initialization: the hooks are called from the server event loops and the test threads.
-  static const SetsockoptFn fn = aeronet::test::ResolveNext<SetsockoptFn>("setsockopt");
-  return fn;
+// Same for an override processing at most 'maxBytes' bytes: as the real call, it never returns more.
+inline ssize_t PlayIoAction(IoAction action, std::size_t maxBytes) {
+  const auto [ret, err] = action;
+  if (ret < 0) {
+    errno = err;
+    return -1;
+  }
+  return static_cast<ssize_t>(std::min(static_cast<std::size_t>(ret), maxBytes));
 }
 
-inline BindFn ResolveRealBind() {
-  // Thread-safe initialization: the hooks are called from the server event loops and the test threads.
-  static const BindFn fn = aeronet::test::ResolveNext<BindFn>("bind");
-  return fn;
+// Same for an override reading into 'buf': the bytes that it returns are all 'fill'.
+inline ssize_t PlayReadAction(IoAction action, void* buf, std::size_t count, char fill) {
+  const ssize_t ret = PlayIoAction(action, count);
+  if (buf != nullptr && ret > 0) {
+    std::memset(buf, fill, static_cast<std::size_t>(ret));
+  }
+  return ret;
 }
 
-inline ListenFn ResolveRealListen() {
-  // Thread-safe initialization: the hooks are called from the server event loops and the test threads.
-  static const ListenFn fn = aeronet::test::ResolveNext<ListenFn>("listen");
-  return fn;
+// The bytes of 'nbBuffers' scattered buffers.
+inline std::size_t IovecBytes(const struct iovec* iov, std::size_t nbBuffers) {
+  std::size_t total = 0;
+  for (std::size_t idx = 0; idx < nbBuffers; ++idx) {
+    total += iov[idx].iov_len;
+  }
+  return total;
 }
 
-inline AcceptFn ResolveRealAccept() {
-  // Thread-safe initialization: the hooks are called from the server event loops and the test threads.
-  static const AcceptFn fn = aeronet::test::ResolveNext<AcceptFn>("accept");
-  return fn;
+// The bytes of the buffers of 'msg', whose number is an int on some systems.
+inline std::size_t MessageBytes(const struct msghdr& msg) {
+  return IovecBytes(msg.msg_iov, static_cast<std::size_t>(msg.msg_iovlen));
 }
 
-#if AERONET_WANT_SYS_OVERRIDES
-inline Accept4Fn ResolveRealAccept4() {
-  // Thread-safe initialization: the hooks are called from the server event loops and the test threads.
-  static const Accept4Fn fn = aeronet::test::ResolveNext<Accept4Fn>("accept4");
-  return fn;
+// Pop the next action of 'queue' for the path of 'fd', if any.
+template <typename Action>
+std::optional<Action> PopPathAction(KeyedActionQueue<std::string, Action>& queue, int fd) {
+  const auto path = PathForFd(fd);
+  return path ? queue.pop(*path) : std::nullopt;
 }
-#endif  // AERONET_WANT_SYS_OVERRIDES
-
-inline GetsocknameFn ResolveRealGetsockname() {
-  // Thread-safe initialization: the hooks are called from the server event loops and the test threads.
-  static const GetsocknameFn fn = aeronet::test::ResolveNext<GetsocknameFn>("getsockname");
-  return fn;
-}
-
-inline ShutdownFn ResolveRealShutdown() {
-  // Thread-safe initialization: the hooks are called from the server event loops and the test threads.
-  static const ShutdownFn fn = aeronet::test::ResolveNext<ShutdownFn>("shutdown");
-  return fn;
-}
-
-inline SendFn ResolveRealSend() {
-  // Thread-safe initialization: the hooks are called from the server event loops and the test threads.
-  static const SendFn fn = aeronet::test::ResolveNext<SendFn>("send");
-  return fn;
-}
-
-inline RecvFn ResolveRealRecv() {
-  // Thread-safe initialization: the hooks are called from the server event loops and the test threads.
-  static const RecvFn fn = aeronet::test::ResolveNext<RecvFn>("recv");
-  return fn;
-}
-
 #endif  // AERONET_POSIX
 
 #if AERONET_WANT_SYS_OVERRIDES
-inline EpollCtlFn ResolveRealEpollCtl() {
-  // Thread-safe initialization: the hooks are called from the server event loops and the test threads.
-  static const EpollCtlFn fn = aeronet::test::ResolveNext<EpollCtlFn>("epoll_ctl");
-  return fn;
-}
-
-inline EpollCreateFn ResolveRealEpollCreate1() {
-  // Thread-safe initialization: the hooks are called from the server event loops and the test threads.
-  static const EpollCreateFn fn = aeronet::test::ResolveNext<EpollCreateFn>("epoll_create1");
-  return fn;
-}
-
-inline EpollWaitFn ResolveRealEpollWait() {
-  // Thread-safe initialization: the hooks are called from the server event loops and the test threads.
-  static const EpollWaitFn fn = aeronet::test::ResolveNext<EpollWaitFn>("epoll_wait");
-  return fn;
+// The action played by an epoll_wait() call of this thread, if any: the next one of the queue, else the default one.
+inline std::optional<EpollWaitAction> PopEpollWaitAction() {
+  const std::thread::id hookedThread = g_epoll_wait_thread.load(std::memory_order_acquire);
+  if (hookedThread != std::thread::id{} && hookedThread != std::this_thread::get_id()) {
+    return std::nullopt;
+  }
+  if (auto action = g_epoll_wait_actions.pop()) {
+    return action;
+  }
+  const std::scoped_lock lock(g_epoll_wait_default_action_mutex);
+  return g_epoll_wait_default_action;
 }
 
 inline void ResetEpollHooks() {
@@ -1085,14 +1053,6 @@ inline bool IsInvalidTldHost(std::string_view host) {
 }
 
 #ifdef AERONET_POSIX
-using ConnectFn = int (*)(int, const struct sockaddr*, socklen_t);  // NOLINT(misc-include-cleaner)
-
-inline ConnectFn ResolveRealConnect() {
-  // Thread-safe initialization: the hooks are called from the server event loops and the test threads.
-  static const ConnectFn fn = ResolveNext<ConnectFn>("connect");
-  return fn;
-}
-
 // The redirections of the connect() override: to an IPv4 address 'from', to 'to' instead, with the same port (both in
 // network order). Guarded by g_connect_redirections_mutex.
 struct ConnectRedirection {
@@ -1164,41 +1124,10 @@ inline void SetWriteActions(int fd, std::initializer_list<IoAction> actions) {
 inline void PushReadAction(int fd, IoAction action) { g_read_actions.push(fd, action); }
 inline void PushWriteAction(int fd, IoAction action) { g_write_actions.push(fd, action); }
 
-#ifdef AERONET_POSIX
-using ReadFn = ssize_t (*)(int, void*, size_t);
-using WriteFn = ssize_t (*)(int, const void*, size_t);
-using WritevFn = ssize_t (*)(int, const struct iovec*, int);
-using SendmsgFn = ssize_t (*)(int, const struct msghdr*, int);
-#endif  // AERONET_POSIX
-
 inline KeyedActionQueue<int, IoAction> g_writev_actions;
 inline KeyedActionQueue<int, IoAction> g_sendmsg_actions;
 
 #ifdef AERONET_POSIX
-inline ReadFn ResolveRealRead() {
-  // Thread-safe initialization: the hooks are called from the server event loops and the test threads.
-  static const ReadFn fn = aeronet::test::ResolveNext<ReadFn>("read");
-  return fn;
-}
-
-inline WriteFn ResolveRealWrite() {
-  // Thread-safe initialization: the hooks are called from the server event loops and the test threads.
-  static const WriteFn fn = aeronet::test::ResolveNext<WriteFn>("write");
-  return fn;
-}
-
-inline WritevFn ResolveRealWritev() {
-  // Thread-safe initialization: the hooks are called from the server event loops and the test threads.
-  static const WritevFn fn = aeronet::test::ResolveNext<WritevFn>("writev");
-  return fn;
-}
-
-inline SendmsgFn ResolveRealSendmsg() {
-  // Thread-safe initialization: the hooks are called from the server event loops and the test threads.
-  static const SendmsgFn fn = aeronet::test::ResolveNext<SendmsgFn>("sendmsg");
-  return fn;
-}
-
 inline void SetWritevActions(int fd, std::initializer_list<IoAction> actions) {
   g_writev_actions.setActions(fd, actions);
 }
@@ -1216,28 +1145,6 @@ inline void PushSendmsgAction(int fd, IoAction action) { g_sendmsg_actions.push(
 
 // Minimal overrides for sendfile(2) and pread(2) to simulate errno paths in tests
 namespace aeronet::test {
-using PreadFn = ssize_t (*)(int, void*, size_t, off_t);
-using SendfileFn = ssize_t (*)(int, int, off_t*, size_t);
-using DupFn = int (*)(int);
-
-inline DupFn ResolveRealDup() {
-  // Thread-safe initialization: the hooks are called from the server event loops and the test threads.
-  static const DupFn fn = aeronet::test::ResolveNext<DupFn>("dup");
-  return fn;
-}
-
-inline PreadFn ResolveRealPread() {
-  // Thread-safe initialization: the hooks are called from the server event loops and the test threads.
-  static const PreadFn fn = aeronet::test::ResolveNext<PreadFn>("pread");
-  return fn;
-}
-
-inline SendfileFn ResolveRealSendfile() {
-  // Thread-safe initialization: the hooks are called from the server event loops and the test threads.
-  static const SendfileFn fn = aeronet::test::ResolveNext<SendfileFn>("sendfile");
-  return fn;
-}
-
 inline KeyedActionQueue<int, IoAction> g_pread_actions;
 inline KeyedActionQueue<int, IoAction> g_sendfile_actions;            // keyed by out_fd (destination)
 inline KeyedActionQueue<std::string, IoAction> g_pread_path_actions;  // keyed by file path
@@ -1253,34 +1160,14 @@ inline void SetPreadPathActions(std::string_view path, std::initializer_list<IoA
 
 // NOLINTNEXTLINE
 extern "C" __attribute__((no_sanitize("address"))) ssize_t pread(int fd, void* buf, size_t count, off_t offset) {
-  if (auto act = aeronet::test::g_pread_actions.pop(fd)) {
-    auto [ret, err] = *act;
-    if (ret >= 0) {
-      // Real pread(2) never returns more than 'count'. Clamp to avoid UB in callers.
-      ret = std::min<ssize_t>(ret, static_cast<ssize_t>(count));
-      if (buf != nullptr && ret > 0) {
-        std::memset(buf, 'B', static_cast<size_t>(std::min<ssize_t>(ret, static_cast<ssize_t>(count))));
-      }
-      return ret;
-    }
-    errno = err;
-    return -1;
+  auto act = aeronet::test::g_pread_actions.pop(fd);
+  if (!act) {
+    act = aeronet::test::PopPathAction(aeronet::test::g_pread_path_actions, fd);
   }
-  // Try path-based actions by resolving fd -> path
-  if (auto pathOpt = aeronet::test::PathForFd(fd)) {
-    if (auto pact = aeronet::test::g_pread_path_actions.pop(*pathOpt)) {
-      auto [ret, err] = *pact;
-      if (ret >= 0) {
-        if (buf != nullptr && ret > 0) {
-          std::memset(buf, 'B', static_cast<size_t>(std::min<ssize_t>(ret, static_cast<ssize_t>(count))));
-        }
-        return ret;
-      }
-      errno = err;
-      return -1;
-    }
+  if (act) {
+    return aeronet::test::PlayReadAction(*act, buf, count, 'B');
   }
-  auto real = aeronet::test::ResolveRealPread();
+  static const auto real = aeronet::test::ResolveNext<ssize_t (*)(int, void*, size_t, off_t)>("pread");
   return real(fd, buf, count, offset);
 }
 
@@ -1288,32 +1175,24 @@ extern "C" __attribute__((no_sanitize("address"))) ssize_t pread(int fd, void* b
 extern "C" __attribute__((no_sanitize("address"))) ssize_t sendfile(int out_fd, int in_fd, off_t* offset,
                                                                     size_t count) {
   if (auto act = aeronet::test::g_sendfile_actions.pop(out_fd)) {
-    auto [ret, err] = *act;
-    if (ret >= 0) {
-      // Real sendfile(2) never returns more than 'count'. Clamp for caller invariants.
-      ret = std::min<ssize_t>(ret, static_cast<ssize_t>(count));
-      // pretend we sent ret bytes by advancing offset if provided
-      if (offset != nullptr) {
-        *offset += ret;
-      }
-      return ret;
+    const ssize_t ret = aeronet::test::PlayIoAction(*act, count);
+    // pretend we sent ret bytes by advancing offset if provided
+    if (offset != nullptr && ret > 0) {
+      *offset += ret;
     }
-    errno = err;
-    return -1;
+    return ret;
   }
-  auto real = aeronet::test::ResolveRealSendfile();
+  static const auto real = aeronet::test::ResolveNext<ssize_t (*)(int, int, off_t*, size_t)>("sendfile");
   return real(out_fd, in_fd, offset, count);
 }
 
 // NOLINTNEXTLINE
 extern "C" __attribute__((no_sanitize("address"))) int dup(int fd) {
-  if (auto pathOpt = aeronet::test::PathForFd(fd)) {
-    if (auto error = aeronet::test::g_dup_path_errnos.pop(*pathOpt)) {
-      errno = *error;
-      return -1;
-    }
+  if (auto error = aeronet::test::PopPathAction(aeronet::test::g_dup_path_errnos, fd)) {
+    errno = *error;
+    return -1;
   }
-  auto real = aeronet::test::ResolveRealDup();
+  static const auto real = aeronet::test::ResolveNext<int (*)(int)>("dup");
   return real(fd);
 }
 
@@ -1323,61 +1202,28 @@ extern "C" __attribute__((no_sanitize("address"))) int dup(int fd) {
 
 // NOLINTNEXTLINE
 extern "C" __attribute__((no_sanitize("address"))) ssize_t read(int fd, void* buf, size_t count) {
-  auto act = aeronet::test::g_read_actions.pop(fd);
-  if (act) {
-    auto [ret, err] = *act;
-    if (ret >= 0) {
-      // Real read(2) never returns more than 'count'. Clamp to avoid corrupting buffers
-      // when tests enqueue an oversized action.
-      ret = std::min<ssize_t>(ret, static_cast<ssize_t>(count));
-      if ((buf != nullptr) && ret > 0) {
-        size_t fill = static_cast<size_t>(ret);
-        std::memset(buf, 'A', fill);
-      }
-      return ret;
-    }
-    errno = err;
-    return -1;
+  if (auto act = aeronet::test::g_read_actions.pop(fd)) {
+    return aeronet::test::PlayReadAction(*act, buf, count, 'A');
   }
-  auto real = aeronet::test::ResolveRealRead();
+  static const auto real = aeronet::test::ResolveNext<ssize_t (*)(int, void*, size_t)>("read");
   return real(fd, buf, count);
 }
 
 // NOLINTNEXTLINE(readability-inconsistent-declaration-parameter-name)
 extern "C" __attribute__((no_sanitize("address"))) ssize_t write(int fd, const void* buf, size_t count) {
-  auto act = aeronet::test::g_write_actions.pop(fd);
-  if (act) {
-    auto [ret, err] = *act;
-    if (ret >= 0) {
-      // Real write(2) never returns more than 'count'. Clamp for caller invariants.
-      ret = std::min<ssize_t>(ret, static_cast<ssize_t>(count));
-      return ret;
-    }
-    errno = err;
-    return -1;
+  if (auto act = aeronet::test::g_write_actions.pop(fd)) {
+    return aeronet::test::PlayIoAction(*act, count);
   }
-  auto real = aeronet::test::ResolveRealWrite();
+  static const auto real = aeronet::test::ResolveNext<ssize_t (*)(int, const void*, size_t)>("write");
   return real(fd, buf, count);
 }
 
 // NOLINTNEXTLINE(readability-inconsistent-declaration-parameter-name)
 extern "C" __attribute__((no_sanitize("address"))) ssize_t writev(int fd, const struct iovec* iov, int iovcnt) {
-  auto act = aeronet::test::g_writev_actions.pop(fd);
-  if (act) {
-    auto [ret, err] = *act;
-    if (ret >= 0) {
-      // Real writev(2) never returns more than the sum of iov lengths.
-      std::size_t total = 0;
-      for (int idx = 0; idx < iovcnt; ++idx) {
-        total += iov[idx].iov_len;
-      }
-      ret = std::min<ssize_t>(ret, static_cast<ssize_t>(total));
-      return ret;
-    }
-    errno = err;
-    return -1;
+  if (auto act = aeronet::test::g_writev_actions.pop(fd)) {
+    return aeronet::test::PlayIoAction(*act, aeronet::test::IovecBytes(iov, static_cast<std::size_t>(iovcnt)));
   }
-  auto real = aeronet::test::ResolveRealWritev();
+  static const auto real = aeronet::test::ResolveNext<ssize_t (*)(int, const struct iovec*, int)>("writev");
   return real(fd, iov, iovcnt);
 }
 
@@ -1399,44 +1245,25 @@ extern "C" __attribute__((no_sanitize("address"))) ssize_t send(int sockfd, cons
     act = aeronet::test::g_writev_actions.pop(sockfd);
   }
   if (act) {
-    auto [ret, err] = *act;
-    if (ret >= 0) {
-      // Real send(2) never returns more than 'len'. Clamp for caller invariants.
-      return static_cast<ssize_t>(std::min<int64_t>(ret, static_cast<int64_t>(len)));
-    }
-    errno = err;
-    return -1;
+    return aeronet::test::PlayIoAction(*act, len);
   }
   if (aeronet::test::g_send_capture != nullptr) {
     aeronet::test::g_send_capture->emplace_back(static_cast<const char*>(buf), len);
     return static_cast<ssize_t>(len);
   }
-  auto real = aeronet::test::ResolveRealSend();
+  static const auto real = aeronet::test::ResolveNext<ssize_t (*)(int, const void*, size_t, int)>("send");
   return real(sockfd, buf, len, flags);
 }
 
 // NOLINTNEXTLINE
 extern "C" __attribute__((no_sanitize("address"))) ssize_t recv(int sockfd, void* buf, size_t len, int flags) {
-  char fill = 'R';
-  auto act = aeronet::test::g_recv_actions.pop(sockfd);
-  if (!act) {
-    act = aeronet::test::g_read_actions.pop(sockfd);
-    fill = 'A';
+  if (auto act = aeronet::test::g_recv_actions.pop(sockfd)) {
+    return aeronet::test::PlayReadAction(*act, buf, len, 'R');
   }
-  if (act) {
-    auto [ret, err] = *act;
-    if (ret >= 0) {
-      // Real recv(2) never returns more than 'len'. Clamp for caller invariants.
-      ret = std::min<int64_t>(ret, static_cast<int64_t>(len));
-      if (buf != nullptr && ret > 0) {
-        std::memset(buf, fill, static_cast<size_t>(ret));
-      }
-      return static_cast<ssize_t>(ret);
-    }
-    errno = err;
-    return -1;
+  if (auto act = aeronet::test::g_read_actions.pop(sockfd)) {
+    return aeronet::test::PlayReadAction(*act, buf, len, 'A');
   }
-  auto real = aeronet::test::ResolveRealRecv();
+  static const auto real = aeronet::test::ResolveNext<ssize_t (*)(int, void*, size_t, int)>("recv");
   return real(sockfd, buf, len, flags);
 }
 
@@ -1466,20 +1293,9 @@ extern "C" __attribute__((no_sanitize("address"))) ssize_t sendmsg(int fd, const
     act = aeronet::test::g_writev_actions.pop(fd);
   }
   if (act) {
-    auto [ret, err] = *act;
-    if (ret >= 0) {
-      // Real sendmsg(2) never returns more than the sum of iov lengths.
-      std::size_t total = 0;
-      for (std::size_t idx = 0; std::cmp_less(idx, msg->msg_iovlen); ++idx) {
-        total += msg->msg_iov[idx].iov_len;
-      }
-      ret = std::min<ssize_t>(ret, static_cast<ssize_t>(total));
-      return ret;
-    }
-    errno = err;
-    return -1;
+    return aeronet::test::PlayIoAction(*act, aeronet::test::MessageBytes(*msg));
   }
-  auto real = aeronet::test::ResolveRealSendmsg();
+  static const auto real = aeronet::test::ResolveNext<ssize_t (*)(int, const struct msghdr*, int)>("sendmsg");
   return real(fd, msg, flags);
 }
 
@@ -1489,16 +1305,10 @@ extern "C" __attribute__((no_sanitize("address"))) ssize_t sendmsg(int fd, const
 
 // NOLINTNEXTLINE
 extern "C" __attribute__((no_sanitize("address"))) int socket(int domain, int type, int protocol) {
-  auto act = aeronet::test::g_socket_actions.pop();
-  if (act) {
-    auto [ret, err] = *act;
-    if (ret >= 0) {
-      return ret;
-    }
-    errno = err;
-    return -1;
+  if (auto act = aeronet::test::g_socket_actions.pop()) {
+    return aeronet::test::PlayAction(*act);
   }
-  auto real = aeronet::test::ResolveRealSocket();
+  static const auto real = aeronet::test::ResolveNext<int (*)(int, int, int)>("socket");
   return real(domain, type, protocol);
 }
 
@@ -1510,132 +1320,85 @@ extern "C" __attribute__((no_sanitize("address"))) int setsockopt(int sockfd, in
     act = aeronet::test::g_setsockopt_actions.pop();
   }
   if (act) {
-    auto [ret, err] = *act;
-    if (ret >= 0) {
-      return ret;
-    }
-    errno = err;
-    return -1;
+    return aeronet::test::PlayAction(*act);
   }
-  auto real = aeronet::test::ResolveRealSetsockopt();
+  static const auto real = aeronet::test::ResolveNext<int (*)(int, int, int, const void*, socklen_t)>("setsockopt");
   return real(sockfd, level, optname, optval, optlen);
 }
 
 extern "C" __attribute__((no_sanitize("address"))) int bind(int sockfd, const struct sockaddr* addr,
                                                             // NOLINTNEXTLINE(misc-include-cleaner)
                                                             socklen_t addrlen) {
-  auto act = aeronet::test::g_bind_actions.pop();
-  if (act) {
-    auto [ret, err] = *act;
-    if (ret >= 0) {
-      return ret;
-    }
-    errno = err;
-    return -1;
+  if (auto act = aeronet::test::g_bind_actions.pop()) {
+    return aeronet::test::PlayAction(*act);
   }
-  auto real = aeronet::test::ResolveRealBind();
+  static const auto real = aeronet::test::ResolveNext<int (*)(int, const struct sockaddr*, socklen_t)>("bind");
   return real(sockfd, addr, addrlen);
 }
 
 // NOLINTNEXTLINE
 extern "C" __attribute__((no_sanitize("address"))) int listen(int sockfd, int backlog) {
-  auto act = aeronet::test::g_listen_actions.pop();
-  if (act) {
-    auto [ret, err] = *act;
-    if (ret >= 0) {
-      return ret;
-    }
-    errno = err;
-    return -1;
+  if (auto act = aeronet::test::g_listen_actions.pop()) {
+    return aeronet::test::PlayAction(*act);
   }
-  auto real = aeronet::test::ResolveRealListen();
+  static const auto real = aeronet::test::ResolveNext<int (*)(int, int)>("listen");
   return real(sockfd, backlog);
 }
 
-// NOLINTNEXTLINE
-extern "C" __attribute__((no_sanitize("address"))) int accept(int sockfd, struct sockaddr* addr, socklen_t* addrlen) {
-  auto act = aeronet::test::g_accept_actions.pop();
-  if (act) {
-    auto [ret, err] = *act;
-    if (ret >= 0) {
-      return ret;
-    }
-    errno = err;
-    return -1;
+namespace aeronet::test {
+// Record the connection 'fd' returned by the real accept() or accept4(), if any, and install the actions queued for it.
+// Returns 'fd'.
+inline int TrackAcceptedFd(int fd) {
+  if (fd < 0) {
+    return fd;
   }
-
-  auto real = aeronet::test::ResolveRealAccept();
-  const int fd = real(sockfd, addr, addrlen);
-  if (fd >= 0) {
-    aeronet::test::g_last_accepted_fd.store(fd, std::memory_order_release);
-    aeronet::test::g_accept_count.fetch_add(1, std::memory_order_acq_rel);
-    if (auto install = aeronet::test::g_on_accept_install_actions.pop()) {
-      if (!install->writeActions.empty()) {
-        aeronet::test::g_write_actions.setActions(fd, install->writeActions);
-      }
-      if (!install->writevActions.empty()) {
-        aeronet::test::g_writev_actions.setActions(fd, install->writevActions);
-      }
-#ifdef AERONET_WANT_SENDFILE_PREAD_OVERRIDES
-      if (!install->sendfileActions.empty()) {
-        aeronet::test::g_sendfile_actions.setActions(fd, install->sendfileActions);
-      }
-#endif
+  g_last_accepted_fd.store(fd, std::memory_order_release);
+  g_accept_count.fetch_add(1, std::memory_order_acq_rel);
+  if (auto install = g_on_accept_install_actions.pop()) {
+    if (!install->writeActions.empty()) {
+      g_write_actions.setActions(fd, std::move(install->writeActions));
     }
+    if (!install->writevActions.empty()) {
+      g_writev_actions.setActions(fd, std::move(install->writevActions));
+    }
+#ifdef AERONET_WANT_SENDFILE_PREAD_OVERRIDES
+    if (!install->sendfileActions.empty()) {
+      g_sendfile_actions.setActions(fd, std::move(install->sendfileActions));
+    }
+#endif
   }
   return fd;
+}
+}  // namespace aeronet::test
+
+// NOLINTNEXTLINE
+extern "C" __attribute__((no_sanitize("address"))) int accept(int sockfd, struct sockaddr* addr, socklen_t* addrlen) {
+  if (auto act = aeronet::test::g_accept_actions.pop()) {
+    return aeronet::test::PlayAction(*act);
+  }
+  static const auto real = aeronet::test::ResolveNext<int (*)(int, struct sockaddr*, socklen_t*)>("accept");
+  return aeronet::test::TrackAcceptedFd(real(sockfd, addr, addrlen));
 }
 
 #if AERONET_WANT_SYS_OVERRIDES
 // NOLINTNEXTLINE
 extern "C" __attribute__((no_sanitize("address"))) int accept4(int sockfd, struct sockaddr* addr, socklen_t* addrlen,
                                                                int flags) {
-  auto act = aeronet::test::g_accept_actions.pop();
-  if (act) {
-    auto [ret, err] = *act;
-    if (ret >= 0) {
-      return ret;
-    }
-    errno = err;
-    return -1;
+  if (auto act = aeronet::test::g_accept_actions.pop()) {
+    return aeronet::test::PlayAction(*act);
   }
-
-  auto real = aeronet::test::ResolveRealAccept4();
-  const int fd = real(sockfd, addr, addrlen, flags);
-  if (fd >= 0) {
-    aeronet::test::g_last_accepted_fd.store(fd, std::memory_order_release);
-    aeronet::test::g_accept_count.fetch_add(1, std::memory_order_acq_rel);
-    if (auto install = aeronet::test::g_on_accept_install_actions.pop()) {
-      if (!install->writeActions.empty()) {
-        aeronet::test::g_write_actions.setActions(fd, install->writeActions);
-      }
-      if (!install->writevActions.empty()) {
-        aeronet::test::g_writev_actions.setActions(fd, install->writevActions);
-      }
-#ifdef AERONET_WANT_SENDFILE_PREAD_OVERRIDES
-      if (!install->sendfileActions.empty()) {
-        aeronet::test::g_sendfile_actions.setActions(fd, install->sendfileActions);
-      }
-#endif
-    }
-  }
-  return fd;
+  static const auto real = aeronet::test::ResolveNext<int (*)(int, struct sockaddr*, socklen_t*, int)>("accept4");
+  return aeronet::test::TrackAcceptedFd(real(sockfd, addr, addrlen, flags));
 }
 #endif  // AERONET_WANT_SYS_OVERRIDES
 
 extern "C" __attribute__((no_sanitize("address"))) int connect(int sockfd, const struct sockaddr* addr,
                                                                // NOLINTNEXTLINE(misc-include-cleaner)
                                                                socklen_t addrlen) {
-  auto act = aeronet::test::g_connect_actions.pop();
-  if (act) {
-    auto [ret, err] = *act;
-    if (ret >= 0) {
-      return ret;
-    }
-    errno = err;
-    return -1;
+  if (auto act = aeronet::test::g_connect_actions.pop()) {
+    return aeronet::test::PlayAction(*act);
   }
-  auto real = aeronet::test::ResolveRealConnect();
+  static const auto real = aeronet::test::ResolveNext<int (*)(int, const struct sockaddr*, socklen_t)>("connect");
   aeronet::test::g_last_connect_fd.store(sockfd, std::memory_order_release);
   if (addr != nullptr && addr->sa_family == AF_INET) {
     sockaddr_in redirected{};
@@ -1688,60 +1451,42 @@ extern "C" __attribute__((no_sanitize("address"))) int getaddrinfo(const char* n
 extern "C" __attribute__((no_sanitize("address"))) int getsockname(int sockfd, struct sockaddr* addr,
                                                                    // NOLINTNEXTLINE(misc-include-cleaner)
                                                                    socklen_t* addrlen) {
-  auto act = aeronet::test::g_getsockname_actions.pop();
-  if (act) {
-    auto [ret, err] = *act;
-    if (ret >= 0) {
-      return ret;
-    }
-    errno = err;
-    return -1;
+  if (auto act = aeronet::test::g_getsockname_actions.pop()) {
+    return aeronet::test::PlayAction(*act);
   }
-  auto real = aeronet::test::ResolveRealGetsockname();
+  static const auto real = aeronet::test::ResolveNext<int (*)(int, struct sockaddr*, socklen_t*)>("getsockname");
   return real(sockfd, addr, addrlen);
 }
 
 extern "C" __attribute__((no_sanitize("address"))) int shutdown(int sockfd, int how) {
-  auto act = aeronet::test::g_shutdown_actions.pop();
-  if (act) {
-    auto [ret, err] = *act;
-    if (ret >= 0) {
-      return ret;
-    }
-    errno = err;
-    return -1;
+  if (auto act = aeronet::test::g_shutdown_actions.pop()) {
+    return aeronet::test::PlayAction(*act);
   }
-  auto real = aeronet::test::ResolveRealShutdown();
+  static const auto real = aeronet::test::ResolveNext<int (*)(int, int)>("shutdown");
   return real(sockfd, how);
 }
 
 #if AERONET_WANT_SYS_OVERRIDES
 // NOLINTNEXTLINE
 extern "C" __attribute__((no_sanitize("address"))) int epoll_ctl(int epfd, int op, int fd, struct epoll_event* event) {
+  // Only inject failures for ADD and MOD operations, each from its own queue, to allow the normal setup / teardown.
+  std::optional<aeronet::test::EpollCtlAction> act;
   if (op == EPOLL_CTL_ADD) {
-    // Allow tests to fail a specific ADD operation without impacting unrelated setup/teardown.
-    auto act = aeronet::test::g_epoll_ctl_add_actions.pop();
-    if (act && act->ret != 0) {
-      errno = act->err;
-      return -1;
-    }
-  }
-  // Only inject failures for MOD operations to allow normal ADD/DEL for setup/teardown
-  if (op == EPOLL_CTL_MOD) {
+    act = aeronet::test::g_epoll_ctl_add_actions.pop();
+  } else if (op == EPOLL_CTL_MOD) {
     // Check global persistent fail flag first
     if (aeronet::test::g_epoll_ctl_mod_fail.load(std::memory_order_acquire)) {
       aeronet::test::g_epoll_ctl_mod_fail_count.fetch_add(1, std::memory_order_relaxed);
       errno = aeronet::test::g_epoll_ctl_mod_fail_errno.load(std::memory_order_relaxed);
       return -1;
     }
-    // Otherwise check action queue for per-call failures
-    auto act = aeronet::test::g_epoll_ctl_actions.pop();
-    if (act && act->ret != 0) {
-      errno = act->err;
-      return -1;
-    }
+    act = aeronet::test::g_epoll_ctl_actions.pop();
   }
-  auto real = aeronet::test::ResolveRealEpollCtl();
+  if (act && act->ret != 0) {
+    errno = act->err;
+    return -1;
+  }
+  static const auto real = aeronet::test::ResolveNext<int (*)(int, int, int, struct epoll_event*)>("epoll_ctl");
   return real(epfd, op, fd, event);
 }
 
@@ -1752,42 +1497,25 @@ extern "C" __attribute__((no_sanitize("address"))) int epoll_create1(int flags) 
     errno = action->err;
     return -1;
   }
-  auto real = aeronet::test::ResolveRealEpollCreate1();
+  static const auto real = aeronet::test::ResolveNext<int (*)(int)>("epoll_create1");
   return real(flags);
 }
 
 // NOLINTNEXTLINE
 extern "C" __attribute__((no_sanitize("address"))) int epoll_wait(int epfd, struct epoll_event* events, int maxevents,
                                                                   int timeout) {
-  const std::thread::id hookedThread = aeronet::test::g_epoll_wait_thread.load(std::memory_order_acquire);
-  if (hookedThread != std::thread::id{} && hookedThread != std::this_thread::get_id()) {
-    return aeronet::test::ResolveRealEpollWait()(epfd, events, maxevents, timeout);
-  }
-  auto action = aeronet::test::g_epoll_wait_actions.pop();
-  const auto applyAction = [&](const aeronet::test::EpollWaitAction& act) -> int {
-    if (act.kind == aeronet::test::EpollWaitAction::Kind::Error) {
-      errno = act.err;
+  if (const auto action = aeronet::test::PopEpollWaitAction()) {
+    if (action->kind == aeronet::test::EpollWaitAction::Kind::Error) {
+      errno = action->err;
       return -1;
     }
-    const std::size_t limit = std::min(static_cast<std::size_t>(act.result), static_cast<std::size_t>(maxevents));
-    for (uint32_t i = 0; i < limit && i < act.events.size(); ++i) {
-      events[i] = act.events[i];
+    const std::size_t limit = std::min(static_cast<std::size_t>(action->result), static_cast<std::size_t>(maxevents));
+    for (uint32_t i = 0; i < limit && i < action->events.size(); ++i) {
+      events[i] = action->events[i];
     }
-    return act.result;
-  };
-
-  if (action) {
-    return applyAction(*action);
+    return action->result;
   }
-  {
-    std::unique_lock lock(aeronet::test::g_epoll_wait_default_action_mutex);
-    if (aeronet::test::g_epoll_wait_default_action) {
-      const auto defaultAction = *aeronet::test::g_epoll_wait_default_action;
-      lock.unlock();
-      return applyAction(defaultAction);
-    }
-  }
-  auto real = aeronet::test::ResolveRealEpollWait();
+  static const auto real = aeronet::test::ResolveNext<int (*)(int, struct epoll_event*, int, int)>("epoll_wait");
   return real(epfd, events, maxevents, timeout);
 }
 
@@ -1816,7 +1544,6 @@ inline void PushErrQueueNotification(int fd, ErrQueueNotification notification) 
 }  // namespace aeronet::test
 
 extern "C" __attribute__((no_sanitize("address"))) ssize_t recvmsg(int fd, struct msghdr* msg, int flags) {
-  using RecvmsgFn = ssize_t (*)(int, struct msghdr*, int);
   if ((flags & MSG_ERRQUEUE) != 0) {
     if (auto notification = ::aeronet::test::g_errqueue_notifications.pop(fd)) {
       if (!notification->controlMessage ||
@@ -1842,20 +1569,12 @@ extern "C" __attribute__((no_sanitize("address"))) ssize_t recvmsg(int fd, struc
     }
   }
   if (auto act = ::aeronet::test::g_recvmsg_actions.pop(fd)) {
-    auto [ret, err] = *act;
-    if (ret >= 0) {
-      if (msg != nullptr) {
-        msg->msg_controllen = 0;
-      }
-      return ret;
+    if (act->first >= 0) {
+      msg->msg_controllen = 0;
     }
-    errno = err;
-    return -1;
+    return ::aeronet::test::PlayIoAction(*act, ::aeronet::test::MessageBytes(*msg));
   }
-  static RecvmsgFn real = nullptr;
-  if (real == nullptr) {
-    real = ::aeronet::test::ResolveNext<RecvmsgFn>("recvmsg");
-  }
+  static const auto real = aeronet::test::ResolveNext<ssize_t (*)(int, struct msghdr*, int)>("recvmsg");
   return real(fd, msg, flags);
 }
 #endif  // AERONET_WANT_SYS_OVERRIDES
@@ -1869,14 +1588,6 @@ extern "C" __attribute__((no_sanitize("address"))) ssize_t recvmsg(int fd, struc
 #include <cerrno>
 
 namespace aeronet::test {
-using GetrandomFn = ssize_t (*)(void*, size_t, unsigned int);
-
-inline GetrandomFn ResolveRealGetrandom() {
-  // Thread-safe initialization: the hooks are called from the server event loops and the test threads.
-  static const GetrandomFn fn = aeronet::test::ResolveNext<GetrandomFn>("getrandom");
-  return fn;
-}
-
 // Actions of the next getrandom() calls: a return value >= 0 limits the bytes written by the real getrandom() (a short
 // read), -1 fails with the errno.
 inline ActionQueue<IoAction> g_getrandom_actions;
@@ -1892,6 +1603,7 @@ extern "C" __attribute__((no_sanitize("address"))) ssize_t getrandom(void* buf, 
     }
     buflen = std::min(buflen, static_cast<size_t>(ret));
   }
-  return aeronet::test::ResolveRealGetrandom()(buf, buflen, flags);
+  static const auto real = aeronet::test::ResolveNext<ssize_t (*)(void*, size_t, unsigned int)>("getrandom");
+  return real(buf, buflen, flags);
 }
 #endif  // AERONET_WANT_GETRANDOM_OVERRIDES && AERONET_LINUX

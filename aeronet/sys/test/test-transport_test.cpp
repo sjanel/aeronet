@@ -2,14 +2,19 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <string_view>
 
+#include "aeronet/fault-injecting-transport.hpp"
 #include "aeronet/fault-policy.hpp"
 #include "aeronet/test-pipe.hpp"
 #include "aeronet/transport-result.hpp"
+#include "aeronet/transport.hpp"
 #include "aeronet/vector.hpp"
 
 namespace aeronet::test {
@@ -445,6 +450,172 @@ TEST(TestTransport, PartialReadsWithEagainCombined) {
   assembled.append(buf, result.bytesProcessed);
 
   EXPECT_EQ(assembled, "abcdefghij");
+}
+
+// The sizes of the reads, then of the writes, of 'nbBytes' bytes each through 'transport', connected to 'pipe'.
+template <typename TransportT>
+vector<std::size_t> PartialSizes(TransportT& transport, TestPipe& pipe, std::size_t nbBytes) {
+  const std::string data(nbBytes, 'x');
+  std::string buf(nbBytes, '\0');
+  vector<std::size_t> sizes;
+  pipe.pushToServer(data);
+  TransportResult result;
+  do {
+    result = transport.read(buf.data(), buf.size());
+    sizes.push_back(result.bytesProcessed);
+  } while (result.bytesProcessed != 0 && transport.totalBytesRead() < nbBytes);
+  do {
+    result = transport.write(std::string_view(data).substr(transport.totalBytesWritten()));
+    sizes.push_back(result.bytesProcessed);
+  } while (result.bytesProcessed != 0 && transport.totalBytesWritten() < nbBytes);
+  EXPECT_EQ(transport.totalBytesRead(), nbBytes);
+  EXPECT_EQ(pipe.pullFromServer(), data);
+  return sizes;
+}
+
+// Both transports give the same sizes for a seed, reads and writes included, and other ones for another seed.
+TEST(TestTransport, SeededPartialSizes) {
+  static constexpr std::size_t kNbBytes = 1000;
+  FaultPolicy policy;
+  policy.maxBytesPerRead = 9;
+  policy.maxBytesPerWrite = 9;
+
+  vector<std::size_t> previousSizes;
+  for (const uint64_t seed : {1U, 2U}) {
+    policy.seed = seed;
+
+    TestPipe pipe;
+    TestTransport transport(pipe, policy);
+    const vector<std::size_t> sizes = PartialSizes(transport, pipe, kNbBytes);
+
+    TestPipe decoratedPipe;
+    FaultInjectingTransport decorator(Transport(std::make_unique<TestTransport>(decoratedPipe)), policy);
+    EXPECT_EQ(PartialSizes(decorator, decoratedPipe, kNbBytes), sizes);
+
+    for (std::size_t expected = 1; expected <= 9U; ++expected) {
+      EXPECT_TRUE(std::ranges::contains(sizes, expected)) << expected;
+    }
+    EXPECT_LE(std::ranges::max(sizes), 9U);
+    EXPECT_NE(sizes, previousSizes);
+    previousSizes = sizes;
+  }
+}
+
+// --- FaultInjectingTransport: the same policy, around another transport ---
+
+class FaultInjectingTransportTest : public ::testing::Test {
+ protected:
+  // Reads at most 'len' bytes, that must be 'expected'.
+  void expectRead(std::size_t len, std::string_view expected) {
+    char buf[64];
+    ASSERT_LE(len, sizeof(buf));
+    const TransportResult result = transport.read(buf, len);
+    EXPECT_EQ(result.want, TransportHint::None);
+    EXPECT_EQ(std::string_view(buf, result.bytesProcessed), expected);
+  }
+
+  void expectReadFault(TransportHint expected) {
+    char buf[64];
+    const TransportResult result = transport.read(buf, sizeof(buf));
+    EXPECT_EQ(result.bytesProcessed, 0U);
+    EXPECT_EQ(result.want, expected);
+  }
+
+  void expectWrite(std::string_view data, std::size_t nbWritten, TransportHint want = TransportHint::None) {
+    const TransportResult result = transport.write(data);
+    EXPECT_EQ(result.bytesProcessed, nbWritten);
+    EXPECT_EQ(result.want, want);
+  }
+
+  TestPipe pipe;
+  FaultInjectingTransport backend{Transport(std::make_unique<TestTransport>(pipe)), FaultPolicy{}};
+  Transport transport{Transport::Borrow(backend)};
+};
+
+TEST_F(FaultInjectingTransportTest, NoFault) {
+  EXPECT_TRUE(transport.handshakeDone());
+  EXPECT_FALSE(transport.hasPendingReadData());
+  pipe.pushToServer("hello");
+  EXPECT_TRUE(transport.hasPendingReadData());
+  expectRead(64, "hello");
+  expectReadFault(TransportHint::ReadReady);  // the inner transport would block
+  expectWrite("response", 8U);
+  EXPECT_EQ(pipe.pullFromServer(), "response");
+
+  EXPECT_EQ(backend.totalBytesRead(), 5U);
+  EXPECT_EQ(backend.totalBytesWritten(), 8U);
+  EXPECT_EQ(backend.readCallCount(), 2U);
+  EXPECT_EQ(backend.writeCallCount(), 1U);
+}
+
+TEST_F(FaultInjectingTransportTest, PartialSizesThenReset) {
+  backend.faultPolicy() = {
+      .maxBytesPerRead = 3,
+      .maxBytesPerWrite = 4,
+      .resetAfterTotalBytesRead = 5,
+      .resetAfterTotalBytesWritten = 6,
+  };
+  pipe.pushToServer("0123456789");
+  expectRead(2, "01");
+  expectRead(64, "234");
+  expectReadFault(TransportHint::Error);
+
+  expectWrite("abcdef", 4U);
+  expectWrite("efgh", 2U);
+  expectWrite("gh", 0U, TransportHint::Error);
+  EXPECT_EQ(pipe.pullFromServer(), "abcdef");
+}
+
+TEST_F(FaultInjectingTransportTest, PeriodicEagainAndOneShotResets) {
+  backend.faultPolicy() = {.eagainAfterEveryNReads = 2, .eagainAfterEveryNWrites = 3};
+  pipe.pushToServer("0123");
+  expectRead(1, "0");
+  expectReadFault(TransportHint::ReadReady);
+  expectRead(1, "1");
+
+  expectWrite("a", 1U);
+  expectWrite("b", 1U);
+  expectWrite("c", 0U, TransportHint::WriteReady);
+  expectWrite("c", 1U);
+
+  backend.faultPolicy() = {.resetOnNextRead = true, .resetOnNextWrite = true};
+  expectReadFault(TransportHint::Error);
+  expectRead(64, "23");
+  expectWrite("d", 0U, TransportHint::Error);
+  expectWrite("d", 1U);
+  EXPECT_EQ(pipe.pullFromServer(), "abcd");
+}
+
+// The policy applies to each buffer of a scatter write, that stops at the first partial one.
+TEST_F(FaultInjectingTransportTest, ScatterWrite) {
+  backend.faultPolicy().maxBytesPerWrite = 4;
+  TransportResult result = transport.write("abc", "defghi");
+  EXPECT_EQ(result.bytesProcessed, 7U);
+  EXPECT_EQ(result.want, TransportHint::None);
+
+  result = transport.write("hijkl", "mno");
+  EXPECT_EQ(result.bytesProcessed, 4U);
+  EXPECT_EQ(result.want, TransportHint::None);
+
+  backend.faultPolicy() = {.eagainAfterEveryNWrites = 5};
+  result = transport.write("l", "mno");  // calls 4 and 5
+  EXPECT_EQ(result.bytesProcessed, 1U);
+  EXPECT_EQ(result.want, TransportHint::WriteReady);
+  EXPECT_EQ(pipe.pullFromServer(), "abcdefghijkl");
+}
+
+TEST_F(FaultInjectingTransportTest, ReadAheadReportsTheEndAfterTheData) {
+  backend.faultPolicy().readAhead = true;
+  pipe.pushToServer("abcdef");
+  pipe.closeClientEnd();
+
+  expectRead(4, "abcd");
+  EXPECT_EQ(pipe.serverReadAvailable(), 0U);
+  EXPECT_TRUE(transport.hasPendingReadData());
+  expectRead(4, "ef");
+  EXPECT_TRUE(transport.hasPendingReadData());  // the EOF, read ahead too
+  expectReadFault(TransportHint::None);
+  EXPECT_FALSE(transport.hasPendingReadData());
 }
 
 TEST(TestTransport, WriteAfterClientCloseReturnsError) {

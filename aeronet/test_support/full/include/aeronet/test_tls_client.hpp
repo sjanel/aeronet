@@ -11,6 +11,7 @@
 #include <string_view>
 #include <utility>
 
+#include "aeronet/chrono-lite.hpp"
 #include "aeronet/http-header.hpp"
 #include "aeronet/test_util.hpp"
 #include "aeronet/vector.hpp"
@@ -99,8 +100,24 @@ class TlsClient {
 
   void init();
 
-  void loadClientCertKey(SSL_CTX* ctx);
-  void loadTrustedServerCert(SSL_CTX* ctx);
+  // The context of the options, null if its allocation fails.
+  [[nodiscard]] SSL_CTXUniquePtr createContext() const;
+  void loadClientCertKey(SSL_CTX* ctx) const;
+  void loadTrustedServerCert(SSL_CTX* ctx) const;
+
+  // The SSL object of the connected socket, ready for the handshake.
+  [[nodiscard]] SSLUniquePtr createSsl() const;
+
+  // Performs the handshake on the non-blocking socket. Returns false on error or timeout.
+  [[nodiscard]] bool handshake();
+
+  // Wait until SSL_write is worth a retry after an SSL_ERROR_WANT_READ, or an SSL_ERROR_WANT_WRITE (for a short time
+  // only: the caller retries until 'deadline'). Return false on timeout.
+  [[nodiscard]] bool waitWriteWantingRead();
+  [[nodiscard]] bool waitWriteWantingWrite(std::chrono::steady_clock::time_point deadline);
+
+  // Moves all the data available for reading into _drainedDuringWrite.
+  void drainDuringWrite();
 
   // Waits until the socket is ready for what an SSL call failed with 'sslError' needs: SSL_ERROR_WANT_READ or
   // SSL_ERROR_WANT_WRITE. Returns false on timeout.
@@ -110,11 +127,11 @@ class TlsClient {
   Options _opts;
   bool _handshakeOk{false};
   std::string _negotiatedAlpn;
+  // Bytes SSL_read'd while waiting for POLLOUT in writeAll; see drainedDuringWrite().
   std::string _drainedDuringWrite;
   aeronet::test::ClientConnection _cnx;
   // Initialize with valid deleter function pointers so default-constructed state is safe.
   SSL_CTXUniquePtr _ctx{nullptr, ::SSL_CTX_free};
   SSLUniquePtr _ssl{nullptr, ::SSL_free};
-  // Bytes SSL_read'd while waiting for POLLOUT in writeAll; see drainedDuringWrite().
 };
 }  // namespace aeronet::test
