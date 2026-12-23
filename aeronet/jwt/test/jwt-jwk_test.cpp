@@ -1,5 +1,9 @@
 #include <gtest/gtest.h>
+#include <openssl/err.h>
 
+#include <cstddef>
+#include <cstdlib>
+#include <new>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -10,6 +14,7 @@
 #include "aeronet/jwt-error.hpp"
 #include "aeronet/jwt-key.hpp"
 #include "aeronet/jwt.hpp"
+#include "aeronet/sys-test-support.hpp"
 #include "jwt-test-keys.hpp"
 
 namespace aeronet {
@@ -40,6 +45,66 @@ TEST(JwtKey, SelfMoveAssignmentOperatorDoesNothing) {
   EXPECT_EQ(&key, &ref);
   EXPECT_TRUE(key.valid());
 }
+
+// The leak detector of ASAN checks that the replaced asymmetric key is freed.
+TEST(JwtKey, MoveAssignmentReplacesAsymmetricKey) {
+  test::TestKey rsa = test::GenerateRsa();
+  test::TestKey ec = test::GenerateEc("P-256");
+  test::TestKey ed = test::GenerateEd25519();
+  std::string token = Jwt::encode(R"({"sub":"x"})", JwtKey::FromPem(ed.privatePem), JwtAlgorithm::EdDSA);
+
+  JwtKey key = JwtKey::FromPem(rsa.privatePem);
+  ASSERT_TRUE(key.valid());
+  key = JwtKey::FromJwk(ec.jwk);
+  ASSERT_TRUE(key.valid());
+  key = JwtKey::FromJwk(ed.jwk);
+  JwtError err = JwtError::None;
+  EXPECT_TRUE(Jwt::tryDecode(token, key, NoTemporal(), err).valid()) << ToString(err);
+
+  // By a key without EVP_PKEY.
+  key = JwtKey::Hmac("secret");
+  EXPECT_TRUE(key.valid());
+  EXPECT_FALSE(Jwt::tryDecode(token, key, NoTemporal(), err).valid());
+  EXPECT_EQ(err, JwtError::KeyMismatch);
+}
+
+#if AERONET_WANT_MALLOC_OVERRIDES
+// glibc without sanitizer: the next allocation of the same size gets the block just freed, with its first 16 bytes
+// overwritten.
+namespace {
+constexpr std::string_view kScrubbedSecret = "0123456789abcdefSECRET-0123456789-abcdefghijklmnopqrstuvwxyz-END";
+
+bool LastFreedBlockHoldsSecret() {
+  // Through a volatile pointer, for the compiler not to assume that the content is indeterminate.
+  void* (*volatile allocate)(std::size_t) = &std::malloc;
+  void* pBlock = allocate(kScrubbedSecret.size());
+  const bool ret = std::string_view(static_cast<const char*>(pBlock), kScrubbedSecret.size())
+                       .contains(kScrubbedSecret.substr(16, 32));
+  std::free(pBlock);
+  return ret;
+}
+}  // namespace
+
+TEST(JwtKey, MoveAssignmentScrubsHmacSecret) {
+  JwtKey key = JwtKey::Hmac(kScrubbedSecret);
+  key = JwtKey();
+  EXPECT_FALSE(LastFreedBlockHoldsSecret());
+}
+
+TEST(JwtKey, DestructorScrubsHmacSecret) {
+  {
+    const JwtKey key = JwtKey::Hmac(kScrubbedSecret);
+  }
+  EXPECT_FALSE(LastFreedBlockHoldsSecret());
+}
+
+TEST(JwtKey, InvalidOctJwkScrubsDecodedPart) {
+  std::string jwk = OctJwk("k1", kScrubbedSecret);
+  jwk[jwk.size() - 3] = '@';  // last character of "k"
+  EXPECT_FALSE(JwtKey::FromJwk(jwk).valid());
+  EXPECT_FALSE(LastFreedBlockHoldsSecret());
+}
+#endif
 
 TEST(Jwk, OctRoundTrip) {
   const std::string_view secret = "shared-hmac-secret-material";
@@ -104,6 +169,37 @@ TEST(Jwk, FactoryErrorsReturnInvalid) {
   // OKP with a raw public key of the wrong length for Ed25519.
   EXPECT_FALSE(JwtKey::FromJwk(R"({"kty":"OKP","crv":"Ed25519","x":"AA"})").valid());
 }
+
+#if AERONET_WANT_MALLOC_OVERRIDES
+TEST(Jwk, EveryAllocationFailureOfAPublicKeyIsReported) {
+  for (const test::TestKey& testKey : {test::GenerateRsa(), test::GenerateEc("P-256")}) {
+    // Lazy global initialization of OpenSSL (it would stay failed for the whole process).
+    ASSERT_TRUE(JwtKey::FromJwk(testKey.jwk).valid());
+
+    // Fails the first allocation, then the second one, and so on until the key is built without failure.
+    int nbInvalidKeys = 0;
+    for (int nbSuccessfulAllocs = 0;; ++nbSuccessfulAllocs) {
+      test::FailNextMalloc(nbSuccessfulAllocs, 1);
+      bool valid = false;
+      bool thrown = false;
+      try {
+        valid = JwtKey::FromJwk(testKey.jwk).valid();
+      } catch (const std::bad_alloc&) {
+        thrown = true;  // a buffer of aeronet
+      }
+      const bool failureInjected = __atomic_load_n(&test::g_malloc_failure_counter, __ATOMIC_RELAXED) == 0;
+      test::ResetToSysMalloc();
+      ASSERT_EQ(::ERR_peek_error(), 0U) << nbSuccessfulAllocs;
+      if (!failureInjected) {
+        EXPECT_TRUE(valid);
+        break;
+      }
+      nbInvalidKeys += static_cast<int>(!valid && !thrown);
+    }
+    EXPECT_GT(nbInvalidKeys, 0);
+  }
+}
+#endif
 
 TEST(Jwks, ParseFindAndSize) {
   std::string doc = std::string(R"({"keys":[)") + OctJwk("k1", "secret-one") + "," + OctJwk("k2", "secret-two") +

@@ -58,5 +58,6 @@ AeronetAddUnitTest(
     test/jwt-jwk_test.cpp
     LIBRARIES
     aeronet_jwt
+    aeronet_basic_test_support
     OpenSSL::Crypto
 )

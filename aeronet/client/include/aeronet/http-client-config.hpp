@@ -259,11 +259,7 @@ class HttpClientConfig {
   template <std::ranges::input_range R = std::initializer_list<http::HeaderView>>
     requires std::convertible_to<std::ranges::range_reference_t<R>, http::HeaderView>
   HttpClientConfig& withGlobalHeaders(R&& headers) {
-    globalHeaders.clear();
-    for (auto&& header : headers) {
-      http::HeaderView headerView(header);
-      globalHeaders.appendAsHttp1Header(headerView.name, headerView.value);
-    }
+    AssignHttp1Headers(globalHeaders, headers);
     return *this;
   }
 

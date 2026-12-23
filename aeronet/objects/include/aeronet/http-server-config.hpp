@@ -533,10 +533,7 @@ struct HttpServerConfig {
   template <std::ranges::input_range R = std::initializer_list<std::string_view>>
     requires std::convertible_to<std::ranges::range_reference_t<R>, std::string_view>
   HttpServerConfig& withConnectAllowlist(R&& protos) {
-    connectAllowlist.clear();
-    for (auto&& proto : protos) {
-      connectAllowlist.append(std::string_view(proto));
-    }
+    connectAllowlist.assign(protos);
     return *this;
   }
 
@@ -642,11 +639,7 @@ struct HttpServerConfig {
   template <std::ranges::input_range R = std::initializer_list<http::HeaderView>>
     requires std::convertible_to<std::ranges::range_reference_t<R>, http::HeaderView>
   HttpServerConfig& withGlobalHeaders(R&& headers) {
-    globalHeaders.clear();
-    for (auto&& header : headers) {
-      http::HeaderView headerView(header);
-      globalHeaders.appendAsHttp1Header(headerView.name, headerView.value);
-    }
+    AssignHttp1Headers(globalHeaders, headers);
     return *this;
   }
 

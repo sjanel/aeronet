@@ -1,6 +1,7 @@
 #include "aeronet/tls-config.hpp"
 
 #include <algorithm>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 
@@ -20,6 +21,108 @@ auto NormalizeHostname(std::string_view host) {
   return normalized;
 }
 
+void ValidateKtlsMode(TLSConfig::KtlsMode ktlsMode) {
+  switch (ktlsMode) {
+    case TLSConfig::KtlsMode::Disabled:
+      [[fallthrough]];
+    case TLSConfig::KtlsMode::Opportunistic:
+      [[fallthrough]];
+    case TLSConfig::KtlsMode::Enabled:
+      [[fallthrough]];
+    case TLSConfig::KtlsMode::Required:
+      break;
+    default:
+      throw std::invalid_argument("Invalid kTLS mode");
+  }
+}
+
+// A certificate and a key are required, either as files or as in-memory PEM.
+void ValidateCertificateAndKey(const TLSConfig& config) {
+  if ((!config.certFile().empty() || !config.keyFile().empty()) &&
+      (!config.certPem().empty() || !config.keyPem().empty())) {
+    throw std::invalid_argument("TLS certificate and key must be given either as files or as in-memory PEM, not both");
+  }
+  if (config.certFile().empty() && config.certPem().empty()) {
+    throw std::invalid_argument("TLS configured: certificate missing");
+  }
+  if (config.keyFile().empty() && config.keyPem().empty()) {
+    throw std::invalid_argument("TLS configured: private key missing");
+  }
+}
+
+// An unset bound is valid. errorMessage names the bound.
+void ValidateVersionBound(TLSConfig::Version version, const char* errorMessage) {
+  if (version == TLSConfig::Version{} || version == TLSConfig::TLS_1_2 || version == TLSConfig::TLS_1_3) {
+    return;
+  }
+  char buf[TLSConfig::Version::kStrLen];
+  version.writeFull(buf);
+  log::critical("{} '{}', allowed: TLS1.2, TLS1.3", errorMessage, std::string_view(buf, sizeof(buf)));
+  throw std::invalid_argument(errorMessage);
+}
+
+void ValidateProtocolVersionsAndCiphers(const TLSConfig& config) {
+  ValidateVersionBound(config.minVersion, "Unsupported tls minVersion");
+  ValidateVersionBound(config.maxVersion, "Unsupported tls maxVersion");
+  // An unset minimum is TLS 1.2.
+  const TLSConfig::Version minVersion =
+      config.minVersion == TLSConfig::Version{} ? TLSConfig::TLS_1_2 : config.minVersion;
+  if (config.maxVersion != TLSConfig::Version{} && config.maxVersion < minVersion) {
+    throw std::invalid_argument("TLS maxVersion is lower than minVersion: no protocol version would be allowed");
+  }
+  if (config.cipherPolicy != TLSConfig::CipherPolicy::Default && !config.cipherList().empty()) {
+    throw std::invalid_argument("TLS cipherList cannot be combined with a cipherPolicy other than Default");
+  }
+}
+
+void ValidateAlpnProtocols(const TLSConfig& config) {
+  const auto alpnProtocols = config.alpnProtocols();
+  if (config.alpnMustMatch && alpnProtocols.empty()) {
+    throw std::invalid_argument("alpnMustMatch is true but alpnProtocols is empty");
+  }
+  for (const std::string_view proto : alpnProtocols) {
+    if (proto.empty()) {
+      throw std::invalid_argument("ALPN protocol entries must be non-empty");
+    }
+    if (proto.size() > TLSConfig::kMaxAlpnProtocolLength) {
+      throw std::invalid_argument("ALPN protocol entry exceeds maximum length");
+    }
+    // "h2c" names HTTP/2 over cleartext TCP: a server must not select it through ALPN (RFC 9113 §3.2).
+    if (proto == "h2c") {
+      throw std::invalid_argument(R"(ALPN protocol "h2c" cannot be negotiated over TLS, use "h2")");
+    }
+  }
+}
+
+void ValidateSessionTickets(const TLSConfig& config) {
+  if (config.sessionTickets.maxKeys == 0) {
+    throw std::invalid_argument("Session ticket maxKeys must be greater than zero");
+  }
+  if (!config.sessionTickets.enabled && !config.sessionTicketKeys().empty()) {
+    throw std::invalid_argument("Session ticket keys configured but tickets disabled");
+  }
+}
+
+void ValidateRevocationChecks(const TLSConfig& config) {
+  if ((!config.crlFile().empty() || config.revocationCallback != nullptr) && !config.requestClientCert) {
+    throw std::invalid_argument("TLS client-certificate revocation checks require client certificate verification");
+  }
+  if (config.crlCheckAll && config.crlFile().empty()) {
+    throw std::invalid_argument("crlCheckAll is true but no CRL file is configured");
+  }
+}
+
+void ValidateSniCertificates(std::span<const TLSConfig::SniCertificate> sniCertificates) {
+  for (auto it = sniCertificates.begin(); it != sniCertificates.end(); ++it) {
+    // Patterns are normalized (lowercase): the first match would always shadow a duplicate.
+    if (std::ranges::any_of(it + 1, sniCertificates.end(), [it](const TLSConfig::SniCertificate& other) {
+          return other.pattern() == it->pattern();
+        })) {
+      throw std::invalid_argument("Duplicate SNI certificate pattern");
+    }
+  }
+}
+
 }  // namespace
 
 void TLSConfig::StaticTicketKeys::scrub() noexcept {
@@ -33,29 +136,8 @@ void TLSConfig::validate() {
     return;
   }
 
-  switch (ktlsMode) {
-    case KtlsMode::Disabled:
-      [[fallthrough]];
-    case KtlsMode::Opportunistic:
-      [[fallthrough]];
-    case KtlsMode::Enabled:
-      [[fallthrough]];
-    case KtlsMode::Required:
-      break;
-    default:
-      throw std::invalid_argument("Invalid kTLS mode");
-  }
-
-  // If TLS config is present we require a cert and a key supplied (either file or in-memory PEM)
-  if ((!certFile().empty() || !keyFile().empty()) && (!certPem().empty() || !keyPem().empty())) {
-    throw std::invalid_argument("TLS certificate and key must be given either as files or as in-memory PEM, not both");
-  }
-  if (certFile().empty() && certPem().empty()) {
-    throw std::invalid_argument("TLS configured: certificate missing");
-  }
-  if (keyFile().empty() && keyPem().empty()) {
-    throw std::invalid_argument("TLS configured: private key missing");
-  }
+  ValidateKtlsMode(ktlsMode);
+  ValidateCertificateAndKey(*this);
 
   // requireClientCert implies requestClientCert: enforcing mTLS is meaningless unless the server
   // actually asks for a certificate during the handshake. Normalize here so every config path
@@ -65,33 +147,14 @@ void TLSConfig::validate() {
   // certificate-less clients through.
   if (requireClientCert) {
     requestClientCert = true;
+    if (trustedClientCertsPem().empty()) {
+      // Policy: require at least one trusted client cert when enforcing mTLS
+      throw std::invalid_argument("requireClientCert=true but no trustedClientCertsPem configured");
+    }
   }
 
-  if (requireClientCert && trustedClientCertsPem().empty()) {
-    // Policy: require at least one trusted client cert when enforcing mTLS
-    throw std::invalid_argument("requireClientCert=true but no trustedClientCertsPem configured");
-  }
+  ValidateProtocolVersionsAndCiphers(*this);
 
-  // Validate min/max version allowed tokens (if set)
-  if (minVersion != Version{} && minVersion != TLS_1_2 && minVersion != TLS_1_3) {
-    char buf[Version::kStrLen];
-    minVersion.writeFull(buf);
-    log::critical("Unsupported tls minVersion '{}', allowed: TLS1.2, TLS1.3", std::string_view(buf, sizeof(buf)));
-    throw std::invalid_argument("Unsupported tls minVersion");
-  }
-  if (maxVersion != Version{} && maxVersion != TLS_1_2 && maxVersion != TLS_1_3) {
-    char buf[Version::kStrLen];
-    maxVersion.writeFull(buf);
-    log::critical("Unsupported tls maxVersion '{}', allowed: TLS1.2, TLS1.3", std::string_view(buf, sizeof(buf)));
-    throw std::invalid_argument("Unsupported tls maxVersion");
-  }
-  // An unset minimum is TLS 1.2.
-  if (maxVersion != Version{} && maxVersion < (minVersion == Version{} ? TLS_1_2 : minVersion)) {
-    throw std::invalid_argument("TLS maxVersion is lower than minVersion: no protocol version would be allowed");
-  }
-  if (cipherPolicy != CipherPolicy::Default && !cipherList().empty()) {
-    throw std::invalid_argument("TLS cipherList cannot be combined with a cipherPolicy other than Default");
-  }
   // max() disables it.
   if (handshakeTimeout.count() <= 0) {
     throw std::invalid_argument("TLS handshakeTimeout must be positive");
@@ -101,48 +164,19 @@ void TLSConfig::validate() {
     throw std::invalid_argument("TLS maxConcurrentHandshakes must be positive");
   }
 
-  auto alpnProtocols = this->alpnProtocols();
-  if (alpnMustMatch && alpnProtocols.empty()) {
-    throw std::invalid_argument("alpnMustMatch is true but alpnProtocols is empty");
-  }
+  ValidateAlpnProtocols(*this);
+  ValidateSessionTickets(*this);
 
-  if (std::ranges::any_of(alpnProtocols, [](std::string_view proto) { return proto.empty(); })) {
-    throw std::invalid_argument("ALPN protocol entries must be non-empty");
-  }
-  if (std::ranges::any_of(alpnProtocols,
-                          [](std::string_view proto) { return proto.size() > kMaxAlpnProtocolLength; })) {
-    throw std::invalid_argument("ALPN protocol entry exceeds maximum length");
-  }
-  // "h2c" names HTTP/2 over cleartext TCP: a server must not select it through ALPN (RFC 9113 §3.2).
-  if (std::ranges::any_of(alpnProtocols, [](std::string_view proto) { return proto == "h2c"; })) {
-    throw std::invalid_argument(R"(ALPN protocol "h2c" cannot be negotiated over TLS, use "h2")");
-  }
-
-  if (sessionTickets.maxKeys == 0) {
-    throw std::invalid_argument("Session ticket maxKeys must be greater than zero");
-  }
-  if (!sessionTickets.enabled && !_staticTicketKeys.keys.empty()) {
-    throw std::invalid_argument("Session ticket keys configured but tickets disabled");
-  }
   if (idleBufferReleaseDelay < std::chrono::milliseconds{0}) {
     throw std::invalid_argument("TLS idleBufferReleaseDelay must be greater than or equal to 0");
   }
   if (handshakeRateLimitPerSecond == 0 && handshakeRateLimitBurst != 0) {
     throw std::invalid_argument("TLS handshake rate limit burst set but rate is zero");
   }
-  if ((!crlFile().empty() || revocationCallback != nullptr) && !requestClientCert && !requireClientCert) {
-    throw std::invalid_argument("TLS client-certificate revocation checks require client certificate verification");
-  }
-  if (crlCheckAll && crlFile().empty()) {
-    throw std::invalid_argument("crlCheckAll is true but no CRL file is configured");
-  }
-  for (auto it = _sniCertificates.begin(); it != _sniCertificates.end(); ++it) {
-    // Patterns are normalized (lowercase): the first match would always shadow a duplicate.
-    if (std::ranges::any_of(it + 1, _sniCertificates.end(),
-                            [it](const SniCertificate& other) { return other.pattern() == it->pattern(); })) {
-      throw std::invalid_argument("Duplicate SNI certificate pattern");
-    }
-  }
+
+  ValidateRevocationChecks(*this);
+  ValidateSniCertificates(_sniCertificates);
+
 #ifdef NDEBUG
   if (!keyLogFile().empty()) {
     throw std::invalid_argument("TLS key logging is available only in debug builds");

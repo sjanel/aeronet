@@ -96,6 +96,8 @@ All notable changes to aeronet are documented in this file.
 - **A very long `sessionTickets.lifetime` no longer overflows**: from 292 years (68 on Windows), the ticket keys could be rotated at each ticket, or all the handshakes fail, depending on the OpenSSL version. `std::chrono::seconds::max()` never rotates the keys. See [Session tickets](protocols/tls.md#session-tickets).
 - **A WebSocket client `retry.maxDelay` or a telemetry `exportInterval` over 292 years no longer overflows**, `std::chrono::milliseconds::max()` included: any session restarted the reconnection attempts, so `maxAttempts` never stopped them, and each flush exported the ended spans. See [Reconnection](protocols/websocket-client.md#reconnection).
 - **JWT: a token that fails to decode returns no claims**: `tryDecode()` left the issuer, subject, audiences and dates of an expired token, for instance, in the invalid `DecodedJwt`. See [Error model](modules/jwt.md#error-model).
+- **JWT: assigning over an RSA, EC or Ed25519 `JwtKey` no longer leaks the previous key**, when an application rotates a key held in a member for instance.
+- **JWT: a `JwtKey` overwrites its copy of an HMAC secret before releasing it**: the secret stayed readable in freed memory. See [Security posture](modules/jwt.md#security-posture).
 - **A `close()` interrupted by a signal is no longer retried**: Linux and macOS release the file descriptor before reporting `EINTR`, so the second `close()` could close the connection or the file that another thread had just opened. This mostly concerns files on network filesystems such as NFS.
 
 Found by the new fuzz tests, and by a review of their fixes.

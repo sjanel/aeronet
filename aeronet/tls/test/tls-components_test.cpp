@@ -1576,6 +1576,31 @@ TEST(TlsTransportTest, SyscallDuringWriteFatalSetsErrorHint) {
   EXPECT_EQ(res.bytesProcessed, 0U);
 }
 
+// Once the peer sent its close_notify, SSL_get_error() can report a failed write as SSL_ERROR_ZERO_RETURN: an orderly
+// close for a read, but a fatal error for a write, whose data is lost.
+TEST(TlsTransportTest, FailedWriteAfterCloseNotifyIsAnError) {
+  SslTestPair pair({"http/1.1"}, {"http/1.1"});
+  ASSERT_TRUE(PerformHandshake(pair));
+  SSL* rawSsl = pair.serverSsl.get();
+  TlsTransport transport(std::move(pair.serverSsl));
+  SetNonBlocking(pair.serverFd.fd());
+  ASSERT_GE(::SSL_shutdown(pair.clientSsl.get()), 0);
+  char buf[16];
+  const TransportResult readRes = transport.read(buf, sizeof(buf));
+  EXPECT_EQ(readRes.want, TransportHint::None);
+  EXPECT_EQ(readRes.bytesProcessed, 0U);
+
+  ControlledBioState readState{};
+  ControlledBioState writeState{};
+  writeState.writeResult = 0;  // on -1, recent OpenSSL versions queue a system error, reported as SSL_ERROR_SYSCALL
+  writeState.errnoValue = EPIPE;
+  AttachControlledBios(rawSsl, readState, writeState);
+  const TransportResult writeRes = transport.write("ping");
+  EXPECT_EQ(::SSL_get_error(rawSsl, 0), SSL_ERROR_ZERO_RETURN);
+  EXPECT_EQ(writeRes.want, TransportHint::Error);
+  EXPECT_EQ(writeRes.bytesProcessed, 0U);
+}
+
 TEST(TlsTransportTest, SuccessfulReadReturnsData) {
   // Covers the success path in TlsTransport::read
   SslTestPair pair({"http/1.1"}, {"http/1.1"});

@@ -79,9 +79,7 @@ struct WebSocketEndpoint {
     requires std::convertible_to<std::ranges::range_reference_t<R>, std::string_view>
   static WebSocketEndpoint WithProtocolsAndCallbacks(R&& protocols, websocket::WebSocketCallbacks callbacks) {
     WebSocketEndpoint ep;
-    for (auto&& proto : protocols) {
-      ep.supportedProtocols.append(std::string_view(proto));
-    }
+    ep.supportedProtocols.assign(protocols);
     ep.factory = [cb = std::move(callbacks)](const HttpRequestView& /*request*/, std::string_view /*subprotocol*/) {
       return std::make_unique<websocket::WebSocketHandler>(websocket::WebSocketConfig(), cb);
     };
@@ -98,9 +96,7 @@ struct WebSocketEndpoint {
                                           websocket::WebSocketCallbacks callbacks) {
     WebSocketEndpoint ep;
     ep.config = config;
-    for (auto&& proto : protocols) {
-      ep.supportedProtocols.append(std::string_view(proto));
-    }
+    ep.supportedProtocols.assign(protocols);
     ep.factory = [cfg = config, cb = std::move(callbacks)](const HttpRequestView& /*request*/,
                                                            std::string_view /*subprotocol*/) {
       return std::make_unique<websocket::WebSocketHandler>(cfg, cb);
