@@ -20,21 +20,6 @@
 
 namespace aeronet::websocket {
 
-namespace {
-
-// Tells whether 'protocol', the subprotocol selected by the server, is one of the comma-separated 'offeredProtocols',
-// compared byte for byte: the server answers with the spelling of the client (RFC 6455 §4.1, §4.2.2).
-bool IsOfferedProtocol(std::string_view protocol, std::string_view offeredProtocols) {
-  for (http::HeaderValueReverseTokensIterator it(TrimOws(offeredProtocols)); it.hasNext();) {
-    if (it.next() == protocol) {
-      return true;
-    }
-  }
-  return false;
-}
-
-}  // namespace
-
 WebSocketKey GenerateWebSocketKey() {
   static constexpr std::size_t kNbKeyBytes = 16;
   static_assert(B64EncodedLen(kNbKeyBytes) == sizeof(WebSocketKey{}.data));
@@ -67,8 +52,10 @@ UpgradeResponseValidation ValidateUpgradeResponse(const UpgradeResponseHeaders& 
     result.pErrorMessage = "Sec-WebSocket-Accept of the response does not match the key of the request";
     return result;
   }
+  // One of the offered subprotocols, compared byte for byte: the server answers with the spelling of the client
+  // (RFC 6455 §4.1, §4.2.2).
   const std::string_view protocol = TrimOws(headers.protocol);
-  if (!protocol.empty() && (protocol.contains(',') || !IsOfferedProtocol(protocol, offeredProtocols))) {
+  if (!protocol.empty() && (protocol.contains(',') || !http::HeaderValueListContains(offeredProtocols, protocol))) {
     result.pErrorMessage = "Sec-WebSocket-Protocol of the response is not one of the offered subprotocols";
     return result;
   }

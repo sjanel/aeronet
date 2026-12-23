@@ -36,7 +36,6 @@
 #include "aeronet/ndigits.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/static-string-view-helpers.hpp"
-#include "aeronet/string-equal-ignore-case.hpp"
 #include "aeronet/sv-to-sv-map.hpp"
 
 #ifdef AERONET_ENABLE_BROTLI
@@ -109,18 +108,8 @@ struct CompressionHeaders {
     }
     varySeen = true;
 
-    // Response headers are guaranteed to be trimmed on the extreme sides.
-    // We can therefore use the reverse CSV iterator (order doesn't matter).
     const std::string_view value = hdr.value;
-    bool covered = false;
-    for (http::HeaderValueReverseTokensIterator it(value); it.hasNext();) {
-      const std::string_view token = it.next();
-      if (token == "*" || CaseInsensitiveEqual(token, http::AcceptEncoding)) {
-        covered = true;
-        break;
-      }
-    }
-    if (covered) {
+    if (http::HeaderValueListContainsCIOrWildcard(value, http::AcceptEncoding)) {
       res.vary.valueFirst = res.vary.valueLast = kVaryAcceptEncodingNotNeeded;
     } else {
       res.vary.valueFirst = static_cast<std::size_t>(value.data() - pData);

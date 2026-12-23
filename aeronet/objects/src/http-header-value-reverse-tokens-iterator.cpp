@@ -74,10 +74,26 @@ bool HeaderValueListContains(std::string_view headerValue, std::string_view toke
   return false;
 }
 
+std::string_view HeaderValueListFindCI(std::string_view headerValue, std::string_view token) noexcept {
+  for (HeaderValueReverseTokensIterator it(headerValue); it.hasNext();) {
+    const std::string_view element = it.next();
+    if (CaseInsensitiveEqual(element, token)) {
+      return element;
+    }
+  }
+  return {};
+}
+
 bool HeaderValueListContainsCI(std::string_view headerValue, std::string_view token) noexcept {
   assert(!token.empty());
+  return !HeaderValueListFindCI(headerValue, token).empty();
+}
+
+bool HeaderValueListContainsCIOrWildcard(std::string_view headerValue, std::string_view token) noexcept {
+  assert(!token.empty());
   for (HeaderValueReverseTokensIterator it(headerValue); it.hasNext();) {
-    if (CaseInsensitiveEqual(it.next(), token)) {
+    const std::string_view element = it.next();
+    if (element == "*" || CaseInsensitiveEqual(element, token)) {
       return true;
     }
   }

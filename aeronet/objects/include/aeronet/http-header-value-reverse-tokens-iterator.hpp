@@ -39,8 +39,16 @@ class HeaderValueReverseTokensIterator {
 // whitespace around the list and its elements is ignored.
 [[nodiscard]] bool HeaderValueListContains(std::string_view headerValue, std::string_view token) noexcept;
 
+// The element of the comma separated list 'headerValue' equal to 'token', compared case-insensitively: a view of
+// 'headerValue' (the last element if several match), trimmed of whitespace. Empty if there is none, or if 'token' is
+// empty. The whitespace around the list is ignored.
+[[nodiscard]] std::string_view HeaderValueListFindCI(std::string_view headerValue, std::string_view token) noexcept;
+
 // Whether the comma separated list 'headerValue' has the element 'token' (non empty), compared case-insensitively. The
 // whitespace around the list and its elements is ignored.
 [[nodiscard]] bool HeaderValueListContainsCI(std::string_view headerValue, std::string_view token) noexcept;
+
+// Same as HeaderValueListContainsCI(), for the lists where the element '*' stands for all of them (such as Vary).
+[[nodiscard]] bool HeaderValueListContainsCIOrWildcard(std::string_view headerValue, std::string_view token) noexcept;
 
 }  // namespace aeronet::http
