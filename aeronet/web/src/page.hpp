@@ -194,9 +194,9 @@ class Page {
   // setup of the page, before a script can replace the global Symbol.
   [[nodiscard]] JSAtom hasInstanceAtom() const noexcept { return _hasInstanceAtom; }
 
-  // The object of the globals of the lazy part 'part' of the prelude, run on its first use in the page (see
-  // LazyPrelude), kept until the page dies. JS_EXCEPTION, the exception pending, on memory or stack exhaustion.
-  [[nodiscard]] JSValue lazyPart(LazyPrelude part);
+  // The member 'name' (null-terminated) of the globals of the lazy part 'part' of the prelude, run on its first use in
+  // the page (see LazyPrelude): owned, JS_EXCEPTION, the exception pending, on memory or stack exhaustion.
+  [[nodiscard]] JSValue lazyMember(LazyPrelude part, const char* name);
 
   // The object of the lazy globals, in the prototype chain of the window (see InstallWindow()): the globals set up on
   // their first read are defined on it.
@@ -384,6 +384,10 @@ class Page {
 
   // Installs the bindings and the prelude. Returns false, the exception pending, on memory or stack exhaustion.
   bool tryInstallBindings();
+
+  // The object of the globals of the lazy part 'part' of the prelude (see lazyMember()), kept until the page dies.
+  // JS_EXCEPTION, the exception pending, on memory or stack exhaustion.
+  [[nodiscard]] JSValueConst lazyPart(LazyPrelude part);
 
   // Changes the URL of the document, without loading another one.
   void setUrl(std::string_view url);

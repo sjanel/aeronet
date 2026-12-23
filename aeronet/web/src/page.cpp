@@ -280,7 +280,12 @@ bool Page::tryInstallBindings() {
   return !JS_IsException(_shared.get());
 }
 
-JSValue Page::lazyPart(LazyPrelude part) {
+JSValue Page::lazyMember(LazyPrelude part, const char* name) {
+  const JSValue globals = lazyPart(part);
+  return JS_IsException(globals) ? JS_EXCEPTION : JS_GetPropertyStr(context(), globals, name);
+}
+
+JSValueConst Page::lazyPart(LazyPrelude part) {
   const auto index = static_cast<std::size_t>(part);
   if (!JS_IsUndefined(_lazyParts[index])) {
     return _lazyParts[index];

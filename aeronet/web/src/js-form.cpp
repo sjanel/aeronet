@@ -83,11 +83,6 @@ JSValue GetType(JSContext* pCtx, lxb_dom_node_t* pElement) {
   return NewString(pCtx, type);
 }
 
-JSValue SetType(JSContext* pCtx, lxb_dom_node_t* pElement, JSValueConst value) {
-  const JsString type(pCtx, value);
-  return type.failed() ? JS_EXCEPTION : SetAttribute(pCtx, pElement, kType, type.view());
-}
-
 // --- Options of a <select> ---
 
 // The end of a setter of the checked state of some controls, 'done' or out of memory: a selector can read it
@@ -251,7 +246,7 @@ JSValue GetValue(JSContext* pCtx, lxb_dom_node_t* pElement) {
     case LXB_TAG_OPTION:
       return NewString(pCtx, OptionValue(page, pElement));
     default:
-      return NewString(pCtx, AttributeOf(pElement, kValue));
+      return GetReflectedAttribute<kValue>(pCtx, pElement);
   }
 }
 
@@ -275,11 +270,15 @@ JSValue SetValueText(JSContext* pCtx, lxb_dom_node_t* pControl, JSValueConst val
 }
 
 // Selects the first option of pSelect whose value is 'value', none without one.
-JSValue SelectValue(JSContext* pCtx, lxb_dom_node_t* pSelect, std::string_view value) {
+JSValue SelectValue(JSContext* pCtx, lxb_dom_node_t* pSelect, JSValueConst value) {
+  const JsString text(pCtx, value);
+  if (text.failed()) {
+    return JS_EXCEPTION;
+  }
   Page& page = Page::Of(pCtx);
   lxb_dom_node_t* pSelected = nullptr;
   ForEachOption(pSelect, [&](lxb_dom_node_t* pOption) {
-    if (OptionValue(page, pOption) == value) {
+    if (OptionValue(page, pOption) == text.view()) {
       pSelected = pOption;
     }
     return pSelected == nullptr;
@@ -288,29 +287,26 @@ JSValue SelectValue(JSContext* pCtx, lxb_dom_node_t* pSelect, std::string_view v
 }
 
 JSValue SetValue(JSContext* pCtx, lxb_dom_node_t* pElement, JSValueConst value) {
-  if (IsHtmlTag<LXB_TAG_INPUT, LXB_TAG_TEXTAREA>(pElement)) {
-    return SetValueText(pCtx, pElement, value);
+  switch (pElement->local_name) {
+    case LXB_TAG_INPUT:
+    case LXB_TAG_TEXTAREA:
+      return SetValueText(pCtx, pElement, value);
+    case LXB_TAG_SELECT:
+      return SelectValue(pCtx, pElement, value);
+    default:
+      return SetReflectedAttribute<kValue>(pCtx, pElement, value);
   }
-  const JsString text(pCtx, value);
-  if (text.failed()) {
-    return JS_EXCEPTION;
-  }
-  return IsHtmlTag<LXB_TAG_SELECT>(pElement) ? SelectValue(pCtx, pElement, text.view())
-                                             : SetAttribute(pCtx, pElement, kValue, text.view());
 }
 
 // defaultValue: the attribute of an input, the text of a text area.
 JSValue GetDefaultValue(JSContext* pCtx, lxb_dom_node_t* pControl) {
-  return pControl->local_name == LXB_TAG_INPUT ? NewString(pCtx, AttributeOf(pControl, kValue))
+  return pControl->local_name == LXB_TAG_INPUT ? GetReflectedAttribute<kValue>(pCtx, pControl)
                                                : GetTextContent(pCtx, pControl);
 }
 
 JSValue SetDefaultValue(JSContext* pCtx, lxb_dom_node_t* pControl, JSValueConst value) {
-  if (pControl->local_name != LXB_TAG_INPUT) {
-    return SetTextContent(pCtx, pControl, value);
-  }
-  const JsString text(pCtx, value);
-  return text.failed() ? JS_EXCEPTION : SetAttribute(pCtx, pControl, kValue, text.view());
+  return pControl->local_name == LXB_TAG_INPUT ? SetReflectedAttribute<kValue>(pCtx, pControl, value)
+                                               : SetTextContent(pCtx, pControl, value);
 }
 
 constexpr char kCheckedName[] = "checked";
@@ -334,7 +330,7 @@ constexpr HasMemberFn kHasValue =
 }  // namespace
 
 constexpr JSCFunctionListEntry kFormControlFunctions[kNbFormControlFunctions]{
-    Accessor<On::Element, GetType, SetType>(kType),
+    Accessor<On::Element, GetType, SetReflectedAttribute<kType>>(kType),
     TagAccessor<kHasValue, GetValue, SetValue, kValue>(),
     TagAccessor<kIsInput, GetChecked, SetChecked, kCheckedName>(),
     TagAccessor<kIsInput, GetBooleanAttribute<kCheckedName>, SetBooleanAttribute<kCheckedName>, kDefaultCheckedName>(),

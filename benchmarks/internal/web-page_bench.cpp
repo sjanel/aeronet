@@ -6,13 +6,15 @@
 //   without the call; the lookup of a global that does not exist; the insertion of a tree while a script element
 //   created by a script did not start;
 //   the bindings that convert or build strings (storage, tagName, URL reflection, location and history, character
-//   data), the overhead of WebPage::evaluate(), timers run by the page loop, and document.write();
+//   data), the formats of Intl, XMLHttpRequest.send(), the overhead of WebPage::evaluate(), timers run by the page
+//   loop, and document.write();
 //   a large inline script compiled at each load, against the same script read back from the script cache.
 #include <benchmark/benchmark.h>
 
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 
@@ -113,23 +115,26 @@ void BM_PageSetupReplacingFetch(benchmark::State& state) { RunPageSetupWith(stat
 BENCHMARK(BM_PageSetupReplacingFetch);
 
 constexpr int kLoopIterations = 100000;
+constexpr int kSlowLoopIterations = 5000;  // for the statements of several microseconds
 
 // The time of one iteration of a script loop, whose body is 'statement' ('n' is a number, 'body' the body element, 'a'
 // a detached link with a relative href, 'text' the text node of the price), after 'setup' (run once by each script).
-void RunLoop(benchmark::State& state, std::string_view statement, std::string_view setup = {}) {
-  internal::WebSession session{WebClientConfig{}};
+void RunLoop(benchmark::State& state, std::string_view statement, std::string_view setup = {},
+             int iterations = kLoopIterations) {
+  // The requests of all the iterations are those of a single document.
+  internal::WebSession session{WebClientConfig{.maxRequests = std::numeric_limits<uint32_t>::max()}};
   internal::Page page(session, "https://example.com/", http::StatusCodeOK, kSmallPage, "text/html",
                       AddressSpace::Public);
   const std::string script =
       "{ let n = 0; const body = document.body; const a = document.createElement('a'); a.href = '/path/to?q=1'; "
       "const text = document.querySelector('.price').firstChild; " +
-      std::string(setup) + "; for (let i = 0; i < " + std::to_string(kLoopIterations) + "; ++i) { " +
+      std::string(setup) + "; for (let i = 0; i < " + std::to_string(iterations) + "; ++i) { " +
       std::string(statement) + "; } n }";
   for ([[maybe_unused]] auto iter : state) {
     auto result = page.evaluate(script, std::chrono::seconds{10});
     benchmark::DoNotOptimize(result);
   }
-  state.SetItemsProcessed(state.iterations() * kLoopIterations);
+  state.SetItemsProcessed(state.iterations() * iterations);
 }
 
 void BM_LoopBaseline(benchmark::State& state) { RunLoop(state, "n += i & 1"); }
@@ -167,6 +172,27 @@ BENCHMARK(BM_CharacterData);
 // The comparison of the sorts: two ASCII strings compared natively, in the order of the Intl part.
 void BM_LocaleCompare(benchmark::State& state) { RunLoop(state, "n += 'Abc'.localeCompare((i & 1) ? 'abd' : 'ABC')"); }
 BENCHMARK(BM_LocaleCompare);
+
+// The formats of the Intl part, by a formatter that the script keeps.
+void BM_NumberFormat(benchmark::State& state) {
+  RunLoop(state, "n += format.format(i + 0.5).length",
+          "const format = new Intl.NumberFormat('en-US', {style: 'currency', currency: 'USD'})", kSlowLoopIterations);
+}
+BENCHMARK(BM_NumberFormat);
+
+void BM_DateTimeFormat(benchmark::State& state) {
+  RunLoop(state, "n += format.format(i * 1e7).length",
+          "const format = new Intl.DateTimeFormat('en-US', {dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC'})",
+          kSlowLoopIterations);
+}
+BENCHMARK(BM_DateTimeFormat);
+
+// The JavaScript part of a request: aborted before it is sent.
+void BM_XmlHttpRequestSend(benchmark::State& state) {
+  RunLoop(state, "xhr.open('GET', '/api'); xhr.send(); xhr.abort()", "const xhr = new XMLHttpRequest()",
+          kSlowLoopIterations);
+}
+BENCHMARK(BM_XmlHttpRequestSend);
 
 // A move of a node: the insertion checks for the scripts that scripts created (none here).
 void BM_AppendChild(benchmark::State& state) { RunLoop(state, "body.appendChild(a)"); }

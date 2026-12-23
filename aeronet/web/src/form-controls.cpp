@@ -244,25 +244,34 @@ bool FormControls::selectOnly(lxb_dom_node_t* pSelect, lxb_dom_node_t* pOption) 
          (pOption == nullptr || setChoice(pOption, Choice::On));
 }
 
-bool FormControls::attributeAdded(lxb_dom_node_t* pElement, std::string_view name) {
-  const bool isOption = IsHtmlTag<LXB_TAG_OPTION>(pElement) && CaseInsensitiveEqual(name, "selected");
-  if (!isOption && !(IsHtmlTag<LXB_TAG_INPUT>(pElement) && CaseInsensitiveEqual(name, "checked"))) {
+bool FormControls::followAttribute(const lxb_dom_node_t* pElement) noexcept {
+  const auto it = _states.find(pElement);
+  if (it == _states.end()) {
     return true;
   }
-  const auto it = _states.find(pElement);
-  if (it != _states.end()) {
-    Choice& choice = it->second.choice;
-    if (choice == Choice::On || choice == Choice::Off) {
-      return true;  // the choice of a script stands
-    }
-    choice = Choice::Default;
+  Choice& choice = it->second.choice;
+  if (choice == Choice::On || choice == Choice::Off) {
+    return false;
   }
-  if (!isOption) {
-    return !IsRadio(pElement) || uncheckOthers(pElement);
-  }
-  lxb_dom_node_t* pSelect = SelectOf(pElement);
+  choice = Choice::Default;
+  return true;
+}
+
+bool FormControls::optionMarked(const lxb_dom_node_t* pOption) {
+  lxb_dom_node_t* pSelect = SelectOf(pOption);
   return pSelect == nullptr || IsMultiple(pSelect) ||
-         (setNoneSelected(pSelect, false) && unselectOthers(pSelect, pElement));
+         (setNoneSelected(pSelect, false) && unselectOthers(pSelect, pOption));
+}
+
+bool FormControls::attributeAdded(lxb_dom_node_t* pElement, std::string_view name) {
+  if (IsHtmlTag<LXB_TAG_INPUT>(pElement)) {
+    return !CaseInsensitiveEqual(name, "checked") || !followAttribute(pElement) || !IsRadio(pElement) ||
+           uncheckOthers(pElement);
+  }
+  if (IsHtmlTag<LXB_TAG_OPTION>(pElement)) {
+    return !CaseInsensitiveEqual(name, "selected") || !followAttribute(pElement) || optionMarked(pElement);
+  }
+  return true;
 }
 
 bool FormControls::optionsInserted(lxb_dom_node_t* pSelect, lxb_dom_node_t* pFirst, const lxb_dom_node_t* pEnd) {

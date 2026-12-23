@@ -420,6 +420,29 @@ bool IsOrHasSiblingOfType(const lxb_dom_node_t* pNode, lxb_dom_node_type_t type)
   return false;
 }
 
+// The reason why a doctype cannot become a child of the document pDocument before pChild (null: after its last child),
+// or in place of pReplaced, which is then pChild (null: none), null if it can.
+const char* DoctypeInsertionError(const lxb_dom_node_t* pDocument, const lxb_dom_node_t* pChild,
+                                  const lxb_dom_node_t* pReplaced) noexcept {
+  const bool elementBefore = pChild != nullptr
+                                 ? IsOrHasSiblingOfType<&lxb_dom_node_t::prev>(pChild->prev, LXB_DOM_NODE_TYPE_ELEMENT)
+                                 : HasChildOfType(pDocument, LXB_DOM_NODE_TYPE_ELEMENT, nullptr);
+  return HasChildOfType(pDocument, LXB_DOM_NODE_TYPE_DOCUMENT_TYPE, pReplaced) || elementBefore
+             ? "A document has one doctype, before its element"
+             : nullptr;
+}
+
+// The same for an element, or the one of a document fragment.
+const char* DocumentElementInsertionError(const lxb_dom_node_t* pDocument, const lxb_dom_node_t* pChild,
+                                          const lxb_dom_node_t* pReplaced) noexcept {
+  // The doctype must stay before the insertion point.
+  const lxb_dom_node_t* pAfter = pReplaced != nullptr ? pReplaced->next : pChild;
+  return HasChildOfType(pDocument, LXB_DOM_NODE_TYPE_ELEMENT, pReplaced) ||
+                 IsOrHasSiblingOfType<&lxb_dom_node_t::next>(pAfter, LXB_DOM_NODE_TYPE_DOCUMENT_TYPE)
+             ? "A document has one element, after its doctype"
+             : nullptr;
+}
+
 // The reason why pNode, an element, a document fragment or a doctype, cannot become a child of the document pDocument
 // before pChild (null: after its last child), or in place of pChild when 'replace', null if it can: a document has at
 // most one element and one doctype, the doctype first (step 6 of the DOM "ensure pre-insertion validity", and of
@@ -428,12 +451,7 @@ const char* DocumentChildError(const lxb_dom_node_t* pDocument, const lxb_dom_no
                                const lxb_dom_node_t* pChild, bool replace) noexcept {
   const lxb_dom_node_t* pReplaced = replace ? pChild : nullptr;
   if (pNode->type == LXB_DOM_NODE_TYPE_DOCUMENT_TYPE) {
-    const bool elementBefore =
-        pChild != nullptr ? IsOrHasSiblingOfType<&lxb_dom_node_t::prev>(pChild->prev, LXB_DOM_NODE_TYPE_ELEMENT)
-                          : HasChildOfType(pDocument, LXB_DOM_NODE_TYPE_ELEMENT, nullptr);
-    return HasChildOfType(pDocument, LXB_DOM_NODE_TYPE_DOCUMENT_TYPE, pReplaced) || elementBefore
-               ? "A document has one doctype, before its element"
-               : nullptr;
+    return DoctypeInsertionError(pDocument, pChild, pReplaced);
   }
   if (pNode->type == LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT) {
     unsigned elements = 0;
@@ -451,15 +469,7 @@ const char* DocumentChildError(const lxb_dom_node_t* pDocument, const lxb_dom_no
       return "A document has one element";
     }
   }
-  // An element, or the one of a fragment. The doctype must stay before the insertion point.
-  const lxb_dom_node_t* pAfter = pChild;
-  if (replace && pChild != nullptr) {
-    pAfter = pChild->next;
-  }
-  return HasChildOfType(pDocument, LXB_DOM_NODE_TYPE_ELEMENT, pReplaced) ||
-                 IsOrHasSiblingOfType<&lxb_dom_node_t::next>(pAfter, LXB_DOM_NODE_TYPE_DOCUMENT_TYPE)
-             ? "A document has one element, after its doctype"
-             : nullptr;
+  return DocumentElementInsertionError(pDocument, pChild, pReplaced);
 }
 
 // The reason why pNode cannot be inserted among the children of pParent before pChild (null: after the last one), or
@@ -617,6 +627,28 @@ JSValue Contains(JSContext* pCtx, lxb_dom_node_t* pNode, int argc, JSValueConst*
   return JS_FALSE;
 }
 
+// For a script about to have 'html' parsed into elements: announces it to the page (see Page::parsingHtml()). Returns
+// false, with an out of memory error thrown, when the page cannot hold an estimate of their nodes.
+bool AdmitHtml(Page& page, std::string_view html) noexcept {
+  if (!page.memory().canHold(html.size() * kHtmlMemoryPerByte)) {
+    JS_ThrowOutOfMemory(page.context());
+    return false;
+  }
+  page.parsingHtml(html);
+  return true;
+}
+
+// Counts 'memory', that of new nodes, in the native memory of the page. Returns false, with an out of memory error
+// thrown, when the page then exceeds its budget: HTML denser than the estimate of AdmitHtml(), the state of copies.
+bool ChargeNodes(Page& page, std::size_t memory) noexcept {
+  page.memory().charge(memory);
+  if (page.memory().exceeded()) {
+    JS_ThrowOutOfMemory(page.context());
+    return false;
+  }
+  return true;
+}
+
 // The memory of a copy of pNode, with its descendants for 'deep'.
 std::size_t CloneMemory(lxb_dom_node_t* pNode, bool deep) noexcept {
   switch (pNode->type) {
@@ -644,8 +676,7 @@ JSValue Clone(JSContext* pCtx, lxb_dom_node_t* pNode, bool deep) {
     static_cast<Page*>(pPage)->nodeCloned(pSource, pCopy);
   };
   lxb_dom_node_t* pCopy = CloneNode(pNode, deep, page.copiesNodeStates() ? onCloned : nullptr, &page);
-  page.memory().charge(memory);
-  return page.memory().exceeded() ? JS_ThrowOutOfMemory(pCtx) : page.wrap(pCopy);
+  return ChargeNodes(page, memory) ? page.wrap(pCopy) : JS_EXCEPTION;
 }
 
 JSValue CloneNodeMethod(JSContext* pCtx, lxb_dom_node_t* pNode, int argc, JSValueConst* argv) {
@@ -831,11 +862,6 @@ JSValue GetLocalName(JSContext* pCtx, lxb_dom_node_t* pElement) {
   return NewString(pCtx, pElement->prefix == 0 ? name : name.substr(name.find(':') + 1));
 }
 
-template <const char* kName>
-JSValue GetReflectedAttribute(JSContext* pCtx, lxb_dom_node_t* pElement) {
-  return NewString(pCtx, Element(pElement).attribute(kName));
-}
-
 // The memory of the attribute 'name' of 'value'.
 constexpr std::size_t AttributeMemory(std::string_view name, std::string_view value) noexcept {
   return kNodeMemory + name.size() + value.size();
@@ -884,12 +910,6 @@ void RemoveAttribute(JSContext* pCtx, lxb_dom_node_t* pElement, std::string_view
 }
 
 namespace {
-
-template <const char* kName>
-JSValue SetReflectedAttribute(JSContext* pCtx, lxb_dom_node_t* pElement, JSValueConst value) {
-  const JsString converted(pCtx, value);
-  return converted.failed() ? JS_EXCEPTION : SetAttribute(pCtx, pElement, kName, converted.view());
-}
 
 constexpr char kId[] = "id";
 constexpr char kClass[] = "class";
@@ -954,21 +974,19 @@ JSValue SetInnerHtml(JSContext* pCtx, lxb_dom_node_t* pElement, JSValueConst val
   }
 
   Page& page = Page::Of(pCtx);
-  if (!page.memory().canHold(html.view().size() * kHtmlMemoryPerByte)) {
-    return JS_ThrowOutOfMemory(pCtx);
+  if (!AdmitHtml(page, html.view())) {
+    return JS_EXCEPTION;
   }
 
   lxb_dom_node_t* pParent = ChildrenParent(pElement);
   page.removingChildren(pParent);
-  page.parsingHtml(html.view());
   Element(pElement).setInnerHtml(html.view());
 
   page.touchDom();
 
   // The former children stay in the document (see HtmlElement): the new ones are new memory.
-  page.memory().charge(NodesMemory(pParent->first_child, nullptr));
-  if (page.memory().exceeded()) {
-    return JS_ThrowOutOfMemory(pCtx);
+  if (!ChargeNodes(page, NodesMemory(pParent->first_child, nullptr))) {
+    return JS_EXCEPTION;
   }
 
   // The text of a script inserted empty.
@@ -1036,17 +1054,15 @@ JSValue InsertAdjacentHtml(JSContext* pCtx, lxb_dom_node_t* pElement, int argc, 
                                 "insertAdjacentHTML: the element has no parent, or is the root element");
   }
   Page& page = Page::Of(pCtx);
-  if (!page.memory().canHold(html.view().size() * kHtmlMemoryPerByte)) {
-    return JS_ThrowOutOfMemory(pCtx);
+  if (!AdmitHtml(page, html.view())) {
+    return JS_EXCEPTION;
   }
   const lxb_dom_node_t* pBefore = NodeBefore(point);
-  page.parsingHtml(html.view());
   Element(pElement).insertAdjacentHtml(position, html.view());
   lxb_dom_node_t* pFirst = NodeAfter(pBefore, point);
-  page.memory().charge(NodesMemory(pFirst, point.pReference));
-  if (page.memory().exceeded()) {
+  if (!ChargeNodes(page, NodesMemory(pFirst, point.pReference))) {
     page.touchDom();
-    return JS_ThrowOutOfMemory(pCtx);
+    return JS_EXCEPTION;
   }
   // The scripts of the fragment never run, but its text can be that of a script parent inserted empty.
   return NodesInserted(page, pFirst, point.pReference) ? JS_UNDEFINED : JS_EXCEPTION;
@@ -1202,8 +1218,7 @@ constexpr char kRemoveAttributeNode[] = "removeAttributeNode";
 // The member kName of the documents part of the prelude.
 template <const char* kName>
 JSValue GetDocumentsMember(JSContext* pCtx, lxb_dom_node_t* /*pNode*/) {
-  const JSValue part = Page::Of(pCtx).lazyPart(LazyPrelude::Documents);
-  return JS_IsException(part) ? JS_EXCEPTION : JS_GetPropertyStr(pCtx, part, kName);
+  return Page::Of(pCtx).lazyMember(LazyPrelude::Documents, kName);
 }
 
 // A method of pNode that is the function kName of the documents part of the prelude.
@@ -1418,11 +1433,7 @@ JSValue GetClientRects(JSContext* pCtx, lxb_dom_node_t* /*pElement*/, int /*argc
 
 // An empty DOMRect at the origin, of the view part of the prelude.
 JSValue GetBoundingClientRect(JSContext* pCtx, lxb_dom_node_t* /*pElement*/, int /*argc*/, JSValueConst* /*argv*/) {
-  const JSValue view = Page::Of(pCtx).lazyPart(LazyPrelude::View);
-  if (JS_IsException(view)) {
-    return JS_EXCEPTION;
-  }
-  const JsValue rect(pCtx, JS_GetPropertyStr(pCtx, view, "DOMRect"));
+  const JsValue rect(pCtx, Page::Of(pCtx).lazyMember(LazyPrelude::View, "DOMRect"));
   return JS_IsException(rect.get()) ? JS_EXCEPTION : JS_CallConstructor(pCtx, rect.get(), 0, nullptr);
 }
 
@@ -1821,12 +1832,13 @@ JSValue ParseFragment(JSContext* pCtx, JSValueConst /*self*/, int argc, JSValueC
     return JS_EXCEPTION;
   }
   Page& page = Page::Of(pCtx);
-  if (!page.memory().canHold(html.view().size() * kHtmlMemoryPerByte)) {
-    return JS_ThrowOutOfMemory(pCtx);
+  if (!AdmitHtml(page, html.view())) {
+    return JS_EXCEPTION;
   }
-  page.parsingHtml(html.view());
   lxb_dom_node_t* pFragment = NewParsedFragment(pContext, html.view());
-  page.memory().charge(kNodeMemory + NodesMemory(pFragment->first_child, nullptr));
+  if (!ChargeNodes(page, kNodeMemory + NodesMemory(pFragment->first_child, nullptr))) {
+    return JS_EXCEPTION;
+  }
   // Unlike those of innerHTML, the scripts run once inserted.
   WalkDescendants(pFragment, [&page](lxb_dom_node_t* pNode) {
     if (IsElement(pNode)) {
@@ -1834,7 +1846,7 @@ JSValue ParseFragment(JSContext* pCtx, JSValueConst /*self*/, int argc, JSValueC
     }
     return true;
   });
-  return page.memory().exceeded() ? JS_ThrowOutOfMemory(pCtx) : page.wrap(pFragment);
+  return page.wrap(pFragment);
 }
 
 JSValue ParseDocument(JSContext* pCtx, JSValueConst /*self*/, int argc, JSValueConst* argv) {
@@ -1843,14 +1855,13 @@ JSValue ParseDocument(JSContext* pCtx, JSValueConst /*self*/, int argc, JSValueC
     return JS_EXCEPTION;
   }
   Page& page = Page::Of(pCtx);
-  if (!page.memory().canHold(html.view().size() * kHtmlMemoryPerByte)) {
-    return JS_ThrowOutOfMemory(pCtx);
+  if (!AdmitHtml(page, html.view())) {  // its elements can be imported
+    return JS_EXCEPTION;
   }
-  page.parsingHtml(html.view());  // its elements can be imported
   lxb_dom_node_t* pDocument = NewInertDocument(page.documentNode(), html.view());
   page.setHasInertDocuments();
-  page.memory().charge(kNodeMemory + NodesMemory(pDocument->first_child, nullptr));
-  return page.memory().exceeded() ? JS_ThrowOutOfMemory(pCtx) : page.wrap(pDocument);
+  return ChargeNodes(page, kNodeMemory + NodesMemory(pDocument->first_child, nullptr)) ? page.wrap(pDocument)
+                                                                                       : JS_EXCEPTION;
 }
 
 std::size_t FindHtmlInterface(std::string_view name) noexcept {

@@ -19,10 +19,11 @@ namespace aeronet::internal {
 // size().
 std::string_view PreludeSource() noexcept;
 
-// The parts of the prelude set up in a page by Page::lazyPart() on the first read of one of their globals (see
+// The parts of the prelude set up in a page by Page::lazyMember() on the first read of one of their globals (see
 // InstallWindow()) or the first call of a method that uses them (Number.prototype.toLocaleString()...): most pages use
 // none of them, and do not pay for them. Each is a function expression: called with the native helpers and 'shared',
-// helpers of the first part ({getters, Event, EventTarget, CSSStyleDeclaration}), it returns the object of its globals.
+// helpers of the first part ({define, getters, Event, EventTarget, CSSStyleDeclaration}), it returns the object of its
+// globals.
 enum class LazyPrelude : uint8_t {
   // fetch(), Headers, Request, Response, AbortController, AbortSignal, XMLHttpRequest, ProgressEvent,
   // navigator.sendBeacon(), TextEncoder, TextDecoder, URL, URLSearchParams.

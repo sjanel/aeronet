@@ -523,11 +523,8 @@ constexpr LazyMethod kLazyMethods[]{
 
 template <std::size_t kIndex>
 JSValue CallLazyMethod(JSContext* pCtx, JSValueConst self, int argc, JSValueConst* argv) {
-  const JSValue part = Page::Of(pCtx).lazyPart(kLazyMethods[kIndex].part);
-  if (JS_IsException(part)) {
-    return JS_EXCEPTION;
-  }
-  const JsValue function(pCtx, JS_GetPropertyStr(pCtx, part, kLazyMethods[kIndex].name));
+  constexpr LazyMethod kMethod = kLazyMethods[kIndex];
+  const JsValue function(pCtx, Page::Of(pCtx).lazyMember(kMethod.part, kMethod.name));
   return JS_IsException(function.get()) ? JS_EXCEPTION : JS_Call(pCtx, function.get(), self, argc, argv);
 }
 
@@ -672,12 +669,8 @@ JSValue LazyGlobalGetter(JSContext* pCtx, JSValueConst /*self*/, int /*argc*/, J
   const char* name = nullptr;
   if (index < kNbLazyGlobals) {
     const LazyGlobal& global = kLazyGlobals[index];
-    const JSValue part = page.lazyPart(global.part);
-    if (JS_IsException(part)) {
-      return JS_EXCEPTION;
-    }
     name = global.name.data();  // null-terminated literals
-    value = JsValue(pCtx, JS_GetPropertyStr(pCtx, part, name));
+    value = JsValue(pCtx, page.lazyMember(global.part, name));
   } else {
     const auto htmlInterface = static_cast<std::size_t>(index - kNbLazyGlobals);
     name = HtmlInterfaceName(htmlInterface);
@@ -863,80 +856,84 @@ JSValue NewNavigator(JSContext* pCtx, const WebClientConfig& config) {
   return navigator.release();
 }
 
+// Defines the names of the window (its parent and its top window are itself) and its values on 'global'.
+bool InstallWindowMembers(JSContext* pCtx, JSValueConst global) {
+  for (const char* name : {"window", "self", "frames", "parent", "top"}) {
+    if (!Define(pCtx, global, name, JS_DupValue(pCtx, global), JS_PROP_ENUMERABLE)) {
+      return false;
+    }
+  }
+  return Define(pCtx, global, "name", NewString(pCtx, {}), kEnumerableWritable) &&
+         Define(pCtx, global, "opener", JS_NULL, kEnumerableWritable) &&
+         Define(pCtx, global, "closed", JS_FALSE, JS_PROP_ENUMERABLE) && SetFunctions(pCtx, global, kWindowFunctions);
+}
+
+// Gives its Location object to the page.
+bool InstallLocation(Page& page) {
+  JSContext* pCtx = page.context();
+  JsValue location(pCtx, JS_NewObject(pCtx));
+  if (JS_IsException(location.get()) || !SetFunctions(pCtx, location.get(), kLocationFunctions)) {
+    return false;
+  }
+  page.setLocation(std::move(location));
+  return true;
+}
+
 struct NamedStorage {
   const char* name;
   StorageAreas* pAreas;
 };
 
-}  // namespace
-
-JSValue InstallWindow(Page& page) {
-  JSContext* pCtx = page.context();
-  const JsValue global(pCtx, JS_GetGlobalObject(pCtx));
-  for (const char* name : {"window", "self", "frames", "parent", "top"}) {
-    if (!Define(pCtx, global.get(), name, JS_DupValue(pCtx, global.get()), JS_PROP_ENUMERABLE)) {
-      return JS_EXCEPTION;
-    }
-  }
-  if (!Define(pCtx, global.get(), "name", NewString(pCtx, {}), kEnumerableWritable) ||
-      !Define(pCtx, global.get(), "opener", JS_NULL, kEnumerableWritable) ||
-      !Define(pCtx, global.get(), "closed", JS_FALSE, JS_PROP_ENUMERABLE) ||
-      !SetFunctions(pCtx, global.get(), kWindowFunctions)) {
-    return JS_EXCEPTION;
-  }
-
-  JsValue location(pCtx, JS_NewObject(pCtx));
-  if (JS_IsException(location.get()) || !SetFunctions(pCtx, location.get(), kLocationFunctions)) {
-    return JS_EXCEPTION;
-  }
-  page.setLocation(std::move(location));
-
-  WebSession& session = page.session();
-  if (!Define(pCtx, global.get(), "navigator", NewNavigator(pCtx, session.config), JS_PROP_ENUMERABLE)) {
-    return JS_EXCEPTION;
-  }
-
-  // Storage: one class, whose objects point to the StorageAreas of the session.
+// Defines localStorage and sessionStorage: objects of one class, which point to the StorageAreas of the session.
+bool InstallStorages(JSContext* pCtx, JSValueConst global, WebSession& session) {
   const JSClassID storageClass = NewClass(pCtx, "Storage", &kStorageMethods);
   if (storageClass == 0) {
-    return JS_EXCEPTION;
+    return false;
   }
-  JsValue storagePrototype(pCtx, JS_NewObject(pCtx));
-  if (JS_IsException(storagePrototype.get()) || !SetFunctions(pCtx, storagePrototype.get(), kStorageFunctions)) {
-    return JS_EXCEPTION;
+  JsValue prototype(pCtx, JS_NewObject(pCtx));
+  if (JS_IsException(prototype.get()) || !SetFunctions(pCtx, prototype.get(), kStorageFunctions)) {
+    return false;
   }
-  JS_SetClassProto(pCtx, storageClass, storagePrototype.release());
+  JS_SetClassProto(pCtx, storageClass, prototype.release());
   for (const NamedStorage storage : {
            NamedStorage{"localStorage", &session.localStorage},
            NamedStorage{"sessionStorage", &session.sessionStorage},
        }) {
     JsValue object(pCtx, JS_NewObjectClass(pCtx, storageClass));
     if (JS_IsException(object.get())) {
-      return JS_EXCEPTION;
+      return false;
     }
     SetOpaque(object.get(), storage.pAreas);
-    if (!Define(pCtx, global.get(), storage.name, object.release(), JS_PROP_ENUMERABLE)) {
-      return JS_EXCEPTION;
+    if (!Define(pCtx, global, storage.name, object.release(), JS_PROP_ENUMERABLE)) {
+      return false;
     }
   }
+  return true;
+}
 
-  // The methods of the built-ins that format with Intl, a lazy part of the prelude.
+// Replaces the methods of the built-ins that format with Intl, a lazy part of the prelude.
+bool InstallIntlMethods(JSContext* pCtx, JSValueConst global) {
   for (const BuiltInMethod& method : kIntlMethods) {
-    const JsValue constructor(pCtx, JS_GetPropertyStr(pCtx, global.get(), method.constructor));
+    const JsValue constructor(pCtx, JS_GetPropertyStr(pCtx, global, method.constructor));
     const JsValue prototype(pCtx, JS_GetPropertyStr(pCtx, constructor.get(), "prototype"));
     if (JS_IsException(prototype.get()) ||
         !Define(pCtx, prototype.get(), method.name,
                 JS_NewCFunction2(pCtx, method.function, method.name, method.length, JS_CFUNC_generic, 0),
                 kWritableConfigurable)) {
-      return JS_EXCEPTION;
+      return false;
     }
   }
+  return true;
+}
 
+// The native helpers of the prelude, owned, or JS_EXCEPTION on memory exhaustion. Gives the object of the lazy globals,
+// that the prelude inserts in the prototype chain of the window, to the page.
+JSValue NewPreludeNatives(Page& page) {
+  JSContext* pCtx = page.context();
   JsValue natives(pCtx, JS_NewObject(pCtx));
   if (JS_IsException(natives.get()) || !SetFunctions(pCtx, natives.get(), kPreludeNatives)) {
     return JS_EXCEPTION;
   }
-  // The object of the lazy globals, that the prelude inserts in the prototype chain of the window.
   const JSClassID lazyGlobalsClass = NewClass(pCtx, "LazyGlobals", &kLazyGlobalsMethods);
   if (lazyGlobalsClass == 0) {
     return JS_EXCEPTION;
@@ -948,6 +945,20 @@ JSValue InstallWindow(Page& page) {
   }
   page.setLazyGlobals(std::move(lazyGlobals));
   return natives.release();
+}
+
+}  // namespace
+
+JSValue InstallWindow(Page& page) {
+  JSContext* pCtx = page.context();
+  WebSession& session = page.session();
+  const JsValue global(pCtx, JS_GetGlobalObject(pCtx));
+  if (!InstallWindowMembers(pCtx, global.get()) || !InstallLocation(page) ||
+      !Define(pCtx, global.get(), "navigator", NewNavigator(pCtx, session.config), JS_PROP_ENUMERABLE) ||
+      !InstallStorages(pCtx, global.get(), session) || !InstallIntlMethods(pCtx, global.get())) {
+    return JS_EXCEPTION;
+  }
+  return NewPreludeNatives(page);
 }
 
 }  // namespace aeronet::internal

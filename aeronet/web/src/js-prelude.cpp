@@ -81,10 +81,10 @@ constexpr std::string_view kPrelude =
 
   const captureOf = options => typeof options === 'boolean' ? options : !!options?.capture;
 
-  // The helpers of the lazy parts (LazyPrelude), set up by Page::lazyPart(). abortStepsOf(signal) is the set of the
-  // functions that an AbortSignal runs when it aborts, null once aborted, undefined for another value. The network part
-  // replaces it: no signal exists before.
-  const shared = { getters, abortStepsOf: () => undefined };
+  // The helpers of the lazy parts (LazyPrelude), set up by Page::lazyMember(). abortStepsOf(signal) is the set of
+  // the functions that an AbortSignal runs when it aborts, null once aborted, undefined for another value. The network
+  // part replaces it: no signal exists before.
+  const shared = { define, getters, abortStepsOf: () => undefined };
 
   function removeListener(target, type, callback, capture) {
     const list = target[kListeners]?.get(type);
@@ -539,6 +539,17 @@ constexpr std::string_view kNetworkPrelude =
       for (const name of Object.keys(init)) add(name, init[name]);
     }
   };
+  // The list of pairs 'list' with the first one of 'name' set to 'value' and the others removed, or with a new one.
+  const setPair = (list, name, value) => {
+    const index = list.findIndex(pair => pair[0] === name);
+    if (index < 0) {
+      list.push([name, value]);
+      return list;
+    }
+    const others = list.filter((pair, i) => i < index || pair[0] !== name);
+    others.splice(index, 0, [name, value]);
+    return others;
+  };
 
   let sortedHeaders;
   let newHeaders;
@@ -576,13 +587,7 @@ constexpr std::string_view kNetworkPrelude =
       this.#mutable();
       name = checkName(name);
       value = checkValue(value);
-      const index = this.#list.findIndex(header => header[0] === name);
-      if (index < 0) {
-        this.#list.push([name, value]);
-      } else {
-        this.#list = this.#list.filter((header, i) => i < index || header[0] !== name);
-        this.#list.splice(index, 0, [name, value]);
-      }
+      this.#list = setPair(this.#list, name, value);
     }
     // Sorted by name, the values of a name combined (but those of Set-Cookie).
     #sorted() {
@@ -936,8 +941,7 @@ constexpr std::string_view kNetworkPrelude =
     #responseType = '';
     #mime = null;
     #withCredentials = false;
-    #sending = null;  // token of the in-flight send(), cleared by open() or abort()
-    #failure = null;  // the token of a network error of send() not reported yet
+    #generation = 0;  // changed by open(), abort() and send(): what a former send() started is dropped
     #timeout = 0;
     #upload = new XMLHttpRequestUpload();
     get readyState() { return this.#state; }
@@ -988,8 +992,7 @@ constexpr std::string_view kNetworkPrelude =
     #cancel() {
       if (this.#id !== 0) native.cancelRequest(this.#id);
       this.#id = 0;
-      this.#sending = null;
-      this.#failure = null;
+      ++this.#generation;
     }
     open(method, url, async = true) {
       try {
@@ -1052,13 +1055,13 @@ constexpr std::string_view kNetworkPrelude =
           // A request that cannot be made is a network error, as for an asynchronous one.
           throw error instanceof TypeError ? new DOMException(error.message, 'NetworkError') : error;
         }
-        this.#done();
+        this.#finish('load');
         return;
       }
-      const sending = this.#sending = {};
+      // Its own: the conversion of the body can have sent the request already.
+      const generation = ++this.#generation;
       this.#progress('loadstart');
-      if (this.#sending !== sending) return;  // aborted or opened again by a loadstart handler
-      this.#sending = null;
+      if (this.#generation !== generation) return;  // aborted or opened again by a loadstart handler
       const callback = (response, error) => {
         this.#id = 0;
         if (response === null) {
@@ -1072,36 +1075,29 @@ constexpr std::string_view kNetworkPrelude =
         this.#state = 3;
         this.#fire('readystatechange');
         this.#progress('progress');
-        if (this.#state === 3) this.#done();
+        if (this.#state === 3) this.#finish('load');
       };
       try {
         this.#id = native.request(...args, callback);
       } catch {
         // A request that cannot be made (not http nor https, WebClientConfig::maxRequests...) is a network error,
         // reported as a task like the others, unless abort() or open() comes first.
-        const failure = this.#failure = {};
         setTimeout(() => {
-          if (this.#failure === failure) {
-            this.#failure = null;
-            this.#fail('error');
-          }
+          if (this.#generation === generation) this.#fail('error');
         });
       }
     }
-    #done() {
-      this.#state = 4;
-      this.#send = false;
-      this.#fire('readystatechange');
-      this.#progress('load');
-      this.#progress('loadend');
-    }
-    #fail(type) {
-      this.#response = null;
+    // The request is done: 'type' is its last event before loadend.
+    #finish(type) {
       this.#state = 4;
       this.#send = false;
       this.#fire('readystatechange');
       this.#progress(type);
       this.#progress('loadend');
+    }
+    #fail(type) {
+      this.#response = null;
+      this.#finish(type);
     }
     abort() {
       this.#cancel();
@@ -1246,13 +1242,7 @@ constexpr std::string_view kNetworkPrelude =
     set(name, value) {
       name = String(name);
       value = String(value);
-      const index = this.#list.findIndex(([n]) => n === name);
-      if (index < 0) {
-        this.#list.push([name, value]);
-      } else {
-        this.#list = this.#list.filter(([n], i) => i < index || n !== name);
-        this.#list.splice(index, 0, [name, value]);
-      }
+      this.#list = setPair(this.#list, name, value);
       this.#update();
     }
     sort() {
@@ -1660,11 +1650,7 @@ constexpr std::string_view kViewPrelude =
 constexpr std::string_view kIntlPrelude =
     R"js((function (native, shared) {
   'use strict';
-  const define = (target, properties) => {
-    for (const [name, value] of Object.entries(properties)) {
-      Object.defineProperty(target, name, { value, writable: true, configurable: true });
-    }
-  };
+  const { define } = shared;
 
   // --- Options and locales ---
   const option = (options, name, values, fallback) => {
@@ -1684,6 +1670,7 @@ constexpr std::string_view kIntlPrelude =
     return Math.floor(number);
   };
   const optionsOf = options => options === undefined ? {} : Object(options);
+  const literal = value => ({ type: 'literal', value });
 
   // A BCP 47 tag, case-normalized: language in lower case, script in title case, region in upper case.
   const canonicalize = tag => {
@@ -1774,6 +1761,19 @@ constexpr std::string_view kIntlPrelude =
     'meter-per-second': 'm/s' };
   const compactScales = [[1e12, 'T', 'trillion'], [1e9, 'B', 'billion'], [1e6, 'M', 'million'], [1e3, 'K', 'thousand']];
 
+  // Whether 'rounded', the rounded digits of a number, are those of zero: null for one without digits (NaN, infinity).
+  const isZero = rounded => rounded !== null && /^0*$/.test(rounded);
+  // The sign of a number shown as 'signDisplay' asks for, empty without one.
+  const signOf = (signDisplay, negative, rounded) => {
+    switch (signDisplay) {
+      case 'auto': return negative ? '-' : '';
+      case 'always': return negative ? '-' : '+';
+      case 'exceptZero': return isZero(rounded) ? '' : negative ? '-' : '+';
+      case 'negative': return negative && !isZero(rounded) ? '-' : '';
+      default: return '';
+    }
+  };
+
   class NumberFormat {
     #options;
     #format;
@@ -1851,86 +1851,97 @@ constexpr std::string_view kIntlPrelude =
       const [integer, fraction = ''] = str.split('.');
       return [integer.padStart(o.minimumIntegerDigits, '0'), fraction];
     }
+    // 'x' (not negative, finite) scaled by a notation other than 'standard': [x, suffix of a compact one or null,
+    // exponent].
+    #scale(x) {
+      const o = this.#options;
+      if (o.notation === 'compact') {
+        for (const [scale, short, long] of compactScales) {
+          if (x >= scale || Number(this.#round(x / (scale / 1000)).join('.')) >= 1000) {
+            return [x / scale, o.compactDisplay === 'long' ? long : short, 0];
+          }
+        }
+      } else if (x !== 0) {
+        let exponent = Math.floor(Math.log10(x));
+        if (o.notation === 'engineering') exponent -= ((exponent % 3) + 3) % 3;
+        return [x / 10 ** exponent, null, exponent];
+      }
+      return [x, null, 0];
+    }
+    // Adds the digits of a rounded number to 'parts', those of 'integer' in groups of three if asked for.
+    #addDigits(parts, integer, fraction) {
+      const { useGrouping } = this.#options;
+      const group = useGrouping === 'always' || useGrouping === 'auto' ? integer.length > 3
+        : useGrouping === 'min2' && integer.length > 4;
+      const first = group ? integer.length % 3 || 3 : integer.length;
+      parts.push({ type: 'integer', value: integer.slice(0, first) });
+      for (let i = first; i < integer.length; i += 3) {
+        parts.push({ type: 'group', value: ',' }, { type: 'integer', value: integer.slice(i, i + 3) });
+      }
+      if (fraction !== '') parts.push({ type: 'decimal', value: '.' }, { type: 'fraction', value: fraction });
+    }
+    // Adds the suffix or the exponent of #scale() to 'parts'.
+    #addScale(parts, suffix, exponent) {
+      const o = this.#options;
+      if (o.notation !== 'compact') {
+        parts.push({ type: 'exponentSeparator', value: 'E' });
+        if (exponent < 0) parts.push({ type: 'exponentMinusSign', value: '-' });
+        parts.push({ type: 'exponentInteger', value: String(Math.abs(exponent)) });
+      } else if (suffix !== null) {
+        if (o.compactDisplay === 'long') parts.push(literal(' '));
+        parts.push({ type: 'compact', value: suffix });
+      }
+    }
+    // Adds the parts of 'number' to 'parts', with the currency.
+    #addCurrency(parts, number) {
+      const { currency, currencyDisplay } = this.#options;
+      if (currencyDisplay === 'name') {
+        parts.push(...number, literal(' '), { type: 'currency', value: currency });
+        return;
+      }
+      const symbol = currencyDisplay === 'code' ? undefined
+        : (currencyDisplay === 'narrowSymbol' ? narrowSymbols[currency] : undefined) ?? currencySymbols[currency];
+      if (symbol === undefined) {
+        parts.push({ type: 'currency', value: currency }, literal('\u00a0'), ...number);
+      } else {
+        parts.push({ type: 'currency', value: symbol }, ...number);
+      }
+    }
+    // Adds the parts of 'number' to 'parts', with the unit.
+    #addUnit(parts, number) {
+      const { unit, unitDisplay } = this.#options;
+      const name = unitDisplay === 'long' ? unit : unitNames[unit] ?? unit;
+      parts.push(...number);
+      if (name !== '%') parts.push(literal(unitDisplay === 'narrow' ? '' : ' '));
+      parts.push({ type: 'unit', value: name });
+    }
     formatToParts(value) {
       const o = this.#options;
-      let x = typeof value === 'bigint' ? Number(value) : Number(value);
-      const negative = x < 0 || Object.is(x, -0);
+      const x = Number(value);
       const number = [];
-      let zero = false;
+      let rounded = null;
       if (Number.isNaN(x)) {
         number.push({ type: 'nan', value: 'NaN' });
       } else if (!Number.isFinite(x)) {
         number.push({ type: 'infinity', value: '∞' });
       } else {
-        x = Math.abs(x) * (o.style === 'percent' ? 100 : 1);
+        const standard = o.notation === 'standard';
+        let scaled = Math.abs(x) * (o.style === 'percent' ? 100 : 1);
         let suffix = null;
         let exponent = 0;
-        if (o.notation === 'compact') {
-          for (const [scale, short, long] of compactScales) {
-            if (x >= scale || Number(this.#round(x / (scale / 1000)).join('.')) >= 1000) {
-              x /= scale;
-              suffix = o.compactDisplay === 'long' ? long : short;
-              break;
-            }
-          }
-        } else if (o.notation !== 'standard' && x !== 0) {
-          exponent = Math.floor(Math.log10(x));
-          if (o.notation === 'engineering') exponent -= ((exponent % 3) + 3) % 3;
-          x /= 10 ** exponent;
-        }
-        const [integer, fraction] = this.#round(x);
-        zero = /^0*$/.test(integer + fraction);
-        const group = o.useGrouping === 'always' || o.useGrouping === 'auto' ? integer.length > 3
-          : o.useGrouping === 'min2' && integer.length > 4;
-        if (group) {
-          const first = integer.length % 3 || 3;
-          number.push({ type: 'integer', value: integer.slice(0, first) });
-          for (let i = first; i < integer.length; i += 3) {
-            number.push({ type: 'group', value: ',' }, { type: 'integer', value: integer.slice(i, i + 3) });
-          }
-        } else {
-          number.push({ type: 'integer', value: integer });
-        }
-        if (fraction !== '') number.push({ type: 'decimal', value: '.' }, { type: 'fraction', value: fraction });
-        if (suffix !== null) {
-          if (o.compactDisplay === 'long') number.push({ type: 'literal', value: ' ' });
-          number.push({ type: 'compact', value: suffix });
-        }
-        if (o.notation === 'scientific' || o.notation === 'engineering') {
-          number.push({ type: 'exponentSeparator', value: 'E' });
-          if (exponent < 0) number.push({ type: 'exponentMinusSign', value: '-' });
-          number.push({ type: 'exponentInteger', value: String(Math.abs(exponent)) });
-        }
+        if (!standard) [scaled, suffix, exponent] = this.#scale(scaled);
+        const [integer, fraction] = this.#round(scaled);
+        rounded = integer + fraction;
+        this.#addDigits(number, integer, fraction);
+        if (!standard) this.#addScale(number, suffix, exponent);
       }
-      let sign = '';
-      switch (o.signDisplay) {
-        case 'auto': sign = negative ? '-' : ''; break;
-        case 'always': sign = negative ? '-' : '+'; break;
-        case 'exceptZero': sign = zero ? '' : negative ? '-' : '+'; break;
-        case 'negative': sign = negative && !zero ? '-' : ''; break;
-        default: break;
-      }
+      const sign = signOf(o.signDisplay, x < 0 || Object.is(x, -0), rounded);
       const parts = sign === '' ? [] : [{ type: sign === '-' ? 'minusSign' : 'plusSign', value: sign }];
-      if (o.style === 'currency') {
-        const symbol = o.currencyDisplay === 'code' || o.currencyDisplay === 'name' ? null
-          : (o.currencyDisplay === 'narrowSymbol' ? narrowSymbols[o.currency] : undefined)
-            ?? currencySymbols[o.currency] ?? null;
-        if (o.currencyDisplay === 'name') {
-          parts.push(...number, { type: 'literal', value: ' ' }, { type: 'currency', value: o.currency });
-        } else if (symbol === null) {
-          parts.push({ type: 'currency', value: o.currency }, { type: 'literal', value: ' ' }, ...number);
-        } else {
-          parts.push({ type: 'currency', value: symbol }, ...number);
-        }
-      } else if (o.style === 'percent') {
-        parts.push(...number, { type: 'percentSign', value: '%' });
-      } else if (o.style === 'unit') {
-        const name = o.unitDisplay === 'long' ? o.unit : unitNames[o.unit] ?? o.unit;
-        if (name === '%') parts.push(...number, { type: 'unit', value: name });
-        else parts.push(...number, { type: 'literal', value: o.unitDisplay === 'narrow' ? '' : ' ' },
-          { type: 'unit', value: name });
-      } else {
-        parts.push(...number);
+      switch (o.style) {
+        case 'currency': this.#addCurrency(parts, number); break;
+        case 'percent': parts.push(...number, { type: 'percentSign', value: '%' }); break;
+        case 'unit': this.#addUnit(parts, number); break;
+        default: parts.push(...number); break;
       }
       return parts;
     }
@@ -1973,6 +1984,19 @@ constexpr std::string_view kIntlPrelude =
     minute: numericValues, second: numericValues,
     timeZoneName: ['short', 'long', 'shortOffset', 'longOffset', 'shortGeneric', 'longGeneric'] };
   const pad2 = value => String(value).padStart(2, '0');
+  const numeric = (value, style) => style === '2-digit' ? pad2(value % 100) : String(value);
+  const nameOf = (names, index, style) => style === 'long' ? names[index]
+    : style === 'short' ? names[index].slice(0, 3) : names[index][0];
+  // The name of the time zone of 'offset' (that of Date.getTimezoneOffset()): "UTC", "GMT+1", "GMT+5:30".
+  const timeZoneText = (offset, long) => {
+    if (offset === 0) return long ? 'Coordinated Universal Time' : 'UTC';
+    const name = 'GMT' + offsetText(offset);
+    return long ? name : name.replace(/:00$/, '').replace(/([+-])0([0-9])/, '$1$2');
+  };
+  const addSeparated = (parts, items, separator) => items.forEach((item, i) => {
+    if (i !== 0) parts.push(literal(separator));
+    parts.push(item);
+  });
 )js"
     R"js(
   class DateTimeFormat {
@@ -2026,92 +2050,80 @@ constexpr std::string_view kIntlPrelude =
       const { longDate, ...options } = this.#options;
       return Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined));
     }
-    formatToParts(date) {
-      const time = date === undefined ? Date.now() : Number(date instanceof Date ? date.valueOf() : date);
-      const d = new Date(time);
-      if (Number.isNaN(d.valueOf())) throw new RangeError('Invalid time value');
+    // Adds the date of 'd' to 'parts': "Tuesday, January 2, 2018", "Jan 2", "January 2018", or "1/2/2018".
+    #addDate(parts, d) {
       const utc = this.#utc;
       const year = utc ? d.getUTCFullYear() : d.getFullYear();
       const month = utc ? d.getUTCMonth() : d.getMonth();
       const day = utc ? d.getUTCDate() : d.getDate();
-      const weekday = utc ? d.getUTCDay() : d.getDay();
-      const hours = utc ? d.getUTCHours() : d.getHours();
-      const minutes = utc ? d.getUTCMinutes() : d.getMinutes();
-      const seconds = utc ? d.getUTCSeconds() : d.getSeconds();
-      const millis = utc ? d.getUTCMilliseconds() : d.getMilliseconds();
       const f = this.#fields;
-      const o = this.#options;
-      const parts = [];
-      const literal = value => parts.push({ type: 'literal', value });
-      const text = (names, index, style) => style === 'long' ? names[index]
-        : style === 'short' ? names[index].slice(0, 3) : names[index][0];
-      const numeric = (value, style) => style === '2-digit' ? pad2(value % 100) : String(value);
       const yearText = f.year === '2-digit' ? pad2(Math.abs(year) % 100) : String(year);
-      const textMonth = f.month !== undefined && f.month !== 'numeric' && f.month !== '2-digit';
-      // Date: "Tuesday, January 2, 2018", "Jan 2", "January 2018", or "1/2/2018".
       if (f.weekday !== undefined) {
-        parts.push({ type: 'weekday', value: text(weekdays, weekday, f.weekday) });
-        if (f.month !== undefined || f.day !== undefined || f.year !== undefined) literal(', ');
+        parts.push({ type: 'weekday', value: nameOf(weekdays, utc ? d.getUTCDay() : d.getDay(), f.weekday) });
+        if (f.month !== undefined || f.day !== undefined || f.year !== undefined) parts.push(literal(', '));
       }
-      if (textMonth) {
-        parts.push({ type: 'month', value: text(months, month, f.month) });
-        if (f.day !== undefined) {
-          literal(' ');
-          parts.push({ type: 'day', value: numeric(day, f.day) });
-        }
+      if (f.month !== undefined && !numericValues.includes(f.month)) {
+        parts.push({ type: 'month', value: nameOf(months, month, f.month) });
+        if (f.day !== undefined) parts.push(literal(' '), { type: 'day', value: numeric(day, f.day) });
         if (f.year !== undefined) {
-          literal(f.day !== undefined ? ', ' : ' ');
-          parts.push({ type: 'year', value: yearText });
+          parts.push(literal(f.day !== undefined ? ', ' : ' '), { type: 'year', value: yearText });
         }
       } else {
         const numbers = [];
         if (f.month !== undefined) numbers.push({ type: 'month', value: numeric(month + 1, f.month) });
         if (f.day !== undefined) numbers.push({ type: 'day', value: numeric(day, f.day) });
         if (f.year !== undefined) numbers.push({ type: 'year', value: yearText });
-        numbers.forEach((part, i) => {
-          if (i !== 0) literal('/');
-          parts.push(part);
-        });
+        addSeparated(parts, numbers, '/');
       }
       if (f.era !== undefined) {
-        literal(' ');
-        parts.push({ type: 'era', value: year > 0 ? (f.era === 'long' ? 'Anno Domini' : 'AD')
+        parts.push(literal(' '), { type: 'era', value: year > 0 ? (f.era === 'long' ? 'Anno Domini' : 'AD')
           : (f.era === 'long' ? 'Before Christ' : 'BC') });
       }
-      // Time: "11:40:40 PM", "23:40", with the time zone.
-      const hasTime = f.hour !== undefined || f.minute !== undefined || f.second !== undefined;
-      if (hasTime && parts.length !== 0) literal(o.longDate ? ' at ' : ', ');
-      const timeParts = [];
+    }
+    // Adds the time of 'd' to 'parts', after the date if any: "11:40:40 PM", "23:40".
+    #addTime(parts, d) {
+      const f = this.#fields;
+      const o = this.#options;
+      const utc = this.#utc;
+      const hours = utc ? d.getUTCHours() : d.getHours();
+      const numbers = [];
       if (f.hour !== undefined) {
         const h12 = o.hourCycle === 'h11' ? hours % 12 : hours % 12 || 12;
         const h24 = o.hourCycle === 'h24' ? hours || 24 : hours;
-        timeParts.push({ type: 'hour', value: o.hour12 ? numeric(h12, f.hour) : pad2(h24) });
+        numbers.push({ type: 'hour', value: o.hour12 ? numeric(h12, f.hour) : pad2(h24) });
       }
       if (f.minute !== undefined) {
-        timeParts.push({ type: 'minute', value: f.hour !== undefined ? pad2(minutes) : numeric(minutes, f.minute) });
+        const minutes = utc ? d.getUTCMinutes() : d.getMinutes();
+        numbers.push({ type: 'minute', value: f.hour !== undefined ? pad2(minutes) : numeric(minutes, f.minute) });
       }
       if (f.second !== undefined) {
-        timeParts.push({ type: 'second', value: timeParts.length !== 0 ? pad2(seconds) : numeric(seconds, f.second) });
+        const seconds = utc ? d.getUTCSeconds() : d.getSeconds();
+        numbers.push({ type: 'second', value: numbers.length !== 0 ? pad2(seconds) : numeric(seconds, f.second) });
       }
-      timeParts.forEach((part, i) => {
-        if (i !== 0) literal(':');
-        parts.push(part);
-      });
+      if (numbers.length !== 0 && parts.length !== 0) parts.push(literal(o.longDate ? ' at ' : ', '));
+      addSeparated(parts, numbers, ':');
       if (f.fractionalSecondDigits !== undefined) {
-        if (timeParts.length !== 0) literal('.');
-        parts.push({ type: 'fractionalSecond', value: String(millis).padStart(3, '0').slice(0, f.fractionalSecondDigits) });
+        const millis = utc ? d.getUTCMilliseconds() : d.getMilliseconds();
+        if (numbers.length !== 0) parts.push(literal('.'));
+        parts.push({ type: 'fractionalSecond',
+          value: String(millis).padStart(3, '0').slice(0, f.fractionalSecondDigits) });
       }
       if (f.hour !== undefined && o.hour12) {
-        literal(' ');
-        parts.push({ type: 'dayPeriod', value: hours < 12 ? 'AM' : 'PM' });
+        parts.push(literal(' '), { type: 'dayPeriod', value: hours < 12 ? 'AM' : 'PM' });
       }
-      if (f.timeZoneName !== undefined) {
-        const offset = utc ? 0 : d.getTimezoneOffset();
-        const long = f.timeZoneName.startsWith('long');
-        let name = offset === 0 ? (long ? 'Coordinated Universal Time' : 'UTC') : 'GMT' + offsetText(offset);
-        if (offset !== 0 && !long) name = name.replace(/:00$/, '').replace(/([+-])0([0-9])/, '$1$2');
-        if (parts.length !== 0) literal(' ');
-        parts.push({ type: 'timeZoneName', value: name });
+    }
+    formatToParts(date) {
+      const time = date === undefined ? Date.now() : Number(date instanceof Date ? date.valueOf() : date);
+      const d = new Date(time);
+      if (Number.isNaN(d.valueOf())) throw new RangeError('Invalid time value');
+      const parts = [];
+      this.#addDate(parts, d);
+      this.#addTime(parts, d);
+      const { timeZoneName } = this.#fields;
+      if (timeZoneName !== undefined) {
+        if (parts.length !== 0) parts.push(literal(' '));
+        parts.push({ type: 'timeZoneName',
+          value: timeZoneText(this.#utc ? 0 : d.getTimezoneOffset(), timeZoneName.startsWith('long')) });
       }
       return parts;
     }
@@ -2297,7 +2309,7 @@ constexpr std::string_view kIntlPrelude =
       return Reflect.construct(Class, [locales, options], new.target ?? constructor);
     } }[Class.name];
     constructor.prototype = Class.prototype;
-    Object.defineProperty(Class.prototype, 'constructor', { value: constructor, writable: true, configurable: true });
+    define(Class.prototype, { constructor });
     define(constructor, { supportedLocalesOf });
     return constructor;
   };

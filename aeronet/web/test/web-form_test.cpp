@@ -328,6 +328,10 @@ TEST_F(WebFormTest, AttributesAddedToAGroup) {
   EXPECT_EQ(eval("last.checked = true; first.checked = true; last.defaultChecked = false;"
                  "last.defaultChecked = true; states()"),
             "[true,false]");
+  // The attribute of the other kind of control marks nothing.
+  EXPECT_EQ(eval("last.setAttribute('selected', ''); size.options[1].setAttribute('checked', '');"
+                 "[...states(), size.selectedIndex]"),
+            "[true,false,0]");
 
   EXPECT_EQ(eval("size.innerHTML = '<option>a<option selected>b'; size.options[0].defaultSelected = true; state(size)"),
             R"([0,"a",["a"]])");
