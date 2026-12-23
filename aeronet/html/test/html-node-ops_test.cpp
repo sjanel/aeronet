@@ -7,6 +7,8 @@
 #include <gtest/gtest.h>
 #include <lexbor/core/dobject.h>
 #include <lexbor/core/hash.h>
+#include <lexbor/core/str.h>
+#include <lexbor/dom/interfaces/character_data.h>
 #include <lexbor/dom/interfaces/document.h>
 #include <lexbor/dom/interfaces/document_fragment.h>
 #include <lexbor/dom/interfaces/node.h>
@@ -133,6 +135,38 @@ TEST(HtmlResolveUrlTest, ConcatenatedInput) {
   EXPECT_EQ(last, "https://example.com/b");
   // A part can view the last serialization: the parts are copied before it is replaced.
   EXPECT_EQ(resolver.resolve({}, {last, "?q"}), "https://example.com/b?q");
+}
+
+// The capacity of the data of pNode, a character data node.
+std::size_t DataCapacity(lxb_dom_node_t* pNode) {
+  return lexbor_str_size(&reinterpret_cast<lxb_dom_character_data_t*>(pNode)->data);
+}
+
+// The data of pNode, a character data node.
+std::string_view DataOf(const lxb_dom_node_t* pNode) {
+  const lexbor_str_t& data = reinterpret_cast<const lxb_dom_character_data_t*>(pNode)->data;
+  return {reinterpret_cast<const char*>(data.data), data.length};
+}
+
+// The null terminator that lexbor writes after the data stays in the buffer, also for data of exactly its capacity: it
+// would overwrite the size of the next text of the document.
+TEST(HtmlSetNodeDataTest, DataOfTheCapacityOfTheBuffer) {
+  HtmlDocument doc("<p>");
+  lxb_dom_node_t* pParagraph = NodeOf(doc, "p");
+  for (const std::size_t size : {0U, 1U, 7U, 8U, 15U, 100U, 4095U, 100000U}) {
+    lxb_dom_node_t* pText = NewTextNode(pParagraph, std::string(size, 'a'));
+    lxb_dom_node_t* pNext = NewTextNode(pParagraph, "next");
+    const std::size_t nextCapacity = DataCapacity(pNext);
+    // Each one grows the buffer of the former one.
+    for (int count = 0; count < 3; ++count) {
+      const std::string data(DataCapacity(pText), 'b');
+      SetNodeData(pText, data);
+      EXPECT_EQ(DataOf(pText), data);
+      EXPECT_GT(DataCapacity(pText), data.size());
+    }
+    EXPECT_EQ(DataCapacity(pNext), nextCapacity);
+    EXPECT_EQ(DataOf(pNext), "next");
+  }
 }
 
 std::string Decode(std::string_view bytes, std::string_view contentType, std::string_view charset = {},

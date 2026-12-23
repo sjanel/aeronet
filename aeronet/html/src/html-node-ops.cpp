@@ -316,9 +316,15 @@ bool NodesEqual(const lxb_dom_node_t* pNode, const lxb_dom_node_t* pOther) noexc
 void SetNodeData(lxb_dom_node_t* pNode, std::string_view data) {
   assert(pNode->type == LXB_DOM_NODE_TYPE_TEXT || pNode->type == LXB_DOM_NODE_TYPE_COMMENT ||
          pNode->type == LXB_DOM_NODE_TYPE_CDATA_SECTION);
-  // The character data interfaces start with their node. The whole data is replaced: lexbor ignores the range.
-  CheckStatus(lxb_dom_character_data_replace(reinterpret_cast<lxb_dom_character_data_t*>(pNode), Chars(data),
-                                             data.size(), 0, 0));
+  // The character data interfaces start with their node.
+  auto* pCharacterData = reinterpret_cast<lxb_dom_character_data_t*>(pNode);
+  lexbor_str_t& str = pCharacterData->data;
+  if (str.data != nullptr && lexbor_str_size(&str) == data.size()) {
+    // lexbor 3.0.1 does not count the null terminator that it writes: it would overflow a buffer of the size of 'data'.
+    CheckCreated(lexbor_str_realloc(&str, pNode->owner_document->text, data.size() + 1U));
+  }
+  // The whole data is replaced: lexbor ignores the range.
+  CheckStatus(lxb_dom_character_data_replace(pCharacterData, Chars(data), data.size(), 0, 0));
 }
 
 bool IsHostIncludingInclusiveAncestor(const lxb_dom_node_t* pNode, const lxb_dom_node_t* pParent) noexcept {

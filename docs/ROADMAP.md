@@ -295,7 +295,8 @@ To propose upstream (aeronet works around them):
 
 - `lxb_css_parser_init` leaks its tokenizer on a later failure;
 - attribute lookup is linear per element, and name tables never grow and hash without a seed ([parsing limits](modules/html.md#parsing-limits));
-- `lxb_html_interface_clone()` truncates fragments and CDATA sections, copies `user` pointers and loses qualified names.
+- `lxb_html_interface_clone()` truncates fragments and CDATA sections, copies `user` pointers and loses qualified names;
+- `lxb_dom_character_data_replace()` writes its null terminator past the buffer when the new data has exactly its capacity.
 
 When a release has the master fixes:
 
