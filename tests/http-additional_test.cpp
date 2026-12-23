@@ -2456,8 +2456,10 @@ TEST(SingleHttpServer, EpollPollFailure) {
 // every connection slot here, was read out of bounds).
 TEST(SingleHttpServer, StopWakeupClosingListenerInSlowBatch) {
   // Free fds below the listener: the connections take them, the listener's fd stays past their slots.
+  static constexpr std::size_t kNbPlaceholders = 8;
   std::vector<BaseFd> placeholders;
-  for (int idx = 0; idx < 8; ++idx) {
+  placeholders.reserve(kNbPlaceholders);
+  for (std::size_t idx = 0; idx < kNbPlaceholders; ++idx) {
     placeholders.emplace_back(::dup(STDERR_FILENO));
   }
   // Batches of 640 / 64 = 10 ms or more restart the idle windows. The maintenance timer ticks every 500 ms.
@@ -2663,17 +2665,11 @@ TEST(HttpKeepAlive, StalledReaderIsClosedAfterKeepAliveTimeout) {
       test::sendAll(clients.back().cnx.fd(), Format("GET {} HTTP/1.1\r\nHost: x\r\n\r\n", target));
     }
   }
-#ifndef AERONET_LINUX
-  // They all read nothing for 10 keepAliveTimeouts.
-  std::this_thread::sleep_for(10 * kStallKeepAliveTimeout);
-#endif
 
   for (StalledClient& client : clients) {
     SCOPED_TRACE(client.name);
-#ifdef AERONET_LINUX
     // Reading nothing meanwhile: the server closes the connection once keepAliveTimeout elapsed, long before the bound.
     EXPECT_TRUE(test::WaitForPeerToLeaveEstablished(client.cnx.fd(), 10 * kStallKeepAliveTimeout));
-#endif
     test::SetReceiveBufferSize(client.cnx.fd(), kLargeReceiveBufferSize);
     // Closed during the stall: the rest of the response was dropped. Kept open: the whole response comes once the
     // client reads again.

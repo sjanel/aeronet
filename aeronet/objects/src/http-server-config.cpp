@@ -52,22 +52,23 @@ void ValidateSizes(const HttpServerConfig& config) {
   if (config.maxAcceptBatchSize == 0) {
     throw std::invalid_argument("maxAcceptBatchSize must be > 0");
   }
-  if (std::cmp_greater(config.socketSendBufferBytes, std::numeric_limits<int>::max())) {
+  // NOLINTNEXTLINE(modernize-use-integer-sign-comparison)
+  if (config.socketSendBufferBytes > static_cast<std::uint32_t>(std::numeric_limits<int>::max())) {
     throw std::invalid_argument("socketSendBufferBytes must be <= INT_MAX");
   }
   if (config.zerocopyMode != ZerocopyMode::Disabled && config.zerocopyMinBytes == 0) {
     throw std::invalid_argument("HttpServerConfig.zerocopyMinBytes cannot be zero");
   }
-  if (std::cmp_less(config.maxHeaderBytes, 128)) {
+  if (config.maxHeaderBytes < 128U) {
     throw std::invalid_argument("maxHeaderBytes must be >= 128");
   }
   if (config.maxBodyBytes == 0) {
     throw std::invalid_argument("maxBodyBytes must be > 0");
   }
-  if (std::cmp_less(config.maxOutboundBufferBytes, 1024)) {
+  if (config.maxOutboundBufferBytes < 1024U) {
     throw std::invalid_argument("maxOutboundBufferBytes must be >= 1024");
   }
-  if (std::cmp_less(config.maxZerocopyPendingBytes, 1024)) {
+  if (config.maxZerocopyPendingBytes < 1024U) {
     throw std::invalid_argument("maxZerocopyPendingBytes must be >= 1024");
   }
 }
@@ -416,7 +417,7 @@ HttpServerConfig& HttpServerConfig::withTelemetryConfig(TelemetryConfig cfg) {
 }
 
 HttpServerConfig& HttpServerConfig::withMinReadChunkBytes(std::size_t bytes) {
-  if (std::cmp_greater(bytes, std::numeric_limits<std::uint32_t>::max())) {
+  if (bytes > std::numeric_limits<std::uint32_t>::max()) {
     throw std::invalid_argument("minReadChunkBytes value too large");
   }
   this->minReadChunkBytes = static_cast<std::uint32_t>(bytes);
@@ -428,7 +429,7 @@ HttpServerConfig& HttpServerConfig::withMaxPerEventReadBytes(std::size_t capByte
   if (capBytes == 0) {
     throw std::invalid_argument("maxPerEventReadBytes must be > 0");
   }
-  if (std::cmp_greater(capBytes, std::numeric_limits<std::uint32_t>::max())) {
+  if (capBytes > std::numeric_limits<std::uint32_t>::max()) {
     throw std::invalid_argument("maxPerEventReadBytes value too large");
   }
   maxPerEventReadBytes = static_cast<std::uint32_t>(capBytes);

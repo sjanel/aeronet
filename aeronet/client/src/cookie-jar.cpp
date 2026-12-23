@@ -709,8 +709,9 @@ void CookieJar::AppendCookies(Jar& jar, internal::CookieRequestUrl url, internal
         cookie.lastAccess = access;
       }
     }
-    assert(std::cmp_less_equal(pData - pOut, maxLen));
-    return static_cast<std::size_t>(pData - pOut);
+    const auto size = static_cast<std::size_t>(pData - pOut);
+    assert(size <= maxLen);
+    return size;
   });
 }
 

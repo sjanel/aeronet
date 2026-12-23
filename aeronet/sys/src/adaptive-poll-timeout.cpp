@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
-#include <utility>
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/timedef.hpp"
@@ -42,14 +41,15 @@ constexpr std::chrono::milliseconds ScalePollInterval(SysDuration baseTimeout, f
 constexpr int DurationToPollTimeoutMs(SysDuration timeout) {
   const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count();
   assert(milliseconds >= 0);
-  assert(!std::cmp_greater(milliseconds, std::numeric_limits<int>::max()));
+  assert(milliseconds <= std::numeric_limits<int>::max());
   return static_cast<int>(milliseconds);
 }
 
 constexpr int MultiplyTimeoutWithCap(int timeoutMs, uint32_t growthFactor, int maxTimeoutMs) {
   const int floorMs = std::max(timeoutMs, 1);
   const auto scaledTimeoutMs = static_cast<std::uint64_t>(floorMs) * static_cast<std::uint64_t>(growthFactor);
-  if (std::cmp_less(scaledTimeoutMs, maxTimeoutMs)) {
+  // NOLINTNEXTLINE(modernize-use-integer-sign-comparison)
+  if (scaledTimeoutMs < static_cast<std::uint64_t>(maxTimeoutMs)) {
     return static_cast<int>(scaledTimeoutMs);
   }
   return maxTimeoutMs;

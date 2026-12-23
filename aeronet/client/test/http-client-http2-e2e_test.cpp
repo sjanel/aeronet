@@ -1280,7 +1280,7 @@ class StalledWriteTransport final : public TransportBackend<StalledWriteTranspor
     return {data.size(), TransportHint::None};
   }
 
-  TransportResult write(std::string_view data) const noexcept {
+  [[nodiscard]] TransportResult write(std::string_view data) const noexcept {
     if (_nextRead < _reads.size() || _afterReads == TransportHint::WriteReady) {
       return {0, TransportHint::WriteReady};
     }
@@ -2282,8 +2282,12 @@ TEST(HttpClientHttp2E2ETest, PostFileBodyShortReadFailsWithoutSendingStaleBytes)
     std::size_t truncatedSize;
     std::size_t expectedDataBytes;  // full batches of DATA frames flushed before the short read
   };
-  for (const Case testCase : {Case{100, 0}, Case{kFrameSize + 100, 0}, Case{kBatchSize + kFrameSize + 1, kBatchSize},
-                              Case{(3 * kBatchSize) - 1, 2 * kBatchSize}}) {
+  for (const Case testCase : {
+           Case{100, 0},
+           Case{kFrameSize + 100, 0},
+           Case{kBatchSize + kFrameSize + 1, kBatchSize},
+           Case{(3 * kBatchSize) - 1, 2 * kBatchSize},
+       }) {
     SCOPED_TRACE(testCase.truncatedSize);
     test::ScopedTempDir tmpDir;
     test::ScopedTempFile tmp(tmpDir, payload);
@@ -2986,7 +2990,7 @@ void ServeHttp2(NativeHandle fd, std::span<const Http2Reply> replies, std::atomi
     if (goAwaySent) {
       continue;  // discarded, as by a lingering close
     }
-    input.append(std::string_view(buf, static_cast<std::size_t>(nbRead)));
+    input.append(buf, static_cast<std::size_t>(nbRead));
     std::size_t consumed = 0;
     while (consumed < input.size()) {
       const auto res =

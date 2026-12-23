@@ -152,7 +152,7 @@ TEST(Http2StreamTableTest, ErasureKeepsTheOtherStreamsInPlace) {
 
 // Same content as a sorted array, for random operations on increasing ids, some of them skipped.
 TEST(Http2StreamTableTest, SameAsReference) {
-  std::mt19937 gen(42);
+  std::mt19937 gen(42);  // NOLINT(bugprone-random-generator-seed) - reproducible
   for (const uint32_t maxStreams : {1U, 10U, 300U}) {
     for (const uint32_t maxSkipped : {0U, 3U, 5000U}) {
       Http2StreamTable table;

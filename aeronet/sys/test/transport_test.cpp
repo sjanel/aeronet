@@ -366,8 +366,11 @@ TEST(PlainTransport, GatherWriteOfLargeFragmentsArrivesInOrder) {
   while (received.size() < expected.size()) {
     if (nbWritten < expected.size()) {
       const std::string_view rest = std::string_view(expected).substr(nbWritten);
-      const std::string_view fragments[]{rest.substr(0, rest.size() / 3), rest.substr(rest.size() / 3, rest.size() / 2),
-                                         rest.substr((rest.size() / 3) + (rest.size() / 2))};
+      const std::string_view fragments[]{
+          rest.substr(0, rest.size() / 3),
+          rest.substr(rest.size() / 3, rest.size() / 2),
+          rest.substr((rest.size() / 3) + (rest.size() / 2)),
+      };
       const auto result = transport.write(std::span<const std::string_view>(fragments));
       ASSERT_NE(result.want, TransportHint::Error);
       ASSERT_EQ(result.want == TransportHint::None, result.bytesProcessed == rest.size());

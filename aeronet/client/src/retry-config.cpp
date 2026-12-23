@@ -7,7 +7,6 @@
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
-#include <utility>
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/http-status-code.hpp"
@@ -45,7 +44,8 @@ RetryConfig::Duration RetryConfig::statusRetryDelay(std::string_view retryAfter,
   }
   // Beyond the whole seconds of maxDelay, the delay exceeds it: a maxDelay below one second is not a 0 cap.
   if (ec == std::errc::result_out_of_range ||
-      std::cmp_greater(seconds, std::chrono::duration_cast<std::chrono::seconds>(maxDelay).count())) {
+      // NOLINTNEXTLINE(modernize-use-integer-sign-comparison)
+      seconds > static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(maxDelay).count())) {
     return maxDelay;
   }
   return std::chrono::seconds{seconds};

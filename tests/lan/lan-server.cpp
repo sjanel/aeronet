@@ -245,7 +245,7 @@ LanServer::OwnedDir::OwnedDir(const std::filesystem::path& baseDir) {
                                                            : std::filesystem::temp_directory_path();
   }
   std::string dirTemplate = (base / "aeronet-lan-XXXXXX").string();
-  if (::mkdtemp(dirTemplate.data()) == nullptr) {
+  if (::mkdtemp(dirTemplate.data()) == nullptr) {  // NOLINT(misc-include-cleaner) cstdlib header
     throw std::system_error(errno, std::generic_category(), "mkdtemp(" + dirTemplate + ")");
   }
   _path = std::move(dirTemplate);

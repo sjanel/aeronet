@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
-#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -400,7 +399,7 @@ void ParseHeads(benchmark::State& state, std::span<const std::string_view> reque
   auto request = HttpRequestViewTest::MakeRequest();
   RawChars tmpBuffer;
   uint64_t checksum = 0;
-  for (auto st : state) {
+  for ([[maybe_unused]] auto st : state) {
     std::memcpy(workBuffer.data(), heads.data(), heads.size());
     benchmark::ClobberMemory();
     char* pHead = workBuffer.data();

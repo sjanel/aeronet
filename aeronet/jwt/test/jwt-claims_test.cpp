@@ -192,9 +192,17 @@ TEST(JwtClaims, MalformedRegisteredClaimTypes) {
 TEST(JwtClaims, MalformedRegisteredClaims) {
   JwtVerifyOptions opts;
   opts.clock = FixedNow();
-  for (const std::string_view claims :
-       {R"({"sub":[]})", R"({"jti":{}})", R"({"nbf":"1"})", R"({"iat":true})", R"({"exp":null})", R"({"aud":{}})",
-        R"({"aud":["one",null]})", R"({"aud":"a\u0000b"})", R"({"aud":["one","a\u0000b"]})"}) {
+  for (const std::string_view claims : {
+           R"({"sub":[]})",
+           R"({"jti":{}})",
+           R"({"nbf":"1"})",
+           R"({"iat":true})",
+           R"({"exp":null})",
+           R"({"aud":{}})",
+           R"({"aud":["one",null]})",
+           R"({"aud":"a\u0000b"})",
+           R"({"aud":["one","a\u0000b"]})",
+       }) {
     JwtError err = JwtError::None;
     EXPECT_FALSE(Jwt::tryDecode(Sign(claims), Key(), opts, err).valid()) << claims;
     EXPECT_EQ(err, JwtError::Malformed) << claims;

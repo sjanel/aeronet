@@ -226,7 +226,8 @@ inline RequestDecompressionResult DualBufferDecodeLoop([[maybe_unused]] Decompre
                                                        RawChars& bodyAndTrailersBuffer, RawChars& tmpBuffer) {
   // Codings are compared exactly: the parsers lower-case received Content-Encoding values.
   assert(!LowerAsciiKey::ContainsUpperAscii(contentEncoding));
-  if (std::cmp_greater_equal(std::ranges::count(contentEncoding, ','), kMaxContentCodings)) [[unlikely]] {
+  // NOLINTNEXTLINE(modernize-use-integer-sign-comparison)
+  if (static_cast<std::size_t>(std::ranges::count(contentEncoding, ',')) >= kMaxContentCodings) [[unlikely]] {
     return {.status = http::StatusCodeUnsupportedMediaType, .message = "Too many Content-Encoding codings"};
   }
 #if defined(AERONET_ENABLE_BROTLI) || defined(AERONET_ENABLE_ZLIB) || defined(AERONET_ENABLE_ZSTD)

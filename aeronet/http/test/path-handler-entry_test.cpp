@@ -568,7 +568,7 @@ TEST_F(PathHandlerEntryTest, CrossKindCopyAndMoveAssignmentReplacesExistingKind)
 
   auto& normalSrc = router.setPath(http::Method::GET, "/cross-move-src", MakeNormalHandler());
   dst = std::move(normalSrc);
-  EXPECT_FALSE(hasAnyHandler(normalSrc));
+  EXPECT_FALSE(hasAnyHandler(normalSrc));  // NOLINT(bugprone-use-after-move) moved-from has no handler
   EXPECT_EQ(getStreamingMethodBmp(dst), 0U);
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   EXPECT_EQ(getAsyncMethodBmp(dst), 0U);
@@ -595,7 +595,9 @@ TEST_F(PathHandlerEntryTest, ThrowingCopyCleansUpAlreadyConstructedSlots) {
     TrackedCallable& operator=(TrackedCallable&&) = delete;
     ~TrackedCallable() { --(*pLiveCount); }
 
-    HttpResponse operator()(const HttpRequestView&) const { return HttpResponse(http::StatusCodeOK); }
+    HttpResponse operator()([[maybe_unused]] const HttpRequestView& req) const {
+      return HttpResponse(http::StatusCodeOK);
+    }
 
     int* pLiveCount;
     bool* pShouldThrow;
@@ -612,12 +614,7 @@ TEST_F(PathHandlerEntryTest, ThrowingCopyCleansUpAlreadyConstructedSlots) {
     ASSERT_EQ(liveCount, 2);
 
     throwOnPost = true;
-    EXPECT_THROW(
-        {
-          const PathHandlerEntry copy(src);
-          static_cast<void>(copy);
-        },
-        std::runtime_error);
+    EXPECT_THROW(static_cast<void>(PathHandlerEntry(src)), std::runtime_error);
     EXPECT_EQ(liveCount, 2);
 
     PathHandlerEntry dst(entry);

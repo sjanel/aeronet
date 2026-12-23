@@ -51,7 +51,7 @@ TEST(ParseDuration, EmptyThrows) {
   EXPECT_THROW(ParseDuration({}), std::invalid_argument);
   EXPECT_THROW(ParseDuration("  "), std::invalid_argument);
   // the '-' is after the end
-  EXPECT_THROW(ParseDuration(std::string_view("-5s", 0)), std::invalid_argument);
+  EXPECT_THROW(ParseDuration(std::string_view("-5s").substr(0, 0)), std::invalid_argument);
   EXPECT_THROW(ParseDuration(std::string_view(" -5s", 1)), std::invalid_argument);
 }
 

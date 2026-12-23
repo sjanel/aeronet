@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -237,8 +238,7 @@ TEST(HashMap, swap_and_move) {
   mapA["y"] = 2;
   Map mapB;
   mapB["z"] = 3;
-  using std::swap;
-  swap(mapA, mapB);
+  std::ranges::swap(mapA, mapB);
   EXPECT_EQ(mapA.size(), 1U);
   EXPECT_EQ(mapB.size(), 2U);
   EXPECT_NE(mapB.find("x"), mapB.end());

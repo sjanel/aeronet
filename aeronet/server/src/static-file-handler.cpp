@@ -1089,7 +1089,7 @@ void StaticFileHandler::buildHeaderMeta(std::string_view filePath, const File& f
   // can date a file later, which the clocks of MSVC and libc++ represent (that of libstdc++ stops in 2262): its date
   // then asserts in Debug, and is wrong or read past the digit table in Release.
   [[maybe_unused]] auto* end = TimeToStringRFC7231(out.lastModified, out.lastModifiedStr);
-  assert(std::cmp_equal(end - out.lastModifiedStr, RFC7231DateStrLen));
+  assert(end == out.lastModifiedStr + RFC7231DateStrLen);
 
   // Resolve content type:
   //  1) user-provided resolver (may return empty to defer),
