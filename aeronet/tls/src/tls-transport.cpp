@@ -23,8 +23,6 @@
 namespace aeronet {
 
 namespace {
-constexpr bool isRetry(int code) { return code == SSL_ERROR_WANT_READ || code == SSL_ERROR_WANT_WRITE; }
-
 // SSL_get_error() reports any error of the per-thread OpenSSL error queue as a failure of the last I/O operation, so
 // the queue must be empty before each of them. Other OpenSSL users of the thread may leave errors behind - a request
 // handler verifying a forged signature (JWT), application code - which would otherwise make the next read that would
@@ -126,37 +124,34 @@ TransportResult TlsTransport::read(char* buf, std::size_t len) {
 }
 
 TransportHint TlsTransport::readFailureHint() const {
-  // SSL_read_ex failed. Determine why using SSL_get_error to decide whether this
-  // indicates an orderly close (ZERO_RETURN), a retry condition (WANT_READ/WANT_WRITE),
-  // or a transient/cryptic SYSCALL with err==0 and no OpenSSL errors which should be
-  // treated as non-fatal would-block.
-  const auto err = ::SSL_get_error(_ssl.get(), 0);
-  if (err == SSL_ERROR_ZERO_RETURN) {
+  const int sslError = ::SSL_get_error(_ssl.get(), 0);
+  if (sslError == SSL_ERROR_ZERO_RETURN) {
     // Clean shutdown from the peer.
     return TransportHint::None;
   }
-  if (isRetry(err)) {
-    return (err == SSL_ERROR_WANT_WRITE) ? TransportHint::WriteReady : TransportHint::ReadReady;
-  }
+  return classifyOpenSslError(sslError, TransportHint::ReadReady);
+}
 
-  // SSL_ERROR_SYSCALL with EAGAIN/EWOULDBLOCK should be treated as retry
-  if (err == SSL_ERROR_SYSCALL) {
-    const int sysErr = LastSystemError();
-    if (sysErr == error::kWouldBlock) {
+TransportHint TlsTransport::classifyOpenSslError(int sslError, TransportHint wouldBlockHint) const {
+  switch (sslError) {
+    case SSL_ERROR_WANT_READ:
       return TransportHint::ReadReady;
+    case SSL_ERROR_WANT_WRITE:
+      return TransportHint::WriteReady;
+    case SSL_ERROR_SYSCALL: {
+      // Some platforms may present SSL_ERROR_SYSCALL without any system nor OpenSSL error during non-blocking
+      // operations (spurious wakeup): not fatal, to avoid closing the connection prematurely.
+      const int sysErr = LastSystemError();
+      if (sysErr == error::kWouldBlock || (sysErr == 0 && ::ERR_peek_error() == 0)) {
+        return wouldBlockHint;
+      }
+      break;
     }
-    // Some platforms may present SSL_ERROR_SYSCALL with err==0 and no OpenSSL errors
-    // during non-blocking handshakes; treat this as a non-fatal would-block to avoid
-    // prematurely closing the connection on transient EOF readings.
-    if (sysErr == 0 && ::ERR_peek_error() == 0) {
-      return TransportHint::ReadReady;
-    }
+    default:
+      break;
   }
-  // Fatal error: SSL_get_error() reached here only because ERR_peek_error() was non-empty (or
-  // a real SYSCALL errno). Drain and log the queued error so it can never leak onto the shared
-  // per-thread OpenSSL error queue, where it would poison SSL_get_error() for the next I/O op
-  // on any connection of this event-loop thread. (write() already does this; keep read/write
-  // symmetric so every non-retryable path leaves the queue empty.)
+  // Fatal error: drain and log the queued errors, so that they never linger on the per-thread OpenSSL error queue,
+  // where they would corrupt SSL_get_error() for the next I/O operation of any connection of this event-loop thread.
   logErrorIfAny();
   return TransportHint::Error;
 }
@@ -266,28 +261,8 @@ TransportResult TlsTransport::sslWrite(std::string_view data) {
     return ret;
   }
 
-  const auto err = ::SSL_get_error(_ssl.get(), 0);
-  if (isRetry(err)) {
-    ret.want = (err == SSL_ERROR_WANT_WRITE) ? TransportHint::WriteReady : TransportHint::ReadReady;
-    ret.bytesProcessed = 0;  // return 0 so caller retries with same data!
-    return ret;
-  }
-
-  // SSL_ERROR_SYSCALL with EAGAIN/EWOULDBLOCK should be treated as retry
-  if (err == SSL_ERROR_SYSCALL) {
-    const auto savedErr = LastSystemError();
-    if (savedErr == error::kWouldBlock || (savedErr == 0 && ERR_peek_error() == 0)) {
-      ret.want = TransportHint::WriteReady;
-      ret.bytesProcessed = 0;
-      return ret;
-    }
-  }
-
-  logErrorIfAny();
-
-  ret.want = TransportHint::Error;
-  ret.bytesProcessed = 0;
-
+  ret.want = classifyOpenSslError(::SSL_get_error(_ssl.get(), 0), TransportHint::WriteReady);
+  ret.bytesProcessed = 0;  // return 0 so caller retries with same data!
   return ret;
 }
 
@@ -346,27 +321,11 @@ TransportHint TlsTransport::handshake(TransportHint want) {
   if (!_handshakeDone) {
     ClearStaleOpenSslErrors();
     const int handshakeRet = ::SSL_do_handshake(_ssl.get());
-    if (handshakeRet == 1) {
-      _handshakeDone = true;
-      trackShortSocketReads();
-    } else {
-      const int err = ::SSL_get_error(_ssl.get(), handshakeRet);
-      if (isRetry(err)) {
-        return (err == SSL_ERROR_WANT_WRITE) ? TransportHint::WriteReady : TransportHint::ReadReady;
-      }
-      // SSL_ERROR_SYSCALL with EAGAIN/EWOULDBLOCK or sysErr==0 (spurious wakeup) should be treated as retry
-      if (err == SSL_ERROR_SYSCALL) {
-        const int sysErr = LastSystemError();
-        if (sysErr == error::kWouldBlock || (sysErr == 0 && ::ERR_peek_error() == 0)) {
-          return want;
-        }
-      }
-      // Fatal handshake failure (e.g. a plaintext probe against the TLS port hangs up, leaving
-      // "unexpected eof while reading" queued). Drain and log it here so the error cannot linger
-      // on the shared per-thread queue and corrupt SSL_get_error() for a later I/O op.
-      logErrorIfAny();
-      return TransportHint::Error;
+    if (handshakeRet != 1) {
+      return classifyOpenSslError(::SSL_get_error(_ssl.get(), handshakeRet), want);
     }
+    _handshakeDone = true;
+    trackShortSocketReads();
   }
   return TransportHint::None;
 }

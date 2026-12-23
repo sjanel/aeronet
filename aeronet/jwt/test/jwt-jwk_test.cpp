@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
+#include <openssl/err.h>
 
+#include <new>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -10,6 +12,7 @@
 #include "aeronet/jwt-error.hpp"
 #include "aeronet/jwt-key.hpp"
 #include "aeronet/jwt.hpp"
+#include "aeronet/sys-test-support.hpp"
 #include "jwt-test-keys.hpp"
 
 namespace aeronet {
@@ -104,6 +107,37 @@ TEST(Jwk, FactoryErrorsReturnInvalid) {
   // OKP with a raw public key of the wrong length for Ed25519.
   EXPECT_FALSE(JwtKey::FromJwk(R"({"kty":"OKP","crv":"Ed25519","x":"AA"})").valid());
 }
+
+#if AERONET_WANT_MALLOC_OVERRIDES
+TEST(Jwk, EveryAllocationFailureOfAPublicKeyIsReported) {
+  for (const test::TestKey& testKey : {test::GenerateRsa(), test::GenerateEc("P-256")}) {
+    // Lazy global initialization of OpenSSL (it would stay failed for the whole process).
+    ASSERT_TRUE(JwtKey::FromJwk(testKey.jwk).valid());
+
+    // Fails the first allocation, then the second one, and so on until the key is built without failure.
+    int nbInvalidKeys = 0;
+    for (int nbSuccessfulAllocs = 0;; ++nbSuccessfulAllocs) {
+      test::FailNextMalloc(nbSuccessfulAllocs, 1);
+      bool valid = false;
+      bool thrown = false;
+      try {
+        valid = JwtKey::FromJwk(testKey.jwk).valid();
+      } catch (const std::bad_alloc&) {
+        thrown = true;  // a buffer of aeronet
+      }
+      const bool failureInjected = __atomic_load_n(&test::g_malloc_failure_counter, __ATOMIC_RELAXED) == 0;
+      test::ResetToSysMalloc();
+      ASSERT_EQ(::ERR_peek_error(), 0U) << nbSuccessfulAllocs;
+      if (!failureInjected) {
+        EXPECT_TRUE(valid);
+        break;
+      }
+      nbInvalidKeys += static_cast<int>(!valid && !thrown);
+    }
+    EXPECT_GT(nbInvalidKeys, 0);
+  }
+}
+#endif
 
 TEST(Jwks, ParseFindAndSize) {
   std::string doc = std::string(R"({"keys":[)") + OctJwk("k1", "secret-one") + "," + OctJwk("k2", "secret-two") +

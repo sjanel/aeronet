@@ -117,6 +117,10 @@ class TlsTransport final : public TransportBackend<TlsTransport, TransportKind::
   // Maps a failed SSL_read_ex to the hint of a read returning no data (None for an orderly close).
   [[nodiscard]] TransportHint readFailureHint() const;
 
+  // Maps the SSL_get_error() code of a failed operation to its hint, wouldBlockHint when OpenSSL does not tell what the
+  // operation waits for. Any code that is not a retry is an Error, logged: the OpenSSL error queue is then empty.
+  [[nodiscard]] TransportHint classifyOpenSslError(int sslError, TransportHint wouldBlockHint) const;
+
   // SSL_write_ex of data, mapped to a transport result.
   TransportResult sslWrite(std::string_view data);
 

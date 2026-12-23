@@ -174,6 +174,23 @@ struct DecodeUrlsResult {
   return result;
 }
 
+// Build a public key of the given OpenSSL key type from the parameters pushed to bld, nullptr on failure.
+[[nodiscard]] EVP_PKEY* BuildPublicKeyFromParams(const char* keyType, OSSL_PARAM_BLD* bld) {
+  OsslParamPtr params(::OSSL_PARAM_BLD_to_param(bld));
+  if (!params) {
+    return nullptr;
+  }
+  PkeyCtxPtr ctx(::EVP_PKEY_CTX_new_from_name(nullptr, keyType, nullptr));
+  if (!ctx || ::EVP_PKEY_fromdata_init(ctx.get()) != 1) {
+    return nullptr;
+  }
+  EVP_PKEY* pKey = nullptr;
+  if (::EVP_PKEY_fromdata(ctx.get(), &pKey, EVP_PKEY_PUBLIC_KEY, params.get()) != 1) {
+    return nullptr;
+  }
+  return pKey;
+}
+
 // Build an RSA public key from base64url-decoded modulus / exponent.
 [[nodiscard]] EVP_PKEY* RsaPublicFromNE(std::span<const char> modulus, std::span<const char> exponent) {
   BnPtr bnN(
@@ -190,33 +207,12 @@ struct DecodeUrlsResult {
   if (::OSSL_PARAM_BLD_push_BN(bld.get(), OSSL_PKEY_PARAM_RSA_E, bnE.get()) != 1) {
     return {};
   }
-  OsslParamPtr params(::OSSL_PARAM_BLD_to_param(bld.get()));
-  if (!params) {
-    return {};
-  }
-  PkeyCtxPtr ctx(::EVP_PKEY_CTX_new_from_name(nullptr, "RSA", nullptr));
-  if (!ctx) {
-    return {};
-  }
-  if (::EVP_PKEY_fromdata_init(ctx.get()) != 1) {
-    return {};
-  }
-
-  EVP_PKEY* pKey = nullptr;
-  if (::EVP_PKEY_fromdata(ctx.get(), &pKey, EVP_PKEY_PUBLIC_KEY, params.get()) != 1) {
-    return {};
-  }
-
-  return pKey;
+  return BuildPublicKeyFromParams("RSA", bld.get());
 }
-
-namespace {
 
 struct GroupName {
   char data[5];
 };
-
-}  // namespace
 
 // Build an EC public key from a curve name and base64url-decoded affine coordinates.
 [[nodiscard]] EVP_PKEY* EcPublicFromXY(GroupName groupName, std::size_t coordLen, std::span<const char> xCoord,
@@ -247,23 +243,7 @@ struct GroupName {
   if (::OSSL_PARAM_BLD_push_octet_string(bld.get(), OSSL_PKEY_PARAM_PUB_KEY, point.data(), point.size()) != 1) {
     return {};
   }
-  OsslParamPtr params(::OSSL_PARAM_BLD_to_param(bld.get()));
-  if (!params) {
-    return {};
-  }
-  PkeyCtxPtr ctx(::EVP_PKEY_CTX_new_from_name(nullptr, "EC", nullptr));
-  if (!ctx) {
-    return {};
-  }
-  if (::EVP_PKEY_fromdata_init(ctx.get()) != 1) {
-    return {};
-  }
-
-  EVP_PKEY* pKey = nullptr;
-  if (::EVP_PKEY_fromdata(ctx.get(), &pKey, EVP_PKEY_PUBLIC_KEY, params.get()) != 1) {
-    return {};
-  }
-  return pKey;
+  return BuildPublicKeyFromParams("EC", bld.get());
 }
 
 // Convert an OpenSSL DER ECDSA signature into the fixed-length JWS R||S form.

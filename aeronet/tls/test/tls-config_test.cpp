@@ -41,6 +41,16 @@ TlsRevocationStatus NoRevocationOpinion([[maybe_unused]] TlsPeerCertificateView 
   return TlsRevocationStatus::NoOpinion;
 }
 
+// The message of the exception thrown by validate(), empty when the configuration is valid.
+std::string ValidationError(TLSConfig& cfg) {
+  try {
+    cfg.validate();
+  } catch (const std::invalid_argument& ex) {
+    return ex.what();
+  }
+  return {};
+}
+
 }  // namespace
 
 TEST(TLSConfigTest, AdvancedRevocationSettingsRequireClientVerification) {
@@ -176,7 +186,7 @@ TEST(TlsConfigTest, InvalidMinVersionThrows) {
   cfg.withCertPem("DUMMY").withKeyPem("DUMMY");
   cfg.withTlsMinVersion("TLS1.0");
 
-  EXPECT_THROW(cfg.validate(), std::invalid_argument);
+  EXPECT_EQ(ValidationError(cfg), "Unsupported tls minVersion");
 }
 
 TEST(TlsConfigTest, InvalidMaxVersionThrows) {
@@ -185,7 +195,7 @@ TEST(TlsConfigTest, InvalidMaxVersionThrows) {
   cfg.withCertPem("DUMMY").withKeyPem("DUMMY");
   cfg.maxVersion = {1, 1};  // TLS 1.1 is not supported
 
-  EXPECT_THROW(cfg.validate(), std::invalid_argument);
+  EXPECT_EQ(ValidationError(cfg), "Unsupported tls maxVersion");
 }
 
 TEST(TLSConfigTest, SessionTicketKeysConfigured) {
@@ -439,12 +449,12 @@ TEST(TLSConfigTest, AlpnProtocolEntriesNonEmptyAndWithinLimit) {
 
   // empty entry -> invalid
   cfg.withTlsAlpnProtocols(std::initializer_list<std::string_view>{"http/1.1", ""});
-  EXPECT_THROW(cfg.validate(), std::invalid_argument);
+  EXPECT_EQ(ValidationError(cfg), "ALPN protocol entries must be non-empty");
 
   // too-long entry -> invalid
   std::string longProto(TLSConfig::kMaxAlpnProtocolLength + 1, 'x');
   cfg.withTlsAlpnProtocols(std::initializer_list<std::string_view>{longProto});
-  EXPECT_THROW(cfg.validate(), std::invalid_argument);
+  EXPECT_EQ(ValidationError(cfg), "ALPN protocol entry exceeds maximum length");
 
   // valid short entries -> ok
   cfg.withTlsAlpnProtocols(std::initializer_list<std::string_view>{"http/1.1", "h2"});
@@ -459,7 +469,7 @@ TEST(TLSConfigTest, AlpnH2cIsRejected) {
   cfg.withKeyPem(kDummyKeyPem);
 
   cfg.withTlsAlpnProtocols(std::initializer_list<std::string_view>{"h2", "h2c", "http/1.1"});
-  EXPECT_THROW(cfg.validate(), std::invalid_argument);
+  EXPECT_EQ(ValidationError(cfg), R"(ALPN protocol "h2c" cannot be negotiated over TLS, use "h2")");
 
   cfg.withTlsAlpnProtocols(std::initializer_list<std::string_view>{"h2", "http/1.1"});
   EXPECT_NO_THROW(cfg.validate());
