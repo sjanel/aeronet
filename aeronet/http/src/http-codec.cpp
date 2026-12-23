@@ -188,23 +188,6 @@ constexpr RequestDecompressionResult kExpansionTooLarge{
     .status = http::StatusCodePayloadTooLarge,
     .message = "Decompression expansion too large",
 };
-
-// The number of bytes that each decoding stage may produce, and the error reported beyond.
-struct DecodeLimit {
-  std::size_t maxPlainBytes;
-  const RequestDecompressionResult* pExceeded;
-};
-
-// maxDecompressedBytes, or less when maxExpansionRatio times the compressed size of the body is smaller. The decoders
-// stop as soon as they exceed it, so that a compression bomb is refused before it is inflated.
-DecodeLimit ComputeDecodeLimit(const DecompressionConfig& cfg, std::size_t compressedSize) noexcept {
-  const double ratioBound = cfg.maxExpansionRatio * static_cast<double>(compressedSize);
-  // Compared in double: the product may not be representable as a std::size_t.
-  if (ratioBound < static_cast<double>(cfg.maxDecompressedBytes)) {
-    return {.maxPlainBytes = static_cast<std::size_t>(ratioBound), .pExceeded = &kExpansionTooLarge};
-  }
-  return {.maxPlainBytes = cfg.maxDecompressedBytes, .pExceeded = &kDecompressedSizeTooLarge};
-}
 #endif
 
 inline RequestDecompressionResult DualBufferDecodeLoop([[maybe_unused]] DecompressionState& decompressionState,
@@ -220,10 +203,12 @@ inline RequestDecompressionResult DualBufferDecodeLoop([[maybe_unused]] Decompre
     return {.status = http::StatusCodeUnsupportedMediaType, .message = "Too many Content-Encoding codings"};
   }
 #if defined(AERONET_ENABLE_BROTLI) || defined(AERONET_ENABLE_ZLIB) || defined(AERONET_ENABLE_ZSTD)
-  // The ratio is the one of the whole body: every stage has the same limit.
-  const DecodeLimit limit = ComputeDecodeLimit(decompressionConfig, compressedSize);
+  // The ratio is the one of the whole body: every stage has the same limit. The decoders stop as soon as they exceed
+  // it, so that a compression bomb is refused before it is inflated.
+  const std::size_t maxPlainBytes = decompressionConfig.computePlainBytesLimit(compressedSize);
+  const RequestDecompressionResult& limitExceeded =
+      maxPlainBytes < decompressionConfig.maxDecompressedBytes ? kExpansionTooLarge : kDecompressedSizeTooLarge;
   RawChars* dst = &tmpBuffer;
-  bool stageOk{};
 #endif
 
   http::StatusCode decompressStatus = http::StatusCodeNotModified;
@@ -231,45 +216,49 @@ inline RequestDecompressionResult DualBufferDecodeLoop([[maybe_unused]] Decompre
   // Decode in reverse order, algorithm by algorithm.
   // For the first stage, we read from chunks. For subsequent stages, we read from the previous output buffer.
   for (http::HeaderValueReverseTokensIterator encIt(contentEncoding); encIt.hasNext();) {
-    std::string_view encoding = encIt.next();
-    // A recipient MUST ignore the empty elements of a list (RFC 9110 §5.6.1.2).
-    if (encoding.empty() || encoding == http::identity) {
+    const Encoding encoding = ParseSupportedContentCoding(encIt.next());
+    if (encoding == Encoding::none) {
       continue;
-#ifdef AERONET_ENABLE_ZLIB
-      // NOLINTNEXTLINE(readability-else-after-return)
-    } else if (IsGzipCoding(encoding)) {
-      ZlibDecoder& decoder = decompressionState.zlibDecoder;
-      decoder.setVariant(ZlibVariant::gzip);
-      stageOk = runDecoder(decoder, *dst, limit.maxPlainBytes);
-    } else if (encoding == http::deflate) {
-      ZlibDecoder& decoder = decompressionState.zlibDecoder;
-      decoder.setVariant(ZlibVariant::deflate);
-      stageOk = runDecoder(decoder, *dst, limit.maxPlainBytes);
-#endif
-#ifdef AERONET_ENABLE_ZSTD
-    } else if (encoding == http::zstd) {
-      stageOk = runDecoder(decompressionState.zstdDecoder, *dst, limit.maxPlainBytes);
-      // decompressFull() rejects a frame declaring a too large size without decoding it.
-      if (!stageOk && ZstdDecoder::DeclaresMoreThan(src, limit.maxPlainBytes)) {
-        return *limit.pExceeded;
-      }
-#endif
-#ifdef AERONET_ENABLE_BROTLI
-    } else if (encoding == http::br) {
-      stageOk = runDecoder(decompressionState.brotliDecoder, *dst, limit.maxPlainBytes);
-#endif
-    } else {
+    }
+    if (encoding == kUnsupportedEncoding) {
       return {.status = http::StatusCodeUnsupportedMediaType, .message = "Unsupported Content-Encoding"};
     }
 #if defined(AERONET_ENABLE_BROTLI) || defined(AERONET_ENABLE_ZLIB) || defined(AERONET_ENABLE_ZSTD)
+    bool stageOk = false;
+    switch (encoding) {
+#ifdef AERONET_ENABLE_ZLIB
+      case Encoding::gzip:
+        [[fallthrough]];
+      case Encoding::deflate:
+        decompressionState.zlibDecoder.setVariant(encoding == Encoding::gzip ? ZlibVariant::gzip
+                                                                             : ZlibVariant::deflate);
+        stageOk = runDecoder(decompressionState.zlibDecoder, *dst, maxPlainBytes);
+        break;
+#endif
+#ifdef AERONET_ENABLE_ZSTD
+      case Encoding::zstd:
+        stageOk = runDecoder(decompressionState.zstdDecoder, *dst, maxPlainBytes);
+        // decompressFull() rejects a frame declaring a too large size without decoding it.
+        if (!stageOk && ZstdDecoder::DeclaresMoreThan(src, maxPlainBytes)) {
+          return limitExceeded;
+        }
+        break;
+#endif
+      default:
+#ifdef AERONET_ENABLE_BROTLI
+        assert(encoding == Encoding::br);
+        stageOk = runDecoder(decompressionState.brotliDecoder, *dst, maxPlainBytes);
+#endif
+        break;
+    }
     if (!stageOk) {
       // A decoder exceeding its limit fails with more bytes decoded.
-      if (dst->size() > limit.maxPlainBytes) {
-        return *limit.pExceeded;
+      if (dst->size() > maxPlainBytes) {
+        return limitExceeded;
       }
       return {.status = http::StatusCodeBadRequest, .message = "Decompression failed"};
     }
-    assert(dst->size() <= limit.maxPlainBytes);
+    assert(dst->size() <= maxPlainBytes);
 
     decompressStatus = http::StatusCodeOK;
 
@@ -915,10 +904,9 @@ bool HttpCodec::WillDecompress(const DecompressionConfig& decompressionConfig, c
   // Codings are compared exactly: the parsers lower-case received Content-Encoding values.
   assert(!LowerAsciiKey::ContainsUpperAscii(encodingStr));
 
-  // Empty elements are ignored, as identity.
+  // An unsupported coding counts: the decompression answers it with a 415.
   for (http::HeaderValueReverseTokensIterator encIt(encodingStr); encIt.hasNext();) {
-    const std::string_view encoding = encIt.next();
-    if (!encoding.empty() && encoding != http::identity) {
+    if (ParseSupportedContentCoding(encIt.next()) != Encoding::none) {
       return true;
     }
   }

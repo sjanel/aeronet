@@ -55,4 +55,35 @@ inline constexpr std::underlying_type_t<Encoding> kNbSupportedEncodings = [] {
   return count;
 }();
 
+// Result of ParseSupportedContentCoding() for a content coding that this build cannot decode. Not an encoding: it must
+// not be given to the functions above.
+inline constexpr Encoding kUnsupportedEncoding = static_cast<Encoding>(kNbContentEncodings);
+
+// Encoding of a single element (in lower case) of a received Content-Encoding value, or kUnsupportedEncoding. An empty
+// element is ignored (RFC 9110 §5.6.1.2): it gives Encoding::none, like identity.
+constexpr Encoding ParseSupportedContentCoding(std::string_view coding) noexcept {
+  if (coding.empty() || coding == http::identity) {
+    return Encoding::none;
+  }
+  if constexpr (zlibEnabled()) {
+    if (IsGzipCoding(coding)) {
+      return Encoding::gzip;
+    }
+    if (coding == http::deflate) {
+      return Encoding::deflate;
+    }
+  }
+  if constexpr (zstdEnabled()) {
+    if (coding == http::zstd) {
+      return Encoding::zstd;
+    }
+  }
+  if constexpr (brotliEnabled()) {
+    if (coding == http::br) {
+      return Encoding::br;
+    }
+  }
+  return kUnsupportedEncoding;
+}
+
 }  // namespace aeronet
