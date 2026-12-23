@@ -462,6 +462,11 @@ void HttpClient::releaseUnusedMemory() {
   _codec.decompressTmp.shrink_to_fit();
 #ifdef AERONET_ENABLE_HTTP2
   _outputFragmentsScratch.shrink_to_fit();
+  for (auto& [originKey, bucket] : _idle) {
+    for (ActiveConnection& conn : bucket) {
+      conn.proto.releaseUnusedMemory();
+    }
+  }
 #endif
 }
 

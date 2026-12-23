@@ -33,8 +33,12 @@ class RecordingEventSink final : public EventSink {
 
   void onHeadersDecoded(uint32_t sid, DecodedHeaders& decodedHeaders, bool es) override {
     if (onHeadersDecodedFn) {
-      // The hooks see the pseudo-header fields among the regular ones, as in the header block.
+      // The hooks see the pseudo-header fields among the regular ones, as in the header block, and the first line of
+      // the repeated fields of a response.
       SvToSvMap headers = decodedHeaders.headers;
+      for (const auto& [name, value] : decodedHeaders.fieldLines) {
+        headers.emplace(name, value);
+      }
       for (std::size_t idx = 0; idx < std::size(kPseudoHeaderNames); ++idx) {
         if (decodedHeaders.hasPseudoHeader(static_cast<PseudoHeader>(idx))) {
           headers.emplace(kPseudoHeaderNames[idx], decodedHeaders.pseudoHeaders[idx]);

@@ -183,11 +183,6 @@ struct DecodedHeaders {
   /// First block of a storage: enough for the decoded headers of most requests.
   static constexpr Storage::size_type kStorageInitialCapacity = 512U;
 
-  /// Separator of the lines of a field repeated in a response, each kept apart as by the HTTP/1.1 response parser of
-  /// the client: commas cannot join all of them, such as Set-Cookie fields, whose Expires dates have some (RFC 9110
-  /// §5.3). A line feed, which no field value can hold (RFC 9113 §8.2.1).
-  static constexpr char kFieldLineSeparator = '\n';
-
   /// Tell whether the block has the given pseudo-header field.
   [[nodiscard]] bool hasPseudoHeader(PseudoHeader pseudoHeader) const noexcept {
     return (pseudoHeadersMask & PseudoHeaderBit(pseudoHeader)) != 0;
@@ -211,14 +206,17 @@ struct DecodedHeaders {
     return recordedFields[static_cast<std::size_t>(recordedField)];
   }
 
-  /// Forget the decoded fields, keeping the capacity of the map and of the storage.
+  /// Forget the decoded fields, keeping the capacity of the map, of the lines and of the storage.
   void clear() noexcept;
 
   [[nodiscard]] static constexpr uint8_t PseudoHeaderBit(PseudoHeader pseudoHeader) noexcept {
     return static_cast<uint8_t>(1U << static_cast<uint8_t>(pseudoHeader));
   }
 
-  SvToSvMap headers;  // Regular fields, the duplicates merged (see HpackDecoder())
+  SvToSvMap headers;  // Regular fields of a request, the duplicates merged (see HpackDecoder())
+  // Regular fields of a response, as received: repeated ones are not merged, as commas cannot join all of them, such as
+  // the Set-Cookie fields, whose Expires dates have some (RFC 9110 §5.3).
+  vector<http::HeaderView> fieldLines;
   Storage storage{kStorageInitialCapacity};
   std::string_view pseudoHeaders[std::size(kPseudoHeaderNames)];
   // Indexed by RecordedField. The last one is written, but not read, for the fields with another name.
@@ -228,6 +226,7 @@ struct DecodedHeaders {
   uint8_t pseudoHeadersMask{0};
   // Whether the block of a response holds a connection-specific field (RFC 9113 §8.2.2).
   bool hasConnectionSpecificField{false};
+  bool hasContentEncoding{false};
 };
 
 /// HPACK decoder for decompressing HTTP/2 header blocks (RFC 7541).
@@ -248,9 +247,9 @@ class HpackDecoder {
   /// larger than it found it.
   /// The repeated fields of Messages::Requests are merged by the rules of http::ReqHeaderValueSeparator(), the cookie
   /// fields joined with "; " (RFC 9113 §8.2.3), a repeated unknown field failing the decoding unless
-  /// mergeAllowedForUnknownRequestHeaders. Those of Messages::Responses keep their lines, joined with
-  /// DecodedHeaders::kFieldLineSeparator, except a content-encoding, whose codings form a single list joined with
-  /// commas, and a content-length, which fails the decoding with DuplicateHeaderForbiddenToMerge (RFC 9110 §8.6).
+  /// mergeAllowedForUnknownRequestHeaders. The fields of Messages::Responses are not merged (see
+  /// DecodedHeaders::fieldLines), a repeated content-length failing the decoding with DuplicateHeaderForbiddenToMerge
+  /// (RFC 9110 §8.6).
   /// A connection-specific field (RFC 9113 §8.2.2) fails the decoding of Messages::Requests with
   /// ConnectionSpecificField. In Messages::Responses, it sets DecodedHeaders::hasConnectionSpecificField: the client
   /// reports the response as malformed itself, the failure of a stream being its own to tell.
@@ -371,7 +370,10 @@ class HpackDecoder {
   AERONET_ALWAYS_INLINE DecodeResult::Error storeStableField(std::string_view name, std::size_t nameHash,
                                                              std::string_view value, std::size_t recordedField);
 
-  // Merge a value of a field with the ones already decoded for it (see HpackDecoder()).
+  // Same as storeStableField(), for a response.
+  DecodeResult::Error storeFieldLine(std::string_view name, std::string_view value, std::size_t recordedField);
+
+  // Merge a value of a field of a request with the ones already decoded for it (see HpackDecoder()).
   DecodeResult::Error mergeRepeatedField(SvToSvMap::iterator it, std::string_view storedValue);
 
   // Join the values of the repeated fields kept in _deferredJoins to their first one, once the block is decoded.
@@ -402,7 +404,7 @@ class HpackDecoder {
     std::string_view name;  // The name of the field in the decoded headers (the same view for all its values)
     std::string_view value;
     uint32_t order;  // Position among the deferred joins: the order of the values of a field
-    char separator;  // A policy indicator of http::ReqHeaderValueSeparator(), or DecodedHeaders::kFieldLineSeparator
+    char separator;  // A policy indicator of http::ReqHeaderValueSeparator()
   };
 
   HpackDynamicTable _dynamicTable;

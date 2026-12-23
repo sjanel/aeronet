@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "aeronet/hpack-model.hpp"
@@ -145,7 +146,8 @@ struct ExpectedHeaders {
   std::size_t namesAndValuesSize{0};
   std::string pseudoHeaders[std::size(kPseudoHeaderNames)];
   uint8_t pseudoHeadersMask{0};
-  std::map<std::string, std::string, std::less<>> headers;  // the values of a repeated field joined
+  std::map<std::string, std::string, std::less<>> headers;      // of a request, the values of a repeated field joined
+  std::vector<std::pair<std::string, std::string>> fieldLines;  // of a response
   bool hasConnectionSpecificField{false};
 };
 
@@ -211,14 +213,18 @@ Error StoreField(ExpectedHeaders& expected, bool& seenRegularField, std::string_
   if (name == "content-encoding") {
     std::ranges::transform(stored, stored.begin(), [](char ch) { return ch >= 'A' && ch <= 'Z' ? ch + 32 : ch; });
   }
+  if (config.responses) {
+    if (name == "content-length" &&
+        std::ranges::any_of(expected.fieldLines, [](const auto& line) { return line.first == "content-length"; })) {
+      return Error::DuplicateHeaderForbiddenToMerge;
+    }
+    expected.fieldLines.emplace_back(name, stored);
+    expected.namesAndValuesSize += name.size() + value.size();
+    return Error::None;
+  }
   const auto [it, inserted] = expected.headers.try_emplace(std::string(name), stored);
   if (!inserted) {
-    // The lines of a field repeated in a response are kept apart, except those of a content-encoding (a single list)
-    // and of a content-length (which cannot be repeated).
-    const char separator = !config.responses ? http::ReqHeaderValueSeparator(name, config.mergeUnknownRequestHeaders)
-                           : name == "content-length"   ? '\0'
-                           : name == "content-encoding" ? ','
-                                                        : '\n';
+    const char separator = http::ReqHeaderValueSeparator(name, config.mergeUnknownRequestHeaders);
     if (separator == '\0') {
       return Error::DuplicateHeaderForbiddenToMerge;
     }
@@ -265,6 +271,11 @@ void ExpectDecodedAsExpected(const HpackDecoder::DecodeResult& result, const Exp
     const auto it = decoded.headers.find(name);
     ASSERT_NE(it, decoded.headers.end()) << name;
     EXPECT_EQ(it->second, value) << name;
+  }
+  ASSERT_EQ(decoded.fieldLines.size(), expected.fieldLines.size());
+  for (uint32_t idx = 0; idx < expected.fieldLines.size(); ++idx) {
+    EXPECT_EQ(decoded.fieldLines[idx].name, expected.fieldLines[idx].first);
+    EXPECT_EQ(decoded.fieldLines[idx].value, expected.fieldLines[idx].second);
   }
   EXPECT_EQ(decoded.namesAndValuesSize, expected.namesAndValuesSize);
   EXPECT_EQ(decoded.hasConnectionSpecificField, expected.hasConnectionSpecificField);

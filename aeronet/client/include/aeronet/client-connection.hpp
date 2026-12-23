@@ -130,6 +130,9 @@ class ClientConnection {
   // bytes of a possibly non-idempotent request are sent. HTTP/1.1 has no protocol-level idle traffic.
   [[nodiscard]] bool prepareForReuse(Transport& transport, NativeHandle fd);
 
+  // Give back some memory of a pooled connection.
+  void releaseUnusedMemory() noexcept;
+
   void reset() noexcept;
 
   using trivially_relocatable = std::true_type;

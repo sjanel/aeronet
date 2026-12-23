@@ -359,6 +359,15 @@ namespace {
 
 HpackDecoder CreateHpackDecoder() { return {4096, std::numeric_limits<uint32_t>::max(), true}; }
 
+// Check the regular fields of a decoded response.
+void ExpectFieldLines(const DecodedHeaders& decoded, std::span<const http::HeaderView> lines) {
+  ASSERT_EQ(decoded.fieldLines.size(), lines.size());
+  for (uint32_t idx = 0; idx < lines.size(); ++idx) {
+    EXPECT_EQ(decoded.fieldLines[idx].name, lines[idx].name) << idx;
+    EXPECT_EQ(decoded.fieldLines[idx].value, lines[idx].value) << idx;
+  }
+}
+
 // Append the representation of an integer (RFC 7541 §5.1), whose first byte starts with the bits of 'flags'.
 void AppendInteger(vector<uint8_t>& out, uint8_t flags, uint8_t prefixBits, uint64_t value) {
   const uint8_t prefixMask = static_cast<uint8_t>((1U << prefixBits) - 1U);
@@ -900,8 +909,8 @@ TEST(HpackDecoder, DuplicateCookieMergesWithSemicolon) {
 }
 
 // Repeated Set-Cookie fields of a response cannot be joined with commas, which their Expires dates hold: the decoder of
-// a client joins them with a line feed, which no field value can hold, for the client to split them back.
-TEST(HpackDecoder, DuplicateSetCookieOfResponsesMergesWithLineFeed) {
+// a client keeps them apart.
+TEST(HpackDecoder, RepeatedSetCookieFieldsOfResponsesAreNotMerged) {
   static constexpr uint8_t encoded[]{
       0x40, 0x0a, 's',  'e',  't', '-', 'c', 'o', 'o', 'k', 'i', 'e', 0x07, 'a', '=',  '1', ',', ' ',
       'x',  'y',  0x40, 0x0a, 's', 'e', 't', '-', 'c', 'o', 'o', 'k', 'i',  'e', 0x03, 'b', '=', '2',
@@ -910,23 +919,43 @@ TEST(HpackDecoder, DuplicateSetCookieOfResponsesMergesWithLineFeed) {
   HpackDecoder responseDecoder(4096, std::numeric_limits<uint32_t>::max(), true, HpackDecoder::Messages::Responses);
   auto result = responseDecoder.decode(AsBytes(encoded));
   ASSERT_TRUE(result.isSuccess());
-  auto it = result.decodedHeaders.headers.find("set-cookie");
-  ASSERT_NE(it, result.decodedHeaders.headers.end());
-  EXPECT_EQ(it->second, "a=1, xy\nb=2");
+  static constexpr http::HeaderView kLines[]{{"set-cookie", "a=1, xy"}, {"set-cookie", "b=2"}};
+  ExpectFieldLines(result.decodedHeaders, kLines);
 
   // The decoder of a server keeps the rules of the requests.
   auto requestDecoder = CreateHpackDecoder();
   auto requestResult = requestDecoder.decode(AsBytes(encoded));
   ASSERT_TRUE(requestResult.isSuccess());
-  it = requestResult.decodedHeaders.headers.find("set-cookie");
+  const auto it = requestResult.decodedHeaders.headers.find("set-cookie");
   ASSERT_NE(it, requestResult.decodedHeaders.headers.end());
   EXPECT_EQ(it->second, "a=1, xy,b=2");
 }
 
-// The decoder of a client keeps the lines of any field repeated in a response, joined with a line feed for the client
-// to split them back, whatever mergeAllowedForUnknownRequestHeaders: the rules of the requests rejected a repeated
-// singleton of a request (content-type, authorization) and, without this flag, any repeated unknown field (link). The
-// codings of a content-encoding still form a single list, and a repeated content-length still fails (RFC 9110 §8.6).
+// The client decodes the body of a response with a content-encoding, whatever the representation of the field.
+TEST(HpackDecoder, ContentEncodingOfAResponseIsToldForEachRepresentation) {
+  HpackEncoder encoder(4096, 4096);
+  HpackDecoder decoder(4096, std::numeric_limits<uint32_t>::max(), true, HpackDecoder::Messages::Responses);
+  static constexpr http::HeaderView kLines[]{{"content-encoding", "gzip"}};
+  for (int idx = 0; idx < 3; ++idx) {  // a literal, then an index of the dynamic table
+    RawBytes block;
+    encoder.encode(block, "content-encoding", "GZIP", HpackEncoder::IndexingMode::Indexed);
+    const auto result = decoder.decode(block);
+    ASSERT_TRUE(result.isSuccess());
+    ExpectFieldLines(result.decodedHeaders, kLines);
+    EXPECT_TRUE(result.decodedHeaders.hasContentEncoding);
+
+    RawBytes plainBlock;
+    encoder.encode(plainBlock, "content-type", "text/plain", HpackEncoder::IndexingMode::Indexed);
+    const auto plainResult = decoder.decode(plainBlock);
+    ASSERT_TRUE(plainResult.isSuccess());
+    EXPECT_FALSE(plainResult.decodedHeaders.hasContentEncoding);
+  }
+  EXPECT_EQ(decoder.dynamicTable().entryCount(), 2U);
+}
+
+// The decoder of a client keeps the lines of a response as received, whatever mergeAllowedForUnknownRequestHeaders: the
+// rules of the requests rejected a repeated singleton of a request (content-type, authorization) and, without this
+// flag, any repeated unknown field (link). A repeated content-length still fails (RFC 9110 §8.6).
 TEST(HpackDecoder, RepeatedFieldsOfResponsesKeepTheirLines) {
   static constexpr http::HeaderView kFields[]{
       {"content-type", "text/html"},  {"link", "</a.css>"},         {"cookie", "a=1"},
@@ -947,19 +976,18 @@ TEST(HpackDecoder, RepeatedFieldsOfResponsesKeepTheirLines) {
     const auto result = decoder.decode(block);
 
     ASSERT_TRUE(result.isSuccess());
-    const SvToSvMap& headers = result.decodedHeaders.headers;
-    EXPECT_EQ(headers.size(), 6U);
-    EXPECT_EQ(headers.at("content-type"), "text/html\ntext/plain");
-    EXPECT_EQ(headers.at("link"), "</a.css>\n</b.js>");
-    EXPECT_EQ(headers.at("cookie"), "a=1\nb=2");
-    EXPECT_EQ(headers.at("user-agent"), "x/1\ny/2");
-    EXPECT_EQ(headers.at("authorization"), "a\nb");
-    EXPECT_EQ(headers.at("content-encoding"), "gzip,br");
+    vector<http::HeaderView> lines(std::begin(kFields), std::end(kFields));
+    lines[10].value = "br";  // the content codings are lower-cased
+    ExpectFieldLines(result.decodedHeaders, lines);
+    EXPECT_TRUE(result.decodedHeaders.hasContentEncoding);
+    EXPECT_TRUE(result.decodedHeaders.headers.empty());
 
     RawBytes lengths;
     encoder.encode(lengths, http::ContentLength, "5");
     encoder.encode(lengths, http::ContentLength, "5");
-    EXPECT_EQ(decoder.decode(lengths).error, HpackDecoder::DecodeResult::Error::DuplicateHeaderForbiddenToMerge);
+    const auto lengthsResult = decoder.decode(lengths);
+    EXPECT_EQ(lengthsResult.error, HpackDecoder::DecodeResult::Error::DuplicateHeaderForbiddenToMerge);
+    EXPECT_FALSE(lengthsResult.decodedHeaders.hasContentEncoding);
   }
 }
 
@@ -2997,7 +3025,7 @@ TEST(HpackDecoder, RepeatedIndexedSingletonFieldIsRejected) {
   static constexpr uint8_t twice[]{0xBE, 0xBE};
   EXPECT_EQ(decoder.decode(AsBytes(twice)).error, HpackDecoder::DecodeResult::Error::DuplicateHeaderForbiddenToMerge);
 
-  // The set-cookie fields of a response are joined with a line feed.
+  // The fields of a response are kept apart.
   HpackDecoder responseDecoder(4096, std::numeric_limits<uint32_t>::max(), true, HpackDecoder::Messages::Responses);
   HpackEncoder responseEncoder(4096, 4096);
   RawBytes responseBlock;
@@ -3005,8 +3033,9 @@ TEST(HpackDecoder, RepeatedIndexedSingletonFieldIsRejected) {
   ASSERT_TRUE(responseDecoder.decode(responseBlock).isSuccess());
   const auto cookies = responseDecoder.decode(AsBytes(twice));
   ASSERT_TRUE(cookies.isSuccess());
-  EXPECT_EQ(cookies.decodedHeaders.headers.at("set-cookie"),
-            "a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT\na=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT");
+  static constexpr http::HeaderView kCookie{"set-cookie", "a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT"};
+  static constexpr http::HeaderView kCookies[]{kCookie, kCookie};
+  ExpectFieldLines(cookies.decodedHeaders, kCookies);
 }
 
 // A pseudo-header field cannot follow a regular field, whichever way this one is stored.
@@ -3096,7 +3125,8 @@ TEST(HpackDecoder, EachReferenceToAConnectionSpecificFieldOfAResponseIsRecorded)
     const auto result = decoder.decode(AsBytes(bothFields));
     ASSERT_TRUE(result.isSuccess());
     EXPECT_TRUE(result.decodedHeaders.hasConnectionSpecificField);
-    EXPECT_EQ(result.decodedHeaders.headers.at("connection"), "close");
+    static constexpr http::HeaderView kLines[]{{"x-field", "value"}, {"connection", "close"}};
+    ExpectFieldLines(result.decodedHeaders, kLines);
   }
 }
 
@@ -3544,7 +3574,10 @@ using AuditError = HpackDecoder::DecodeResult::Error;
 void ExpectFields(const HpackDecoder::DecodeResult& result, std::span<const http::HeaderView> fields) {
   ASSERT_TRUE(result.isSuccess()) << static_cast<int>(result.error);
   const DecodedHeaders& decoded = result.decodedHeaders;
-  EXPECT_EQ(decoded.headers.size() + static_cast<std::size_t>(std::popcount(decoded.pseudoHeadersMask)), fields.size());
+  EXPECT_EQ(decoded.headers.size() + decoded.fieldLines.size() +
+                static_cast<std::size_t>(std::popcount(decoded.pseudoHeadersMask)),
+            fields.size());
+  auto lineIt = decoded.fieldLines.begin();
   for (const http::HeaderView& field : fields) {
     if (field.name.front() == ':') {
       const auto pseudoHeaderIdx =
@@ -3552,6 +3585,10 @@ void ExpectFields(const HpackDecoder::DecodeResult& result, std::span<const http
       ASSERT_LT(pseudoHeaderIdx, std::size(kPseudoHeaderNames)) << field.name;
       EXPECT_TRUE(decoded.hasPseudoHeader(static_cast<PseudoHeader>(pseudoHeaderIdx))) << field.name;
       EXPECT_EQ(decoded.pseudoHeader(static_cast<PseudoHeader>(pseudoHeaderIdx)), field.value) << field.name;
+    } else if (lineIt != decoded.fieldLines.end()) {
+      EXPECT_EQ(lineIt->name, field.name);
+      EXPECT_EQ(lineIt->value, field.value) << field.name;
+      ++lineIt;
     } else {
       const auto it = decoded.headers.find(field.name);
       ASSERT_NE(it, decoded.headers.end()) << field.name;
@@ -4652,16 +4689,19 @@ TEST(HpackAudit, EncoderBlocksAreDecodedByTheModelUnderTableSizeChanges) {
     // The decoder of the library reads the same fields, and keeps the same table.
     const auto result = decoder.decode(block);
     ASSERT_TRUE(result.isSuccess()) << message << " " << static_cast<int>(result.error);
-    ASSERT_EQ(result.decodedHeaders.headers.size() +
+    ASSERT_EQ(result.decodedHeaders.fieldLines.size() +
                   static_cast<std::size_t>(std::popcount(result.decodedHeaders.pseudoHeadersMask)),
               fields.size());
+    auto lineIt = result.decodedHeaders.fieldLines.begin();
     for (const Field& field : fields) {
       if (field.name == ":status") {
         ASSERT_EQ(result.decodedHeaders.pseudoHeader(PseudoHeader::Status), field.value);
       } else if (field.name == ":path") {
         ASSERT_EQ(result.decodedHeaders.pseudoHeader(PseudoHeader::Path), field.value);
       } else {
-        ASSERT_EQ(result.decodedHeaders.headers.at(field.name), field.value) << field.name;
+        ASSERT_EQ(lineIt->name, field.name);
+        ASSERT_EQ(lineIt->value, field.value) << field.name;
+        ++lineIt;
       }
     }
     ASSERT_EQ(TableDifference(decoder.dynamicTable(), model), "") << message;

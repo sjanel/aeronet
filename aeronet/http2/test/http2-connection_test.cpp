@@ -5138,7 +5138,8 @@ TEST(Http2Connection, HeaderTableSizeChangedTwiceSignalsTheSmallestThenTheLast) 
     EXPECT_EQ(static_cast<uint8_t>(block[3]), 0x1FU);
     const auto result = peerDecoder.decode(block);
     ASSERT_TRUE(result.isSuccess());
-    EXPECT_EQ(result.decodedHeaders.headers.at("x-custom"), "value");
+    ASSERT_EQ(result.decodedHeaders.fieldLines.size(), 1U);
+    EXPECT_EQ(result.decodedHeaders.fieldLines[0].value, "value");
   };
 
   ASSERT_TRUE(peerDecoder.decode(sendResponse()).isSuccess());
@@ -5243,7 +5244,12 @@ TEST(Http2Connection, HeaderTableSizeBelowTheInitialSizeIsSignaledInTheFirstHead
 
         const auto result = peerDecoder.decode(block);
         ASSERT_TRUE(result.isSuccess());
-        EXPECT_EQ(result.decodedHeaders.headers.at("x-custom"), "value");
+        if (isServer) {
+          ASSERT_EQ(result.decodedHeaders.fieldLines.size(), 1U);
+          EXPECT_EQ(result.decodedHeaders.fieldLines[0].value, "value");
+        } else {
+          EXPECT_EQ(result.decodedHeaders.headers.at("x-custom"), "value");
+        }
       }
       const HpackDynamicTable& encoderTable = Http2ConnectionTest::EncoderDynamicTable(conn);
       EXPECT_EQ(encoderTable.maxSizeBytes(), peerDecoder.dynamicTable().maxSizeBytes());
