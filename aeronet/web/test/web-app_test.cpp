@@ -635,6 +635,15 @@ TEST_F(WebIntlTest, NumberFormat) {
   EXPECT_EQ(eval("new Intl.NumberFormat('en-US', {style: 'currency', currency: 'USD'}).formatToParts(-1234.5)"
                  ".map(part => part.type + ':' + part.value).join(' ')"),
             R"("minusSign:- currency:$ integer:1 group:, integer:234 decimal:. fraction:50")");
+  EXPECT_EQ(
+      eval("const types = (options, value) => new Intl.NumberFormat('en-US', options).formatToParts(value)"
+           ".map(part => part.type).join(); [types({notation: 'scientific'}, -0.00012),"
+           "types({notation: 'compact', compactDisplay: 'long', style: 'percent'}, 12),"
+           "types({style: 'unit', unit: 'liter', signDisplay: 'always'}, Infinity),"
+           "types({style: 'currency', currency: 'JPY', currencyDisplay: 'code', signDisplay: 'exceptZero'}, NaN)]"),
+      R"(["minusSign,integer,decimal,fraction,exponentSeparator,exponentMinusSign,exponentInteger",)"
+      R"("integer,decimal,fraction,literal,compact,percentSign","plusSign,infinity,literal,unit",)"
+      R"("plusSign,currency,literal,nan"])");
   EXPECT_EQ(eval("const nf = new Intl.NumberFormat('fr-FR', {style: 'currency', currency: 'EUR'});"
                  "const options = nf.resolvedOptions(); [options.locale, options.minimumFractionDigits,"
                  "options.maximumFractionDigits, options.currency, options.useGrouping, nf.format === nf.format,"
@@ -675,6 +684,14 @@ TEST_F(WebIntlTest, DateTimeFormat) {
   EXPECT_EQ(eval("new Intl.DateTimeFormat('en-US', {timeZone: 'utc', dateStyle: 'medium', timeStyle: 'short'})"
                  ".formatToParts(date).map(part => part.type).join()"),
             R"("month,literal,day,literal,year,literal,hour,literal,minute,literal,dayPeriod")");
+  // Before Christ, midnight in each hour cycle, a fraction of second alone.
+  EXPECT_EQ(
+      eval("const old = new Date(Date.UTC(2000, 5, 4, 0, 7, 9, 45)); old.setUTCFullYear(-43);"
+           "[{era: 'long', month: 'long'}, {hour: 'numeric', hourCycle: 'h11'},"
+           "{hour: 'numeric', hourCycle: 'h12'}, {hour: 'numeric', hourCycle: 'h23'}, {hour: 'numeric', hourCycle: "
+           "'h24'}, {fractionalSecondDigits: 2}, {second: 'numeric', timeZoneName: 'long'}]"
+           ".map(options => new Intl.DateTimeFormat('en', {timeZone: 'UTC', ...options}).format(old))"),
+      R"(["June Before Christ","0 AM","12 AM","00","24","04","9 Coordinated Universal Time"])");
   EXPECT_EQ(eval("const options = new Intl.DateTimeFormat('en', {timeZone: 'Etc/UTC', hour: 'numeric'})"
                  ".resolvedOptions(); [options.timeZone, options.locale, options.calendar, options.hourCycle,"
                  "options.hour12, options.hour, new Intl.DateTimeFormat().resolvedOptions().year]"),

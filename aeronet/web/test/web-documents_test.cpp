@@ -411,14 +411,18 @@ TEST(WebDocumentsMemoryTest, ParsedNodesCountInTheMemoryOfThePage) {
   WebClientConfig config;
   config.maxScriptMemory = std::size_t{8} << 20U;
   WebClient client(config);
-  WebPage page = test::Navigate(client, test::PageUrl(gServer, kPage));
   for (const std::string_view parse : {
            "new DOMParser().parseFromString(html, 'text/html')",
            "document.createRange().createContextualFragment(html)",
        }) {
-    // Refused before its parsing, or after it when its markup is denser than the estimate (a node every 3 bytes).
+    // A new page: the nodes of a document parsed beyond the estimate fill the former one.
+    WebPage page = test::Navigate(client, test::PageUrl(gServer, kPage));
+    // Refused before its parsing, the page still has room, or after it when its markup is denser than the estimate (a
+    // node every 3 bytes), whose nodes fill the page.
     EXPECT_FALSE(page.evaluate("{ const html = 'x'.repeat(1 << 20); " + std::string(parse) + "; }")) << parse;
+    EXPECT_TRUE(page.evaluate("document.createElement('p'); 0")) << parse;
     EXPECT_FALSE(page.evaluate("{ const html = '<b>'.repeat(60000); " + std::string(parse) + "; }")) << parse;
+    EXPECT_FALSE(page.evaluate("document.createElement('p'); 0")) << parse;
   }
 }
 

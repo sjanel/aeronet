@@ -922,7 +922,7 @@ TEST(WebNetworkTest, XmlHttpRequestErrorsAndAbort) {
 }
 
 // A request that XMLHttpRequest.send() cannot make is a network error, reported as a task after send() returns, unless
-// abort() or open() comes first.
+// abort() or open() comes first: reopened to fail again, or sent again by the conversion of its body, it fails once.
 TEST(WebNetworkTest, XmlHttpRequestRequestsThatCannotBeMade) {
   WebClient client(Config());
   EXPECT_EQ(Out(client, R"(out = [];
@@ -945,9 +945,19 @@ TEST(WebNetworkTest, XmlHttpRequestRequestsThatCannotBeMade) {
     reopened.open('GET', 'ftp://example.com/');
     reopened.send();
     reopened.open('GET', '/api?body=second');
-    reopened.send();)"),
+    reopened.send();
+    const again = new XMLHttpRequest();
+    again.onerror = () => out.push('failed again ' + again.readyState);
+    for (let i = 0; i < 2; ++i) {
+      again.open('GET', 'ftp://example.com/');
+      again.send();
+    }
+    const nested = new XMLHttpRequest();
+    nested.onerror = () => out.push('nested failed ' + nested.readyState);
+    nested.open('POST', 'ftp://example.com/');
+    nested.send({ toString() { nested.send(); return 'body'; } });)"),
             R"(["readystatechange 1","loadstart 1","sent","aborted","readystatechange 4","error 4","loadend 4",)"
-            R"("reopened second"])");
+            R"("failed again 4","nested failed 4","reopened second"])");
 }
 
 TEST(WebNetworkTest, SendBeacon) {
@@ -1481,6 +1491,22 @@ TEST(WebNetworkTest, UrlSearchParams) {
             R"(["a","b","c","d","e","f","new"],7,["a","2"],"x=1&s=*-._%7E%21%27%28%29+%F0%9F%98%80",["v","w"],)"
             R"("a=2&b=%21&c=%E2%82%AC&d=%25ZZ&e=&f=%252&new=n","a=2&c=%E2%82%AC&d=%25ZZ&e=&f=%252&new=n",)"
             R"("a=%F0%9F%98%80+b","TypeError"])");
+}
+
+// set() keeps the place of the first pair of the name and drops the others, once its arguments are converted: their
+// conversion can change the list.
+TEST(WebNetworkTest, SetOfARepeatedName) {
+  WebClient client(Config());
+  EXPECT_EQ(Out(client, R"(const params = new URLSearchParams('b=0&a=1&c=2&a=3&a=4&d=5');
+    const headers = new Headers([['b', '0'], ['a', '1'], ['c', '2'], ['A', '3']]);
+    params.set('a', 'new');
+    headers.set('a', 'new');
+    out = [String(params), [...headers].join(' ')];
+    for (const list of [params, headers]) {
+      list.set('a', { toString() { list.delete('b'); return 'last'; } });
+    }
+    out.push(String(params), [...headers].join(' '));)"),
+            R"(["b=0&a=new&c=2&d=5","a,new b,0 c,2","a=last&c=2&d=5","a,last c,2"])");
 }
 
 TEST(WebNetworkTest, TextEncoderAndDecoder) {

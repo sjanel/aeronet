@@ -152,6 +152,10 @@ class FormControls {
   template <class Fn>
   void forEachMarkedOfGroup(lxb_dom_node_t* pRadio, Fn fn) const;
 
+  // The attribute that marks pElement was added: it follows it again if another one had displaced it. Returns false
+  // when the choice of a script stands.
+  [[nodiscard]] bool followAttribute(const lxb_dom_node_t* pElement) noexcept;
+
   // Unmarks pElement, another one of its group or list being chosen.
   [[nodiscard]] bool unmark(const lxb_dom_node_t* pElement);
 
@@ -161,6 +165,9 @@ class FormControls {
   [[nodiscard]] lxb_dom_node_t* selectedOption(lxb_dom_node_t* pSelect) const noexcept;
 
   [[nodiscard]] bool setNoneSelected(const lxb_dom_node_t* pSelect, bool noneSelected);
+
+  // The attribute 'selected' of pOption, which follows it, was added: the other options of its list are unselected.
+  [[nodiscard]] bool optionMarked(const lxb_dom_node_t* pOption);
 
   // Forgets that a script unselected the options of pParent, a <select> or one of its <optgroup>.
   void selectAgain(const lxb_dom_node_t* pParent) noexcept;

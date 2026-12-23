@@ -180,6 +180,18 @@ JSValue SetAttribute(JSContext* pCtx, lxb_dom_node_t* pElement, std::string_view
 // Removes the attribute 'name' of pElement, if it has it.
 void RemoveAttribute(JSContext* pCtx, lxb_dom_node_t* pElement, std::string_view name);
 
+// The accessors of the attribute kName reflected as a string (empty without it).
+template <const char* kName>
+JSValue GetReflectedAttribute(JSContext* pCtx, lxb_dom_node_t* pElement) {
+  return NewString(pCtx, AttributeOf(pElement, kName));
+}
+
+template <const char* kName>
+JSValue SetReflectedAttribute(JSContext* pCtx, lxb_dom_node_t* pElement, JSValueConst value) {
+  const JsString converted(pCtx, value);
+  return converted.failed() ? JS_EXCEPTION : SetAttribute(pCtx, pElement, kName, converted.view());
+}
+
 // The textContent accessors of the nodes.
 JSValue GetTextContent(JSContext* pCtx, lxb_dom_node_t* pNode);
 JSValue SetTextContent(JSContext* pCtx, lxb_dom_node_t* pNode, JSValueConst value);
