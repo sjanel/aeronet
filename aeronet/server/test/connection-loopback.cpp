@@ -22,6 +22,7 @@
 #include "aeronet/native-handle.hpp"
 #include "aeronet/protocol-handler.hpp"
 #include "aeronet/router.hpp"
+#include "aeronet/tcp-no-delay-mode.hpp"
 #include "aeronet/test-transport.hpp"
 #include "aeronet/transport-result.hpp"
 #include "aeronet/transport.hpp"
@@ -56,6 +57,8 @@ ConnectionLoopback::ConnectionLoopback(HttpServerConfig config, Router router)
 #endif
   _clientFd = BaseFd(clientFd);
   Connection cnx{BaseFd(serverFd)};
+
+  ctx.config.tcpNoDelay = TcpNoDelayMode::Disabled;  // the local sockets are not TCP ones
 
   // As SingleHttpServer::acceptNewConnections() for a connection without TLS.
   if (!ctx.eventLoop.add(EventLoop::EventFd{serverFd, EventIn | EventRdHup | EventEt})) {

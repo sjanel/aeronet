@@ -18,6 +18,7 @@
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/http2-frame-types.hpp"
 #include "aeronet/http2-protocol-handler.hpp"
+#include "aeronet/tcp-no-delay-mode.hpp"
 #endif
 
 namespace aeronet::internal {
@@ -44,6 +45,9 @@ bool ProtocolDispatch::processConnectionInput(ConnectionIt cnxIt) {
           // The beginning of the preface: wait for the rest of it. Other bytes are an HTTP/1.1 request, answered at
           // once (RFC 9113 §3.4), whatever its length.
           return false;
+        }
+        if (config.tcpNoDelay == TcpNoDelayMode::Auto) {
+          _pCtx->io.enableTcpNoDelay(cnxIt->fd(), state);
         }
         // Switch to the HTTP/2 protocol handler, which waits for the client preface before sending SETTINGS.
         installHttp2Handler(cnxIt->fd(), state, false);
