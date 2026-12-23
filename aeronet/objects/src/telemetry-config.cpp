@@ -17,44 +17,69 @@
 
 namespace aeronet {
 
-void TelemetryConfig::validate() {
-  if (dogStatsDEnabled) {
-    if (dogstatsdSocketPath().empty()) {
-      if (const char* env = std::getenv("DD_DOGSTATSD_SOCKET")) {
-        withDogStatsdSocketPath(env);
-      }
-      if (const char* env = std::getenv("DD_DOGSTATSD_SOCKET_PATH")) {
-        withDogStatsdSocketPath(env);
-      }
-    }
-    if (dogstatsdSocketPath().empty()) {
-      throw std::invalid_argument("DogStatsD metrics enabled but no socket path configured");
+namespace {
+
+// Takes the DogStatsD socket path from the environment variables of the Datadog clients. The first one set wins.
+void SetDogStatsdSocketPathFromEnv(TelemetryConfig& cfg) {
+  for (const char* envName : {"DD_DOGSTATSD_SOCKET_PATH", "DD_DOGSTATSD_SOCKET"}) {
+    if (const char* path = std::getenv(envName)) {
+      cfg.withDogStatsdSocketPath(path);
+      return;
     }
   }
-  if (!otelEnabled) {
-    return;
+}
+
+// Adds the DogStatsD tag of the service name, unless it is already there.
+void AddServiceTag(TelemetryConfig& cfg) {
+  static constexpr std::string_view kServiceTagPrefix = "service:";
+
+  const std::string_view serviceName = cfg.serviceName();
+  RawChars serviceTag(kServiceTagPrefix.size() + serviceName.size());
+  serviceTag.unchecked_append(kServiceTagPrefix);
+  serviceTag.unchecked_append(serviceName);
+
+  if (!cfg.dogstatsdTags().contains(serviceTag)) {
+    cfg.addDogStatsdTag(serviceTag);
   }
+}
+
+// The only step of TelemetryConfig::validate() that changes the configuration.
+void ApplyDefaults(TelemetryConfig& cfg) {
+  if (cfg.dogStatsDEnabled && cfg.dogstatsdSocketPath().empty()) {
+    SetDogStatsdSocketPathFromEnv(cfg);
+  }
+  if (cfg.otelEnabled && !cfg.serviceName().empty()) {
+    AddServiceTag(cfg);
+  }
+}
+
+void CheckDogStatsd(const TelemetryConfig& cfg) {
+  if (cfg.dogstatsdSocketPath().empty()) {
+    throw std::invalid_argument("DogStatsD metrics enabled but no socket path configured");
+  }
+}
+
+void CheckOtel(const TelemetryConfig& cfg) {
   // NOLINTNEXTLINE(readability-simplify-boolean-expr)
-  if (!(sampleRate >= 0.0F && sampleRate <= 1.0F)) {  // NaN too
-    log::critical("Invalid sample rate {}, must be between 0 and 1", sampleRate);
+  if (!(cfg.sampleRate >= 0.0F && cfg.sampleRate <= 1.0F)) {  // NaN too
+    log::critical("Invalid sample rate {}, must be between 0 and 1", cfg.sampleRate);
     throw std::invalid_argument("Invalid sample rate");
   }
-  if (exportTimeout >= exportInterval) {
+  if (cfg.exportTimeout >= cfg.exportInterval) {
     throw std::invalid_argument(Format("Export timeout {}ms must be less than export interval {}ms",
-                                       std::chrono::duration_cast<std::chrono::milliseconds>(exportTimeout).count(),
-                                       std::chrono::duration_cast<std::chrono::milliseconds>(exportInterval).count()));
+                                       cfg.exportTimeout.count(), cfg.exportInterval.count()));
   }
+}
 
-  std::string_view svcName = serviceName();
-  if (!svcName.empty()) {
-    static constexpr std::string_view kServiceTagPrefix = "service:";
-    RawChars serviceTag(kServiceTagPrefix.size() + svcName.size());
-    serviceTag.unchecked_append(kServiceTagPrefix);
-    serviceTag.unchecked_append(svcName);
+}  // namespace
 
-    if (!dogstatsdTags().contains(serviceTag)) {
-      _dogstatsdTags.append(serviceTag);
-    }
+void TelemetryConfig::validate() {
+  ApplyDefaults(*this);
+  if (dogStatsDEnabled) {
+    CheckDogStatsd(*this);
+  }
+  if (otelEnabled) {
+    CheckOtel(*this);
   }
 }
 

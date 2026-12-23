@@ -3,12 +3,10 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
-#include <cstring>
-#include <span>
+#include <iterator>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
-#include <utility>
 
 #include "aeronet/cctype.hpp"
 #include "aeronet/chrono-lite.hpp"
@@ -24,27 +22,61 @@ namespace {
 // Absolute value of a duration, unsigned to also hold the one of std::chrono::milliseconds::min().
 using AbsDuration = std::chrono::duration<uint64_t, std::chrono::milliseconds::period>;
 
-using UnitDuration = std::pair<std::string_view, AbsDuration>;
-
-constexpr UnitDuration kDurationUnits[]{
-    {"y", std::chrono::years(1)},   {"mon", std::chrono::months(1)}, {"w", std::chrono::weeks(1)},
-    {"d", std::chrono::days(1)},    {"d", std::chrono::days(1)},     {"h", std::chrono::hours(1)},
-    {"m", std::chrono::minutes(1)}, {"s", std::chrono::seconds(1)},  {"ms", std::chrono::milliseconds(1)},
+struct DurationUnit {
+  std::string_view name;
+  AbsDuration duration;
 };
 
-constexpr char kInvalidTimeDurationUnitMsg[] =
-    "Cannot parse time duration '{}'. Accepted time units are 'y, mon, w, d, h, m (minutes), s and ms'";
+// From the largest to the smallest
+constexpr DurationUnit kDurationUnits[]{
+    {"y", std::chrono::years(1)},   {"mon", std::chrono::months(1)},      {"w", std::chrono::weeks(1)},
+    {"d", std::chrono::days(1)},    {"h", std::chrono::hours(1)},         {"m", std::chrono::minutes(1)},
+    {"s", std::chrono::seconds(1)}, {"ms", std::chrono::milliseconds(1)},
+};
 
 constexpr AbsDuration Abs(std::chrono::milliseconds dur) {
   const auto count = static_cast<uint64_t>(dur.count());
   return AbsDuration{dur.count() < 0 ? 0U - count : count};
 }
 
-constexpr auto AdvanceSpaces(const char* ptr, const char* end) {
+constexpr const char* AdvanceSpaces(const char* ptr, const char* end) {
   while (ptr < end && isspace(*ptr)) {
     ++ptr;
   }
   return ptr;
+}
+
+// Reads a unit at 'ptr', after optional spaces, and moves 'ptr' to its end. Returns nullptr if it is not a known one.
+constexpr const DurationUnit* ParseUnit(const char*& ptr, const char* end) {
+  ptr = AdvanceSpaces(ptr, end);
+  const char* unitFirst = ptr;
+  while (ptr < end && islower(*ptr)) {
+    ++ptr;
+  }
+  const auto* it = std::ranges::find(kDurationUnits, std::string_view(unitFirst, ptr), &DurationUnit::name);
+  return it == std::end(kDurationUnits) ? nullptr : it;
+}
+
+[[noreturn]] void ThrowInvalidDuration(std::string_view durationStr) {
+  log::critical("Cannot parse time duration '{}'. Accepted time units are 'y, mon, w, d, h, m (minutes), s and ms'",
+                durationStr);
+  throw std::invalid_argument("Cannot parse time duration");
+}
+
+// Splits 'dur' into units, from the largest one: calls fn(amount, unit name) for each unit with a non zero amount, at
+// most 'nbSignificantUnits' times.
+template <class Fn>
+void ForEachUnit(AbsDuration dur, int nbSignificantUnits, Fn fn) {
+  for (const auto& [name, unitDuration] : kDurationUnits) {
+    if (dur >= unitDuration) {
+      const uint64_t amount = dur / unitDuration;
+      fn(amount, name);
+      dur -= amount * unitDuration;
+      if (--nbSignificantUnits == 0) {
+        break;
+      }
+    }
+  }
 }
 
 }  // namespace
@@ -74,18 +106,7 @@ std::string_view::size_type DurationLen(std::string_view str) {
     }
 
     beg = ptr;
-
-    beg = AdvanceSpaces(beg, end);
-    const auto unitFirst = beg;
-    while (beg < end && islower(*beg)) {
-      ++beg;
-    }
-    const auto it = std::ranges::find_if(kDurationUnits, [unitFirst, beg](const auto& durationUnitWithDuration) {
-      return durationUnitWithDuration.first.size() == static_cast<std::string_view::size_type>(beg - unitFirst) &&
-             std::memcmp(unitFirst, durationUnitWithDuration.first.data(), static_cast<std::size_t>(beg - unitFirst)) ==
-                 0;
-    });
-    if (it == std::end(kDurationUnits)) {
+    if (ParseUnit(beg, end) == nullptr) {
       break;
     }
 
@@ -108,8 +129,7 @@ std::chrono::milliseconds ParseDuration(std::string_view durationStr) {
   }
 
   if (beg == end) {
-    log::critical(kInvalidTimeDurationUnitMsg, durationStr);
-    throw std::invalid_argument("Cannot parse time duration");
+    ThrowInvalidDuration(durationStr);
   }
 
   const AbsDuration max = Abs(isNegative ? std::chrono::milliseconds::min() : std::chrono::milliseconds::max());
@@ -124,53 +144,19 @@ std::chrono::milliseconds ParseDuration(std::string_view durationStr) {
     // Fails without any digit, or if the amount does not fit in 64 bits
     uint64_t timeAmount{};
     if (std::from_chars(intFirst, beg, timeAmount).ec != std::errc()) {
-      log::critical(kInvalidTimeDurationUnitMsg, durationStr);
-      throw std::invalid_argument("Cannot parse time duration");
+      ThrowInvalidDuration(durationStr);
     }
 
-    beg = AdvanceSpaces(beg, end);
-    const auto unitFirst = beg;
-    while (beg < end && islower(*beg)) {
-      ++beg;
+    const DurationUnit* pUnit = ParseUnit(beg, end);
+    if (pUnit == nullptr || timeAmount > (max - ret) / pUnit->duration) {
+      ThrowInvalidDuration(durationStr);
     }
-    const auto it = std::ranges::find_if(kDurationUnits, [unitFirst, beg](const auto& durationUnitWithDuration) {
-      return durationUnitWithDuration.first.size() == static_cast<std::string_view::size_type>(beg - unitFirst) &&
-             std::memcmp(unitFirst, durationUnitWithDuration.first.data(), static_cast<std::size_t>(beg - unitFirst)) ==
-                 0;
-    });
-    if (it == std::end(kDurationUnits) || timeAmount > (max - ret) / it->second) {
-      log::critical(kInvalidTimeDurationUnitMsg, durationStr);
-      throw std::invalid_argument("Cannot parse time duration");
-    }
-    ret += timeAmount * it->second;
+    ret += timeAmount * pUnit->duration;
     beg = AdvanceSpaces(beg, end);
   }
 
   return std::chrono::milliseconds{static_cast<int64_t>(isNegative ? 0U - ret.count() : ret.count())};
 }
-
-namespace {
-
-bool AdjustWithUnit(UnitDuration unitDuration, AbsDuration& dur, int& nbSignificantUnits, RawChars32& ret) {
-  if (dur >= unitDuration.second) {
-    const uint64_t countInThisDurationUnit = dur / unitDuration.second;
-    const auto nDigitsCountInThisDurationUnit = ndigits(countInThisDurationUnit);
-
-    ret.ensureAvailableCapacityExponential(nDigitsCountInThisDurationUnit + unitDuration.first.size());
-
-    auto ptr = WriteInt(ret.data() + ret.size(), countInThisDurationUnit, nDigitsCountInThisDurationUnit);
-    ptr = Append(unitDuration.first, ptr);
-    ret.setEnd(ptr);
-
-    dur -= countInThisDurationUnit * unitDuration.second;
-    if (--nbSignificantUnits == 0) {
-      return true;
-    }
-  }
-  return false;
-}
-
-}  // namespace
 
 RawChars32 DurationToString(std::chrono::milliseconds dur, int nbSignificantUnits) {
   RawChars32 ret;
@@ -181,10 +167,10 @@ RawChars32 DurationToString(std::chrono::milliseconds dur, int nbSignificantUnit
     if (dur < std::chrono::milliseconds{0}) {
       ret.push_back('-');
     }
-
-    AbsDuration absDur = Abs(dur);
-    (void)std::ranges::find_if(kDurationUnits, [&absDur, &nbSignificantUnits, &ret](const auto& unitDuration) {
-      return AdjustWithUnit(unitDuration, absDur, nbSignificantUnits, ret);
+    ForEachUnit(Abs(dur), nbSignificantUnits, [&ret](uint64_t amount, std::string_view unitName) {
+      const auto nbDigits = ndigits(amount);
+      ret.ensureAvailableCapacityExponential(nbDigits + unitName.size());
+      ret.setEnd(Append(unitName, WriteUInt(ret.data() + ret.size(), amount, nbDigits)));
     });
   }
 
@@ -192,25 +178,9 @@ RawChars32 DurationToString(std::chrono::milliseconds dur, int nbSignificantUnit
 }
 
 std::string_view::size_type DurationLen(std::chrono::milliseconds dur, int nbSignificantUnits) {
-  std::string_view::size_type ret = 0;
-  if (dur < std::chrono::milliseconds{0}) {
-    ret += 1;
-  }
-
-  AbsDuration absDur = Abs(dur);
-  (void)std::ranges::find_if(kDurationUnits, [&absDur, &nbSignificantUnits, &ret](const auto& unitDuration) {
-    if (absDur >= unitDuration.second) {
-      const uint64_t countInThisDurationUnit = absDur / unitDuration.second;
-      ret += ndigits(countInThisDurationUnit);
-      ret += unitDuration.first.size();
-      absDur -= countInThisDurationUnit * unitDuration.second;
-      if (--nbSignificantUnits == 0) {
-        return true;
-      }
-    }
-    return false;
-  });
-
+  std::string_view::size_type ret = dur < std::chrono::milliseconds{0} ? 1U : 0U;
+  ForEachUnit(Abs(dur), nbSignificantUnits,
+              [&ret](uint64_t amount, std::string_view unitName) { ret += ndigits(amount) + unitName.size(); });
   return ret;
 }
 

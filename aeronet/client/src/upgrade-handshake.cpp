@@ -127,7 +127,7 @@ void UpgradeHandshake::onResolved(HttpClient& client, AddrInfoPtr addresses) {
 
 void UpgradeHandshake::connect(HttpClient& client) {
   ConnectResult result = StartConnectTCP(_pAddress);
-  if (result.failure) {
+  if (result.failed()) {
     const std::span<char> host = hostToResolve(client);
     log::error("Upgrade handshake: unable to connect to {}:{}", std::string_view(host.data(), host.size()),
                portToResolve(client));
@@ -139,7 +139,7 @@ void UpgradeHandshake::connect(HttpClient& client) {
   if (client.config().tcpNoDelay != TcpNoDelayMode::Disabled) {
     SetTcpNoDelay(fd);  // the request is sent without waiting for more data to coalesce
   }
-  if (result.connectPending) {
+  if (result.status == ConnectResult::Status::Pending) {
     _phase = Phase::Connect;
     _interest = EventOut;  // writable once the connect completes, or failed
     return;

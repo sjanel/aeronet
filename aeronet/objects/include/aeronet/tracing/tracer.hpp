@@ -92,23 +92,14 @@ class TelemetryContext {
   // The increments are summed in memory, per name and labels, until the next flush().
   void counterAdd(std::string_view name, uint64_t delta = 1UL, MetricLabels labels = {}) const noexcept;
 
-  // Record a gauge value. No-op if metrics disabled/failed.
-  void gauge(std::string_view name, int64_t value) const noexcept;
+  // Record a gauge value, with optional per-measurement labels. No-op if metrics disabled/failed.
+  void gauge(std::string_view name, int64_t value, MetricLabels labels = {}) const noexcept;
 
-  // Record a gauge value with per-measurement labels. No-op if metrics disabled/failed.
-  void gauge(std::string_view name, int64_t value, MetricLabels labels) const noexcept;
+  // Record a histogram value, with optional per-measurement labels. No-op if metrics disabled/failed.
+  void histogram(std::string_view name, double value, MetricLabels labels = {}) const noexcept;
 
-  // Record a histogram value. No-op if metrics disabled/failed.
-  void histogram(std::string_view name, double value) const noexcept;
-
-  // Record a histogram value with per-measurement labels. No-op if metrics disabled/failed.
-  void histogram(std::string_view name, double value, MetricLabels labels) const noexcept;
-
-  // Record a timing value. No-op if metrics disabled/failed.
-  void timing(std::string_view name, std::chrono::milliseconds ms) const noexcept;
-
-  // Record a timing value with per-measurement labels. No-op if metrics disabled/failed.
-  void timing(std::string_view name, std::chrono::milliseconds ms, MetricLabels labels) const noexcept;
+  // Record a timing value, with optional per-measurement labels. No-op if metrics disabled/failed.
+  void timing(std::string_view name, std::chrono::milliseconds ms, MetricLabels labels = {}) const noexcept;
 
   // Exports the counters summed since the last flush, and sends the buffered DogStatsD metrics. Hands the ended spans
   // to the exporter thread when exportInterval has passed since the last batch.

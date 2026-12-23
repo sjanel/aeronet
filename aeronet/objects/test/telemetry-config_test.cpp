@@ -97,6 +97,49 @@ TEST(TelemetryConfigTest, DD_DOGSTATSD_SOCKETSet) {
   EXPECT_EQ(cfg.dogstatsdSocketPath(), "/tmp/aeronet-dsd.sock");
 }
 
+TEST(TelemetryConfigTest, DogStatsDSocketPathPrecedence) {
+  test::ScopedEnvVar socketEnv("DD_DOGSTATSD_SOCKET", "/tmp/from-socket.sock");
+  test::ScopedEnvVar pathEnv("DD_DOGSTATSD_SOCKET_PATH", "/tmp/from-path.sock");
+
+  // The environment is only read when DogStatsD is enabled, and never replaces a configured path.
+  TelemetryConfig cfg;
+  cfg.validate();
+  EXPECT_EQ(cfg.dogstatsdSocketPath(), "");
+
+  cfg.dogStatsDEnabled = true;
+  cfg.validate();
+  EXPECT_EQ(cfg.dogstatsdSocketPath(), "/tmp/from-path.sock");
+
+  cfg.withDogStatsdSocketPath("/tmp/configured.sock");
+  cfg.validate();
+  EXPECT_EQ(cfg.dogstatsdSocketPath(), "/tmp/configured.sock");
+}
+
+TEST(TelemetryConfigTest, ValidateOnlyCompletesOnce) {
+  TelemetryConfig cfg;
+  cfg.otelEnabled = true;
+  cfg.dogStatsDEnabled = true;
+  cfg.withServiceName("svc").withDogStatsdSocketPath("/tmp/configured.sock").addDogStatsdTag("env:test");
+  cfg.validate();
+  EXPECT_EQ(cfg.dogstatsdTags().fullString(), "env:test,service:svc");
+
+  const TelemetryConfig validated = cfg;
+  cfg.validate();
+  EXPECT_EQ(cfg, validated);
+}
+
+TEST(TelemetryConfigTest, ServiceTagNeedsOtelAndServiceName) {
+  TelemetryConfig cfg;
+  cfg.otelEnabled = true;
+  cfg.validate();
+  EXPECT_TRUE(cfg.dogstatsdTags().empty());
+
+  cfg.otelEnabled = false;
+  cfg.withServiceName("svc");
+  cfg.validate();
+  EXPECT_TRUE(cfg.dogstatsdTags().empty());
+}
+
 TEST(TelemetryConfigTest, TelemetryConfigHttpHeadersStored) {
   TelemetryConfig cfg;
   cfg.addHttpHeader("Authorization", "Bearer secret-token");

@@ -24,15 +24,9 @@ int64_t UnixSocket::send(const void* /*data*/, std::size_t /*len*/) noexcept { r
 #include <stdexcept>
 #include <string_view>
 
-#include "aeronet/base-fd.hpp"
 #include "aeronet/errno-throw.hpp"
 #include "aeronet/memory-utils-sv.hpp"
-
-#ifdef AERONET_LINUX
-// Linux supports SOCK_NONBLOCK | SOCK_CLOEXEC atomically at socket creation.
-#else
-#include "aeronet/socket-ops.hpp"  // SetNonBlocking, SetCloseOnExec
-#endif
+#include "aeronet/socket-ops.hpp"
 
 namespace aeronet {
 
@@ -49,23 +43,10 @@ constexpr int ToNativeType(UnixSocket::Type type) {
 }
 }  // namespace
 
-UnixSocket::UnixSocket(Type type) {
-  const int nativeType = ToNativeType(type);
-#ifdef AERONET_LINUX
-  // NOLINTNEXTLINE(bugprone-signed-bitwise)
-  _baseFd = BaseFd(::socket(AF_UNIX, nativeType | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
-#else
-  _baseFd = BaseFd(::socket(AF_UNIX, nativeType, 0));
-#endif
+UnixSocket::UnixSocket(Type type) : _baseFd(CreateNonBlockingSocket(AF_UNIX, ToNativeType(type), 0)) {
   if (!_baseFd) {
     ThrowSystemError("UnixSocket: socket creation failed");
   }
-#ifndef AERONET_LINUX
-  // On macOS / others: set non-blocking and close-on-exec via fcntl.
-  if (!SetNonBlocking(_baseFd.fd()) || !SetCloseOnExec(_baseFd.fd()) || !SetNoSigPipe(_baseFd.fd())) {
-    ThrowSystemError("UnixSocket: fcntl failed");
-  }
-#endif
 }
 
 int UnixSocket::connect(std::string_view path) noexcept {

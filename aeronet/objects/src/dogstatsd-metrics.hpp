@@ -32,33 +32,15 @@ class DogStatsdMetrics {
     }
   }
 
-  void gauge(std::string_view metric, int64_t value) noexcept {
-    if (_client.enabled()) {
-      _client.gauge(metric, value, _tags);
-    }
-  }
-
   void gauge(std::string_view metric, int64_t value, MetricLabels labels) noexcept {
     if (_client.enabled()) {
       _client.gauge(metric, value, _tags, labels);
     }
   }
 
-  void histogram(std::string_view metric, double value) noexcept {
-    if (_client.enabled()) {
-      _client.histogram(metric, value, _tags);
-    }
-  }
-
   void histogram(std::string_view metric, double value, MetricLabels labels) noexcept {
     if (_client.enabled()) {
       _client.histogram(metric, value, _tags, labels);
-    }
-  }
-
-  void timing(std::string_view metric, std::chrono::milliseconds ms) noexcept {
-    if (_client.enabled()) {
-      _client.timing(metric, ms, _tags);
     }
   }
 

@@ -16,7 +16,6 @@
 #include <string_view>
 
 #include "aeronet/address-space.hpp"
-#include "aeronet/base-fd.hpp"
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/decimal-writer.hpp"
 #include "aeronet/log.hpp"
@@ -106,9 +105,7 @@ ConnectResult ConnectTCP(std::span<char> host, uint16_t port, int family, int co
                          AddressSpace minAddressSpace) {
   const AddrInfoPtr addresses = ResolveTCP(host, port, family);
   if (!addresses) [[unlikely]] {
-    ConnectResult connectResult;
-    connectResult.failure = true;
-    return connectResult;
+    return {};
   }
   return ConnectTCP(*addresses, connectTimeoutMs, minAddressSpace);
 }
@@ -124,21 +121,8 @@ ConnectResult StartConnectTCP(const addrinfo*& pAddress, AddressSpace minAddress
       continue;
     }
     tried = true;
-#ifdef AERONET_LINUX
-    // NOLINTNEXTLINE(bugprone-signed-bitwise)
-    const auto socktype = address.ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC;
-    connectResult.cnx = Connection(BaseFd(::socket(address.ai_family, socktype, address.ai_protocol)));
-#else
-    connectResult.cnx = Connection(BaseFd(::socket(address.ai_family, address.ai_socktype, address.ai_protocol)));
-    if (connectResult.cnx) {
-      SetNonBlocking(connectResult.cnx.fd());
-#ifdef AERONET_POSIX
-      SetCloseOnExec(connectResult.cnx.fd());
-      // macOS has no MSG_NOSIGNAL: without it, a write to a target that closed the connection raises SIGPIPE.
-      SetNoSigPipe(connectResult.cnx.fd());
-#endif
-    }
-#endif
+    connectResult.cnx =
+        Connection(CreateNonBlockingSocket(address.ai_family, address.ai_socktype, address.ai_protocol));
     if (!connectResult.cnx) [[unlikely]] {
       const int saved = LastSystemError();
       log::error("ConnectTCP: socket() failed for addrinfo entry (family={}, socktype={}, protocol={}): err={}, msg={}",
@@ -155,7 +139,8 @@ ConnectResult StartConnectTCP(const addrinfo*& pAddress, AddressSpace minAddress
 #else
     if (::connect(connectResult.cnx.fd(), address.ai_addr, address.ai_addrlen) == 0) {
 #endif
-      return connectResult;  // connected immediately
+      connectResult.status = ConnectResult::Status::Connected;  // immediately
+      return connectResult;
     }
 
     const int connectErr = LastSystemError();
@@ -168,7 +153,7 @@ ConnectResult StartConnectTCP(const addrinfo*& pAddress, AddressSpace minAddress
         [[fallthrough]];
       case error::kAlready:
         // EALREADY: a previous non-blocking connect is already in progress on this socket
-        connectResult.connectPending = true;
+        connectResult.status = ConnectResult::Status::Pending;
         return connectResult;  // completion signalled via poll/epoll/WSAPoll
       case error::kInterrupted:
         // Interrupted system call; treat as transient and try next address
@@ -182,8 +167,7 @@ ConnectResult StartConnectTCP(const addrinfo*& pAddress, AddressSpace minAddress
   }
   // No candidate connected: never hand back a half-open / last-attempted socket on failure.
   connectResult.cnx = {};
-  connectResult.failure = true;
-  connectResult.blocked = !tried;
+  connectResult.status = tried ? ConnectResult::Status::Failed : ConnectResult::Status::Blocked;
   return connectResult;
 }
 
@@ -197,9 +181,12 @@ ConnectResult ConnectTCP(const addrinfo& addresses, int connectTimeoutMs, Addres
   bool tried = false;
   for (const addrinfo* pAddress = &addresses;; pAddress = pAddress->ai_next) {
     ConnectResult connectResult = StartConnectTCP(pAddress, minAddressSpace);
-    if (connectResult.failure) {
-      if (tried || !connectResult.blocked) {
-        connectResult.blocked = false;
+    if (connectResult.failed()) {
+      if (tried) {
+        // Only the addresses that follow the last one tried are blocked.
+        connectResult.status = ConnectResult::Status::Failed;
+      }
+      if (connectResult.status == ConnectResult::Status::Failed) {
         log::error("ConnectTCP: failed to connect to any addrinfo entry");
       } else {
         log::debug("ConnectTCP: every address is less public than allowed");
@@ -207,19 +194,18 @@ ConnectResult ConnectTCP(const addrinfo& addresses, int connectTimeoutMs, Addres
       return connectResult;
     }
     tried = true;
-    if (!connectResult.connectPending || !blockingFallback) {
+    if (connectResult.status == ConnectResult::Status::Connected || !blockingFallback) {
       return connectResult;  // connected, or pending for the caller to drive via its own event loop
     }
     switch (WaitForConnectCompletion(connectResult.cnx.fd(), deadline)) {
       case ConnectWait::Connected:
-        connectResult.connectPending = false;  // the socket is established
+        connectResult.status = ConnectResult::Status::Connected;
         return connectResult;
       case ConnectWait::TimedOut:
         log::error("ConnectTCP: connect() timed out for addrinfo entry (family={}, socktype={}, protocol={})",
                    pAddress->ai_family, pAddress->ai_socktype, pAddress->ai_protocol);
         connectResult.cnx = {};
-        connectResult.connectPending = false;
-        connectResult.failure = true;
+        connectResult.status = ConnectResult::Status::Failed;
         return connectResult;
       default:
         break;  // close this socket and try the next candidate

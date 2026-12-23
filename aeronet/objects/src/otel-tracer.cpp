@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <random>
 #include <string>
@@ -15,6 +16,7 @@
 #include "aeronet/dogstatsd.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/metric-label.hpp"
+#include "aeronet/raw-chars.hpp"
 #include "aeronet/telemetry-config.hpp"
 #include "aeronet/tracing/tracer.hpp"
 #include "counter-accumulator.hpp"
@@ -33,7 +35,6 @@
 #include <opentelemetry/sdk/metrics/instruments.h>
 #include <opentelemetry/sdk/metrics/meter_provider.h>
 #include <opentelemetry/sdk/metrics/metric_reader.h>
-#include <opentelemetry/sdk/metrics/push_metric_exporter.h>
 #include <opentelemetry/sdk/metrics/view/instrument_selector_factory.h>
 #include <opentelemetry/sdk/metrics/view/meter_selector_factory.h>
 #include <opentelemetry/sdk/metrics/view/view.h>
@@ -83,6 +84,68 @@ using OtelGauge = opentelemetry::metrics::UpDownCounter<int64_t>;
 #endif
 #endif
 
+#if defined(AERONET_HAVE_METRICS_SDK) && defined(AERONET_HAVE_OTLP_METRICS)
+// The OTLP endpoint of the metrics, from the one of the traces: /v1/traces becomes /v1/metrics, which is added to an
+// endpoint without it.
+std::string MetricsEndpoint(std::string_view tracesEndpoint) {
+  static constexpr std::string_view kTracesPath = "/v1/traces";
+  static constexpr std::string_view kMetricsPath = "/v1/metrics";
+
+  std::string endpoint(tracesEndpoint);
+  if (const auto tracesPos = endpoint.find(kTracesPath); tracesPos != std::string::npos) {
+    endpoint.replace(tracesPos, kTracesPath.size(), kMetricsPath);
+  } else {
+    endpoint.append(kMetricsPath.substr(endpoint.ends_with('/') ? 1U : 0U));
+  }
+  return endpoint;
+}
+
+// Exports the metrics over OTLP HTTP every cfg.exportInterval, from a thread of its own.
+std::shared_ptr<opentelemetry::sdk::metrics::MetricReader> MakeOtlpMetricReader(const TelemetryConfig& cfg) {
+  opentelemetry::exporter::otlp::OtlpHttpMetricExporterOptions exporterOpts;
+  if (!cfg.endpoint().empty()) {
+    exporterOpts.url = MetricsEndpoint(cfg.endpoint());
+    log::info("Initializing OTLP HTTP metrics exporter with endpoint: {}", exporterOpts.url);
+  }
+  exporterOpts.http_headers = detail::MakeOtlpHeaders(cfg);
+
+  opentelemetry::sdk::metrics::PeriodicExportingMetricReaderOptions readerOpts;
+  readerOpts.export_interval_millis = cfg.exportInterval;
+  readerOpts.export_timeout_millis = cfg.exportTimeout;
+
+  return std::make_shared<opentelemetry::sdk::metrics::PeriodicExportingMetricReader>(
+      std::make_unique<opentelemetry::exporter::otlp::OtlpHttpMetricExporter>(exporterOpts), readerOpts);
+}
+
+// One view per histogram of cfg.histogramBuckets(), with its bucket boundaries.
+std::unique_ptr<opentelemetry::sdk::metrics::ViewRegistry> MakeHistogramViews(const TelemetryConfig& cfg) {
+  auto viewRegistry = std::make_unique<opentelemetry::sdk::metrics::ViewRegistry>();
+  for (const auto& [metricName, boundaries] : cfg.histogramBuckets()) {
+    auto histogramCfg = std::make_shared<opentelemetry::sdk::metrics::HistogramAggregationConfig>();
+    histogramCfg->boundaries_.assign(boundaries.begin(), boundaries.end());
+
+    std::string metricNameStr(metricName);
+
+    auto instrumentSelector = opentelemetry::sdk::metrics::InstrumentSelectorFactory::Create(
+        opentelemetry::sdk::metrics::InstrumentType::kHistogram, metricNameStr, "");
+    auto meterSelector = opentelemetry::sdk::metrics::MeterSelectorFactory::Create("aeronet", AERONET_VERSION_STR, "");
+
+    auto view = std::make_unique<opentelemetry::sdk::metrics::View>(
+        metricNameStr, /*description=*/"", opentelemetry::sdk::metrics::AggregationType::kHistogram, histogramCfg);
+
+    viewRegistry->AddView(std::move(instrumentSelector), std::move(meterSelector), std::move(view));
+  }
+  return viewRegistry;
+}
+
+std::unique_ptr<opentelemetry::sdk::metrics::MeterProvider> MakeMeterProvider(
+    const TelemetryConfig& cfg, const opentelemetry::sdk::resource::Resource& resource) {
+  auto meterProvider = std::make_unique<opentelemetry::sdk::metrics::MeterProvider>(MakeHistogramViews(cfg), resource);
+  meterProvider->AddMetricReader(MakeOtlpMetricReader(cfg));
+  return meterProvider;
+}
+#endif
+
 // Seed of the span sampler and of the span ids: the contexts of a process draw different sequences.
 uint64_t RandomSeed() {
   std::random_device randomDevice;
@@ -107,21 +170,8 @@ class TelemetryContextImpl {
   void flush() noexcept {
     _pendingCounters.flush([this](std::string_view name, uint64_t delta, MetricLabels labels) {
 #ifdef AERONET_HAVE_METRICS_SDK
-      if (_meter) {
-        try {
-          auto [it, inserted] = _counters.emplace(name, nullptr);
-          if (inserted) {
-            it->second = _meter->CreateUInt64Counter(OtelSv(name));
-          }
-          if (labels.empty()) {
-            it->second->Add(delta);
-          } else {
-            it->second->Add(delta, detail::OtelMetricLabels(labels));
-          }
-        } catch (const std::exception& ex) {
-          log::error("Failed to add counter '{}': {}", name, ex.what());
-        }
-      }
+      recordInstrument(_counters, &opentelemetry::metrics::Meter::CreateUInt64Counter, name, labels,
+                       [delta](auto& counter, const auto&... otelLabels) { counter.Add(delta, otelLabels...); });
 #endif
       _dogstatsd.increment(name, delta, labels);
     });
@@ -133,61 +183,49 @@ class TelemetryContextImpl {
 
 #ifdef AERONET_HAVE_METRICS_SDK
   void recordGauge(std::string_view name, int64_t value, MetricLabels labels) noexcept {
-    if (!_meter) {
-      return;
-    }
-    try {
-      auto [it, inserted] = _gauges.emplace(name, nullptr);
 #if OPENTELEMETRY_ABI_VERSION_NO >= 2
-      if (inserted) {
-        it->second = _meter->CreateInt64Gauge(OtelSv(name));
-      }
-      if (labels.empty()) {
-        it->second->Record(value);
-      } else {
-        it->second->Record(value, detail::OtelMetricLabels(labels));
-      }
+    recordInstrument(_gauges, &opentelemetry::metrics::Meter::CreateInt64Gauge, name, labels,
+                     [value](auto& gauge, const auto&... otelLabels) { gauge.Record(value, otelLabels...); });
 #else
-      if (inserted) {
-        it->second = _meter->CreateInt64UpDownCounter(OtelSv(name));
-      }
-      const int64_t delta = _gaugeDeltas.update(name, labels, value);
-      if (labels.empty()) {
-        it->second->Add(delta);
-      } else {
-        it->second->Add(delta, detail::OtelMetricLabels(labels));
-      }
+    recordInstrument(_gauges, &opentelemetry::metrics::Meter::CreateInt64UpDownCounter, name, labels,
+                     [this, name, value, labels](auto& gauge, const auto&... otelLabels) {
+                       gauge.Add(_gaugeDeltas.update(name, labels, value), otelLabels...);
+                     });
 #endif
-    } catch (const std::exception& ex) {
-      log::error("Failed to set gauge '{}': {}", name, ex.what());
-    }
   }
 
   void recordHistogram(std::string_view name, double value, MetricLabels labels) noexcept {
+    recordInstrument(_histograms, &opentelemetry::metrics::Meter::CreateDoubleHistogram, name, labels,
+                     [value](auto& histogram, const auto&... otelLabels) {
+#if OPENTELEMETRY_ABI_VERSION_NO >= 2
+                       histogram.Record(value, otelLabels...);
+#else
+                       // The ABI v1 only records a histogram value with an explicit context.
+                       histogram.Record(value, otelLabels..., opentelemetry::context::Context{});
+#endif
+                     });
+  }
+
+  // Calls record() with the instrument of this name, made by 'create' the first time, followed by the labels as
+  // OpenTelemetry attributes when there are some. No-op without meter.
+  template <class Instruments, class CreateFn, class RecordFn>
+  void recordInstrument(Instruments& instruments, CreateFn create, std::string_view name, MetricLabels labels,
+                        RecordFn record) noexcept {
     if (!_meter) {
       return;
     }
     try {
-      auto [it, inserted] = _histograms.emplace(name, nullptr);
+      const auto [it, inserted] = instruments.try_emplace(name);
       if (inserted) {
-        it->second = _meter->CreateDoubleHistogram(OtelSv(name));
+        it->second = ((*_meter).*create)(OtelSv(name), "", "");
       }
-#if OPENTELEMETRY_ABI_VERSION_NO >= 2
       if (labels.empty()) {
-        it->second->Record(value);
+        record(*it->second);
       } else {
-        it->second->Record(value, detail::OtelMetricLabels(labels));
+        record(*it->second, detail::OtelMetricLabels(labels));
       }
-#else
-      // The ABI v1 only records a histogram value with an explicit context.
-      if (labels.empty()) {
-        it->second->Record(value, opentelemetry::context::Context{});
-      } else {
-        it->second->Record(value, detail::OtelMetricLabels(labels), opentelemetry::context::Context{});
-      }
-#endif
     } catch (const std::exception& ex) {
-      log::error("Failed to record histogram '{}': {}", name, ex.what());
+      log::error("Failed to record metric '{}': {}", name, ex.what());
     }
   }
 #endif
@@ -201,8 +239,10 @@ class TelemetryContextImpl {
   // Keyed by views of the names stored in _pendingCounters.
   HashMap<std::string_view, opentelemetry::nostd::unique_ptr<opentelemetry::metrics::Counter<uint64_t>>, CityHash>
       _counters;
-  HashMap<std::string_view, opentelemetry::nostd::unique_ptr<OtelGauge>, CityHash> _gauges;
-  HashMap<std::string_view, opentelemetry::nostd::unique_ptr<opentelemetry::metrics::Histogram<double>>, CityHash>
+  // Keyed by copies of the names, which the caller may destroy after the call.
+  HashMap<RawChars32, opentelemetry::nostd::unique_ptr<OtelGauge>, CityHash, std::equal_to<>> _gauges;
+  HashMap<RawChars32, opentelemetry::nostd::unique_ptr<opentelemetry::metrics::Histogram<double>>, CityHash,
+          std::equal_to<>>
       _histograms;
 #if OPENTELEMETRY_ABI_VERSION_NO < 2
   detail::GaugeDeltas _gaugeDeltas;
@@ -239,58 +279,7 @@ TelemetryContext::TelemetryContext(const TelemetryConfig& cfg) {
 
   // Initialize metrics provider if SDK available
 #if defined(AERONET_HAVE_METRICS_SDK) && defined(AERONET_HAVE_OTLP_METRICS)
-  opentelemetry::exporter::otlp::OtlpHttpMetricExporterOptions metricOpts;
-  if (!cfg.endpoint().empty()) {
-    // Convert trace endpoint to metrics endpoint
-    // OTLP trace: /v1/traces, metrics: /v1/metrics
-    std::string endpoint(cfg.endpoint());
-    auto tracesPos = endpoint.find("/v1/traces");
-    if (tracesPos != std::string::npos) {
-      endpoint.replace(tracesPos, 10, "/v1/metrics");
-    } else if (endpoint.back() == '/') {
-      endpoint += "v1/metrics";
-    } else {
-      endpoint += "/v1/metrics";
-    }
-    log::info("Initializing OTLP HTTP metrics exporter with endpoint: {}", endpoint);
-    metricOpts.url = std::move(endpoint);
-  }
-
-  metricOpts.http_headers = detail::MakeOtlpHeaders(cfg);
-
-  auto metricExporter = std::unique_ptr<opentelemetry::sdk::metrics::PushMetricExporter>(
-      new opentelemetry::exporter::otlp::OtlpHttpMetricExporter(
-          std::move(metricOpts)));  // NOLINT(performance-move-const-arg)
-
-  opentelemetry::sdk::metrics::PeriodicExportingMetricReaderOptions readerOpts;
-  readerOpts.export_interval_millis = cfg.exportInterval;
-  readerOpts.export_timeout_millis = cfg.exportTimeout;
-
-  auto metricReader = std::shared_ptr<opentelemetry::sdk::metrics::MetricReader>(
-      new opentelemetry::sdk::metrics::PeriodicExportingMetricReader(std::move(metricExporter), std::move(readerOpts)));
-
-  auto viewRegistry = std::make_unique<opentelemetry::sdk::metrics::ViewRegistry>();
-  for (const auto& [metricName, boundaries] : cfg.histogramBuckets()) {
-    auto histogramCfg = std::make_shared<opentelemetry::sdk::metrics::HistogramAggregationConfig>();
-    histogramCfg->boundaries_.assign(boundaries.begin(), boundaries.end());
-
-    std::string metricNameStr(metricName);
-
-    auto instrumentSelector = opentelemetry::sdk::metrics::InstrumentSelectorFactory::Create(
-        opentelemetry::sdk::metrics::InstrumentType::kHistogram, metricNameStr, "");
-    auto meterSelector = opentelemetry::sdk::metrics::MeterSelectorFactory::Create("aeronet", AERONET_VERSION_STR, "");
-
-    auto view = std::make_unique<opentelemetry::sdk::metrics::View>(
-        metricNameStr, /*description=*/"", opentelemetry::sdk::metrics::AggregationType::kHistogram, histogramCfg);
-
-    viewRegistry->AddView(std::move(instrumentSelector), std::move(meterSelector), std::move(view));
-  }
-
-  ctx._meterProvider =
-      std::make_unique<opentelemetry::sdk::metrics::MeterProvider>(std::move(viewRegistry), telemetryResource);
-
-  // Add the metric reader to the provider
-  ctx._meterProvider->AddMetricReader(metricReader);
+  ctx._meterProvider = MakeMeterProvider(cfg, telemetryResource);
   // Get meter from this provider (NOT from global)
   ctx._meter = ctx._meterProvider->GetMeter("aeronet", AERONET_VERSION_STR);
   assert(ctx._meter != nullptr);
@@ -328,15 +317,6 @@ void TelemetryContext::flush() const noexcept {
   }
 }
 
-void TelemetryContext::gauge(std::string_view name, int64_t value) const noexcept {
-  if (_impl) {
-#ifdef AERONET_HAVE_METRICS_SDK
-    _impl->recordGauge(name, value, {});
-#endif
-    _impl->_dogstatsd.gauge(name, value);
-  }
-}
-
 void TelemetryContext::gauge(std::string_view name, int64_t value, MetricLabels labels) const noexcept {
   if (_impl) {
 #ifdef AERONET_HAVE_METRICS_SDK
@@ -346,30 +326,12 @@ void TelemetryContext::gauge(std::string_view name, int64_t value, MetricLabels 
   }
 }
 
-void TelemetryContext::histogram(std::string_view name, double value) const noexcept {
-  if (_impl) {
-#ifdef AERONET_HAVE_METRICS_SDK
-    _impl->recordHistogram(name, value, {});
-#endif
-    _impl->_dogstatsd.histogram(name, value);
-  }
-}
-
 void TelemetryContext::histogram(std::string_view name, double value, MetricLabels labels) const noexcept {
   if (_impl) {
 #ifdef AERONET_HAVE_METRICS_SDK
     _impl->recordHistogram(name, value, labels);
 #endif
     _impl->_dogstatsd.histogram(name, value, labels);
-  }
-}
-
-void TelemetryContext::timing(std::string_view name, std::chrono::milliseconds ms) const noexcept {
-  if (_impl) {
-#ifdef AERONET_HAVE_METRICS_SDK
-    _impl->recordGauge(name, ms.count(), {});
-#endif
-    _impl->_dogstatsd.timing(name, ms);
   }
 }
 

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <string_view>
 
+#include "aeronet/base-fd.hpp"
 #include "aeronet/native-handle.hpp"
 
 namespace aeronet {
@@ -42,6 +43,15 @@ bool SetCloseOnExec(NativeHandle fd) noexcept;
 // No-op on Linux (uses MSG_NOSIGNAL per-send) and Windows.
 // Returns true on success.
 bool SetNoSigPipe(NativeHandle fd) noexcept;
+
+// Create a socket with the options that all the sockets of aeronet have: non-blocking mode, close-on-exec (POSIX) and
+// no SIGPIPE (macOS). On Linux, they are set atomically with the creation. Returns a closed BaseFd on error (see
+// LastSystemError()).
+[[nodiscard]] BaseFd CreateNonBlockingSocket(int family, int type, int protocol) noexcept;
+
+// Set the options of CreateNonBlockingSocket() on a socket made otherwise, by accept() for instance.
+// Returns true on success, false on error (see LastSystemError()).
+[[nodiscard]] bool SetNonBlockingSocketOptions(NativeHandle fd) noexcept;
 
 #ifdef AERONET_POSIX
 // Set both ends of a pipe to non-blocking mode and close-on-exec.

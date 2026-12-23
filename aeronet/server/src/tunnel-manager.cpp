@@ -262,7 +262,7 @@ CloseStatus TunnelManager::relayInput(ConnectionIt cnxIt, bool stopOnShortRead) 
 NativeHandle TunnelManager::connectUpstream(NativeHandle clientFd, std::string_view host, uint16_t port) {
   assert(IsNumericHost(host));
   ConnectResult cres = ConnectTCP(std::span<char>(const_cast<char*>(host.data()), host.size()), port);
-  if (cres.failure) {
+  if (cres.failed()) {
     return kInvalidHandle;
   }
   return registerUpstream(clientFd, std::move(cres));
@@ -273,14 +273,14 @@ NativeHandle TunnelManager::connectUpstream(const PendingTunnel& pending) {
     return kInvalidHandle;
   }
   ConnectResult cres = ConnectTCP(*pending.addresses);
-  if (cres.failure) {
+  if (cres.failed()) {
     return kInvalidHandle;
   }
   return registerUpstream(pending.clientFd, std::move(cres));
 }
 
 NativeHandle TunnelManager::registerUpstream(NativeHandle clientFd, ConnectResult&& cres) {
-  assert(!cres.failure);
+  assert(!cres.failed());
   const auto upstreamFd = cres.cnx.fd();
 
   // Register upstream in event loop for edge-triggered reads and writes so we can detect
@@ -299,7 +299,7 @@ NativeHandle TunnelManager::registerUpstream(NativeHandle clientFd, ConnectResul
   // (never MSG_ZEROCOPY, whose kernel reads outlive the write).
   state.transport = Transport(upstreamFd);
   state.peerFd = clientFd;
-  state.connectPending = cres.connectPending;
+  state.connectPending = cres.status == ConnectResult::Status::Pending;
 
   return upstreamFd;
 }

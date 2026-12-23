@@ -202,13 +202,6 @@ void DogStatsD::flush() noexcept {
   _buf.setSize(static_cast<RawChars32::size_type>(headerSize()));
 }
 
-void DogStatsD::increment(std::string_view metric, uint64_t value, const DogStatsDTags& tags) noexcept {
-  if (ensureConnected()) {
-    char buffer[kMaxIntegerStrBufferSize];
-    appendMetric(metric, FormatInteger(value, buffer), kCounterSuffix, tags, {});
-  }
-}
-
 void DogStatsD::increment(std::string_view metric, uint64_t value, const DogStatsDTags& tags,
                           MetricLabels labels) noexcept {
   if (ensureConnected()) {
@@ -217,24 +210,10 @@ void DogStatsD::increment(std::string_view metric, uint64_t value, const DogStat
   }
 }
 
-void DogStatsD::gauge(std::string_view metric, int64_t value, const DogStatsDTags& tags) noexcept {
-  if (ensureConnected()) {
-    char buffer[kMaxIntegerStrBufferSize];
-    appendMetric(metric, FormatInteger(value, buffer), kGaugeSuffix, tags, {});
-  }
-}
-
 void DogStatsD::gauge(std::string_view metric, int64_t value, const DogStatsDTags& tags, MetricLabels labels) noexcept {
   if (ensureConnected()) {
     char buffer[kMaxIntegerStrBufferSize];
     appendMetric(metric, FormatInteger(value, buffer), kGaugeSuffix, tags, labels);
-  }
-}
-
-void DogStatsD::histogram(std::string_view metric, double value, const DogStatsDTags& tags) noexcept {
-  if (ensureConnected()) {
-    char buffer[kFloatingBufferSize];
-    appendMetric(metric, FormatFloating(value, buffer), kHistogramSuffix, tags, {});
   }
 }
 
@@ -246,24 +225,11 @@ void DogStatsD::histogram(std::string_view metric, double value, const DogStatsD
   }
 }
 
-void DogStatsD::timing(std::string_view metric, std::chrono::milliseconds ms, const DogStatsDTags& tags) noexcept {
-  if (ensureConnected()) {
-    char buffer[kMaxIntegerStrBufferSize];
-    appendMetric(metric, FormatInteger(ms.count(), buffer), kTimingSuffix, tags, {});
-  }
-}
-
 void DogStatsD::timing(std::string_view metric, std::chrono::milliseconds ms, const DogStatsDTags& tags,
                        MetricLabels labels) noexcept {
   if (ensureConnected()) {
     char buffer[kMaxIntegerStrBufferSize];
     appendMetric(metric, FormatInteger(ms.count(), buffer), kTimingSuffix, tags, labels);
-  }
-}
-
-void DogStatsD::set(std::string_view metric, std::string_view value, const DogStatsDTags& tags) noexcept {
-  if (ensureConnected()) {
-    appendMetric(metric, value, kSetSuffix, tags, {});
   }
 }
 

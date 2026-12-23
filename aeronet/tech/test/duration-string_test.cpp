@@ -27,6 +27,28 @@ TEST(DurationLen, InvalidTimeUnit) { EXPECT_EQ(DurationLen("63po"), 0); }
 
 TEST(DurationLen, DoesNotStartWithNumber) { EXPECT_EQ(DurationLen("us"), 0); }
 
+TEST(DurationLen, UnitPrefixesAndExtensionsAreNotUnits) {
+  EXPECT_EQ(DurationLen("5mon"), 4);
+  EXPECT_EQ(DurationLen("5mo"), 0);
+  EXPECT_EQ(DurationLen("5mons"), 0);
+  EXPECT_EQ(DurationLen("5d 3 mo"), 2);
+  EXPECT_EQ(DurationLen("5"), 0);
+}
+
+TEST(ParseDuration, EveryUnit) {
+  static constexpr std::string_view kEveryUnit = "1y1mon1w1d1h1m1s1ms";
+  static constexpr std::chrono::milliseconds kExpected =
+      std::chrono::years(1) + std::chrono::months(1) + std::chrono::weeks(1) + std::chrono::days(1) +
+      std::chrono::hours(1) + std::chrono::minutes(1) + std::chrono::seconds(1) + std::chrono::milliseconds(1);
+
+  EXPECT_EQ(ParseDuration(kEveryUnit), kExpected);
+  EXPECT_EQ(DurationLen(kEveryUnit), kEveryUnit.size());
+  EXPECT_EQ(std::string_view(DurationToString(kExpected)), kEveryUnit);
+  EXPECT_EQ(DurationLen(kExpected), kEveryUnit.size());
+  EXPECT_EQ(std::string_view(DurationToString(kExpected, 4)), "1y1mon1w1d");
+  EXPECT_THROW(ParseDuration("1mo"), std::invalid_argument);
+}
+
 TEST(ParseDuration, EmptyDurationIsZero) { EXPECT_EQ(ParseDuration("0s"), std::chrono::seconds(0)); }
 
 TEST(ParseDuration, DurationDays) { EXPECT_EQ(ParseDuration("37d"), std::chrono::days(37)); }

@@ -120,6 +120,13 @@ config.withTelemetryConfig(std::move(telemetry));
 
 When both exporters are enabled, every metric is sent to both. `addDogStatsdTag()` configures DogStatsD-only tags that are included on every measurement. If `dogstatsdNamespace` is empty, `serviceName` is used as its namespace. Built-in metric names already start with `aeronet.`, so do not set the namespace itself to `aeronet` unless the resulting `aeronet.aeronet.*` prefix is intentional.
 
+`TelemetryConfig::validate()`, called by the constructor of the server, completes two DogStatsD settings before checking the configuration. Call it yourself for a `TelemetryContext` of your own:
+
+- an empty `dogstatsdSocketPath`, when DogStatsD is enabled, is taken from the environment variable `DD_DOGSTATSD_SOCKET_PATH`, or `DD_DOGSTATSD_SOCKET` when the first one is not set;
+- when OpenTelemetry is enabled too, the tag `service:<serviceName>` is added to `dogstatsdTags`, unless it is already there.
+
+Tests: [telemetry-config_test.cpp](../../aeronet/objects/test/telemetry-config_test.cpp).
+
 ### Batching and flush
 
 Some metrics are recorded on the hot path: `aeronet.bytes.read` on every socket read, `aeronet.events.processed` on every poll, and the HTTP/2 instruments about 20 times per request. They are batched before being exported:
@@ -155,7 +162,7 @@ telemetry.timing("orders.latency", std::chrono::milliseconds{8}, labels);
 telemetry.flush();  // exports the summed counters, see Batching and flush
 ```
 
-`MetricLabel` stores two `std::string_view` values. The array and referenced strings only need to remain valid until the metric call returns. The API does not allocate or copy a label container. DogStatsD appends the labels after configured global tags in `key:value` form; OpenTelemetry records them as data-point attributes.
+`MetricLabel` stores two `std::string_view` values. The array and referenced strings, as the name of the metric, only need to remain valid until the metric call returns (`MetricNamesMayBeTemporary` in [opentelemetry-e2e_test.cpp](../../tests/opentelemetry-e2e_test.cpp)). The API does not allocate or copy a label container. DogStatsD appends the labels after configured global tags in `key:value` form; OpenTelemetry records them as data-point attributes.
 Label keys and values must use the character set accepted by the configured exporter; aeronet deliberately does not escape or validate them on the metric hot path.
 
 Use labels for bounded dimensions such as operation, status class, protocol direction, or frame type. Avoid user IDs, request IDs, URLs, connection IDs, and HTTP/2 stream IDs because every distinct label set creates another metric time series. Histogram bucket configuration is keyed by instrument name, not by its labels:
@@ -203,7 +210,7 @@ Useful starting points for dashboards and alerts include:
 
 ### Runtime cost and object layout
 
-When telemetry is disabled, each detailed HTTP/2 instrumentation point is a predictable null check and does not allocate. Instrument recording, span recording and DogStatsD datagram emission occur on the event-loop thread; OTLP metric and span exports run periodically on background threads. Counter increments only update an in-memory sum, and DogStatsD packs its lines into datagrams of up to 8 KiB (see [Batching and flush](#batching-and-flush)). Keep DogStatsD sockets local and non-blocking and configure OTLP export intervals appropriately. Existing unlabeled metric overloads keep their original call shape; only calls that supply labels construct and visit a `MetricLabels` span.
+When telemetry is disabled, each detailed HTTP/2 instrumentation point is a predictable null check and does not allocate. Instrument recording, span recording and DogStatsD datagram emission occur on the event-loop thread; OTLP metric and span exports run periodically on background threads. Counter increments only update an in-memory sum, and DogStatsD packs its lines into datagrams of up to 8 KiB (see [Batching and flush](#batching-and-flush)). Keep DogStatsD sockets local and non-blocking and configure OTLP export intervals appropriately. The labels are an optional last argument of each metric call, an empty `MetricLabels` span by default.
 
 The implementation adds no counters or timestamps to `Http2Stream` or to the protocol handler's per-stream request state. Per-stream duration reuses the request start timestamp that already exists. `TelemetryContext` remains one pointer and `Http2Stream` remains 32 bytes on the project's 64-bit build; `Http2Connection` gains one optional pointer (8 bytes) for the telemetry destination.
 

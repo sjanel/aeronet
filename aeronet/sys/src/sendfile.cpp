@@ -33,6 +33,26 @@ namespace {
 // TransmitFile sends at most INT32_MAX - 1 bytes per call: a longer region is sent over several calls.
 constexpr std::size_t kMaxTransmitFileBytes = 2147483646UL;
 
+// Closes an event handle at the end of its scope, without changing the last error: CloseHandle() may overwrite it.
+class EventHandleGuard {
+ public:
+  explicit EventHandleGuard(HANDLE event) noexcept : _event(event) {}
+
+  EventHandleGuard(const EventHandleGuard&) = delete;
+  EventHandleGuard(EventHandleGuard&&) = delete;
+  EventHandleGuard& operator=(const EventHandleGuard&) = delete;
+  EventHandleGuard& operator=(EventHandleGuard&&) = delete;
+
+  ~EventHandleGuard() {
+    const DWORD err = ::GetLastError();
+    ::CloseHandle(_event);
+    ::SetLastError(err);
+  }
+
+ private:
+  HANDLE _event;
+};
+
 // Logs a failed step of Sendfile with its context, and leaves err as the last socket error for the caller.
 int64_t SendfileFailure(std::string_view step, NativeHandle outFd, int fileFd, std::size_t offset, std::size_t count,
                         int err) {
@@ -86,25 +106,21 @@ int64_t Sendfile(NativeHandle outFd, int fileFd, std::size_t& offset, std::size_
   if (ov.hEvent == nullptr) {
     return SendfileFailure("CreateEvent", outFd, fileFd, offset, count, static_cast<int>(::GetLastError()));
   }
+  const EventHandleGuard eventGuard(ov.hEvent);
   const DWORD toSend = static_cast<DWORD>(std::min(count, kMaxTransmitFileBytes));
   if (::TransmitFile(outFd, fileHandle, toSend, 0, &ov, nullptr, TF_USE_DEFAULT_WORKER)) {
     // Completed synchronously.
-    CloseHandle(ov.hEvent);
     offset += toSend;
     return static_cast<int64_t>(toSend);
   }
-  // Read the error before CloseHandle(), which may overwrite it.
   const int err = WSAGetLastError();
   if (err == WSA_IO_PENDING) {
     // Socket is overlapped/non-blocking - wait for the operation to complete.
     DWORD bytesTransferred = 0;
     DWORD flags = 0;
     if (!WSAGetOverlappedResult(outFd, &ov, &bytesTransferred, TRUE, &flags)) {
-      const int overlappedErr = WSAGetLastError();
-      CloseHandle(ov.hEvent);
-      return SendfileFailure("WSAGetOverlappedResult(TransmitFile)", outFd, fileFd, offset, count, overlappedErr);
+      return SendfileFailure("WSAGetOverlappedResult(TransmitFile)", outFd, fileFd, offset, count, WSAGetLastError());
     }
-    CloseHandle(ov.hEvent);
     if (bytesTransferred == 0) [[unlikely]] {
       log::warn(
           "Sendfile: TransmitFile completed without sending any byte (socket # {}, file fd # {}, offset={}, "
@@ -114,10 +130,8 @@ int64_t Sendfile(NativeHandle outFd, int fileFd, std::size_t& offset, std::size_
     offset += bytesTransferred;
     return static_cast<int64_t>(bytesTransferred);
   }
-  CloseHandle(ov.hEvent);
   if (err == WSAEWOULDBLOCK) {
     // Send buffer full: not an error, the caller waits for writability.
-    WSASetLastError(err);
     return -1;
   }
   return SendfileFailure("TransmitFile", outFd, fileFd, offset, count, err);

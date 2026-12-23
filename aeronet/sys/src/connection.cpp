@@ -14,7 +14,7 @@
 #include "aeronet/base-fd.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/native-handle.hpp"
-#include "aeronet/socket-ops.hpp"  // SetNonBlocking, SetCloseOnExec
+#include "aeronet/socket-ops.hpp"
 #include "aeronet/socket.hpp"
 #include "aeronet/system-error-message.hpp"
 #include "aeronet/system-error.hpp"
@@ -47,12 +47,12 @@ NativeHandle ComputeConnectionFd(NativeHandle socketFd, sockaddr_storage& peerAd
   }
 
 #ifndef AERONET_LINUX
-  // On non-Linux POSIX, set non-blocking + close-on-exec + no-sigpipe after accept.
-  SetNonBlocking(fd);
-#ifdef AERONET_POSIX
-  SetCloseOnExec(fd);
-  SetNoSigPipe(fd);
-#endif
+  // Only Linux has accept4(), which sets the options of the socket atomically.
+  if (!SetNonBlockingSocketOptions(fd)) [[unlikely]] {
+    // Not a warning: macOS refuses SO_NOSIGPIPE on a connection that its peer already reset.
+    log::debug("Unable to set the options of connection fd # {}: {}", static_cast<intptr_t>(fd),
+               SystemErrorMessage(LastSystemError()));
+  }
 #endif
 
   if (log::get_level() <= log::level::debug) {
