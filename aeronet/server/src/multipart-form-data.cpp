@@ -117,13 +117,62 @@ std::string_view AppendHeader(std::string_view line, const MultipartFormDataOpti
   return {};
 }
 
+// Appends the headers of a part to 'headers', from their lines (without the empty line ending them).
+std::string_view AppendHeaders(std::string_view headerBlock, const MultipartFormDataOptions& options,
+                               vector<MultipartHeaderView>& headers) {
+  const std::size_t firstHeaderPos = headers.size();
+  while (!headerBlock.empty()) {
+    const auto lineEnd = headerBlock.find(http::CRLF);
+    const std::string_view line = headerBlock.substr(0, lineEnd);
+    headerBlock.remove_prefix(lineEnd == std::string_view::npos ? headerBlock.size() : lineEnd + http::CRLF.size());
+    // No empty line before the end of the headers.
+    assert(!line.empty());
+    const std::string_view reason = AppendHeader(line, options, headers.size() - firstHeaderPos, headers);
+    if (!reason.empty()) {
+      return reason;
+    }
+  }
+  return {};
+}
+
+// The first header named 'name', nullptr if none.
+const MultipartHeaderView* FindHeader(std::span<const MultipartHeaderView> headers, std::string_view name) noexcept {
+  const auto it = std::ranges::find_if(
+      headers, [name](const MultipartHeaderView& header) { return CaseInsensitiveEqual(header.name, name); });
+  return it == headers.end() ? nullptr : &*it;
+}
+
+constexpr std::string_view kDoubleDash{"--"};
+// A part runs up to the next delimiter: CRLF "--" boundary (RFC 2046 §5.1.1).
+constexpr std::string_view kDelimiterPrefix{"\r\n--"};
+
+// Removes the delimiter line before the first part from the start of 'body'.
+std::string_view SkipFirstDelimiter(std::string_view boundary, std::string_view& body) {
+  if (!body.starts_with(kDoubleDash) || !body.substr(kDoubleDash.size()).starts_with(boundary)) {
+    return "multipart body missing starting boundary";
+  }
+  body.remove_prefix(kDoubleDash.size() + boundary.size());
+  if (!body.starts_with(http::CRLF)) {
+    return "multipart boundary not followed by CRLF";
+  }
+  body.remove_prefix(http::CRLF.size());
+  return {};
+}
+
+// The position of the first delimiter in 'body', npos if none.
+std::size_t FindDelimiter(std::string_view body, std::string_view boundary) noexcept {
+  std::size_t pos = body.find(kDelimiterPrefix);
+  while (pos != std::string_view::npos && !body.substr(pos + kDelimiterPrefix.size()).starts_with(boundary)) {
+    pos = body.find(kDelimiterPrefix, pos + kDelimiterPrefix.size());
+  }
+  return pos;
+}
+
 }  // namespace
 
 std::string_view MultipartFormData::Part::headerValueOrEmpty(std::string_view key) const noexcept {
-  const auto headers = this->headers();
-  const auto it = std::ranges::find_if(
-      headers, [&](const MultipartHeaderView& header) { return CaseInsensitiveEqual(header.name, key); });
-  return it != headers.end() ? it->value : std::string_view{};
+  const MultipartHeaderView* pHeader = FindHeader(headers(), key);
+  return pHeader == nullptr ? std::string_view{} : pHeader->value;
 }
 
 const MultipartFormData::Part* MultipartFormData::part(std::string_view name) const noexcept {
@@ -173,119 +222,78 @@ void MultipartFormData::pointPartsToHeaders() noexcept {
 
 std::string_view MultipartFormData::parse(std::string_view contentTypeHeader, std::string_view body,
                                           const MultipartFormDataOptions& options) {
-  const std::string_view boundaryView = ExtractBoundary(contentTypeHeader);
-  if (boundaryView.empty()) {
+  const std::string_view boundary = ExtractBoundary(contentTypeHeader);
+  if (boundary.empty()) {
     return "multipart/form-data boundary missing";
   }
-
-  static constexpr std::string_view kDoubleDash{"--"};
-  static constexpr std::string_view kMiddleBoundaryPrefix{"\r\n--"};
-
-  if (!body.starts_with(kDoubleDash)) {
-    return "multipart body missing starting boundary";
+  if (const std::string_view reason = SkipFirstDelimiter(boundary, body); !reason.empty()) {
+    return reason;
   }
-  body.remove_prefix(kDoubleDash.size());
-
-  if (!body.starts_with(boundaryView)) {
-    return "multipart body missing starting boundary";
-  }
-  body.remove_prefix(boundaryView.size());
-
-  if (!body.starts_with(http::CRLF)) {
-    return "multipart boundary not followed by CRLF";
-  }
-  body.remove_prefix(http::CRLF.size());
 
   while (true) {
     if (options.maxParts != 0 && _parts.size() >= options.maxParts) {
       return "multipart exceeds part limit";
     }
 
-    // The part runs up to the next delimiter (CRLF "--" boundary, RFC 2046 §5.1.1).
-    std::size_t boundaryPos = 0;
-    while (true) {
-      boundaryPos = body.find(kMiddleBoundaryPrefix, boundaryPos);
-      if (boundaryPos == std::string_view::npos) {
-        return "multipart part missing closing boundary";
-      }
-      if (body.substr(boundaryPos + kMiddleBoundaryPrefix.size()).starts_with(boundaryView)) {
-        break;
-      }
-      boundaryPos += kMiddleBoundaryPrefix.size();
+    const std::size_t partSize = FindDelimiter(body, boundary);
+    if (partSize == std::string_view::npos) {
+      return "multipart part missing closing boundary";
     }
-    const std::string_view partBytes = body.substr(0, boundaryPos);
-
-    // Its header lines end at its first empty line, which may be its first line (no headers).
-    const std::size_t headerEnd = partBytes.starts_with(http::CRLF) ? 0 : partBytes.find(http::DoubleCRLF);
-    if (headerEnd == std::string_view::npos) {
-      return "multipart part missing header terminator";
+    if (const std::string_view reason = parsePart(body.substr(0, partSize), options); !reason.empty()) {
+      return reason;
     }
-    std::string_view headerBlock = partBytes.substr(0, headerEnd);
-    const std::string_view content =
-        partBytes.substr(headerEnd == 0 ? http::CRLF.size() : headerEnd + http::DoubleCRLF.size());
-
-    const std::size_t firstHeaderPos = _headers.size();
-    while (!headerBlock.empty()) {
-      const auto lineEnd = headerBlock.find(http::CRLF);
-      const std::string_view line = headerBlock.substr(0, lineEnd);
-      headerBlock.remove_prefix(lineEnd == std::string_view::npos ? headerBlock.size() : lineEnd + http::CRLF.size());
-      // No empty line before the end of the headers.
-      assert(!line.empty());
-      const std::string_view reason = AppendHeader(line, options, _headers.size() - firstHeaderPos, _headers);
-      if (!reason.empty()) {
-        return reason;
-      }
-    }
-
-    Part& part = _parts.emplace_back();
-    part._headerCount = SafeCast<uint32_t>(_headers.size() - firstHeaderPos);
-    part._pHeaders = _headers.data() + firstHeaderPos;  // until the next header is stored
-
-    const auto partHeaders = part.headers();
-    const auto contentDispositionIt = std::ranges::find_if(partHeaders, [&](const MultipartHeaderView& header) {
-      return CaseInsensitiveEqual(header.name, http::ContentDisposition);
-    });
-    if (contentDispositionIt == partHeaders.end()) {
-      return "multipart part missing Content-Disposition header";
-    }
-    const auto cdInfo = ParseContentDisposition(contentDispositionIt->value);
-    if (!cdInfo.invalidReason.empty()) {
-      return cdInfo.invalidReason;
-    }
-    part.name = cdInfo.name;
-    part.filename = cdInfo.filename;
-    part._hasFileName = cdInfo.hasFilename;
-    part.contentType = part.headerValueOrEmpty(http::ContentType);
-
-    if (options.maxPartSizeBytes != 0 && content.size() > options.maxPartSizeBytes) {
-      return "multipart part exceeds size limit";
-    }
-    part.value = content;
-
-    body.remove_prefix(boundaryPos + http::CRLF.size());  // drop CRLF preceding boundary marker
-
-    assert(body.starts_with(kDoubleDash));
-    assert(body.substr(kDoubleDash.size()).starts_with(boundaryView));
-    body.remove_prefix(kDoubleDash.size() + boundaryView.size());
+    body.remove_prefix(partSize + kDelimiterPrefix.size() + boundary.size());
 
     const bool finalBoundary = body.starts_with(kDoubleDash);
     if (finalBoundary) {
       body.remove_prefix(kDoubleDash.size());
     }
-
     if (body.starts_with(http::CRLF)) {
       body.remove_prefix(http::CRLF.size());
     } else if (!body.empty() && !finalBoundary) {
       return "multipart boundary missing CRLF";
     }
-
     if (finalBoundary) {
-      if (!body.empty() && body != http::CRLF) {
-        return "multipart data after final boundary";
-      }
-      return {};
+      return body.empty() || body == http::CRLF ? std::string_view{} : "multipart data after final boundary";
     }
   }
+}
+
+std::string_view MultipartFormData::parsePart(std::string_view partBytes, const MultipartFormDataOptions& options) {
+  // Its header lines end at its first empty line, which may be its first line (no headers).
+  const std::size_t headerEnd = partBytes.starts_with(http::CRLF) ? 0 : partBytes.find(http::DoubleCRLF);
+  if (headerEnd == std::string_view::npos) {
+    return "multipart part missing header terminator";
+  }
+
+  const std::size_t firstHeaderPos = _headers.size();
+  if (const std::string_view reason = AppendHeaders(partBytes.substr(0, headerEnd), options, _headers);
+      !reason.empty()) {
+    return reason;
+  }
+
+  Part& part = _parts.emplace_back();
+  part._headerCount = SafeCast<uint32_t>(_headers.size() - firstHeaderPos);
+  part._pHeaders = _headers.data() + firstHeaderPos;  // until the next header is stored
+
+  const MultipartHeaderView* pContentDisposition = FindHeader(part.headers(), http::ContentDisposition);
+  if (pContentDisposition == nullptr) {
+    return "multipart part missing Content-Disposition header";
+  }
+  const ContentDispositionInfo cdInfo = ParseContentDisposition(pContentDisposition->value);
+  if (!cdInfo.invalidReason.empty()) {
+    return cdInfo.invalidReason;
+  }
+  part.name = cdInfo.name;
+  part.filename = cdInfo.filename;
+  part._hasFileName = cdInfo.hasFilename;
+  part.contentType = part.headerValueOrEmpty(http::ContentType);
+  part.value = partBytes.substr(headerEnd == 0 ? http::CRLF.size() : headerEnd + http::DoubleCRLF.size());
+
+  if (options.maxPartSizeBytes != 0 && part.value.size() > options.maxPartSizeBytes) {
+    return "multipart part exceeds size limit";
+  }
+  return {};
 }
 
 }  // namespace aeronet

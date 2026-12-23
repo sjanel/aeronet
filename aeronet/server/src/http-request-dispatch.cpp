@@ -12,6 +12,7 @@
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request-view.hpp"
+#include "aeronet/http-response-writer.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/https-redirect.hpp"
@@ -252,6 +253,22 @@ HttpResponse RequestPipeline::AnswerWithoutHandler(const HttpRequestView& reques
 
 HttpResponse RequestPipeline::MakeOriginDenial(const HttpRequestView& request) {
   return request.makeResponse(http::StatusCodeForbidden, "Forbidden by CORS policy");
+}
+
+bool RequestPipeline::CallStreamingHandler(const HttpRequestView& request, const Router::RoutingResult& routingResult,
+                                           HttpResponseWriter& writer) {
+  try {
+    (*routingResult.streamingHandler())(request, writer);
+    if (!writer.finished()) {
+      writer.end();
+    }
+    return true;
+  } catch (const std::exception& ex) {
+    log::error("Exception in streaming handler: {}", ex.what());
+  } catch (...) {
+    log::error("Unknown exception in streaming handler");
+  }
+  return false;
 }
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS

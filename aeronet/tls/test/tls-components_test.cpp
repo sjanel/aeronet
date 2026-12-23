@@ -1576,8 +1576,9 @@ TEST(TlsTransportTest, SyscallDuringWriteFatalSetsErrorHint) {
   EXPECT_EQ(res.bytesProcessed, 0U);
 }
 
-// Once the peer sent its close_notify, SSL_get_error() can report a failed write as SSL_ERROR_ZERO_RETURN: an orderly
-// close for a read, but a fatal error for a write, whose data is lost.
+// Once the peer sent its close_notify, SSL_get_error() reports a failed socket write as SSL_ERROR_ZERO_RETURN before
+// OpenSSL 3.2 (later versions queue a system error, reported as SSL_ERROR_SYSCALL): an orderly close for a read, but a
+// fatal error for a write, whose data is lost.
 TEST(TlsTransportTest, FailedWriteAfterCloseNotifyIsAnError) {
   SslTestPair pair({"http/1.1"}, {"http/1.1"});
   ASSERT_TRUE(PerformHandshake(pair));
@@ -1592,10 +1593,13 @@ TEST(TlsTransportTest, FailedWriteAfterCloseNotifyIsAnError) {
 
   ControlledBioState readState{};
   ControlledBioState writeState{};
-  writeState.writeResult = 0;  // on -1, recent OpenSSL versions queue a system error, reported as SSL_ERROR_SYSCALL
+  // As a failing socket: -1, not 0, which OpenSSL 3.2 to 3.5.7 takes for a successful write.
+  writeState.writeResult = -1;
   writeState.errnoValue = EPIPE;
   AttachControlledBios(rawSsl, readState, writeState);
   const TransportResult writeRes = transport.write("ping");
+  // The transport drained the error queue: only the close_notify of the peer is left to report.
+  EXPECT_EQ(::ERR_peek_error(), 0UL);
   EXPECT_EQ(::SSL_get_error(rawSsl, 0), SSL_ERROR_ZERO_RETURN);
   EXPECT_EQ(writeRes.want, TransportHint::Error);
   EXPECT_EQ(writeRes.bytesProcessed, 0U);

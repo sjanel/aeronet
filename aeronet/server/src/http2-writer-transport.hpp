@@ -86,8 +86,7 @@ class Http2WriterTransport final : public IWriterTransport {
 
     // The Date header (same as sendResponse path) is the one of the time the headers are emitted.
     const ErrorCode err =
-        _pConnection->sendHeaders(*_pStream, response.status(), response.headers(), endStream,
-                                  /*pGlobalHeaders=*/nullptr, {_pCtx->dateHeader.current(), RFC7231DateStrLen});
+        sendHeaders(response.status(), response.headers(), endStream, {_pCtx->dateHeader.current(), RFC7231DateStrLen});
     if (err != ErrorCode::NoError) {
       log::error("HTTP/2 streaming: failed to send headers on stream {}: {}", _pStream->id(), ErrorCodeName(err));
       return false;
@@ -118,8 +117,7 @@ class Http2WriterTransport final : public IWriterTransport {
       if (!reserveConnectionCapacity(framedDataSize(part.size()))) {
         return false;
       }
-      const ErrorCode err =
-          _pConnection->sendData(*_pStream, std::as_bytes(std::span<const char>(part)), /*endStream=*/false);
+      const ErrorCode err = sendData(std::as_bytes(std::span<const char>(part)), /*endStream=*/false);
       if (err != ErrorCode::NoError) {
         log::error("HTTP/2 streaming: failed to send data on stream {}: {}", _pStream->id(), ErrorCodeName(err));
         return false;
@@ -158,26 +156,12 @@ class Http2WriterTransport final : public IWriterTransport {
     }
 
     // All data was sent inline - emit the stream end now.
-    if (_isHead) {
-      // HEAD: send empty DATA frame with END_STREAM
-      if (!reserveConnectionCapacity(FrameHeader::kSize)) {
-        return false;
-      }
-      const ErrorCode err = _pConnection->sendData(*_pStream, std::span<const std::byte>{}, /*endStream=*/true);
-      if (err != ErrorCode::NoError) {
-        log::error("HTTP/2 streaming: failed to send END_STREAM on stream {}: {}", _pStream->id(), ErrorCodeName(err));
-        return false;
-      }
-      return true;
-    }
-
-    if (!trailers.empty()) {
+    if (!_isHead && !trailers.empty()) {
       // Emit trailers as a HEADERS frame with END_STREAM
       if (!reserveConnectionCapacity(trailers.size() + FrameHeader::kSize)) {
         return false;
       }
-      const ErrorCode err =
-          _pConnection->sendHeaders(*_pStream, http::StatusCode{}, HeadersView(trailers), /*endStream=*/true);
+      const ErrorCode err = sendHeaders(http::StatusCode{}, HeadersView(trailers), /*endStream=*/true);
       if (err != ErrorCode::NoError) {
         log::error("HTTP/2 streaming: failed to send trailers on stream {}: {}", _pStream->id(), ErrorCodeName(err));
         return false;
@@ -185,11 +169,11 @@ class Http2WriterTransport final : public IWriterTransport {
       return true;
     }
 
-    // No trailers - send empty DATA frame with END_STREAM
+    // HEAD request or no trailers - send empty DATA frame with END_STREAM
     if (!reserveConnectionCapacity(FrameHeader::kSize)) {
       return false;
     }
-    const ErrorCode err = _pConnection->sendData(*_pStream, std::span<const std::byte>{}, /*endStream=*/true);
+    const ErrorCode err = sendData(std::span<const std::byte>{}, /*endStream=*/true);
     if (err != ErrorCode::NoError) {
       log::error("HTTP/2 streaming: failed to send END_STREAM on stream {}: {}", _pStream->id(), ErrorCodeName(err));
       return false;
@@ -211,6 +195,11 @@ class Http2WriterTransport final : public IWriterTransport {
 
   [[nodiscard]] bool overflowed() const noexcept { return _overflowed; }
 
+  /// Whether an exception interrupted the sending of a frame. The state of the connection is then unknown: its output
+  /// may end with a part of a HEADERS frame, its HPACK encoder refer to fields that the client never receives, or the
+  /// stream count as ended while the client waits for its end. Nothing more can be sent on the connection.
+  [[nodiscard]] bool sendInterrupted() const noexcept { return _sendInterrupted; }
+
   FilePayload extractPendingFile() noexcept {
     _pendingFile = false;
     return {std::move(_filePayload.file), _filePayload.offset, _filePayload.length};
@@ -224,6 +213,23 @@ class Http2WriterTransport final : public IWriterTransport {
   // waits for the end of the handler: written alone, the last frames of a small response could wait for the client to
   // acknowledge the first ones (Nagle's algorithm, without TCP_NODELAY).
   static constexpr std::size_t kMinWriteSize = std::size_t{64} << 10U;
+
+  // Both leave _sendInterrupted set when the connection throws.
+  [[nodiscard]] ErrorCode sendHeaders(http::StatusCode statusCode, HeadersView headers, bool endStream,
+                                      std::string_view date = {}) {
+    _sendInterrupted = true;
+    const ErrorCode err =
+        _pConnection->sendHeaders(*_pStream, statusCode, headers, endStream, /*pGlobalHeaders=*/nullptr, date);
+    _sendInterrupted = false;
+    return err;
+  }
+
+  [[nodiscard]] ErrorCode sendData(std::span<const std::byte> data, bool endStream) {
+    _sendInterrupted = true;
+    const ErrorCode err = _pConnection->sendData(*_pStream, data, endStream);
+    _sendInterrupted = false;
+    return err;
+  }
 
   // The body bytes that the windows of the stream and of the connection allow to send.
   [[nodiscard]] std::size_t sendCredit() const noexcept {
@@ -302,6 +308,7 @@ class Http2WriterTransport final : public IWriterTransport {
   uint32_t _maxStreamPendingBytes;
   NativeHandle _fd;
   bool _isHead{false};
+  bool _sendInterrupted{false};
 
   // Flow-control buffering
   bool _pendingFile{false};

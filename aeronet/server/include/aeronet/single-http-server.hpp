@@ -18,6 +18,7 @@
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/internal/connection-io.hpp"
 #include "aeronet/internal/connection-storage.hpp"
+#include "aeronet/internal/pending-updates.hpp"
 #include "aeronet/internal/server-context.hpp"
 #include "aeronet/middleware.hpp"
 #include "aeronet/native-handle.hpp"
@@ -511,6 +512,13 @@ class SingleHttpServer {
   // Processes the async callbacks posted by background threads: resumes their coroutines, or releases the ones kept for
   // closed connections.
   void processAsyncCallbacks();
+  void processAsyncCallback(const internal::PendingUpdates::AsyncCallback& callback);
+
+  // Resume the coroutine of a completed deferred work, on its open connection.
+  void resumeHttp1AsyncHandler(ConnectionIt cnxIt, const internal::PendingUpdates::AsyncCallback& callback);
+#ifdef AERONET_ENABLE_HTTP2
+  void resumeHttp2AsyncHandler(ConnectionIt cnxIt, const internal::PendingUpdates::AsyncCallback& callback);
+#endif
 
   // Waits until the deferred work run for closed connections completed (no-op while the event loop runs).
   void waitForOrphanedAsyncWork();

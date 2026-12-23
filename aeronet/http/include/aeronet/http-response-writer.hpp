@@ -25,6 +25,7 @@ class Http1Pipeline;
 class HttpRequestView;
 class CorsPolicy;
 struct CompressionConfig;
+struct HttpServerConfig;
 class IWriterTransport;
 struct CompressionState;
 
@@ -205,17 +206,15 @@ class HttpResponseWriter {
 #endif
   friend class internal::Http1Pipeline;
 
-  /// Construct a writer with a transport backend.
-  /// @param transport   Protocol-specific transport (lifetime must exceed writer).
-  /// @param request     The originating HTTP request.
-  /// @param encoding    Negotiated compression encoding (Encoding::none if disabled).
-  /// @param compressionConfig  Compression configuration (thresholds, etc.).
-  /// @param compressionState   Shared compression state (encoder pool).
-  /// @param globalHeadersStr   Pre-formatted global headers string (with trailing separator).
-  /// @param opts   Options for the HTTP message (e.g., whether to auto-add the Trailer header).
-  HttpResponseWriter(IWriterTransport& transport, const HttpRequestView& request, Encoding encoding,
-                     const CompressionConfig& compressionConfig, CompressionState& compressionState,
-                     std::string_view globalHeadersStr, HttpMessage::Options opts);
+  /// Construct a writer with a transport backend. All the parameters must outlive it.
+  /// @param transport         Protocol-specific transport.
+  /// @param request           The originating HTTP request, whose Accept-Encoding is already negotiated.
+  /// @param config            Configuration of the server (compression, global headers, options of the responses).
+  /// @param compressionState  Shared compression state (encoder pool).
+  HttpResponseWriter(IWriterTransport& transport, const HttpRequestView& request, const HttpServerConfig& config,
+                     CompressionState& compressionState);
+
+  [[nodiscard]] static HttpMessage::Options MakeOptions(const HttpRequestView& request, const HttpServerConfig& config);
 
   // Sends the head, when not sent yet, once the response middleware ran on it. 'bodyWritten': called by a write of body
   // bytes. 'compressionThresholdReached': by a write reaching the compression threshold, the encoder then starting with

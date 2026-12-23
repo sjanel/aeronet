@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <iterator>
 #include <stdexcept>
@@ -129,6 +130,92 @@ TEST(Http2ProtocolHandler, StreamingCompressionFailureAfterHeadResetsStream) {
   EXPECT_TRUE(std::ranges::none_of(loop.clientData, [](const DataEvent& ev) { return ev.endStream; }));
   EXPECT_EQ(loop.lastStreamReset(), StreamReset(1U, ErrorCode::InternalError));
 }
+#endif
+
+#if AERONET_WANT_MALLOC_OVERRIDES
+// The handler returns without ending its response, whose end then fails to allocate memory. Whatever the allocation,
+// the client gets a whole response or a reset, and the connection goes on. If a frame was interrupted, the connection
+// fails instead: the exception reaches the server, which discards its output and closes it.
+TEST(Http2ProtocolHandler, StreamingResponseEndThrowingNeverCorruptsTheConnection) {
+  static constexpr int kMaxAllocations = 12;
+  int nbSuccessfulAllocations = 0;
+  bool failReallocs = false;
+  Router router;
+  router.setPath(http::Method::GET, "/stream",
+                 StreamingHandler{[&](const HttpRequestView& req, HttpResponseWriter& writer) {
+                   writer.headerAddLine("x-header", std::string(300, 'h'));
+                   if (req.hasQueryParam("trailer")) {
+                     EXPECT_TRUE(writer.writeBody("body"));
+                     writer.trailerAddLine("x-trailer", std::string(5000, 't'));
+                   }
+                   if (failReallocs) {
+                     test::FailNextRealloc(nbSuccessfulAllocations, 1);
+                   } else {
+                     test::FailNextMalloc(nbSuccessfulAllocations, 1);
+                   }
+                 }});
+  router.setPath(http::Method::GET, "/next", [](const HttpRequestView&) { return HttpResponse("next"); });
+
+  int nbFailedConnections = 0;
+  for (const std::string_view path : {"/stream", "/stream?trailer=1"}) {
+    for (const bool reallocs : {false, true}) {
+      failReallocs = reallocs;
+      for (nbSuccessfulAllocations = 0; nbSuccessfulAllocations < kMaxAllocations; ++nbSuccessfulAllocations) {
+        SCOPED_TRACE(std::string(path) + (reallocs ? " realloc " : " malloc ") +
+                     std::to_string(nbSuccessfulAllocations));
+        Http2ProtocolLoopback loop(router);
+        loop.connect();
+        loop.sendHeaders(1, MakeGetHeaders(path));
+        bool connectionFailed = false;
+        try {
+          loop.pumpClientToServer();
+        } catch (const std::exception&) {
+          connectionFailed = true;
+        }
+        test::ResetToSysMalloc();
+        test::ResetToSysRealloc();
+        if (connectionFailed) {
+          ++nbFailedConnections;
+          continue;
+        }
+        loop.pumpServerToClient();
+        EXPECT_TRUE(loop.status(1) == "200" || loop.status(1) == "500" || loop.lastStreamReset().first == 1U);
+        EXPECT_EQ(loop.client.activeStreamCount(), 0U);
+        loop.request(3, MakeGetHeaders("/next"));
+        EXPECT_EQ(loop.status(3), "200");
+        EXPECT_EQ(loop.receivedData(3), "next");
+      }
+    }
+  }
+  EXPECT_GT(nbFailedConnections, 0);
+}
+
+#ifdef AERONET_ENABLE_ZSTD
+// Same once the head is sent: the response is incomplete, its stream is reset. The end of the zstd stream needs a
+// larger buffer than its first bytes.
+TEST(Http2ProtocolHandler, StreamingResponseEndThrowingAfterHeadResetsStream) {
+  static constexpr std::size_t kMinFailedSize = 64UL << 10U;
+  Router router;
+  router.setPath(http::Method::GET, "/after-head",
+                 StreamingHandler{[](const HttpRequestView&, HttpResponseWriter& writer) {
+                   EXPECT_TRUE(writer.writeBody(std::string(2048, 'z')));
+                   test::FailMallocsOfAtLeast(kMinFailedSize);
+                   test::FailReallocsOfAtLeast(kMinFailedSize);
+                 }});
+
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+  loop.sendHeaders(1, MakeGetHeaders("/after-head", {{"accept-encoding", "zstd"}}));
+  EXPECT_NO_THROW(loop.pumpClientToServer());
+  test::ResetToSysMalloc();
+  test::ResetToSysRealloc();
+  loop.pumpServerToClient();
+
+  EXPECT_EQ(loop.status(1), "200");
+  EXPECT_TRUE(std::ranges::none_of(loop.clientData, [](const DataEvent& ev) { return ev.endStream; }));
+  EXPECT_EQ(loop.lastStreamReset(), StreamReset(1U, ErrorCode::InternalError));
+}
+#endif
 #endif
 
 TEST(Http2ProtocolHandler, StreamingHandlerRstDuringDeferredSendCleansUp) {

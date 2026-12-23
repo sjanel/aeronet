@@ -21,6 +21,7 @@
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/http-response-writer.hpp"
 #include "aeronet/http-server-config.hpp"
+#include "aeronet/internal/pending-updates.hpp"
 #include "aeronet/internal/server-context.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/middleware.hpp"
@@ -248,17 +249,37 @@ namespace {
 static_assert(std::is_nothrow_swappable_v<HttpServerConfig>);
 static_assert(std::is_nothrow_swappable_v<AccessLogWriter>);
 
-auto TakePendingUpdates(std::mutex& mutex, auto& vec, std::atomic<bool>& flag) {
-  std::remove_reference_t<decltype(vec)> pendingUpdates;
-  std::scoped_lock lock(mutex);
-  pendingUpdates.swap(vec);
-  flag.store(false, std::memory_order_release);
-  return pendingUpdates;
-}
+// Restores the configuration that it was constructed with when destroyed, unless commit() was called.
+class ConfigRollbackGuard {
+ public:
+  explicit ConfigRollbackGuard(HttpServerConfig& config) : _config(config), _previous(config) {}
 
-void ApplyPendingUpdates(std::mutex& mutex, auto& vec, std::atomic<bool>& flag, auto& objToUpdate,
+  ConfigRollbackGuard(const ConfigRollbackGuard&) = delete;
+  ConfigRollbackGuard(ConfigRollbackGuard&&) = delete;
+  ConfigRollbackGuard& operator=(const ConfigRollbackGuard&) = delete;
+  ConfigRollbackGuard& operator=(ConfigRollbackGuard&&) = delete;
+
+  ~ConfigRollbackGuard() {
+    if (!_committed) {
+      // Swap rather than assign: the rejected configuration is then destroyed with _previous, which scrubs its TLS
+      // secrets (a move assignment would free their buffers without scrubbing them).
+      std::swap(_config, _previous);
+    }
+  }
+
+  void commit() noexcept { _committed = true; }
+
+  [[nodiscard]] const HttpServerConfig& previous() const noexcept { return _previous; }
+
+ private:
+  HttpServerConfig& _config;
+  HttpServerConfig _previous;
+  bool _committed{false};
+};
+
+void ApplyPendingUpdates(internal::PendingUpdates& updates, auto& queue, std::atomic<bool>& flag, auto& objToUpdate,
                          std::string_view name) {
-  for (auto& updater : TakePendingUpdates(mutex, vec, flag)) {
+  for (auto& updater : updates.take(queue, flag)) {
     try {
       updater(objToUpdate);
     } catch (const std::exception& ex) {
@@ -275,53 +296,48 @@ void SingleHttpServer::applyPendingConfigUpdates() {
 #ifdef AERONET_ENABLE_OPENSSL
   bool tlsContextRebuilt = false;
 #endif
-  for (auto& updater : TakePendingUpdates(_ctx.updates.lock, _ctx.updates.config, _ctx.updates.hasConfig)) {
+  for (auto& updater : _ctx.updates.take(_ctx.updates.config, _ctx.updates.hasConfig)) {
     try {
       // Each update is applied atomically: if the updater, the validation or the construction of the objects built from
       // the new configuration (TLS context, access log writer) throws, the previous configuration is restored.
-      HttpServerConfig previousConfig(_ctx.config);
-      try {
-        updater(_ctx.config);
-        _ctx.config.validate();
+      ConfigRollbackGuard rollbackGuard(_ctx.config);
+      const HttpServerConfig& previousConfig = rollbackGuard.previous();
+      updater(_ctx.config);
+      _ctx.config.validate();
 
 #ifdef AERONET_ENABLE_OPENSSL
-        // Existing connections keep the context they were created from (ConnectionState::tlsContextKeepAlive).
-        std::shared_ptr<TlsContext> newTlsContext;
-        const bool tlsChanged = _ctx.config.tls != previousConfig.tls;
-        if (tlsChanged && _ctx.config.tls.enabled) {
-          newTlsContext = _ctx.tls.makeContext(previousConfig.tls);
-        }
-#endif
-        AccessLogWriter newAccessLog;
-        const bool accessLogChanged = _ctx.config.accessLog != previousConfig.accessLog;
-        if (accessLogChanged) {
-          newAccessLog = AccessLogWriter(_ctx.config.accessLog);
-        }
-
-        // Commit - nothing can throw from here.
-#ifdef AERONET_ENABLE_OPENSSL
-        if (tlsChanged) {
-          _ctx.tls.setContext(std::move(newTlsContext));
-          tlsContextRebuilt = true;
-        }
-#endif
-        if (accessLogChanged) {
-          // The previous writer, swapped into newAccessLog, flushes its buffered lines when destroyed.
-          std::swap(_ctx.accessLog, newAccessLog);
-        }
-#ifdef AERONET_ENABLE_ASYNC_HANDLERS
-        // None before the first run, created from the updated configuration. Each server of a MultiHttpServer applies
-        // the same configuration to their shared pool.
-        if (_ctx.threadPool && _ctx.config.threadPool != previousConfig.threadPool) {
-          _ctx.threadPool->setConfig(_ctx.config.threadPool);
-        }
-#endif
-      } catch (...) {
-        // Swap rather than assign: the rejected configuration is then destroyed with previousConfig, which scrubs its
-        // TLS secrets (a move assignment would free their buffers without scrubbing them).
-        std::swap(_ctx.config, previousConfig);
-        throw;
+      // Existing connections keep the context they were created from (ConnectionState::tlsContextKeepAlive).
+      std::shared_ptr<TlsContext> newTlsContext;
+      const bool tlsChanged = _ctx.config.tls != previousConfig.tls;
+      if (tlsChanged && _ctx.config.tls.enabled) {
+        newTlsContext = _ctx.tls.makeContext(previousConfig.tls);
       }
+#endif
+      AccessLogWriter newAccessLog;
+      const bool accessLogChanged = _ctx.config.accessLog != previousConfig.accessLog;
+      if (accessLogChanged) {
+        newAccessLog = AccessLogWriter(_ctx.config.accessLog);
+      }
+
+      // Nothing can throw from here.
+      rollbackGuard.commit();
+#ifdef AERONET_ENABLE_OPENSSL
+      if (tlsChanged) {
+        _ctx.tls.setContext(std::move(newTlsContext));
+        tlsContextRebuilt = true;
+      }
+#endif
+      if (accessLogChanged) {
+        // The previous writer, swapped into newAccessLog, flushes its buffered lines when destroyed.
+        std::swap(_ctx.accessLog, newAccessLog);
+      }
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+      // None before the first run, created from the updated configuration. Each server of a MultiHttpServer applies the
+      // same configuration to their shared pool.
+      if (_ctx.threadPool && _ctx.config.threadPool != previousConfig.threadPool) {
+        _ctx.threadPool->setConfig(_ctx.config.threadPool);
+      }
+#endif
     } catch (const std::exception& ex) {
       log::error("Posted config update rejected, previous configuration kept: {}", ex.what());
     } catch (...) {
@@ -356,11 +372,11 @@ void SingleHttpServer::applyPendingUpdates() {
     needsClamp = true;
   }
   if (_ctx.updates.hasRouter.load(std::memory_order_acquire)) {
-    ApplyPendingUpdates(_ctx.updates.lock, _ctx.updates.router, _ctx.updates.hasRouter, _ctx.router, "router");
+    ApplyPendingUpdates(_ctx.updates, _ctx.updates.router, _ctx.updates.hasRouter, _ctx.router, "router");
     needsClamp = true;
   }
   if (_hasCallbacksUpdates.load(std::memory_order_acquire)) {
-    ApplyPendingUpdates(_ctx.updates.lock, _callbacksUpdates, _hasCallbacksUpdates, _ctx.callbacks, "callbacks");
+    ApplyPendingUpdates(_ctx.updates, _callbacksUpdates, _hasCallbacksUpdates, _ctx.callbacks, "callbacks");
   }
 
   if (needsClamp) {

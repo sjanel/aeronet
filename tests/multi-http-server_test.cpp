@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <functional>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -179,6 +180,53 @@ TEST(MultiHttpServer, StatsAggregatesTlsAlpnDistribution) {
     }
     EXPECT_EQ(total, expected) << name;
   });
+  handle.stop();
+  handle.rethrowIfError();
+}
+
+// The total has one count per name, the sum of the ones of the servers.
+TEST(MultiHttpServer, TlsCountsByNameAreSummedOverTheServers) {
+  static constexpr int kMaxConnections = 64;
+  auto [certPem, keyPem] = test::MakeEphemeralCertKey();
+  HttpServerConfig cfg = MakeConfig(2U);
+  cfg.withTlsCertKeyMemory(certPem, keyPem);
+  cfg.withTlsAlpnProtocols({"http/1.1"});
+  MultiHttpServer multi(std::move(cfg));
+  multi.router().setDefault([](const HttpRequestView& req) { return req.makeResponse("TLS"); });
+  auto handle = multi.startDetached();
+
+  test::TlsClient::Options opts;
+  opts.alpn = {"http/1.1"};
+  // The kernel chooses the server of each connection: until both have some (not guaranteed, the sums hold anyway).
+  MultiHttpServer::AggregatedStats stats;
+  for (int nbConnections = 1; nbConnections <= kMaxConnections; ++nbConnections) {
+    test::TlsClient client(multi.port(), opts);
+    ASSERT_TRUE(client.handshakeOk());
+    ASSERT_TRUE(client.get("/").starts_with("HTTP/1.1 200"));
+    stats = multi.stats();
+    ASSERT_EQ(stats.total.tlsAlpnDistribution.size(), 1U);
+    EXPECT_EQ(stats.total.tlsAlpnDistribution.front().second, static_cast<uint64_t>(nbConnections));
+    if (std::ranges::none_of(stats.per, [](const ServerStats& st) { return st.tlsAlpnDistribution.empty(); })) {
+      break;
+    }
+  }
+
+  using Counts = std::map<std::string, uint64_t>;
+  const auto expectSummed = [&stats](auto member) {
+    Counts expected;
+    for (const ServerStats& serverStats : stats.per) {
+      for (const auto& [name, count] : serverStats.*member) {
+        expected[name] += count;
+      }
+    }
+    const auto& total = stats.total.*member;
+    EXPECT_EQ(total.size(), expected.size());
+    EXPECT_EQ(Counts(total.begin(), total.end()), expected);
+  };
+  expectSummed(&ServerStats::tlsAlpnDistribution);
+  expectSummed(&ServerStats::tlsVersionCounts);
+  expectSummed(&ServerStats::tlsCipherCounts);
+  expectSummed(&ServerStats::tlsHandshakeFailureReasons);
   handle.stop();
   handle.rethrowIfError();
 }

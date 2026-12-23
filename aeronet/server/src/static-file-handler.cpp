@@ -287,9 +287,64 @@ bool ListedBefore(bool lhsIsDirectory, std::string_view lhsName, bool rhsIsDirec
   return lhsName < rhsName;
 }
 
-// Collect the entries of 'directory' to list, in the listing order: the first config.maxEntriesToList ones. A symbolic
-// link is listed, and described by its target, only when 'isLinkServable' accepts it: a link answered 404 (leading
-// outside of the root, or to a hidden name) is left out like a hidden file, its target not being described.
+// Unknown: its status cannot be read.
+enum class ListedEntryType : std::uint8_t { NotListed, Directory, File, Unknown };
+
+// A symbolic link is listed, and described by its target, only when 'isLinkServable' accepts it: a link answered 404
+// (leading outside of the root, or to a hidden name) is left out like a hidden file, its target not being described.
+template <class IsLinkServable>
+ListedEntryType GetListedEntryType(const std::filesystem::directory_entry& entry, IsLinkServable isLinkServable) {
+  std::error_code ec;
+  // The type of the entry itself, usually known from the directory read without system call.
+  std::filesystem::file_status status = entry.symlink_status(ec);
+  if (!ec && std::filesystem::is_symlink(status)) {
+    if (!isLinkServable(entry.path())) {
+      return ListedEntryType::NotListed;
+    }
+    status = entry.status(ec);  // of its target, inside of the root
+  }
+  if (ec) {
+    log::error("Failed to get status for directory entry '{}': {}", PathString(entry.path()).c_str(), ec.message());
+    return ListedEntryType::Unknown;
+  }
+  return std::filesystem::is_directory(status) ? ListedEntryType::Directory : ListedEntryType::File;
+}
+
+SysTimePoint ToSysTimePoint(std::filesystem::file_time_type fileTime) {
+#if defined(__GLIBCXX__) || defined(_LIBCPP_VERSION)
+  // file_clock::to_sys() of libstdc++ and libc++ is in their internal chrono headers, clock_cast() in <chrono>. The
+  // file_clock of libc++ counts nanoseconds, its system_clock microseconds.
+  return std::chrono::time_point_cast<SysClock::duration>(std::filesystem::file_time_type::clock::to_sys(fileTime));
+#else
+  // The file_clock of the MSVC STL converts through utc_clock only (aeronet/chrono-lite.hpp is <chrono> there).
+  return std::chrono::clock_cast<SysClock>(fileTime);
+#endif
+}
+
+// Reads the size (of a file) and the modification time of 'entry' into 'info', left unknown when they cannot be read.
+void ReadEntryMetadata(const std::filesystem::directory_entry& entry, ListedEntryType type,
+                       DirectoryListingEntry& info) {
+  std::error_code ec;
+  if (type == ListedEntryType::File) {
+    const auto fileSize = entry.file_size(ec);
+    if (ec) {
+      log::error("Failed to get size for directory entry '{}': {}", PathString(entry.path()).c_str(), ec.message());
+    } else {
+      info.fileSizeKnown = true;
+      info.sizeBytes = fileSize;
+    }
+  }
+  const auto writeTime = entry.last_write_time(ec);
+  if (ec) {
+    log::error("Failed to get last write time for directory entry '{}': {}", PathString(entry.path()).c_str(),
+               ec.message());
+  } else {
+    info.lastModified = ToSysTimePoint(writeTime);
+  }
+}
+
+// Collect the entries of 'directory' to list (see GetListedEntryType() for the links), in the listing order: the first
+// config.maxEntriesToList ones.
 template <class IsLinkServable>
 [[nodiscard]] DirectoryListingResult CollectDirectoryListing(const std::filesystem::path& directory,
                                                              const StaticFileConfig& config,
@@ -325,20 +380,11 @@ template <class IsLinkServable>
       continue;
     }
 
-    std::error_code stepEc;
-    // The type of the entry itself, usually known from the directory read without system call.
-    std::filesystem::file_status entryStatus = current.symlink_status(stepEc);
-    if (!stepEc && std::filesystem::is_symlink(entryStatus)) {
-      if (!isLinkServable(current.path())) {
-        continue;
-      }
-      entryStatus = current.status(stepEc);  // of its target, inside of the root
+    const ListedEntryType type = GetListedEntryType(current, isLinkServable);
+    if (type == ListedEntryType::NotListed) {
+      continue;
     }
-    if (stepEc) {
-      log::error("Failed to get status for directory entry '{}': {}", PathString(current.path()).c_str(),
-                 stepEc.message());
-    }
-    const bool isDirectory = !stepEc && std::filesystem::is_directory(entryStatus);
+    const bool isDirectory = type == ListedEntryType::Directory;
 
     if (result.entries.size() == limit) {
       result.truncated = true;
@@ -352,33 +398,7 @@ template <class IsLinkServable>
 
     DirectoryListingEntry& info = result.entries.emplace_back(std::move(name));
     info.isDirectory = isDirectory;
-    if (!stepEc && !isDirectory) {
-      const auto fileSize = current.file_size(stepEc);
-      if (stepEc) {
-        log::error("Failed to get size for directory entry '{}': {}", PathString(current.path()).c_str(),
-                   stepEc.message());
-      } else {
-        info.fileSizeKnown = true;
-        info.sizeBytes = fileSize;
-      }
-    }
-
-    const auto writeTime = current.last_write_time(stepEc);
-    if (stepEc) {
-      log::error("Failed to get last write time for directory entry '{}': {}", PathString(current.path()).c_str(),
-                 stepEc.message());
-    } else {
-#if defined(__GLIBCXX__) || defined(_LIBCPP_VERSION)
-      // file_clock::to_sys() of libstdc++ and libc++ is in their internal chrono headers, clock_cast() in <chrono>. The
-      // file_clock of libc++ counts nanoseconds, its system_clock microseconds.
-      info.lastModified =
-          std::chrono::time_point_cast<SysClock::duration>(std::filesystem::file_time_type::clock::to_sys(writeTime));
-#else
-      // The file_clock of the MSVC STL converts through utc_clock only (aeronet/chrono-lite.hpp is <chrono> there).
-      info.lastModified = std::chrono::clock_cast<SysClock>(writeTime);
-#endif
-    }
-
+    ReadEntryMetadata(current, type, info);
     info.entry = std::move(current);
 
     if (isHeap) {

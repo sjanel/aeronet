@@ -31,6 +31,7 @@
 #include "aeronet/router.hpp"
 #include "aeronet/safe-cast.hpp"
 #include "aeronet/server-lifecycle-tracker.hpp"
+#include "aeronet/server-stats.hpp"
 #include "aeronet/single-http-server.hpp"
 #include "aeronet/vector.hpp"
 
@@ -747,6 +748,26 @@ MultiHttpServer::AsyncHandle MultiHttpServer::startDetachedInternal(std::functio
   return {std::move(serverHandles), _control, std::move(state), std::move(externalStopBinding)};
 }
 
+#ifdef AERONET_ENABLE_OPENSSL
+namespace {
+
+using CountsByName = decltype(ServerStats::tlsAlpnDistribution);
+
+// Adds the counts of 'counts' to the ones of the same name in 'total'.
+void MergeCounts(CountsByName& total, const CountsByName& counts) {
+  for (const auto& [name, count] : counts) {
+    const auto it = std::ranges::find(total, name, &CountsByName::value_type::first);
+    if (it == total.end()) {
+      total.emplace_back(name, count);
+    } else {
+      it->second += count;
+    }
+  }
+}
+
+}  // namespace
+#endif
+
 MultiHttpServer::AggregatedStats MultiHttpServer::stats() const {
   AggregatedStats agg;
   agg.per.reserve(_servers.size());
@@ -781,38 +802,10 @@ MultiHttpServer::AggregatedStats MultiHttpServer::stats() const {
     agg.total.tlsHandshakesFailed += st.tlsHandshakesFailed;
     agg.total.tlsHandshakesRejectedConcurrency += st.tlsHandshakesRejectedConcurrency;
     agg.total.tlsHandshakesRejectedRateLimit += st.tlsHandshakesRejectedRateLimit;
-    for (const auto& [key, value] : st.tlsAlpnDistribution) {
-      auto it = std::ranges::find(agg.total.tlsAlpnDistribution, key, &std::pair<std::string, uint64_t>::first);
-      if (it != agg.total.tlsAlpnDistribution.end()) {
-        it->second += value;
-      } else {
-        agg.total.tlsAlpnDistribution.emplace_back(key, value);
-      }
-    }
-    for (const auto& [key, value] : st.tlsHandshakeFailureReasons) {
-      auto it = std::ranges::find(agg.total.tlsHandshakeFailureReasons, key, &std::pair<std::string, uint64_t>::first);
-      if (it != agg.total.tlsHandshakeFailureReasons.end()) {
-        it->second += value;
-      } else {
-        agg.total.tlsHandshakeFailureReasons.emplace_back(key, value);
-      }
-    }
-    for (const auto& [key, value] : st.tlsVersionCounts) {
-      auto it = std::ranges::find(agg.total.tlsVersionCounts, key, &std::pair<std::string, uint64_t>::first);
-      if (it != agg.total.tlsVersionCounts.end()) {
-        it->second += value;
-      } else {
-        agg.total.tlsVersionCounts.emplace_back(key, value);
-      }
-    }
-    for (const auto& [key, value] : st.tlsCipherCounts) {
-      auto it = std::ranges::find(agg.total.tlsCipherCounts, key, &std::pair<std::string, uint64_t>::first);
-      if (it != agg.total.tlsCipherCounts.end()) {
-        it->second += value;
-      } else {
-        agg.total.tlsCipherCounts.emplace_back(key, value);
-      }
-    }
+    MergeCounts(agg.total.tlsAlpnDistribution, st.tlsAlpnDistribution);
+    MergeCounts(agg.total.tlsHandshakeFailureReasons, st.tlsHandshakeFailureReasons);
+    MergeCounts(agg.total.tlsVersionCounts, st.tlsVersionCounts);
+    MergeCounts(agg.total.tlsCipherCounts, st.tlsCipherCounts);
     agg.total.tlsHandshakeDurationCount += st.tlsHandshakeDurationCount;
     agg.total.tlsHandshakeDurationTotalNs += st.tlsHandshakeDurationTotalNs;
     agg.total.tlsHandshakeDurationMaxNs = std::max(agg.total.tlsHandshakeDurationMaxNs, st.tlsHandshakeDurationMaxNs);

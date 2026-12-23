@@ -31,6 +31,16 @@ struct PendingUpdates {
 
   ~PendingUpdates() = default;
 
+  // Takes the updates of 'queue' (one of the queues protected by the lock), clearing its flag.
+  template <class Queue>
+  [[nodiscard]] Queue take(Queue& queue, std::atomic<bool>& hasUpdates) {
+    Queue updates;
+    std::scoped_lock guard(lock);
+    updates.swap(queue);
+    hasUpdates.store(false, std::memory_order_release);
+    return updates;
+  }
+
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   // Async callback posted from background threads to resume coroutines.
   struct AsyncCallback {

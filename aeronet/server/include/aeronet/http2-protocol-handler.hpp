@@ -458,6 +458,17 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// credit of the connection when it does not suffice for all of them.
   void flushPendingSends();
 
+  /// What resumePendingSend() did.
+  struct ResumedSend {
+    ErrorCode err{ErrorCode::NoError};  ///< The error of a file whose read failed
+    bool progressed{false};             ///< Whether bytes of the body were sent
+    bool completed{false};              ///< Whether the end of the response was sent
+  };
+
+  /// Continue the pending send of a stream, as far as the flow-control windows allow, and for a file up to
+  /// 'maxFileBytes'.
+  [[nodiscard]] ResumedSend resumePendingSend(Http2Stream& stream, StreamState& state, std::size_t maxFileBytes);
+
   /// The most bytes of their file that each of 'nbFileSends' file sends may read now (see the definition).
   [[nodiscard]] std::size_t fileReadBudget(std::size_t nbFileSends) const noexcept;
 

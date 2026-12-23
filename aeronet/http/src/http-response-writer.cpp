@@ -20,6 +20,7 @@
 #include "aeronet/http-message.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-response.hpp"
+#include "aeronet/http-server-config.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/raw-chars.hpp"
@@ -29,17 +30,34 @@
 
 namespace aeronet {
 
-HttpResponseWriter::HttpResponseWriter(IWriterTransport& transport, const HttpRequestView& request, Encoding encoding,
-                                       const CompressionConfig& compressionConfig, CompressionState& compressionState,
-                                       std::string_view globalHeadersStr, HttpMessage::Options opts)
+HttpMessage::Options HttpResponseWriter::MakeOptions(const HttpRequestView& request, const HttpServerConfig& config) {
+  HttpMessage::Options opts;
+  if (config.addTrailerHeader) {
+    opts.addTrailerHeader();
+  }
+  if (request.method() == http::Method::HEAD) {
+    opts.setHeadMethod();
+  }
+#ifdef AERONET_ENABLE_HTTP2
+  if (request.isHttp2() && !config.http2.sendContentLengthHeader) {
+    opts.setDoNotSendContentLengthHeader();
+  }
+#endif
+  opts.setPrepared();
+  return opts;
+}
+
+HttpResponseWriter::HttpResponseWriter(IWriterTransport& transport, const HttpRequestView& request,
+                                       const HttpServerConfig& config, CompressionState& compressionState)
     : _transport(&transport),
       _request(&request),
       _noContent(request.method() == http::Method::HEAD),
-      _encoding(encoding),
+      _encoding(request.responsePossibleEncoding()),
       // 64UL for Transfer-Encoding: chunked, Content-Length and other headers
-      _fixedResponse(nullptr, 64UL, http::StatusCodeOK, globalHeadersStr, std::string_view{}, std::string_view{}, opts),
+      _fixedResponse(nullptr, 64UL, http::StatusCodeOK, config.globalHeaders.fullStringWithLastSep(),
+                     std::string_view{}, std::string_view{}, MakeOptions(request, config)),
       _declaredLength(IWriterTransport::kNoDeclaredLength),
-      _pCompressionConfig(&compressionConfig),
+      _pCompressionConfig(&config.compression),
       _pCompressionState(&compressionState) {
   _fixedResponse.headerAddLineUnchecked(http::ContentType, http::ContentTypeApplicationOctetStream);
 }
@@ -168,8 +186,9 @@ void HttpResponseWriter::ensureHeadersSent(bool bodyWritten, bool compressionThr
     _fixedResponse.headerAppendValueIfAbsent(http::Vary, http::AcceptEncoding);
   }
 
+  // Also failed if the transport throws: part of the head may be written, no other one can follow it.
+  _state = State::Failed;
   if (!_transport->emitHeaders(_fixedResponse, *_request, _declaredLength, _noContent)) {
-    _state = State::Failed;
     log::error("Streaming: failed to emit headers {}", _transport->logId());
   } else {
     _state = State::HeadersSent;
