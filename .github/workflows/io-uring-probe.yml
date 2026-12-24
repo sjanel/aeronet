@@ -1,0 +1,64 @@
+name: io_uring probe (temporary)
+
+# Throwaway experiment, stage 0 of the io_uring design study (docs/ROADMAP.md). Runs on pushes to its own branch only,
+# never merged.
+on:
+  push:
+    branches: [bench/io-uring-probe]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: ${{ matrix.os }} (run ${{ matrix.run }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04, ubuntu-24.04-arm]
+        run: [1, 2, 3, 4]  # several jobs to sample the CPU types of the runners
+        exclude:
+          - { os: ubuntu-24.04-arm, run: 3 }
+          - { os: ubuntu-24.04-arm, run: 4 }
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install dependencies
+        run: ./scripts/ci-apt-install.sh build-essential liburing-dev wrk
+
+      - name: Build
+        run: |
+          g++ -O2 -std=c++23 io-uring-probe/probe.cpp -o probe -luring
+          g++ -O2 -std=c++23 -static io-uring-probe/probe.cpp -o probe-static -luring
+
+      - name: Kernel and io_uring availability
+        run: |
+          {
+            echo '```'
+            uname -r
+            sysctl kernel.io_uring_disabled || true
+            LC_ALL=C lscpu | grep -E 'Model name|Thread|^CPU\(s\)|Hypervisor|Vulnerability'
+            echo "host: $(./probe check)"
+            echo "alpine container: $(docker run --rm -v "$PWD:/w:ro" alpine:3.24 /w/probe-static check)"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Measure
+        run: python3 io-uring-probe/run.py ./probe "$GITHUB_STEP_SUMMARY"
+
+      - name: Measure with 500 ns of work per request
+        env:
+          PROBE_WORK_NS: 500
+          PROBE_ROUNDS: 5
+          PROBE_MODES: epoll,uring
+        run: python3 io-uring-probe/run.py ./probe "$GITHUB_STEP_SUMMARY"
+
+      - name: Measure with wrk on the core of the server (for comparison only)
+        if: matrix.run == 1
+        env:
+          PROBE_LOAD_CPUS: 1,2
+          PROBE_ROUNDS: 5
+          PROBE_MODES: epoll,uring
+        run: python3 io-uring-probe/run.py ./probe "$GITHUB_STEP_SUMMARY"
