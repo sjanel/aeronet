@@ -40,11 +40,12 @@ class TlsTransport final : public TransportBackend<TlsTransport, TransportKind::
   ~TlsTransport() = default;
 
   /// Non-blocking read of decrypted data.
-  /// When the SSL object reads ahead (server contexts), records are decrypted until `len` bytes are read or the socket
-  /// is drained, like a plain socket read: a short read then drained the socket, unless hasPendingReadData() tells
-  /// otherwise. The socket is known to be drained without a read failing with EAGAIN once a socket read returned less
-  /// than OpenSSL asked for and every buffered record is decrypted (not with kTLS receive, whose reads also stop before
-  /// a record of another type). Without read-ahead, a read returns the data of one TLS record at most.
+  /// When the SSL object reads ahead (contexts of the server and of HttpClient), records are decrypted until `len`
+  /// bytes are read or the socket is drained, like a plain socket read: a short read then drained the socket, unless
+  /// hasPendingReadData() tells otherwise. The socket is known to be drained without a read failing with EAGAIN once a
+  /// socket read returned less than OpenSSL asked for and every buffered record is decrypted (not with kTLS receive,
+  /// whose reads also stop before a record of another type). Without read-ahead, a read returns the data of one TLS
+  /// record at most.
   TransportResult read(char* buf, std::size_t len);
 
   /// Write `data` until it is written whole, the socket would block or the write fails, like a socket write. Without
@@ -68,6 +69,10 @@ class TlsTransport final : public TransportBackend<TlsTransport, TransportKind::
   /// it returned as plaintext. The kernel won't re-trigger EPOLLIN for data already consumed from the socket buffer,
   /// so callers must poll this before returning to epoll_wait.
   [[nodiscard]] bool hasPendingReadData() const noexcept;
+
+  /// Whether the SSL object holds received bytes that no read returned, the beginning of a record included:
+  /// hasPendingReadData() does not report the latter, that only new bytes of the socket can complete.
+  [[nodiscard]] bool holdsInput() const noexcept;
 
   // Perform best-effort bidirectional TLS shutdown (non-blocking). Safe to call multiple times.
   void shutdown() noexcept;

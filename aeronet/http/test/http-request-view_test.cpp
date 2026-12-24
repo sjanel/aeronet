@@ -210,7 +210,8 @@ class HttpRequestViewTest : public ::testing::Test {
     }
     static constexpr std::string_view kText = "text";
     req._pPath = req._pAuthority = req._pScheme = req._pDecodedQueryParams = kText.data();
-    req._pathLength = req._authorityLength = req._schemeLength = req._decodedQueryParamsLength = kText.size();
+    req._pathLength = req._authorityLength = req._schemeLength = req._decodedQueryParamsLength =
+        static_cast<uint32_t>(kText.size());
     req._pGlobalHeaders = &globalHeaders;
     req._pRecycledBuffer = &recycledBuffer;
     req._body = req._activeStreamingChunk = kText;

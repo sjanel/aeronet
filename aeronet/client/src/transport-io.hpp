@@ -39,6 +39,14 @@ void SendCloseNotify(Transport& transport) noexcept;
 inline void SendCloseNotify([[maybe_unused]] Transport& transport) noexcept {}
 #endif
 
+// Whether `transport` holds received bytes that no read returned, the beginning of a TLS record included. A probe of
+// the socket does not see them.
+#ifdef AERONET_ENABLE_OPENSSL
+[[nodiscard]] bool HoldsInput(Transport& transport) noexcept;
+#else
+[[nodiscard]] inline bool HoldsInput(const Transport& transport) noexcept { return transport.hasPendingReadData(); }
+#endif
+
 // Before an append of `bytes` to `buffer`, grows it when it lacks the room: doubles its capacity, which RawChars does
 // not do with AERONET_ENABLE_ADDITIONAL_MEMORY_CHECKS (it grows exactly, copying a large body once per append), but
 // not beyond the room of `bytes` and of the `remaining` bytes that can follow them.

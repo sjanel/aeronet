@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #ifdef AERONET_LINUX
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #endif
@@ -339,6 +340,29 @@ TEST_F(HttpClientTlsE2ETest, KeepAliveOverTls) {
     EXPECT_EQ(resp.status(), 200);
     EXPECT_EQ(resp.bodyInMemory(), "secret");
     EXPECT_EQ(HttpClientTest::IdleConnections(client), 1U);  // nothing left in the TLS layer after the response
+  }
+}
+
+// Bodies of many records, whose limits match neither the reads of the client nor the read buffer of OpenSSL.
+TEST_F(HttpClientTlsE2ETest, BodiesOfManyRecordsAreReadWhole) {
+  std::string body(3UL << 20U, '\0');
+  for (std::size_t pos = 0; pos < body.size(); ++pos) {
+    body[pos] = static_cast<char>('a' + ((pos / 7U) % 26U));
+  }
+  for (const auto version : {TLSConfig::TLS_1_2, TLSConfig::TLS_1_3}) {
+    for (const uint32_t readChunkBytes : {5000U, 16384U, 100000U}) {
+      HttpClientConfig cfg;
+      cfg.tlsVerifyPeer = false;
+      cfg.tlsMinVersion = version;
+      cfg.tlsMaxVersion = version;
+      cfg.minReadChunkBytes = readChunkBytes;
+      HttpClient client(cfg);
+      for (int requestIdx = 0; requestIdx < 2; ++requestIdx) {
+        const HttpResponse resp = Unwrap(client.post(url("/echo"), body, "application/test"));
+        EXPECT_TRUE(resp.bodyInMemory() == body) << readChunkBytes << ' ' << requestIdx;
+        EXPECT_EQ(HttpClientTest::IdleConnections(client), 1U) << readChunkBytes << ' ' << requestIdx;
+      }
+    }
   }
 }
 
@@ -745,6 +769,15 @@ TEST(HttpClientTlsContextTest, ServerNameIndicationOnlyCarriesHostNames) {
   }
 }
 
+// One read syscall takes several records, or at least the header and the body of one (see TlsTransport::read()).
+TEST(HttpClientTlsContextTest, ConnectionsReadAhead) {
+  HttpClientConfig cfg;
+  cfg.tlsVerifyPeer = false;
+  const internal::HttpClientTlsContext context(cfg);
+  auto transport = context.makeTransport(kUnusedSocket, "localhost", false);
+  EXPECT_EQ(::SSL_get_read_ahead(transport.get<TlsTransport>()->rawSsl()), 1);
+}
+
 #if AERONET_WANT_MALLOC_OVERRIDES
 TEST(HttpClientTlsContextTest, EveryAllocationFailureOfMakeTransportThrows) {
   HttpClientConfig cfg;
@@ -989,6 +1022,118 @@ TEST(HttpClientTlsRawServerTest, BytesAfterTheResponseEndInItsRecordPreventReuse
     ASSERT_TRUE(result) << requestIdx << ' ' << ErrcToStr(result.error());
     EXPECT_EQ(result->bodyInMemory(), "he") << requestIdx;
     EXPECT_EQ(HttpClientTest::IdleConnections(client), 0U) << requestIdx;
+  }
+}
+
+namespace {
+
+// Writes a response on `ssl`, then what `writeNext` writes, sent together: the client receives them in the same read.
+void TlsWriteResponseAnd(SSL* ssl, const std::function<void()>& writeNext) {
+  const int fd = ::SSL_get_fd(ssl);
+  int cork = 1;
+  ASSERT_EQ(::setsockopt(fd, IPPROTO_TCP, TCP_CORK, &cork, sizeof(cork)), 0);
+  ASSERT_TRUE(TlsWrite(ssl, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhe"));
+  writeNext();
+  cork = 0;
+  ASSERT_EQ(::setsockopt(fd, IPPROTO_TCP, TCP_CORK, &cork, sizeof(cork)), 0);
+}
+
+HttpClientConfig RawTlsServerClientConfig() {
+  HttpClientConfig cfg;
+  cfg.tlsVerifyPeer = false;  // self-signed server cert
+  return cfg;
+}
+
+}  // namespace
+
+// The TLS 1.3 session tickets received behind a response are read with it: they are not bytes following the response,
+// nor input waiting in the socket, either of which would prevent the reuse of the connection.
+TEST(HttpClientTlsRawServerTest, SessionTicketBehindTheResponseKeepsTheConnection) {
+  std::atomic<int> nbConnections{0};
+  RawTlsServer server([&nbConnections](SSL* ssl) {
+    ++nbConnections;
+    for (int requestIdx = 0; requestIdx < 3; ++requestIdx) {
+      RecvTlsHead(ssl);
+      TlsWriteResponseAnd(ssl, [ssl] {
+        ASSERT_EQ(::SSL_new_session_ticket(ssl), 1);
+        ASSERT_EQ(::SSL_do_handshake(ssl), 1);  // sends the ticket
+      });
+    }
+    // The client closes the connection first: its end would be received with the last response otherwise.
+    char buf[1024];
+    std::size_t nbRead = 0;
+    EXPECT_NE(::SSL_read_ex(ssl, buf, sizeof(buf), &nbRead), 1);
+  });
+  HttpClient client(RawTlsServerClientConfig());
+  for (int requestIdx = 0; requestIdx < 3; ++requestIdx) {
+    auto result = client.get("https://127.0.0.1:" + std::to_string(server.port()) + "/");
+    ASSERT_TRUE(result) << requestIdx << ' ' << ErrcToStr(result.error());
+    EXPECT_EQ(result->bodyInMemory(), "he") << requestIdx;
+    EXPECT_EQ(HttpClientTest::IdleConnections(client), 1U) << requestIdx;
+  }
+  EXPECT_EQ(nbConnections, 1);
+}
+
+// What else is received behind a response, in a record of its own, prevents the reuse of the connection at once: bytes
+// that no request asked for (RFC 9112 §6.3), or the end of the TLS stream.
+TEST(HttpClientTlsRawServerTest, RecordsBehindTheResponsePreventReuse) {
+  for (const bool closeNotify : {false, true}) {
+    RawTlsServer server([closeNotify](SSL* ssl) {
+      RecvTlsHead(ssl);
+      TlsWriteResponseAnd(ssl, [ssl, closeNotify] {
+        if (closeNotify) {
+          EXPECT_EQ(::SSL_shutdown(ssl), 0);  // sent, the one of the client is not received yet
+        } else {
+          EXPECT_TRUE(TlsWrite(ssl, "llo"));
+        }
+      });
+      // The connection stays open until the client closes it: the client must not send it another request.
+      char buf[1024];
+      std::size_t nbRead = 0;
+      EXPECT_NE(::SSL_read_ex(ssl, buf, sizeof(buf), &nbRead), 1) << std::string_view(buf, nbRead);
+    });
+    HttpClient client(RawTlsServerClientConfig());
+    for (int requestIdx = 0; requestIdx < 2; ++requestIdx) {
+      auto result = client.get("https://127.0.0.1:" + std::to_string(server.port()) + "/");
+      ASSERT_TRUE(result) << closeNotify << ' ' << requestIdx << ' ' << ErrcToStr(result.error());
+      EXPECT_EQ(result->bodyInMemory(), "he") << closeNotify << ' ' << requestIdx;
+      EXPECT_EQ(HttpClientTest::IdleConnections(client), 0U) << closeNotify << ' ' << requestIdx;
+    }
+  }
+}
+
+// Same for the beginning of a record received behind the response: TLS holds it, so that the probe of the idle
+// connection finds an empty socket. Once its end arrives, it would be taken for the response to the next request.
+TEST(HttpClientTlsRawServerTest, BeginningOfARecordBehindTheResponsePreventsReuse) {
+  static constexpr std::size_t kRecordHeaderSize = 5;
+  // A part of the header of the record, its header only, and a part of its body.
+  for (const std::size_t nbBytes : {kRecordHeaderSize - 2, kRecordHeaderSize, kRecordHeaderSize + 10}) {
+    RawTlsServer server([nbBytes](SSL* ssl) {
+      RecvTlsHead(ssl);
+      const int fd = ::SSL_get_fd(ssl);
+      auto records = MakeMemoryBio();
+      BIO* pRecords = records.get();
+      ASSERT_NE(pRecords, nullptr);
+      ::BIO_up_ref(pRecords);
+      ::SSL_set0_wbio(ssl, pRecords);
+      ASSERT_TRUE(TlsWrite(ssl, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhe"));
+      const std::size_t responseSize = ::BIO_ctrl_pending(pRecords);
+      ASSERT_TRUE(TlsWrite(ssl, "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nstale"));
+      char* pData = nullptr;
+      ASSERT_GT(::BIO_get_mem_data(pRecords, &pData), 0);
+      ASSERT_EQ(::send(fd, pData, responseSize + nbBytes, MSG_NOSIGNAL), static_cast<ssize_t>(responseSize + nbBytes));
+      // The client closes the connection instead of sending its next request on it.
+      char buf[1024];
+      std::size_t nbRead = 0;
+      EXPECT_NE(::SSL_read_ex(ssl, buf, sizeof(buf), &nbRead), 1) << std::string_view(buf, nbRead);
+    });
+    HttpClient client(RawTlsServerClientConfig());
+    for (int requestIdx = 0; requestIdx < 2; ++requestIdx) {
+      auto result = client.get("https://127.0.0.1:" + std::to_string(server.port()) + "/");
+      ASSERT_TRUE(result) << nbBytes << ' ' << requestIdx << ' ' << ErrcToStr(result.error());
+      EXPECT_EQ(result->bodyInMemory(), "he") << nbBytes << ' ' << requestIdx;
+      EXPECT_EQ(HttpClientTest::IdleConnections(client), 0U) << nbBytes << ' ' << requestIdx;
+    }
   }
 }
 

@@ -1264,19 +1264,25 @@ TEST(TlsTransportTest, ReleaseBuffersKeepsPartiallyReceivedRecord) {
   const std::string record = ReceiveRaw(pair);
   static constexpr std::size_t kRecordHeaderSize = 5;
   ASSERT_GT(record.size(), kRecordHeaderSize);
+  EXPECT_FALSE(transport.holdsInput());
 
   SendRaw(pair, std::string_view(record).substr(0, 3));
   EXPECT_EQ(transport.read(buf, sizeof(buf)).want, TransportHint::ReadReady);
+  EXPECT_TRUE(transport.holdsInput());
+  EXPECT_FALSE(transport.hasPendingReadData());  // only new bytes of the socket complete the record
   EXPECT_FALSE(transport.releaseBuffers());
 
   SendRaw(pair, std::string_view(record).substr(3, kRecordHeaderSize - 3));
   EXPECT_EQ(transport.read(buf, sizeof(buf)).want, TransportHint::ReadReady);
+  EXPECT_TRUE(transport.holdsInput());
+  EXPECT_FALSE(transport.hasPendingReadData());
   EXPECT_FALSE(transport.releaseBuffers());
 
   SendRaw(pair, std::string_view(record).substr(kRecordHeaderSize));
   const auto res = transport.read(buf, sizeof(buf));
   ASSERT_EQ(res.bytesProcessed, 5U);
   EXPECT_EQ(std::string_view(buf, 5), "hello");
+  EXPECT_FALSE(transport.holdsInput());
   EXPECT_TRUE(transport.releaseBuffers());
 }
 

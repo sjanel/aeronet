@@ -258,6 +258,12 @@ class Http2ClientEngine : private EventSink {
       if (!_conn.hasPendingOutput() || (res.bytesProcessed != 0 && res.want == TransportHint::None)) {
         continue;
       }
+      if (transport.hasPendingReadData()) {
+        // The frames that TLS read ahead are not signaled by the readiness of the socket.
+        if (const HttpClientErrc err = readAvailableInput(transport); err != HttpClientErrc::noError) {
+          return err;
+        }
+      }
       const EventBmp events =
           client.waitExchangeEvents(fd, aeronet::internal::InterestFor(res.want) | EventIn, deadline);
       if (events == 0U) {

@@ -287,7 +287,7 @@ HttpClientResult HttpClient::requestKept(const HttpRequest& req, ResponseBodySin
   if (req.hasBodyFile()) {
     // Reading a file moves its position there, which the threads sending this request would share: the file of a copy
     // has its own.
-    sent.toChange();
+    static_cast<void>(sent.toChange());
   }
 #endif
   return requestProcess(sent, sink, nullptr);

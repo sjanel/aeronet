@@ -44,10 +44,10 @@ template <std::endian kOrder, StandardUnsignedInteger T>
 constexpr void WriteEndian(T value, auto* pDest) noexcept {
   static_assert(sizeof(*pDest) == 1, "WriteEndian only works for byte pointers");
   if consteval {
-    using Byte = std::remove_reference_t<decltype(*pDest)>;
+    using DestByte = std::remove_reference_t<decltype(*pDest)>;
     for (std::size_t idx = 0; idx < sizeof(T); ++idx) {
       const std::size_t shift = 8U * (kOrder == std::endian::big ? sizeof(T) - 1U - idx : idx);
-      pDest[idx] = static_cast<Byte>(static_cast<unsigned char>(value >> shift));
+      pDest[idx] = static_cast<DestByte>(static_cast<unsigned char>(value >> shift));
     }
     return;
   }

@@ -375,8 +375,11 @@ class ScriptedHttp2Transport final : public TransportBackend<ScriptedHttp2Transp
   }
 
   // A read always returns at once (a scripted frame, then the closing of the connection, or the scripted readiness),
-  // like one of bytes decrypted by TLS: no readiness of the socket signals it.
-  static bool hasPendingReadData() noexcept { return true; }
+  // like one of bytes decrypted by TLS: no readiness of the socket signals it. There is nothing to read while the
+  // writes would block.
+  [[nodiscard]] bool hasPendingReadData() const noexcept {
+    return _action != Action::WriteReadReady && _action != Action::WriteWriteReady;
+  }
 
   [[nodiscard]] std::size_t bytesWritten() const noexcept { return _written.size(); }
 
@@ -1290,12 +1293,17 @@ class StalledWriteTransport final : public TransportBackend<StalledWriteTranspor
   // (None).
   void setWritesAfterReads(TransportHint hint) noexcept { _afterReads = hint; }
 
-  static bool hasPendingReadData() noexcept { return false; }
+  // The frames are held by the transport, like the records that TLS read ahead: no readiness of the socket signals
+  // them.
+  void setReadsHeld() noexcept { _readsHeld = true; }
+
+  [[nodiscard]] bool hasPendingReadData() const noexcept { return _readsHeld && _nextRead < _reads.size(); }
 
  private:
   vector<std::string> _reads;
   TransportHint _afterReads{TransportHint::WriteReady};
   uint32_t _nextRead{0};
+  bool _readsHeld{false};
 };
 
 }  // namespace
@@ -1385,6 +1393,47 @@ TEST(HttpClientHttp2TransportTest, ExchangeEndingDuringTheLastWriteDoesNotWaitFo
 }
 
 // A connection closed after the head of the response is not a request left unanswered.
+// The frames that TLS read ahead are processed before waiting for the socket, which does not signal them: a server that
+// answered early may read the rest of the upload only later, or never.
+TEST(HttpClientHttp2TransportTest, StalledWriteProcessesTheFramesHeldByTheTransport) {
+  const test::RawServer server([](NativeHandle fd, int) {
+    test::WaitReadable(fd, 5000);  // sends nothing, until the client closes the connection
+  });
+  for (const bool refused : {false, true}) {
+    SCOPED_TRACE(refused ? "refused" : "early response");
+    StalledWriteTransport transport;
+    RawBytes settings;
+    http2::WriteSettingsFrame(settings, std::span<const http2::SettingsEntry>{});
+    transport.addRead(settings);
+    RawBytes answer;
+    if (refused) {
+      http2::WriteRstStreamFrame(answer, 1, http2::ErrorCode::RefusedStream);
+    } else {
+      answer.append(std::as_bytes(std::span<const char>(ResponseFrames({}, "early"))));
+    }
+    transport.addRead(answer);
+    transport.setReadsHeld();
+    transport.setWritesAfterReads(TransportHint::None);
+    const test::ClientConnection socket(server.port());
+    HttpClient client = MakeHttp2Client();  // destroyed before the socket that its event loop watches
+    auto req = client.makeRequest(http::Method::POST, "http://example.test/upload");
+    req.body(PatternBody(5000), "text/plain");
+    internal::ClientConnection connection(client.config());
+    bool requestSent = false;
+
+    const auto result = connection.exchange(client, transport, socket.fd(), req,
+                                            SteadyClock::now() + std::chrono::seconds{2}, requestSent);
+
+    if (refused) {
+      EXPECT_FALSE(result);
+      EXPECT_TRUE(connection.refused());
+    } else {
+      ASSERT_TRUE(result) << ErrcToStr(result.error());
+      EXPECT_EQ(result->bodyInMemory(), "early");
+    }
+  }
+}
+
 TEST(HttpClientHttp2TransportTest, CloseAfterTheHeadOfTheResponseIsNotUnanswered) {
   HttpClientConfig config;
   config.withHttpVersion(HttpVersionMode::Http2);

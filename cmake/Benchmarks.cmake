@@ -354,6 +354,12 @@ if(AERONET_ENABLE_HTTP_CLIENT)
     AeronetAddProjectBenchmark(http-client-request_bench ${AERONET_BENCH_ROOT}/internal/http-client-request_bench.cpp
                                LIBRARIES aeronet_client
                                FOLDER "benchmarks/internal")
+    if(AERONET_ENABLE_HTTP_SERVER AND AERONET_ENABLE_HTTP2)
+      AeronetAddProjectBenchmark(http-client-download_bench
+                                 ${AERONET_BENCH_ROOT}/internal/http-client-download_bench.cpp
+                                 LIBRARIES aeronet_client aeronet_server aeronet_test_support
+                                 FOLDER "benchmarks/internal")
+    endif()
   endif()
 endif()
 

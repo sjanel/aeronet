@@ -15,6 +15,7 @@
 #include "aeronet/ascii-lower-mask.hpp"
 #include "aeronet/avx2.hpp"
 #include "aeronet/city-hash.hpp"
+#include "aeronet/compiler-config.hpp"
 #include "aeronet/hash-map.hpp"
 #include "aeronet/string-equal-ignore-case.hpp"
 #include "aeronet/sv-to-sv-map.hpp"
@@ -43,7 +44,7 @@ bool CIEqualScalar(std::string_view lhs, std::string_view rhs) noexcept {
 // SWAR prototype: lowercase + compare 8 bytes at a time via AsciiLowerMask, overlapping tail; scalar for <8.
 // always_inline so the old-vs-new algorithm comparison is measured inlined (as it is at real call sites),
 // not dominated by the per-call overhead of an opaque function-pointer call.
-[[gnu::always_inline]] inline bool CIEqualSwar(std::string_view lhs, std::string_view rhs) noexcept {
+AERONET_ALWAYS_INLINE bool CIEqualSwar(std::string_view lhs, std::string_view rhs) noexcept {
   const std::size_t len = lhs.size();
   if (len != rhs.size()) {
     return false;
