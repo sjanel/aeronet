@@ -16,6 +16,13 @@
 
 namespace aeronet::internal {
 
+namespace {
+
+// Largest body copied next to the head of its response whatever its buffer: cheaper than an allocation of its own.
+constexpr std::size_t kMaxCopiedBodySize = 4096;
+
+}  // namespace
+
 HttpClientErrc DecodeBufferedBody(const BodyDecodeContext& context, HttpResponse& head, BufferedBody& body) {
   const std::string_view contentEncoding = head.headerValueOrEmpty(http::ContentEncoding);
   if (contentEncoding.empty()) {
@@ -53,7 +60,7 @@ void InstallBufferedBody(HttpResponse& resp, const BufferedBody& body, std::stri
   const std::size_t bodyOffset = static_cast<std::size_t>(body.data.data() - pOwner->data());
   assert(bodyOffset <= pOwner->size());
   assert(body.data.size() == pOwner->size() - bodyOffset);
-  if (pOwner->capacity() - body.data.size() > body.data.size()) {
+  if (pOwner->capacity() - body.data.size() > body.data.size() || body.data.size() <= kMaxCopiedBodySize) {
     resp.body(body.data, contentType);
     pOwner->clear();
     return;

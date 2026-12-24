@@ -27,6 +27,7 @@
 #include "aeronet/memory-utils-sv.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/response-body-sink.hpp"
 #include "aeronet/static-string-view-helpers.hpp"
 #include "aeronet/system-error-message.hpp"
 #include "aeronet/system-error.hpp"
@@ -104,10 +105,26 @@ class ClientConnection::Http11ResponseReader {
   // Read the next response bytes at the end of the receive buffer.
   TransportResult read() {
     RawChars& received = _client.responseBuffer();
-    const std::size_t minReadChunkBytes = _client.config().minReadChunkBytes;
-    // Not beyond the rest of the body and a read more, which sees the bytes following its end.
-    GrowForAppend(received, minReadChunkBytes, _parser.bufferedBodyRemaining());
-    return ReadAppend(_transport, received, minReadChunkBytes);
+    const std::size_t minReadBytes = _client.config().minReadChunkBytes;
+    if (const std::size_t bodyLeft = _parser.bufferedBodyRemaining(); bodyLeft != ResponseBodyInfo::kUnknownSize) {
+      // The body stays in the buffer: room for all of it, and for a read more, which sees the bytes following its end.
+      // A body above kMaxAnnouncedRoom fills the room it has before getting more.
+      if (received.availableCapacity() < (bodyLeft <= kMaxAnnouncedRoom ? bodyLeft + 1U : minReadBytes)) {
+        const std::size_t announced = std::min(bodyLeft, kMaxAnnouncedRoom);
+        GrowForAppend(received, announced + minReadBytes, bodyLeft - announced);
+      }
+      return ReadAppend(_transport, received, received.availableCapacity());
+    }
+    const std::size_t maxReadBytes = std::max(minReadBytes, kMaxReadBytes);
+    std::size_t room = minReadBytes;
+    if (_filledRead && received.capacity() < maxReadBytes) {
+      room = std::max<std::size_t>(room, maxReadBytes - received.size());
+    }
+    GrowForAppend(received, room, ResponseBodyInfo::kUnknownSize);
+    room = std::min<std::size_t>(received.availableCapacity(), maxReadBytes);
+    const TransportResult result = ReadAppend(_transport, received, room);
+    _filledRead = result.bytesProcessed == room;
+    return result;
   }
 
   // Parse the received bytes, `eof` when the input ended with an orderly close, delivering the pieces of a streamed
@@ -157,12 +174,19 @@ class ClientConnection::Http11ResponseReader {
   [[nodiscard]] const Http1ResponseParser& parser() const noexcept { return _parser; }
 
  private:
+  // Largest room made at once for a body from its Content-Length: a server may announce more than it sends.
+  static constexpr std::size_t kMaxAnnouncedRoom = 1UL << 20U;
+
+  // Largest read when the size of the body is unknown, or when it leaves the buffer as it arrives.
+  static constexpr std::size_t kMaxReadBytes = 1UL << 16U;
+
   HttpClient& _client;
   Transport& _transport;
   HttpResponse& _resp;
   Http1ResponseParser _parser;
   Status _status{Status::NeedMore};
   HttpClientErrc _sinkError{HttpClientErrc::noError};
+  bool _filledRead{false};  // the last read filled its room: the next ones get a larger one
 };
 
 // Writes the request of an HTTP/1.1 exchange while watching the connection for its response (RFC 9112 §9.5): a final
@@ -280,7 +304,7 @@ class ClientConnection::Http11RequestWriter {
     return writeFile(*pFilePayload);
   }
 
-  // Write the head followed by the body, pumping the event loop on would-block. While both buffers are still pending
+  // Write the head followed by the body, waiting for the socket on would-block. While both buffers are still pending
   // they are sent with a single scatter write (writev / ordered TLS write) so the body is never copied into the head
   // buffer. Resumes correctly across partial writes spanning the two.
   Step writeAll(std::string_view head, std::string_view body) {

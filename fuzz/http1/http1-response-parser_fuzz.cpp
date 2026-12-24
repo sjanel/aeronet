@@ -121,6 +121,7 @@ ResponseOutcome ParseInReads(std::string_view input, const std::vector<uint16_t>
       input.remove_prefix(readSize);
     }
 
+    const std::size_t receivedBytes = receive.size();
     outcome.status = parser.parse(receive, eof, resp, maxResponseBytes);
     if (outcome.status == Status::HeadComplete) {
       if (mode.stream) {
@@ -140,6 +141,9 @@ ResponseOutcome ParseInReads(std::string_view input, const std::vector<uint16_t>
     }
     if (outcome.status != Status::NeedMore) {
       break;
+    }
+    if (!parser.streaming()) {
+      discardedBytes += receivedBytes - receive.size();  // the parsed chunks of a buffered body
     }
     if (eof) {
       ADD_FAILURE() << "NeedMore after the end of the connection";

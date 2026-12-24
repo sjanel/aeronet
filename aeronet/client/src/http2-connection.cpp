@@ -1,5 +1,5 @@
 // Native HTTP/2 client engine: drives a client-mode http2::Http2Connection (the same frame codec +
-// HPACK bricks as the server) through HttpClient's synchronous transport / event-loop machinery.
+// HPACK bricks as the server) through HttpClient's synchronous transport machinery.
 // The whole translation unit is compiled out when HTTP/2 support is disabled.
 #include "aeronet/http2-connection.hpp"
 
@@ -240,7 +240,7 @@ class Http2ClientEngine : private EventSink {
     }
   }
 
-  // Flush the connection's pending output to the transport, pumping the event loop on would-block. Sets
+  // Flush the connection's pending output to the transport, waiting for the socket on would-block. Sets
   // `requestSent` as soon as any byte reaches the transport. While it waits for the transport, the frames the server
   // sends are read and processed: a server writing its response before it reads the rest of the request (full duplex,
   // RFC 9113 §8.1) waits for the client to read it, while the client waits for the server to read the request.
@@ -314,7 +314,7 @@ class Http2ClientEngine : private EventSink {
     return HttpClientErrc::noError;
   }
 
-  // Read some bytes and process their complete frames, if any, pumping the event loop on would-block.
+  // Read some bytes and process their complete frames, if any, waiting for the socket on would-block.
   // With `awaitInput` (the answer to the bytes just written is expected, which takes a round trip at least), the first
   // read waits for the socket to become readable instead of failing with EAGAIN most of the time, unless TLS already
   // holds bytes that the (level-triggered) readiness of the socket does not signal.

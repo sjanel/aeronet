@@ -102,8 +102,7 @@ class UpgradeHandshake {
   // regular request, timeout after.
   void expire() noexcept { fail(_phase <= Phase::Connect ? HttpClientErrc::connectFailed : HttpClientErrc::timeout); }
 
-  // Run an attempt to completion on the calling thread: resolution, then waits for the socket in the event loop of
-  // 'client', which no longer watches it when this returns or throws. See start() for 'extraLines'.
+  // Run an attempt to completion on the calling thread. See start() for 'extraLines'.
   void run(HttpClient& client, std::string_view extraLines);
 
   // Drop the attempt (its socket is closed: it must not be watched anymore) and release its memory, back to the Idle

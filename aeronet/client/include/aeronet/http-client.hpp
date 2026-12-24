@@ -20,7 +20,6 @@
 #include "aeronet/compiler-config.hpp"
 #include "aeronet/connection.hpp"
 #include "aeronet/cookie-jar.hpp"
-#include "aeronet/event-loop.hpp"
 #include "aeronet/event.hpp"
 #include "aeronet/hash-map.hpp"
 #include "aeronet/http-client-codec.hpp"
@@ -171,14 +170,7 @@ struct HttpClientMembers {
   explicit HttpClientMembers(HttpClientConfig config);
 
   HttpClientConfig _config;
-  EventLoop _loop;
-  // Single-fd registration cache for _loop: the fd currently watched (kInvalidHandle if none) and the
-  // interest it is watched for. Keeping only the actively-driven fd registered lets a keep-alive
-  // connection be reused across requests without re-adding / re-arming the loop on every request, while
-  // never leaving idle pooled fds registered (which, level-triggered, could spin the poll loop).
-  NativeHandle _loopFd{kInvalidHandle};
-  uint32_t _cachePruneCounter{0};  // amortizes the periodic sweep of expired cache entries
-  EventBmp _loopInterest{0};
+  uint32_t _cachePruneCounter{0};                // amortizes the periodic sweep of expired cache entries
   uint16_t _proxyPort{0};                        // forward-proxy port (see _proxyHost)
   uint64_t _jitterState{0x9E3779B97F4A7C15ULL};  // backoff jitter PRNG state (non-zero seed)
   SteadyClock::time_point _nextIdleSweep;        // earliest time of the next automatic idle pool sweep
@@ -224,7 +216,7 @@ struct HttpClientMembers {
 
 }  // namespace internal
 
-// Synchronous HTTP/1.1 + HTTP/2 client built on aeronet's non-blocking transport + event-loop bricks.
+// Synchronous HTTP/1.1 + HTTP/2 client built on aeronet's non-blocking transport bricks.
 //
 // Highlights:
 //   * Plain HTTP and (when AERONET_ENABLE_OPENSSL is set) HTTPS via the shared TlsTransport.
@@ -243,8 +235,8 @@ struct HttpClientMembers {
 // Set-Cookie, custom ...) is available as usual, with its field name in lower-case. The trailers of a response are
 // discarded: a recipient must not merge them into its headers (RFC 9110 §6.5.2).
 //
-// Thread-safety: a single HttpClient instance is NOT thread-safe (it owns one event loop and a
-// connection pool). Use one instance per thread, or guard externally.
+// Thread-safety: a single HttpClient instance is NOT thread-safe (it owns a connection pool and scratch
+// buffers). Use one instance per thread, or guard externally.
 //
 // Error model: every request returns an HttpClientResult (std::expected<HttpResponse, HttpClientErrc>).
 // A per-request runtime failure (invalid URL, DNS/connect failure, timeout, TLS error, malformed/oversized
@@ -259,7 +251,7 @@ struct HttpClientMembers {
 // behind the internal::ClientConnection seam (see acquireConnection / performExchange), where the HTTP/2
 // engine sits beside the HTTP/1.1 one without touching the connection-pool / redirect / retry code.
 //
-// Protocol handlers borrow HttpClient's event loop, reusable scratch buffers and codec directly from the
+// Protocol handlers borrow HttpClient's socket waits, reusable scratch buffers and codec directly from the
 // HttpClient handed to internal::ClientConnection::exchange (see performExchange). ClientConnection is a
 // friend so those resources stay private to HttpClient's public API.
 class HttpClient : private internal::HttpClientMembers {
@@ -573,8 +565,9 @@ class HttpClient : private internal::HttpClientMembers {
     bool closedUnanswered{false};  // the server closed the connection without answering
   };
 
-  // Send `req` once on `conn`, store the cookies of the response, and give the connection back to the pool or close it.
-  HttpClientResult executeAttempt(const HttpRequest& req, ActiveConnection& conn,
+  // Send `req` once on `conn`, acquired at `now`, store the cookies of the response, and give the connection back to
+  // the pool or close it.
+  HttpClientResult executeAttempt(const HttpRequest& req, ActiveConnection& conn, SteadyClock::time_point now,
                                   internal::CookieSiteContext siteContext, AttemptOutcome& outcome);
 
   // --- Built-in response cache (see HttpClientConfig::cache) ---
@@ -601,9 +594,10 @@ class HttpClient : private internal::HttpClientMembers {
   void pruneExpiredCache(SteadyClock::time_point now, EjectType ejectType);
 
   // Acquire a connection for the origin to a server of `minAddressSpace` or of a more public one: reuse an idle pooled
-  // one or establish a fresh one.
+  // one or establish a fresh one. Sets `now` to the current time.
   std::expected<ActiveConnection, HttpClientErrc> acquireConnection(const HttpRequest& req,
-                                                                    AddressSpace minAddressSpace);
+                                                                    AddressSpace minAddressSpace,
+                                                                    SteadyClock::time_point& now);
 
   // Establish a fresh connection for `req` to an address of `minAddressSpace` or of a more public one (see
   // PageRequestContext::addressSpace).
@@ -619,7 +613,7 @@ class HttpClient : private internal::HttpClientMembers {
   [[nodiscard]] bool usesProxy() const noexcept { return !_proxyHost.empty(); }
 
   // Open an HTTP CONNECT tunnel to `url`'s origin through the configured proxy, on the already-connected raw
-  // socket `fd` (wrapped by the throwaway plain `transport`). Drives the request/response on the event loop
+  // socket `fd` (wrapped by the throwaway plain `transport`). Drives the request/response
   // up to `deadline`; returns an empty result once the proxy answers 2xx, or an HttpClientErrc otherwise. On success,
   // _responseBuffer holds the bytes received after the response of the proxy.
   HttpClientErrc establishProxyTunnel(Transport& transport, NativeHandle fd, const HttpRequest& req);
@@ -636,7 +630,7 @@ class HttpClient : private internal::HttpClientMembers {
   HttpClientErrc finishConnect(ActiveConnection& conn, bool isTls, SteadyClock::time_point deadline);
 
   // Drive the TLS handshake of a fresh connection to completion (nothing for a plain transport).
-  HttpClientErrc finishTlsHandshake(ActiveConnection& conn, SteadyClock::time_point deadline);
+  static HttpClientErrc FinishTlsHandshake(ActiveConnection& conn, SteadyClock::time_point deadline);
 
   // Create conn.proto for conn.protocol if it is not already present (fresh connection, unless connectNew() created it
   // for an h2c tunnel). Returns
@@ -665,40 +659,20 @@ class HttpClient : private internal::HttpClientMembers {
 
   // Block (up to the deadline) until fd signals one of the interest events. Returns the signaled events (among the
   // interest ones, EventErr, EventHup and EventRdHup), 0 on timeout or poll failure.
-  EventBmp waitEvents(NativeHandle fd, EventBmp interest, SteadyClock::time_point deadline);
+  static EventBmp WaitEvents(NativeHandle fd, EventBmp interest, SteadyClock::time_point deadline);
 
   // Block (up to the deadline) until fd signals one of the interest events. Returns true if ready.
-  bool waitIo(NativeHandle fd, EventBmp interest, SteadyClock::time_point deadline) {
-    return waitEvents(fd, interest, deadline) != 0U;
+  static bool WaitIo(NativeHandle fd, EventBmp interest, SteadyClock::time_point deadline) {
+    return WaitEvents(fd, interest, deadline) != 0U;
   }
 
-  // waitEvents() for the request / response exchange: also gives up after HttpClientConfig::inactivityTimeout.
-  EventBmp waitExchangeEvents(NativeHandle fd, EventBmp interest, SteadyClock::time_point deadline);
+  // WaitEvents() for the request / response exchange: also gives up after HttpClientConfig::inactivityTimeout.
+  [[nodiscard]] EventBmp waitExchangeEvents(NativeHandle fd, EventBmp interest, SteadyClock::time_point deadline) const;
 
-  // waitIo() for the request / response exchange: also gives up after HttpClientConfig::inactivityTimeout.
-  bool waitExchangeIo(NativeHandle fd, EventBmp interest, SteadyClock::time_point deadline) {
+  // WaitIo() for the request / response exchange: also gives up after HttpClientConfig::inactivityTimeout.
+  [[nodiscard]] bool waitExchangeIo(NativeHandle fd, EventBmp interest, SteadyClock::time_point deadline) const {
     return waitExchangeEvents(fd, interest, deadline) != 0U;
   }
-
-  // Ensure the event loop is watching `fd` for exactly `interest`, reusing the existing registration when
-  // possible. The client keeps a single fd registered at a time (the one it is currently driving): a
-  // request that keeps hitting the same keep-alive connection reuses the registration untouched (no
-  // epoll_ctl on the hot path), and switching to a different connection swaps it (del old + add new).
-  // Returns false if the loop rejects the registration.
-  bool armLoop(NativeHandle fd, EventBmp interest);
-
-  // Drop `fd` from the event loop if it is the currently-registered one. Called right before a socket is
-  // closed so the registration never outlives the fd (and the cache never matches a recycled fd number).
-  void unregisterIfCurrent(NativeHandle fd) noexcept;
-
-  // Calls unregisterIfCurrent() for the connection of an exchange left by an exception (defined in http-client.cpp).
-  class UnregisterOnUnwind;
-
-  // Close a connection we are done with: unregister its fd from the loop (if current), then reset it.
-  void dropConnection(ActiveConnection& conn) noexcept;
-
-  // Unregister every still-registered fd in `bucket` from the loop, then clear the bucket.
-  void dropIdleBucket(vector<ActiveConnection>& bucket) noexcept;
 
   [[nodiscard]] RawChars& responseBuffer() noexcept { return _responseBuffer; }
 

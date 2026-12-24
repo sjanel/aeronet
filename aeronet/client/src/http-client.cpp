@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <exception>
 #include <expected>
 #include <span>
 #include <stdexcept>
@@ -13,7 +12,6 @@
 #include <thread>
 #include <utility>
 
-#include "aeronet/adaptive-poll-timeout.hpp"
 #include "aeronet/address-space.hpp"
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/client-connection.hpp"
@@ -21,7 +19,6 @@
 #include "aeronet/connection.hpp"
 #include "aeronet/cookie-jar.hpp"
 #include "aeronet/encoding.hpp"
-#include "aeronet/event-loop.hpp"
 #include "aeronet/event.hpp"
 #include "aeronet/file-payload.hpp"
 #include "aeronet/file.hpp"
@@ -46,10 +43,13 @@
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/response-body-sink.hpp"
 #include "aeronet/retry-config.hpp"
+#include "aeronet/saturate-cast.hpp"
 #include "aeronet/socket-ops.hpp"
 #include "aeronet/string-equal-ignore-case.hpp"
 #include "aeronet/string-trim.hpp"
 #include "aeronet/supported-accept-encoding.hpp"
+#include "aeronet/system-error-message.hpp"
+#include "aeronet/system-error.hpp"
 #include "aeronet/tcp-connector.hpp"
 #include "aeronet/tcp-no-delay-mode.hpp"
 #include "aeronet/timedef.hpp"
@@ -57,7 +57,6 @@
 #include "aeronet/transport-result.hpp"
 #include "aeronet/transport.hpp"
 #include "aeronet/upgraded-connection.hpp"
-#include "aeronet/vector.hpp"
 #include "proxy-tunnel.hpp"
 #include "transport-io.hpp"
 #include "upgrade-handshake.hpp"
@@ -104,20 +103,6 @@ struct CookieChain {
 }  // namespace internal
 
 namespace {
-
-// Fixed, short poll interval so the synchronous driver re-checks its deadlines promptly, unless a timeout is
-// really small, in which case it will be based on it clamped to a minimum of 1ms.
-PollTimeoutPolicy CreatePollTimeoutPolicy(const HttpClientConfig& config) {
-  PollTimeoutPolicy policy;
-  auto smallestDeadline = std::min({config.connectTimeout, config.requestTimeout, config.inactivityTimeout});
-
-  // A few checks against the deadline before it expires, capped so typical (multi-second) timeouts still
-  // get the old 25ms granularity, floored so a pathologically tight timeout can't cause a busy-spin at 0ms.
-  policy.baseTimeout = std::clamp(smallestDeadline / 4, std::chrono::milliseconds{1}, std::chrono::milliseconds{25});
-  policy.minFactor = 1.0F;
-  policy.maxFactor = 1.0F;
-  return policy;
-}
 
 void FinalizeConfig(HttpClientConfig& config) {
   // Bake the resolved default Accept-Encoding into the per-request global headers so every request the
@@ -212,10 +197,7 @@ class FlushTelemetryOnExit {
 }  // namespace
 
 internal::HttpClientMembers::HttpClientMembers(HttpClientConfig config)
-    : _config(std::move(config)),
-      _loop(CreatePollTimeoutPolicy(_config)),
-      _codec(_config.requestCompression.codec),
-      _telemetry(_config.telemetry) {}
+    : _config(std::move(config)), _codec(_config.requestCompression.codec), _telemetry(_config.telemetry) {}
 
 HttpClient::HttpClient() : HttpClientMembers(HttpClientConfig{}) {
 #ifndef NDEBUG
@@ -371,64 +353,7 @@ HttpClientResult HttpClient::requestProcess(SentRequest& sent, ResponseBodySink*
   return result;
 }
 
-bool HttpClient::armLoop(NativeHandle fd, EventBmp interest) {
-  if (_loopFd == fd) {
-    // Same connection as the last wait: reuse the registration, re-arming only if the interest changed (the common
-    // response-read path keeps EventIn, so this is a no-op - no syscall).
-    if (_loopInterest == interest) {
-      return true;
-    }
-    if (!_loop.mod(EventLoop::EventFd{fd, interest})) {
-      return false;
-    }
-    _loopInterest = interest;
-    return true;
-  }
-  // Switching to a different fd: drop the previous registration (a connection was pooled or closed) and register this
-  // one. Only ever one fd is watched at a time, so the poll loop never sees a foreign fd.
-  if (_loopFd != kInvalidHandle) {
-    _loop.del(_loopFd);
-  }
-  if (!_loop.add(EventLoop::EventFd{fd, interest})) {
-    _loopFd = kInvalidHandle;
-    _loopInterest = 0;
-    return false;
-  }
-  _loopFd = fd;
-  _loopInterest = interest;
-  return true;
-}
-
-void HttpClient::unregisterIfCurrent(NativeHandle fd) noexcept {
-  if (fd == _loopFd) {
-    _loop.del(_loopFd);
-    _loopFd = kInvalidHandle;
-    _loopInterest = 0;
-  }
-}
-
-void HttpClient::dropConnection(ActiveConnection& conn) noexcept {
-  // Only ever called on a live connection: freshly connected, or just popped from the idle pool.
-  assert(static_cast<bool>(conn.cnx));
-  unregisterIfCurrent(conn.cnx.fd());
-  conn.reset();
-}
-
-void HttpClient::dropIdleBucket(vector<ActiveConnection>& bucket) noexcept {
-  for (ActiveConnection& conn : bucket) {
-    // Pooled entries are always live: releaseConnection never stores an invalid connection.
-    assert(static_cast<bool>(conn.cnx));
-    unregisterIfCurrent(conn.cnx.fd());
-  }
-  bucket.clear();
-}
-
-void HttpClient::clearIdleConnections() {
-  for (auto& [key, bucket] : _idle) {
-    dropIdleBucket(bucket);
-  }
-  _idle.clear();
-}
+void HttpClient::clearIdleConnections() { _idle.clear(); }
 
 void HttpClient::sweepIdleConnections(SteadyClock::time_point now) noexcept {
   const auto timeout = _config.keepAliveTimeout;
@@ -438,9 +363,6 @@ void HttpClient::sweepIdleConnections(SteadyClock::time_point now) noexcept {
     // criterion as acquireConnection) form a prefix.
     const auto firstLive = std::ranges::find_if(
         bucket, [now, timeout](const ActiveConnection& conn) { return now <= DeadlineAfter(conn.idleSince, timeout); });
-    for (auto connIt = bucket.begin(); connIt != firstLive; ++connIt) {
-      unregisterIfCurrent(connIt->cnx.fd());
-    }
     bucket.erase(bucket.begin(), firstLive);
     if (bucket.empty()) {
       it = _idle.erase(it);
@@ -488,64 +410,37 @@ void internal::HttpClientMembers::ActiveConnection::reset() noexcept {
   addressSpace = AddressSpace::Loopback;
 }
 
-EventBmp HttpClient::waitEvents(NativeHandle fd, EventBmp interest, SteadyClock::time_point deadline) {
-  if (!armLoop(fd, interest)) {
-    return 0;
-  }
+EventBmp HttpClient::WaitEvents(NativeHandle fd, EventBmp interest, SteadyClock::time_point deadline) {
   for (;;) {
-    if (SteadyClock::now() >= deadline) {
+    const SteadyClock::time_point now = SteadyClock::now();
+    if (now >= deadline) {
       return 0;
     }
-    const std::span<const EventLoop::EventFd> events = _loop.poll();
-    if (events.data() == nullptr) {
-      return 0;  // unrecoverable poll failure (already logged)
-    }
-    // kqueue (macOS) reports the read and write readiness of a fd as separate events: all of them are merged, so that a
-    // writer waiting for both does not miss a readable response behind a writable event.
-    EventBmp signaled = 0;
-    for (EventLoop::EventFd ev : events) {
-      if (ev.fd == fd) {
-        signaled |= ev.eventBmp & (interest | EventErr | EventHup | EventRdHup);
-      }
-    }
-    if (signaled != 0U) {
+    // Rounded up: a shorter wait would end before the deadline.
+    const auto leftMs = std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
+    const int64_t events = PollSocket(fd, interest, SaturateCast<int>(leftMs));
+    if (events > 0) {
       // Poll may return an event after the deadline (notably when this thread was descheduled). The
       // request timeout is a hard upper bound, so a late error/hup must not replace it with an I/O error.
       // Otherwise surface error/hup to the next I/O attempt, and report interest readiness.
-      return SteadyClock::now() < deadline ? signaled : 0;
+      return SteadyClock::now() < deadline ? static_cast<EventBmp>(events) : 0;
     }
-    // Empty span => poll timeout; loop and re-check the deadline.
+    if (events < 0) {
+      if (const int err = LastSystemError(); err != error::kInterrupted) {
+        log::error("HTTP client: poll failed (fd # {}, err={}, msg={})", fd, err, SystemErrorMessage(err));
+        return 0;
+      }
+    }
+    // Timeout, or interrupted by a signal: check the deadline again.
   }
 }
 
-EventBmp HttpClient::waitExchangeEvents(NativeHandle fd, EventBmp interest, SteadyClock::time_point deadline) {
-  deadline = std::min(deadline, DeadlineAfter(SteadyClock::now(), _config.inactivityTimeout));
-  return waitEvents(fd, interest, deadline);
-}
-
-// Unregisters `fd` from the client event loop when destroyed by stack unwinding only (a normal exit keeps the
-// registration of a pooled keep-alive connection, reused by the next request).
-class HttpClient::UnregisterOnUnwind {
- public:
-  UnregisterOnUnwind(HttpClient& client, NativeHandle fd) noexcept
-      : _client(client), _fd(fd), _uncaughtExceptions(std::uncaught_exceptions()) {}
-
-  UnregisterOnUnwind(const UnregisterOnUnwind&) = delete;
-  UnregisterOnUnwind(UnregisterOnUnwind&&) = delete;
-  UnregisterOnUnwind& operator=(const UnregisterOnUnwind&) = delete;
-  UnregisterOnUnwind& operator=(UnregisterOnUnwind&&) = delete;
-
-  ~UnregisterOnUnwind() {
-    if (std::uncaught_exceptions() > _uncaughtExceptions) {
-      _client.unregisterIfCurrent(_fd);
-    }
+EventBmp HttpClient::waitExchangeEvents(NativeHandle fd, EventBmp interest, SteadyClock::time_point deadline) const {
+  if (_config.inactivityTimeout < _config.requestTimeout) {  // else the deadline of the exchange always comes first
+    deadline = std::min(deadline, DeadlineAfter(SteadyClock::now(), _config.inactivityTimeout));
   }
-
- private:
-  HttpClient& _client;
-  NativeHandle _fd;
-  int _uncaughtExceptions;
-};
+  return WaitEvents(fd, interest, deadline);
+}
 
 std::expected<HttpClient::ActiveConnection, HttpClientErrc> HttpClient::connectNew(const HttpRequest& req,
                                                                                    AddressSpace minAddressSpace) {
@@ -599,8 +494,6 @@ std::expected<HttpClient::ActiveConnection, HttpClientErrc> HttpClient::connectN
   conn.cnx = std::move(cr.cnx);
   conn.addressSpace = proxied ? proxiedAddressSpace : cr.addressSpace;
   const NativeHandle fd = conn.cnx.fd();
-  // The proxy tunnel may register the fd, which an exception thrown after it (by the setup of TLS) closes.
-  const UnregisterOnUnwind unregisterOnUnwind(*this, fd);
   // Disable Nagle unless explicitly turned off: a request/response client wants the request flushed
   // without waiting for more data to coalesce (Auto resolves to enabled here).
   if (_config.tcpNoDelay != TcpNoDelayMode::Disabled) {
@@ -613,7 +506,6 @@ std::expected<HttpClient::ActiveConnection, HttpClientErrc> HttpClient::connectN
   if (tunnelled) {
     Transport tunnelTransport(fd);
     if (auto err = establishProxyTunnel(tunnelTransport, fd, req); err != HttpClientErrc::noError) {
-      unregisterIfCurrent(fd);  // establishProxyTunnel may have armed the loop on this fd before failing
       return std::unexpected(err);
     }
   }
@@ -653,7 +545,7 @@ HttpClientErrc HttpClient::establishProxyTunnel(Transport& transport, NativeHand
   RawChars& reqBuffer = _reqBodyScratch;
   internal::BuildProxyConnectRequest(req, reqBuffer);
 
-  // Write the CONNECT request in full, pumping the event loop on would-block.
+  // Write the CONNECT request in full, waiting for the socket on would-block.
   const std::string_view head = reqBuffer;
   std::size_t off = 0;
   while (off < head.size()) {
@@ -665,7 +557,7 @@ HttpClientErrc HttpClient::establishProxyTunnel(Transport& transport, NativeHand
     if (wr.want == TransportHint::Error) {
       return HttpClientErrc::proxyError;
     }
-    if (!waitIo(fd, internal::InterestFor(wr.want), deadline)) {
+    if (!WaitIo(fd, internal::InterestFor(wr.want), deadline)) {
       return HttpClientErrc::timeout;
     }
   }
@@ -682,7 +574,7 @@ HttpClientErrc HttpClient::establishProxyTunnel(Transport& transport, NativeHand
       case internal::ProxyTunnelStatus::Refused:
         return HttpClientErrc::proxyError;
       default:
-        if (!waitIo(fd, internal::InterestFor(response.want), deadline)) {
+        if (!WaitIo(fd, internal::InterestFor(response.want), deadline)) {
           return HttpClientErrc::timeout;
         }
         break;
@@ -691,7 +583,7 @@ HttpClientErrc HttpClient::establishProxyTunnel(Transport& transport, NativeHand
 }
 
 std::expected<HttpClient::ActiveConnection, HttpClientErrc> HttpClient::acquireConnection(
-    const HttpRequest& req, AddressSpace minAddressSpace) {
+    const HttpRequest& req, AddressSpace minAddressSpace, SteadyClock::time_point& now) {
   if (_config.keepAlive) {
     // A pooled connection to a server less public than allowed stays in the pool, for the requests that may reach it.
     if (auto it = _idle.find(req.originKey());
@@ -699,8 +591,9 @@ std::expected<HttpClient::ActiveConnection, HttpClientErrc> HttpClient::acquireC
       auto& bucket = it->second;
       // Bucket is LIFO: back() is the most-recently-released (freshest) connection. If even it has exceeded the idle
       // limit, every older entry has too, so drop the whole bucket and reconnect.
-      if (SteadyClock::now() > DeadlineAfter(bucket.back().idleSince, _config.keepAliveTimeout)) {
-        dropIdleBucket(bucket);
+      now = SteadyClock::now();
+      if (now > DeadlineAfter(bucket.back().idleSince, _config.keepAliveTimeout)) {
+        bucket.clear();
       } else {
         ActiveConnection conn = std::move(bucket.back());
         bucket.pop_back();
@@ -718,12 +611,13 @@ std::expected<HttpClient::ActiveConnection, HttpClientErrc> HttpClient::acquireC
           conn.reused = true;
           return conn;
         }
-        dropConnection(conn);    // unregister + close the stale connection we popped
-        dropIdleBucket(bucket);  // and its likely-stale siblings
+        bucket.clear();  // the likely-stale siblings of the stale connection
       }
     }
   }
-  return connectNew(req, minAddressSpace);
+  std::expected<ActiveConnection, HttpClientErrc> conn = connectNew(req, minAddressSpace);
+  now = SteadyClock::now();
+  return conn;
 }
 
 void HttpClient::releaseConnection(const HttpRequest& req, ActiveConnection&& conn) {
@@ -736,7 +630,7 @@ void HttpClient::releaseConnection(const HttpRequest& req, ActiveConnection&& co
   // transparent string_view lookups.
   auto& bucket = _idle.try_emplace(req.originKey()).first->second;
   if (bucket.size() >= _config.maxIdleConnectionsPerHost) {
-    dropConnection(conn);  // pool full: unregister its fd from the loop before it closes
+    conn.reset();  // pool full
     return;
   }
   const auto now = SteadyClock::now();
@@ -749,7 +643,7 @@ void HttpClient::releaseConnection(const HttpRequest& req, ActiveConnection&& co
   }
 }
 
-HttpClientErrc HttpClient::finishTlsHandshake(ActiveConnection& conn, SteadyClock::time_point deadline) {
+HttpClientErrc HttpClient::FinishTlsHandshake(ActiveConnection& conn, SteadyClock::time_point deadline) {
   const NativeHandle fd = conn.cnx.fd();
   // The TCP connect (including multi-address fallback) is already complete here: connectNew() resolves it
   // synchronously via ConnectTCP's blocking fallback. Only the TLS handshake remains.
@@ -762,7 +656,7 @@ HttpClientErrc HttpClient::finishTlsHandshake(ActiveConnection& conn, SteadyCloc
     if (transportRes.want == TransportHint::Error) {
       return HttpClientErrc::tlsError;
     }
-    if (!waitIo(fd, internal::InterestFor(transportRes.want), deadline)) {
+    if (!WaitIo(fd, internal::InterestFor(transportRes.want), deadline)) {
       return HttpClientErrc::timeout;
     }
   }
@@ -771,7 +665,7 @@ HttpClientErrc HttpClient::finishTlsHandshake(ActiveConnection& conn, SteadyCloc
 
 HttpClientErrc HttpClient::finishConnect(ActiveConnection& conn, [[maybe_unused]] bool isTls,
                                          SteadyClock::time_point deadline) {
-  if (const HttpClientErrc err = finishTlsHandshake(conn, deadline); err != HttpClientErrc::noError) {
+  if (const HttpClientErrc err = FinishTlsHandshake(conn, deadline); err != HttpClientErrc::noError) {
     return err;
   }
   // This is the single point where conn.protocol is decided for a fresh connection; a reused pooled
@@ -884,17 +778,9 @@ namespace {
 
 }  // namespace
 
-HttpClientResult HttpClient::executeAttempt(const HttpRequest& req, ActiveConnection& conn,
+HttpClientResult HttpClient::executeAttempt(const HttpRequest& req, ActiveConnection& conn, SteadyClock::time_point now,
                                             internal::CookieSiteContext siteContext, AttemptOutcome& outcome) {
   const NativeHandle fd = conn.cnx.fd();
-  // An exception escaping the exchange (thrown by a ResponseBodySink, or std::bad_alloc) closes the connection: its
-  // fd must not stay registered in the event loop, where the next connection, likely given the same fd number, would
-  // otherwise be considered already registered.
-  const UnregisterOnUnwind unregisterOnUnwind(*this, fd);
-  // The fd is registered with the event loop lazily, on the first would-block wait (armLoop). A reused
-  // keep-alive connection is already the loop's registered fd, so it costs no syscall; a request whose
-  // I/O never blocks touches the loop not at all.
-  const auto now = SteadyClock::now();
   const auto connectDeadline = now + _config.connectTimeout;
   const SteadyClock::time_point ioDeadline = DeadlineAfter(now, _config.requestTimeout);
   bool requestSent = false;
@@ -922,7 +808,7 @@ HttpClientResult HttpClient::executeAttempt(const HttpRequest& req, ActiveConnec
   if (_config.keepAlive && conn.proto.keepAlive()) {
     releaseConnection(req, std::move(conn));
   } else {
-    dropConnection(conn);  // close the socket / transport (and unregister its fd from the loop)
+    conn.reset();  // close the socket / transport
   }
 
   if (result && _config.cookies.enabled()) {
@@ -959,7 +845,8 @@ HttpClientResult HttpClient::performExchange(SentRequest& sent, bool redirectFol
 
   for (;;) {
     const HttpRequest& req = sent.get();  // for each attempt: a 417 response changes it
-    std::expected<ActiveConnection, HttpClientErrc> acquired = acquireConnection(req, minAddressSpace);
+    SteadyClock::time_point now;
+    std::expected<ActiveConnection, HttpClientErrc> acquired = acquireConnection(req, minAddressSpace, now);
     if (!acquired) {
       // A fresh connect failed (acquireConnection already drained any stale pool entry and reconnected).
       // Nothing was sent, so a backoff retry is always safe, but useless for a server not public enough.
@@ -976,7 +863,7 @@ HttpClientResult HttpClient::performExchange(SentRequest& sent, bool redirectFol
     }
 
     AttemptOutcome outcome;
-    HttpClientResult result = executeAttempt(req, *acquired, siteContext, outcome);
+    HttpClientResult result = executeAttempt(req, *acquired, now, siteContext, outcome);
     if (result) {
       // Such responses are buffered by the streamer, never delivered to a sink (see beginExchange above).
       if (result->status() == http::StatusCodeExpectationFailed && req.expectsContinue()) {

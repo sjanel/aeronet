@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -25,6 +26,7 @@
 #endif
 
 #include "aeronet/base-fd.hpp"
+#include "aeronet/event.hpp"
 #include "aeronet/memory-utils-sv.hpp"
 #include "aeronet/native-handle.hpp"
 #ifdef AERONET_WINDOWS
@@ -34,6 +36,7 @@
 #include "aeronet/system-error-message.hpp"
 #endif
 #include "aeronet/system-error.hpp"
+#include "poll-events.hpp"
 
 namespace aeronet {
 
@@ -224,6 +227,18 @@ bool IsConnectionStale(NativeHandle fd) noexcept {
 }
 
 bool IsPeerClosed(NativeHandle fd) noexcept { return ProbeSocket(fd, false); }
+
+int64_t PollSocket(NativeHandle fd, EventBmp interest, int timeoutMs) noexcept {
+#ifdef AERONET_WINDOWS
+  WSAPOLLFD pfd{.fd = fd, .events = EventBmpToPollEvents(interest), .revents = 0};
+  const int nbReady = ::WSAPoll(&pfd, 1, timeoutMs);
+#else
+  // NOLINTNEXTLINE(misc-include-cleaner) <poll.h> is the header of pollfd and poll
+  pollfd pfd{.fd = fd, .events = EventBmpToPollEvents(interest), .revents = 0};
+  const int nbReady = ::poll(&pfd, 1, timeoutMs);  // NOLINT(misc-include-cleaner)
+#endif
+  return nbReady > 0 ? static_cast<int64_t>(PollReventsToEventBmp(pfd.revents)) : nbReady;
+}
 
 bool GetLocalAddress(NativeHandle fd, sockaddr_storage& addr) noexcept {
   socklen_t len = sizeof(addr);  // NOLINT(misc-include-cleaner)

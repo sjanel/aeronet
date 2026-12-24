@@ -15,6 +15,7 @@
 #include "aeronet/base-fd.hpp"
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/close-native-handle.hpp"
+#include "aeronet/event.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/sys-test-support.hpp"
 #include "aeronet/system-error.hpp"
@@ -661,6 +662,32 @@ TEST_F(SocketOpsTest, IsPeerClosedRetriesOnEintr) {
 }
 
 #endif  // AERONET_LINUX
+
+TEST_F(SocketOpsTest, PollSocketReportsTheReadyEvents) {
+  NativeHandle sockets[2];
+  ASSERT_EQ(0, ::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets));
+  BaseFd endA(sockets[0]);
+  BaseFd endB(sockets[1]);
+  const auto poll = [&endA](EventBmp interest, int timeoutMs) {
+    return static_cast<EventBmp>(PollSocket(endA.fd(), interest, timeoutMs));
+  };
+  EXPECT_EQ(poll(EventIn, 0), 0U);
+  EXPECT_EQ(poll(EventIn, 1), 0U);
+  EXPECT_EQ(poll(EventOut, 1000), EventOut);
+  EXPECT_EQ(poll(EventIn | EventOut, 1000), EventOut);
+  ASSERT_EQ(SafeSend(endB.fd(), "x", 1), 1);
+  EXPECT_EQ(poll(EventIn, 1000), EventIn);
+  EXPECT_EQ(poll(EventIn | EventOut, 1000), EventIn | EventOut);
+  // A hang-up is reported whatever the events waited for.
+  endB.close();
+  EXPECT_EQ(poll(EventOut, 1000) & EventHup, EventHup);
+}
+
+TEST_F(SocketOpsTest, PollSocketReportsAClosedDescriptorAsAnError) {
+  const NativeHandle fd = CreateTestSocket();
+  CloseSocket(fd);
+  EXPECT_EQ(static_cast<EventBmp>(PollSocket(fd, EventIn, 1000)), EventErr);
+}
 
 TEST_F(SocketOpsTest, TcpCorkGuardNoOpOnInvalidHandle) {
   // Should not crash or fail

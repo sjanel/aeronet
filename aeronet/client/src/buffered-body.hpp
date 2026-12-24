@@ -51,8 +51,8 @@ struct BodyDecodeContext {
 
 // Sets `body` as the body of `resp`, of type application/octet-stream when `contentType` is empty. The allocation of a
 // suitably-sized owner moves to the response, without copy, and is replaced by an empty one of the same capacity. A
-// body without owner, or whose owner is over twice its size, is copied: the response does not pin a large scratch
-// buffer, which the client keeps for the next ones.
+// body without owner, small, or whose owner is over twice its size, is copied: the response does not pin a large
+// scratch buffer, which the client keeps for the next ones.
 void InstallBufferedBody(HttpResponse& resp, const BufferedBody& body, std::string_view contentType);
 
 }  // namespace internal

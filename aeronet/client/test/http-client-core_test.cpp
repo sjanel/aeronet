@@ -25,8 +25,12 @@
 #ifdef AERONET_POSIX
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+#include <csignal>
 #elifdef AERONET_WINDOWS
 #include <process.h>
 #include <winsock2.h>
@@ -607,10 +611,9 @@ class ReadBufferMovesTransport final : public TransportBackend<ReadBufferMovesTr
 
 }  // namespace
 
-// The receive buffer of a large body doubles, up to the end of a body of known length: a logarithmic number of moves,
-// also where RawChars grows exactly (with AERONET_ENABLE_ADDITIONAL_MEMORY_CHECKS, a growth of one read at a time
-// copied a 6 MiB body 384 times, seconds under TSAN), and no capacity beyond the response and the room of a read.
-TEST_F(HttpClientE2ETest, Http11ReceiveBufferDoublesUpToTheBodyLength) {
+// The receive buffer grows at once for a body of known length (twice when the first read ends before the body, 123
+// bytes above the largest room made at once), without capacity beyond the response and the room of a read.
+TEST_F(HttpClientE2ETest, Http11ReceiveBufferGrowsToTheBodyLength) {
   HttpClient client(HttpClientConfig{}.withDecompression(false));
   auto req = client.makeRequest(http::Method::GET, Url("/large-identity"));
   test::ClientConnection socket(ts.port());
@@ -627,8 +630,7 @@ TEST_F(HttpClientE2ETest, Http11ReceiveBufferDoublesUpToTheBodyLength) {
   const std::string& body = LargeIdentityResponseBody();
   EXPECT_EQ(result->bodyInMemory(), body);
   const std::size_t readBytes = client.config().minReadChunkBytes;
-  // From one read (16 KiB) to 1 MiB: 6 doublings, then the growth to the end of the body. A growth per read: 64 moves.
-  EXPECT_LE(transport.moves(), static_cast<std::size_t>(std::bit_width(body.size() / readBytes)) + 1U);
+  EXPECT_LE(transport.moves(), 2U);
   // The client keeps a receive buffer of the capacity of the one that the body took over.
   EXPECT_LE(HttpClientTest::ScratchCapacity(client) - scratchBefore, body.size() + (2U * readBytes));
 }
@@ -1347,7 +1349,7 @@ TEST_F(HttpClientE2ETest, FileBodySendfileWouldBlockThenResumes) {
   HttpClient client;
   auto req = client.makeRequest(http::Method::POST, Url("/echo")).file(std::move(file), "application/octet-stream");
   ScriptedSendfileTransport transport(ScriptedSendfileTransport::Mode::WouldBlockThenSuccess);
-  test::ClientConnection socket(ts.port());  // a real, writable fd so waitIo(EventOut) returns promptly
+  test::ClientConnection socket(ts.port());  // a real, writable fd so WaitIo(EventOut) returns promptly
   internal::ClientConnection connection(internal::ClientConnection::Type::Http11);
   bool requestSent = false;
 
@@ -1416,7 +1418,7 @@ TEST_F(HttpClientE2ETest, FileBodySendfileTimesOut) {
   internal::ClientConnection connection(internal::ClientConnection::Type::Http11);
   bool requestSent = false;
 
-  // kInvalidHandle + an already-elapsed deadline: waitIo(EventOut) cannot succeed -> timeout.
+  // kInvalidHandle + an already-elapsed deadline: WaitIo(EventOut) cannot succeed -> timeout.
   auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
 
   ASSERT_FALSE(result);
@@ -3537,6 +3539,132 @@ TEST(HttpClientErrorE2ETest, ShortContentTypeFromServerIsAccepted) {
   EXPECT_EQ(result->headerValueOrEmpty(http::ContentType), "a/b");
   EXPECT_EQ(result->bodyInMemory(), "hello");
 }
+
+// A Content-Length only makes room for 1 MiB at once: the server may not send what it announces.
+TEST(HttpClientRawServerTest, AnnouncedBodyIsNotAllocatedBeforeItIsReceived) {
+  RawServer server([](NativeHandle fd, int /*idx*/) {
+    test::RecvHead(fd);
+    for (const std::string_view part : {"HTTP/1.1 200 OK\r\ncontent-length: 50000000\r\n\r\nstart", "a", "b", "c"}) {
+      SendAll(fd, part);
+      std::this_thread::sleep_for(std::chrono::milliseconds{5});  // received in several reads
+    }
+  });
+  HttpClient client;
+  auto result = client.get(MakeUrl(server.port()));
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error(), HttpClientErrc::connectionClosed);
+  EXPECT_LT(HttpClientTest::ResponseBufferCapacity(client), 1100UL * 1024UL);
+}
+
+// A Content-Length above maxResponseBytes fails the request without waiting for the body, nor making room for it.
+TEST(HttpClientRawServerTest, AnnouncedBodyAboveMaxResponseBytesIsRefusedAtOnce) {
+  std::binary_semaphore done{0};
+  RawServer server([&done](NativeHandle fd, int /*idx*/) {
+    test::RecvHead(fd);
+    SendAll(fd, "HTTP/1.1 200 OK\r\ncontent-length: 65537\r\n\r\n");
+    done.acquire();  // the body is never sent
+  });
+  HttpClientConfig cfg;
+  cfg.maxResponseBytes = 65536;
+  cfg.requestTimeout = std::chrono::seconds{2};
+  HttpClient client(cfg);
+  auto result = client.get(MakeUrl(server.port()));
+  done.release();
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error(), HttpClientErrc::responseTooLarge);
+  EXPECT_LE(HttpClientTest::ResponseBufferCapacity(client), cfg.minReadChunkBytes);
+}
+
+// A body above the room made at once from its Content-Length, whose bytes are all in place.
+TEST(HttpClientRawServerTest, BodyLargerThanTheRoomMadeAtOnce) {
+  const std::string body = MakeFilePayload((3UL << 20U) + 17U);
+  RawServer server([&body](NativeHandle fd, int /*idx*/) {
+    test::RecvHead(fd);
+    SendAll(fd, "HTTP/1.1 200 OK\r\ncontent-length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
+  });
+  HttpClient client;
+  auto result = client.get(MakeUrl(server.port()));
+  ASSERT_TRUE(result) << ErrcToStr(result.error());
+  EXPECT_TRUE(result->bodyInMemory() == body);
+}
+
+// The receive buffer of a body leaving it as it arrives (chunked, or delivered to a sink) stops growing at 64 KiB.
+TEST(HttpClientRawServerTest, LargeChunkedBodyDoesNotStayInTheReceiveBuffer) {
+  const std::string body = MakeFilePayload(2UL << 20U);
+  std::string response = "HTTP/1.1 200 OK\r\ncontent-type: text/csv\r\ntransfer-encoding: chunked\r\n\r\n";
+  for (std::size_t pos = 0; pos < body.size(); pos += 0x8000UL) {
+    response.append("8000\r\n").append(body, pos, 0x8000UL).append("\r\n");
+  }
+  response.append("0\r\n\r\n");
+  RawServer server([&response](NativeHandle fd, int /*idx*/) {
+    test::RecvHead(fd);
+    SendAll(fd, response);
+  });
+  for (const bool toSink : {false, true}) {
+    HttpClient client;
+    test::CollectingBodySink sink;
+    const std::string url = MakeUrl(server.port());
+    auto result = toSink ? client.get(url, sink) : client.get(url);
+    ASSERT_TRUE(result) << ErrcToStr(result.error());
+    EXPECT_TRUE((toSink ? std::string_view(sink.body) : result->bodyInMemory()) == body) << toSink;
+    if (!toSink) {
+      EXPECT_EQ(result->headerValueOrEmpty(http::ContentType), "text/csv");
+    }
+    EXPECT_LE(HttpClientTest::ResponseBufferCapacity(client), 64UL * 1024UL) << toSink;
+  }
+}
+
+#ifdef AERONET_POSIX
+// Signals received by the thread of the client do not end its wait for the response.
+TEST(HttpClientRawServerTest, SignalsDoNotEndTheWaitForTheResponse) {
+  struct sigaction ignored{};
+  struct sigaction previous{};
+  ignored.sa_handler = [](int) {};
+  ASSERT_EQ(::sigaction(SIGUSR1, &ignored, &previous), 0);
+  const pthread_t clientThread = ::pthread_self();
+  RawServer server([clientThread](NativeHandle fd, int /*idx*/) {
+    test::RecvHead(fd);
+    for (int signalPos = 0; signalPos < 20; ++signalPos) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+      ::pthread_kill(clientThread, SIGUSR1);
+    }
+    SendAll(fd, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok");
+  });
+  HttpClient client;
+  auto result = client.get(MakeUrl(server.port()));
+  EXPECT_EQ(::sigaction(SIGUSR1, &previous, nullptr), 0);
+  ASSERT_TRUE(result) << ErrcToStr(result.error());
+  EXPECT_EQ(result->bodyInMemory(), "ok");
+}
+#endif
+
+#ifdef AERONET_LINUX
+// poll() fails with EINVAL when it is given more descriptors than RLIMIT_NOFILE: the exchange ends, without busy loop.
+TEST(HttpClientRawServerTest, FailedWaitEndsTheExchange) {
+  std::binary_semaphore done{0};
+  RawServer server([&done](NativeHandle fd, int /*idx*/) {
+    test::RecvHead(fd);
+    SendAll(fd, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok");
+    done.acquire();  // the second request is not answered
+  });
+  HttpClient client;
+  const std::string url = MakeUrl(server.port());
+  ASSERT_TRUE(client.get(url));
+  ASSERT_EQ(HttpClientTest::IdleConnections(client), 1U);
+
+  rlimit previous{};
+  ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &previous), 0);
+  const rlimit none{.rlim_cur = 0, .rlim_max = previous.rlim_max};
+  ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &none), 0);
+  const auto start = SteadyClock::now();
+  auto result = client.get(url);
+  EXPECT_EQ(::setrlimit(RLIMIT_NOFILE, &previous), 0);
+  done.release();
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error(), HttpClientErrc::timeout);
+  EXPECT_LT(SteadyClock::now() - start, std::chrono::seconds{10});  // not after requestTimeout
+}
+#endif
 
 // RFC 9112 §6.1 / §6.3: a Transfer-Encoding without final chunked coding, or in an HTTP/1.0 response, delimits the body
 // by the close of the connection, whatever Content-Length says. A chunked body with a Content-Length is de-chunked, but

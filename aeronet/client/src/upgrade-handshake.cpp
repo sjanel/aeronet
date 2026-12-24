@@ -354,47 +354,12 @@ void UpgradeHandshake::fail(HttpClientErrc error) noexcept {
 }
 
 void UpgradeHandshake::run(HttpClient& client, std::string_view extraLines) {
-  // The socket last waited for in the event loop of the client leaves it once replaced, and on every exit (an exception
-  // included), even when closed already: the loop would otherwise take a new socket reusing its number for the
-  // registered one, and WSAPoll (Windows) would keep polling it.
-  class LoopWatch {
-   public:
-    explicit LoopWatch(HttpClient& client) noexcept : _client(client) {}
-
-    LoopWatch(const LoopWatch&) = delete;
-    LoopWatch(LoopWatch&&) = delete;
-    LoopWatch& operator=(const LoopWatch&) = delete;
-    LoopWatch& operator=(LoopWatch&&) = delete;
-
-    ~LoopWatch() { stop(); }
-
-    EventBmp wait(NativeHandle fd, EventBmp interest, SteadyClock::time_point deadline) {
-      _fd = fd;
-      return _client.waitEvents(fd, interest, deadline);
-    }
-
-    void stop() noexcept {
-      if (_fd != kInvalidHandle) {
-        _client.unregisterIfCurrent(_fd);
-        _fd = kInvalidHandle;
-      }
-    }
-
-   private:
-    HttpClient& _client;
-    NativeHandle _fd{kInvalidHandle};
-  };
-
   start(client, extraLines);
   onResolved(client, ResolveTCP(hostToResolve(client), portToResolve(client)));
-  LoopWatch loopWatch(client);
   while (inProgress()) {
-    if (mayReplaceSocket()) {
-      loopWatch.stop();  // a failed connect closed the socket waited for, replaced by the connect to the next address
-    }
-    const EventBmp events = loopWatch.wait(fd(), _interest, _deadline);
+    const EventBmp events = HttpClient::WaitEvents(fd(), _interest, _deadline);
     if (events == 0) {
-      expire();  // or a failure of the event loop, already logged
+      expire();  // or a failure of the wait, already logged
       break;
     }
     advance(client, events);

@@ -4,7 +4,6 @@
 #include <ws2tcpip.h>
 #else
 #include <netdb.h>
-#include <poll.h>
 #include <sys/socket.h>
 #endif
 
@@ -18,6 +17,7 @@
 #include "aeronet/address-space.hpp"
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/decimal-writer.hpp"
+#include "aeronet/event.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/ndigits.hpp"
@@ -45,24 +45,14 @@ ConnectWait WaitForConnectCompletion(NativeHandle fd, std::chrono::steady_clock:
     }
     const int timeoutMs =
         static_cast<int>(std::min<decltype(remainingMs)>(std::numeric_limits<int>::max(), remainingMs));
-#ifdef AERONET_WINDOWS
-    WSAPOLLFD pfd{};
-    pfd.fd = fd;
-    pfd.events = POLLOUT;
-    const int pr = ::WSAPoll(&pfd, 1, timeoutMs);
-#else
-    pollfd pfd{};  // NOLINT(misc-include-cleaner)
-    pfd.fd = fd;
-    pfd.events = POLLOUT;                       // NOLINT(misc-include-cleaner)
-    const int pr = ::poll(&pfd, 1, timeoutMs);  // NOLINT(misc-include-cleaner)
-#endif
-    if (pr < 0) {
+    const int64_t events = PollSocket(fd, EventOut, timeoutMs);
+    if (events < 0) {
       if (LastSystemError() == error::kInterrupted) {
         continue;  // signal interruption: re-arm with the remaining budget
       }
       return ConnectWait::Failed;
     }
-    if (pr == 0) {
+    if (events == 0) {
       return ConnectWait::TimedOut;
     }
     return GetSocketError(fd) == 0 ? ConnectWait::Connected : ConnectWait::Failed;

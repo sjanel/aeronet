@@ -33,6 +33,9 @@
 #include "aeronet/native-handle.hpp"
 #include "aeronet/system-error-message.hpp"
 #include "aeronet/system-error.hpp"
+#ifdef AERONET_WINDOWS
+#include "poll-events.hpp"
+#endif
 
 namespace aeronet {
 
@@ -153,38 +156,6 @@ std::size_t NativeEventSize() { return sizeof(struct kevent); }
 #elifdef AERONET_WINDOWS
 // WSAPoll: EventFd[] output buffer uses sizeof(EventFd) directly.
 std::size_t NativeEventSize() { return sizeof(EventLoop::EventFd); }
-
-short EventBmpToPollEvents(EventBmp bmp) {
-  short ev = 0;
-  if (bmp & EventIn) {
-    ev |= POLLIN;
-  }
-  if (bmp & EventOut) {
-    ev |= POLLOUT;
-  }
-  // EventEt, EventRdHup, EventErr, EventHup are not settable in poll; output-only or unsupported.
-  return ev;
-}
-
-EventBmp PollReventsToEventBmp(short revents) {
-  EventBmp bmp = 0;
-  if (revents & POLLIN) {
-    bmp |= EventIn;
-  }
-  if (revents & POLLOUT) {
-    bmp |= EventOut;
-  }
-  if (revents & POLLERR) {
-    bmp |= EventErr;
-  }
-  if (revents & POLLHUP) {
-    bmp |= EventHup | EventRdHup;
-  }
-  if (revents & POLLNVAL) {
-    bmp |= EventErr;
-  }
-  return bmp;
-}
 #endif
 
 }  // namespace
