@@ -96,9 +96,9 @@ Router& Router::operator=(const Router& other) {
 
 Router::~Router() = default;
 
-Router::RoutingResult::RoutingResult(Handler handler, HandlerKind handlerKind, RedirectSlashMode redirectSlashMode,
-                                     bool methodNotAllowed, const PathHandlerEntry* pPathEntry,
-                                     const PathEntryConfig* pPathConfig, std::span<const PathParamCapture> pathParams,
+Router::RoutingResult::RoutingResult(Handler handler, HandlerKind handlerKind, bool methodNotAllowed,
+                                     const PathHandlerEntry* pPathEntry, const PathEntryConfig* pPathConfig,
+                                     std::span<const PathParamCapture> pathParams,
                                      const CorsPolicy* pCorsPolicy) noexcept
     : _handler(handler),
       _pPathEntry(pPathEntry),
@@ -107,7 +107,6 @@ Router::RoutingResult::RoutingResult(Handler handler, HandlerKind handlerKind, R
       _pCorsPolicy(pCorsPolicy),
       _nbPathParams(static_cast<uint32_t>(pathParams.size())),
       _handlerKind(handlerKind),
-      _redirectSlashMode(redirectSlashMode),
       _methodNotAllowed(methodNotAllowed) {}
 
 void Router::addRequestMiddleware(RequestMiddleware middleware) {
@@ -402,6 +401,45 @@ std::size_t Router::RadixNode::incrementChildPrio(std::size_t pos) {
   return newPos;
 }
 
+Router::RadixNode& Router::insertParamNode(RadixNode& parent, std::string_view segment,
+                                           std::span<const RouteConstraint>& constraints) {
+  RadixNode* pChild = _nodePool.allocateAndConstruct();
+  pChild->nodeType = NodeType::Param;
+  // The raw segment: insertPath() prefix matching and constraint extraction need its intact braces.
+  pChild->path = allocatePath(segment);
+
+  // Alternate the literals and the parameters of the segment
+  while (!segment.empty()) {
+    const std::size_t literalSize = std::min(FindParam(segment), segment.size());
+    if (literalSize != 0) {
+      pChild->paramParts.push_back({.literal = unescapeAndAllocate(segment.substr(0, literalSize))});
+      segment.remove_prefix(literalSize);
+      continue;
+    }
+
+    const std::size_t closePos = FindClosingParamBrace(segment, 0U).closePos;
+    assert(closePos != std::string_view::npos);  // Already validated by ParsePattern
+
+    pChild->paramParts.emplace_back();
+    assert(!constraints.empty());
+    pChild->segmentConstraints.emplace_back(constraints.front().pattern(), _charStorage);
+    constraints = constraints.subspan(1);
+    segment.remove_prefix(closePos + 1U);
+  }
+
+  // Constrained params stay before the unconstrained one, itself before the catch-all.
+  const bool constrained = !pChild->segmentConstraints.front().empty();
+  const auto insertPos = std::ranges::find_if(parent.children.begin() + static_cast<ptrdiff_t>(parent.indices.size()),
+                                              parent.children.end(), [constrained](const RadixNode* pSibling) {
+                                                return pSibling->nodeType == NodeType::CatchAll ||
+                                                       (constrained && pSibling->segmentConstraints.front().empty());
+                                              });
+  parent.children.insert(insertPos, pChild);
+  parent.hasWildChild = true;
+  ++pChild->priority;
+  return *pChild;
+}
+
 Router::RadixNode* Router::insertChild(RadixNode& node, std::string_view path,
                                        std::span<const RouteConstraint> constraints) {
   RadixNode* pNode = &node;
@@ -425,85 +463,7 @@ Router::RadixNode* Router::insertChild(RadixNode& node, std::string_view path,
     const std::size_t segEnd = path.find('/');
     const std::string_view paramSegment = segEnd == std::string_view::npos ? path : path.substr(0, segEnd);
 
-    // Parse the param segment into parts.
-    // Keep raw paramSegment so insertPath() prefix matching and constraint extraction see intact braces.
-    RadixNode* pChild = _nodePool.allocateAndConstruct();
-    pChild->nodeType = NodeType::Param;
-    pChild->path = allocatePath(paramSegment);
-
-    char* currentLiteral = nullptr;
-    std::size_t currentLiteralSize = 0;
-    std::size_t currentLiteralCapacity = 0;
-
-    auto flushLiteral = [&] {
-      if (currentLiteral == nullptr) {
-        return;
-      }
-
-      _charStorage.shrinkLastAllocated(currentLiteral, currentLiteralSize);
-      pChild->paramParts.push_back({.literal = {currentLiteral, currentLiteralSize}});
-      currentLiteral = nullptr;
-      currentLiteralSize = 0;
-      currentLiteralCapacity = 0;
-    };
-
-    auto appendLiteralChar = [&](char ch, std::size_t literalUpperBound) {
-      if (currentLiteral == nullptr) {
-        assert(literalUpperBound > 0);
-        currentLiteralCapacity = literalUpperBound;
-        currentLiteral = _charStorage.allocateAndDefaultConstruct(currentLiteralCapacity);
-      }
-
-      assert(currentLiteralSize < currentLiteralCapacity);
-      currentLiteral[currentLiteralSize] = ch;
-      ++currentLiteralSize;
-    };
-
-    // Parse the segment parts (literal/param alternation)
-    for (std::size_t idx = 0; idx < paramSegment.size();) {
-      // Handle escaped braces
-      if (paramSegment.compare(idx, kEscapedOpenBrace.size(), kEscapedOpenBrace) == 0) {
-        appendLiteralChar('{', paramSegment.size() - idx);
-        idx += kEscapedOpenBrace.size();
-        continue;
-      }
-      if (paramSegment.compare(idx, kEscapedCloseBrace.size(), kEscapedCloseBrace) == 0) {
-        appendLiteralChar('}', paramSegment.size() - idx);
-        idx += kEscapedCloseBrace.size();
-        continue;
-      }
-
-      if (paramSegment[idx] != '{') {
-        // Literal character
-        appendLiteralChar(paramSegment[idx], paramSegment.size() - idx);
-        ++idx;
-        continue;
-      }
-
-      const std::size_t closePos = FindClosingParamBrace(paramSegment, idx).closePos;
-      assert(closePos != std::string_view::npos);  // Already validated by ParsePattern
-
-      flushLiteral();
-      pChild->paramParts.emplace_back();
-      assert(!constraints.empty());
-      pChild->segmentConstraints.emplace_back(constraints.front().pattern(), _charStorage);
-      constraints = constraints.subspan(1);
-      idx = closePos + 1U;
-    }
-
-    flushLiteral();
-
-    // Constrained params stay before the unconstrained one, itself before the catch-all.
-    const bool constrained = !pChild->segmentConstraints.front().empty();
-    const auto insertPos = std::ranges::find_if(pNode->children.begin() + static_cast<ptrdiff_t>(pNode->indices.size()),
-                                                pNode->children.end(), [constrained](const RadixNode* pSibling) {
-                                                  return pSibling->nodeType == NodeType::CatchAll ||
-                                                         (constrained && pSibling->segmentConstraints.front().empty());
-                                                });
-    pNode->children.insert(insertPos, pChild);
-    pNode->hasWildChild = true;
-    pNode = pChild;
-    ++pNode->priority;
+    pNode = &insertParamNode(*pNode, paramSegment, constraints);
 
     // If path doesn't end with the param segment, continue with remaining path
     if (segEnd != std::string_view::npos) {
@@ -534,6 +494,7 @@ void Router::splitRadixEdge(RadixNode& node, std::size_t commonPrefixLen) {
   child.children = std::move(node.children);
   child.handlers = std::move(node.handlers);
   child.pRoute = node.pRoute;
+  child.slashVariants = node.slashVariants;
 
   // Current node becomes the common prefix
   node.children = {&child};
@@ -543,6 +504,7 @@ void Router::splitRadixEdge(RadixNode& node, std::size_t commonPrefixLen) {
   node.hasWildChild = false;
   node.handlers = {};
   node.pRoute = nullptr;
+  node.slashVariants = {};
   node.paramParts.clear();
 }
 
@@ -593,11 +555,7 @@ Router::RadixNode* Router::attachRoute(RadixNode& node, Route&& route, bool path
   if (node.pRoute == nullptr) {
     node.pRoute = _compiledRoutePool.allocateAndConstruct(std::move(route));
   }
-  if (pathHasTrailingSlash) {
-    node.pRoute->hasWithSlashRegistered = true;
-  } else {
-    node.pRoute->hasNoSlashRegistered = true;
-  }
+  node.slashVariants.add(pathHasTrailingSlash);
   return &node;
 }
 
@@ -694,11 +652,6 @@ PathHandlerEntry& Router::setPathInternal(http::MethodBmp methods, std::string_v
 
   ParsedPattern parsed = ParsePattern(path);
   const bool isLiteralOnly = parsed.route.paramNames.empty() && !parsed.route.hasWildcard;
-  if (pathHasTrailingSlash) {
-    parsed.route.hasWithSlashRegistered = true;
-  } else {
-    parsed.route.hasNoSlashRegistered = true;
-  }
 
   // The handlers are built apart and taken last: if anything throws, none of them is reachable.
   PathHandlerEntry staged;
@@ -744,13 +697,7 @@ PathHandlerEntry& Router::setPathInternal(http::MethodBmp methods, std::string_v
       _charStorage.shrinkLastAllocated(literalKey.data(), 0);
     }
     LiteralRouteEntry& literalEntry = _literalRouteEntries[it->second];
-
-    if (pathHasTrailingSlash) {
-      literalEntry.hasWithSlashRegistered = true;
-    } else {
-      literalEntry.hasNoSlashRegistered = true;
-    }
-
+    literalEntry.slashVariants.add(pathHasTrailingSlash);
     pEntry = &literalEntry.handlers;
   } else {
     RadixNode* pNode = insertRoute(path, std::move(parsed), pathHasTrailingSlash);
@@ -822,6 +769,20 @@ bool Router::matchParamParts(std::span<const SegmentPart> parts, std::string_vie
   return true;
 }
 
+AERONET_ALWAYS_INLINE const Router::RadixNode* Router::RadixNode::findStaticChild(
+    std::string_view remainingPath) const noexcept {
+  const char firstChar = remainingPath[0];
+  const auto nbStaticChildren = static_cast<uint32_t>(indices.size());
+  // A plain loop: faster than a call to memchr() for these few characters
+  for (uint32_t childIdx = 0; childIdx < nbStaticChildren; ++childIdx) {
+    if (indices[childIdx] == firstChar) {
+      const RadixNode* pChild = children[childIdx];
+      return remainingPath.starts_with(pChild->path) ? pChild : nullptr;
+    }
+  }
+  return nullptr;
+}
+
 const Router::RadixNode* Router::matchImpl(std::string_view path, bool requestHasTrailingSlash) {
   assert(_pRootNode != nullptr);
 
@@ -850,19 +811,7 @@ const Router::RadixNode* Router::matchChildren(const RadixNode* pNode, std::stri
       return nullptr;
     }
 
-    const RadixNode* pStaticChild = nullptr;
-    const char firstChar = path[0];
-    const auto nbStaticChildren = static_cast<uint32_t>(pNode->indices.size());
-    // A plain loop: faster than a call to memchr() for these few characters
-    for (uint32_t childIdx = 0; childIdx < nbStaticChildren; ++childIdx) {
-      if (pNode->indices[childIdx] == firstChar) {
-        const RadixNode* pChild = pNode->children[childIdx];
-        if (path.starts_with(pChild->path)) {
-          pStaticChild = pChild;
-        }
-        break;
-      }
-    }
+    const RadixNode* pStaticChild = pNode->findStaticChild(path);
 
     if (!pNode->hasWildChild) {
       if (pStaticChild == nullptr) {
@@ -888,7 +837,7 @@ const Router::RadixNode* Router::matchChildren(const RadixNode* pNode, std::stri
     // Then the wildcard children, after the static ones: constrained params, unconstrained param, catch-all.
     const std::string_view segment = path.substr(0, path.find('/'));
     const RadixNode* pLastChild = pNode->children.back();
-    for (uint32_t childIdx = nbStaticChildren;; ++childIdx) {
+    for (auto childIdx = static_cast<uint32_t>(pNode->indices.size());; ++childIdx) {
       const RadixNode* pChild = pNode->children[childIdx];
 
       if (pChild->nodeType == NodeType::CatchAll) {
@@ -917,52 +866,49 @@ const Router::RadixNode* Router::matchChildren(const RadixNode* pNode, std::stri
   }
 }
 
+AERONET_ALWAYS_INLINE const Router::LiteralRouteEntry* Router::findLiteral(std::string_view path) const {
+  if (_literalOnlyRoutes.empty()) {
+    return nullptr;
+  }
+  const auto it = _literalOnlyRoutes.find(path);
+  return it == _literalOnlyRoutes.end() ? nullptr : &_literalRouteEntries[it->second];
+}
+
+AERONET_ALWAYS_INLINE const PathHandlerEntry* Router::resolveSlashVariant(
+    const PathHandlerEntry& handlers, SlashVariants registered, bool pathHasTrailingSlash,
+    RoutingResult::RedirectSlashMode& redirectSlashMode) const {
+  switch (_config.trailingSlashPolicy) {
+    case RouterConfig::TrailingSlashPolicy::Normalize:
+      // None if the registration threw once the route was created.
+      return handlers.hasAnyHandler() ? &handlers : nullptr;
+    case RouterConfig::TrailingSlashPolicy::Redirect:
+      if (!registered.has(pathHasTrailingSlash)) {
+        assert(registered.has(!pathHasTrailingSlash));
+        redirectSlashMode = pathHasTrailingSlash ? RoutingResult::RedirectSlashMode::RemoveSlash
+                                                 : RoutingResult::RedirectSlashMode::AddSlash;
+        return nullptr;
+      }
+      return &handlers;
+    case RouterConfig::TrailingSlashPolicy::Strict:
+      // The variants are different routes: only the one of the path matches.
+      assert(registered.has(pathHasTrailingSlash));
+      return &handlers;
+  }
+  return nullptr;
+}
+
 Router::RoutingResult Router::match(http::Method method, std::string_view path) {
   const bool pathHasTrailingSlash = MayNormalizeHasTrailingSlash(_config.trailingSlashPolicy, path);
 
-  const auto literalIt = _literalOnlyRoutes.empty() ? _literalOnlyRoutes.end() : _literalOnlyRoutes.find(path);
-  if (literalIt != _literalOnlyRoutes.end()) {
-    const auto& literalEntry = _literalRouteEntries[literalIt->second];
-    const PathHandlerEntry* entryPtr = nullptr;
-    auto redirectSlashMode = RoutingResult::RedirectSlashMode::None;
-    switch (_config.trailingSlashPolicy) {
-      case RouterConfig::TrailingSlashPolicy::Strict:
-        // Strict mode keeps slash and no-slash literals under distinct map keys, so a successful
-        // exact lookup must have the matching registration bit set on the found entry.
-        assert(pathHasTrailingSlash ? literalEntry.hasWithSlashRegistered : literalEntry.hasNoSlashRegistered);
-        entryPtr = &literalEntry.handlers;
-        break;
-      case RouterConfig::TrailingSlashPolicy::Normalize:
-        if (literalEntry.handlers.hasAnyHandler()) {
-          entryPtr = &literalEntry.handlers;
-        }
-        break;
-      case RouterConfig::TrailingSlashPolicy::Redirect:
-        if (pathHasTrailingSlash) {
-          if (literalEntry.hasWithSlashRegistered) {
-            entryPtr = &literalEntry.handlers;
-          } else {
-            assert(literalEntry.hasNoSlashRegistered);
-            redirectSlashMode = RoutingResult::RedirectSlashMode::RemoveSlash;
-          }
-        } else {
-          if (literalEntry.hasNoSlashRegistered) {
-            entryPtr = &literalEntry.handlers;
-          } else {
-            assert(literalEntry.hasWithSlashRegistered);
-            redirectSlashMode = RoutingResult::RedirectSlashMode::AddSlash;
-          }
-        }
-        break;
-    }
-
-    if (entryPtr != nullptr) {
-      return makeMatchedResult(method, *entryPtr, redirectSlashMode);
-    }
-    return {{}, RoutingResult::HandlerKind::None, redirectSlashMode, false, nullptr, nullptr, {}, nullptr};
+  const LiteralRouteEntry* pLiteral = findLiteral(path);
+  if (pLiteral == nullptr) {
+    return matchNonLiteral(method, path, pathHasTrailingSlash);
   }
 
-  return matchNonLiteral(method, path, pathHasTrailingSlash);
+  auto redirectSlashMode = RoutingResult::RedirectSlashMode::None;
+  const PathHandlerEntry* pEntry =
+      resolveSlashVariant(pLiteral->handlers, pLiteral->slashVariants, pathHasTrailingSlash, redirectSlashMode);
+  return pEntry == nullptr ? RoutingResult(redirectSlashMode) : makeMatchedResult(method, *pEntry);
 }
 
 Router::RoutingResult Router::matchNonLiteral(http::Method method, std::string_view path, bool pathHasTrailingSlash) {
@@ -973,13 +919,13 @@ Router::RoutingResult Router::matchNonLiteral(http::Method method, std::string_v
   }
 
   auto redirectSlashMode = RoutingResult::RedirectSlashMode::None;
-  const PathHandlerEntry* entryPtr = computePathHandlerEntry(*pMatchedNode, pathHasTrailingSlash, redirectSlashMode);
-  if (entryPtr == nullptr) {
-    return {{}, RoutingResult::HandlerKind::None, redirectSlashMode, false, nullptr, nullptr, {}, nullptr};
+  const PathHandlerEntry* pEntry =
+      resolveSlashVariant(pMatchedNode->handlers, pMatchedNode->slashVariants, pathHasTrailingSlash, redirectSlashMode);
+  if (pEntry == nullptr) {
+    return RoutingResult(redirectSlashMode);
   }
 
   // Build path params from match state
-  std::span<const PathParamCapture> pathParams;
   const Route* pRoute = pMatchedNode->pRoute;
   assert(pRoute != nullptr);
   assert(pRoute->paramNames.nbConcatenatedStrings() == _matchStateBuffer.size());
@@ -988,83 +934,29 @@ Router::RoutingResult Router::matchNonLiteral(http::Method method, std::string_v
   for (auto [paramPos, param] : std::views::enumerate(pRoute->paramNames)) {
     _pathParamCaptureBuffer.emplace_back(param, _matchStateBuffer.data()[paramPos]);
   }
-  pathParams = _pathParamCaptureBuffer;
 
-  return makeMatchedResult(method, *entryPtr, redirectSlashMode, pathParams);
+  return makeMatchedResult(method, *pEntry, _pathParamCaptureBuffer);
 }
 
 http::MethodBmp Router::allowedMethods(std::string_view path) {
   const bool pathHasTrailingSlash = MayNormalizeHasTrailingSlash(_config.trailingSlashPolicy, path);
 
-  const auto literalIt = _literalOnlyRoutes.empty() ? _literalOnlyRoutes.end() : _literalOnlyRoutes.find(path);
-  if (literalIt != _literalOnlyRoutes.end()) {
-    const auto& literalEntry = _literalRouteEntries[literalIt->second];
-    if ((_config.trailingSlashPolicy == RouterConfig::TrailingSlashPolicy::Strict ||
-         _config.trailingSlashPolicy == RouterConfig::TrailingSlashPolicy::Redirect) &&
-        (pathHasTrailingSlash ? !literalEntry.hasWithSlashRegistered : !literalEntry.hasNoSlashRegistered)) {
-      return 0U;
+  const PathHandlerEntry* pEntry;
+  auto redirectSlashMode = RoutingResult::RedirectSlashMode::None;
+  if (const LiteralRouteEntry* pLiteral = findLiteral(path); pLiteral != nullptr) {
+    pEntry = resolveSlashVariant(pLiteral->handlers, pLiteral->slashVariants, pathHasTrailingSlash, redirectSlashMode);
+  } else {
+    const RadixNode* pMatchedNode = _pRootNode == nullptr ? nullptr : matchImpl(path, pathHasTrailingSlash);
+    if (pMatchedNode == nullptr) {
+      return hasDefaultHandler() ? http::kAllMethods : http::MethodBmp{};
     }
-
-    return literalEntry.handlers.handlerMethodBmp();
+    pEntry = resolveSlashVariant(pMatchedNode->handlers, pMatchedNode->slashVariants, pathHasTrailingSlash,
+                                 redirectSlashMode);
   }
-
-  // Radix tree traversal
-  const RadixNode* pMatchedNode = _pRootNode == nullptr ? nullptr : matchImpl(path, pathHasTrailingSlash);
-
-  if (pMatchedNode != nullptr) {
-    return pMatchedNode->handlers.handlerMethodBmp();
-  }
-
-  return hasDefaultHandler() ? http::kAllMethods : http::MethodBmp{};
-}
-
-const PathHandlerEntry* Router::computePathHandlerEntry(const RadixNode& matchedNode, bool pathHasTrailingSlash,
-                                                        RoutingResult::RedirectSlashMode& redirectSlashMode) const {
-  // We have a single handlers entry per node.
-  // The CompiledRoute tracks which slash variants (with/without) were registered.
-  const Route* pRoute = matchedNode.pRoute;
-
-  switch (_config.trailingSlashPolicy) {
-    case RouterConfig::TrailingSlashPolicy::Normalize:
-      // In Normalize mode, both slash variants resolve to the same node.
-      // Always return handlers if present.
-      if (matchedNode.handlers.hasAnyHandler()) {
-        return &matchedNode.handlers;
-      }
-      return nullptr;
-
-    case RouterConfig::TrailingSlashPolicy::Redirect:
-      // In Redirect mode, return handlers if the requested variant was registered.
-      // Otherwise, signal a redirect to the registered variant.
-      // matchImpl only returns route-bearing nodes here; handler sets may still be empty
-      // if registration threw after the route metadata was created.
-      assert(pRoute != nullptr);
-      if (pathHasTrailingSlash) {
-        if (pRoute->hasWithSlashRegistered) {
-          return &matchedNode.handlers;
-        }
-        assert(pRoute->hasNoSlashRegistered);
-        redirectSlashMode = RoutingResult::RedirectSlashMode::RemoveSlash;
-      } else {
-        if (pRoute->hasNoSlashRegistered) {
-          return &matchedNode.handlers;
-        }
-        assert(pRoute->hasWithSlashRegistered);
-        redirectSlashMode = RoutingResult::RedirectSlashMode::AddSlash;
-      }
-      break;
-    default:
-      // In Strict mode matchImpl only returns route-bearing nodes for the requested slash variant.
-      assert(_config.trailingSlashPolicy == RouterConfig::TrailingSlashPolicy::Strict);
-      assert(pRoute != nullptr);
-      assert(pathHasTrailingSlash ? pRoute->hasWithSlashRegistered : pRoute->hasNoSlashRegistered);
-      return &matchedNode.handlers;
-  }
-  return nullptr;
+  return pEntry == nullptr ? http::MethodBmp{} : pEntry->handlerMethodBmp();
 }
 
 Router::RoutingResult Router::makeMatchedResult(http::Method method, const PathHandlerEntry& entry,
-                                                RoutingResult::RedirectSlashMode redirectSlashMode,
                                                 std::span<const PathParamCapture> pathParams) const {
   auto methodIdx = MethodToIdx(method);
 
@@ -1119,8 +1011,7 @@ Router::RoutingResult Router::makeMatchedResult(http::Method method, const PathH
     pCorsPolicy = &_config.defaultCorsPolicy;
   }
 
-  return {handler, handlerKind,         redirectSlashMode, methodNotAllowed,
-          &entry,  &entry.pathConfig(), pathParams,        pCorsPolicy};
+  return {handler, handlerKind, methodNotAllowed, &entry, &entry.pathConfig(), pathParams, pCorsPolicy};
 }
 
 Router::RoutingResult Router::makeDefaultResult() const {
@@ -1138,8 +1029,7 @@ Router::RoutingResult Router::makeDefaultResult() const {
     handler.request = &_handler;
     handlerKind = RoutingResult::HandlerKind::Request;
   }
-  return {handler, handlerKind, RoutingResult::RedirectSlashMode::None, false, nullptr, &_defaultPathConfig,
-          {},      nullptr};
+  return {handler, handlerKind, false, nullptr, &_defaultPathConfig, {}, nullptr};
 }
 
 // ============================================================================
@@ -1175,6 +1065,7 @@ void Router::cloneNodesFrom(const Router& other) {
     dst->priority = src->priority;
     dst->nodeType = src->nodeType;
     dst->hasWildChild = src->hasWildChild;
+    dst->slashVariants = src->slashVariants;
     dst->handlers = src->handlers;
     dst->path = src->path.empty() ? std::string_view{} : allocatePath(src->path);
     dst->indices = allocateIndices(std::string_view(src->indices.data(), src->indices.size()));
@@ -1363,10 +1254,10 @@ void Router::printNode(std::ostream& os, const RadixNode& node, int depth) const
 
   if (node.pRoute != nullptr) {
     os << "  [ROUTE";
-    if (node.pRoute->hasNoSlashRegistered) {
+    if (node.slashVariants.has(false)) {
       os << " no-slash";
     }
-    if (node.pRoute->hasWithSlashRegistered) {
+    if (node.slashVariants.has(true)) {
       os << " with-slash";
     }
     if (node.pRoute->hasWildcard) {

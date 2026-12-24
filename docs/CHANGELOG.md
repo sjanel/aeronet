@@ -100,6 +100,9 @@ All notable changes to aeronet are documented in this file.
 - **JWT: assigning over an RSA, EC or Ed25519 `JwtKey` no longer leaks the previous key**, when an application rotates a key held in a member for instance.
 - **JWT: a `JwtKey` overwrites its copy of an HMAC secret before releasing it**: the secret stayed readable in freed memory. See [Security posture](modules/jwt.md#security-posture).
 - **A `close()` interrupted by a signal is no longer retried**: Linux and macOS release the file descriptor before reporting `EINTR`, so the second `close()` could close the connection or the file that another thread had just opened. This mostly concerns files on network filesystems such as NFS.
+- **A long path segment can no longer crash or block the server through a route constraint**: `std::regex`, used for the groups, alternations and anchors, overflowed the stack (from about 300 characters with the 128 KiB stacks of musl), and several repetitions of the same characters (`[a-z]+[a-z0-9]*[a-z]+`) blocked an event loop for seconds. Constraints with back-references now only match values of at most 128 bytes with libstdc++. See [Path patterns](guides/routing.md#path-patterns).
+- **Route constraints match the same values as `std::regex`**: lazy quantifiers (`\d+?`), escapes (`\t`, `\x41`, `\b`), and `\D`, `\W`, `\S` or `[:alpha:]` in a character class were taken for literal characters, `\s` missed `\f` and `\v`, and an invalid range (`[z-a]`) or quantifier (`a{3,2}`) was accepted instead of throwing `std::regex_error`. See [Path patterns](guides/routing.md#path-patterns).
+- **`Router::allowedMethods()` returns no method for the trailing slash variant that the `Redirect` policy redirects** for a route with parameters too, as for the others: a `TRACE` request to it was answered with the methods of the other variant in its `Allow` header.
 
 Found by the new fuzz tests, and by a review of their fixes.
 
@@ -144,6 +147,7 @@ Found by the new fuzz tests, and by a review of their fixes.
 - **Query strings are decoded in linear time**: many percent-encoded parameters took quadratic time. 1.3 to 1.5 times faster for a few escaped parameters, 5 to 6 times for 256. See [Query parameters](guides/requests.md#query-parameters).
 - **HTTP/1.1 request heads take about 30% less CPU time to parse** with the headers of a browser or an API client, 37% with a long target.
 - **`makeResponse()` reuses the buffer of a sent HTTP/1.1 response** instead of allocating: about 10% less CPU time in user space for a response built header by header, no measurable change for a tiny one.
+- **Route constraints made of characters and classes (`[0-9]+`, `[a-z0-9-]{3,32}`) match about twice as fast**, and 20 times with `^` and `$` around them, no longer matched by `std::regex`. Those with groups or alternations take about 0.2 µs more, the price of a bounded time and stack.
 - **HTTP/1.1 streamed responses are written from the data of the handler**, without copying it first: 17% more requests per second (loopback) with writes of 256 KiB, up to 4% with smaller ones. See [How it works](guides/streaming-responses.md#how-it-works).
 - **HTTP client: HTTP/2 requests with a body take less CPU**: about 25% less for bodies of 100 B to 4 KB, and for 1 MiB more than 40% less in cleartext and 20% over TLS (loopback). The headers, body and trailers are written together, and a body in memory is sent without copy. The responses are received with fewer copies and allocations: a single one for a small response. See [HTTP/2](modules/http-client.md#http2).
 

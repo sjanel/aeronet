@@ -34,6 +34,7 @@
 #include "aeronet/transport-result.hpp"
 #include "aeronet/transport.hpp"
 #include "aeronet/upgraded-connection.hpp"
+#include "buffered-body.hpp"
 #include "http1-response-parser.hpp"
 #include "proxy-tunnel.hpp"
 #include "request-head-lines.hpp"
@@ -49,13 +50,6 @@
 #endif
 
 namespace aeronet::internal {
-
-namespace {
-
-// Read size of the answer of a proxy, a few hundred bytes.
-constexpr std::size_t kProxyReadChunk = 512;
-
-}  // namespace
 
 void UpgradeHandshake::CheckRequest(const HttpRequest& request) {
   if (request.hasBodyFile() || request.trailersSize() != 0) {
@@ -283,27 +277,19 @@ bool UpgradeHandshake::writeOut(HttpClient& client, std::size_t end, HttpClientE
 }
 
 bool UpgradeHandshake::readProxyResponse() {
-  for (;;) {
-    switch (CheckProxyTunnelResponse(_in).status) {
-      case ProxyTunnelStatus::Open:
-        _in.clear();
-        return true;
-      case ProxyTunnelStatus::Refused:
-        fail(HttpClientErrc::proxyError);
-        return false;
-      default:
-        break;
-    }
-    const TransportResult res = ReadAppend(_transport, _in, kProxyReadChunk);
-    if (res.bytesProcessed != 0) {
-      continue;
-    }
-    if (res.want != TransportHint::ReadReady && res.want != TransportHint::WriteReady) {
-      fail(HttpClientErrc::proxyError);  // the proxy closed the connection before answering
+  const ProxyTunnelResponse response = ReadProxyTunnelResponse(_transport, _in);
+  switch (response.status) {
+    case ProxyTunnelStatus::Open:
+      // Dropped with the bytes following it, if any: the server does not speak first, they would be taken for its
+      // response.
+      _in.clear();
+      return true;
+    case ProxyTunnelStatus::Refused:
+      fail(HttpClientErrc::proxyError);
       return false;
-    }
-    _interest = InterestFor(res.want);
-    return false;
+    default:
+      _interest = InterestFor(response.want);
+      return false;
   }
 }
 
@@ -313,7 +299,7 @@ void UpgradeHandshake::readResponse(HttpClient& client) {
     const TransportResult res = ReadAppend(_transport, _in, config.minReadChunkBytes);
     InputEnd inputEnd = InputEnd::None;
     if (res.bytesProcessed == 0) {
-      if (res.want == TransportHint::ReadReady || res.want == TransportHint::WriteReady) {
+      if (WouldBlock(res.want)) {
         // TLS may have to write before it reads again.
         _interest = InterestFor(res.want);
         return;
@@ -324,37 +310,18 @@ void UpgradeHandshake::readResponse(HttpClient& client) {
       exchangeProgressed(client);
     }
     // Set for each parse: the client may have moved since the previous one. A body is decoded whole, when complete.
-    if (config.decompression.enable) {
-      _parser.setDecodeContext({
-          .pState = &client._codec.decompressionState,
-          .pConfig = &config.decompression,
-          .pOut = &client._codec.decompressOut,
-          .pTmp = &client._codec.decompressTmp,
-      });
+    _parser.setDecodeContext(MakeDecodeContext(client._codec, config.decompression));
+    auto status = _parser.parse(_in, inputEnd == InputEnd::Closed, _response, config.maxResponseBytes);
+    if (status == Http1ResponseParser::Status::NeedMore) {
+      if (inputEnd == InputEnd::None) {
+        continue;
+      }
+      assert(inputEnd == InputEnd::Failed);  // once eof is set, the parser always resolves to a final status
+      status = Http1ResponseParser::Status::Truncated;
     }
-    switch (_parser.parse(_in, inputEnd == InputEnd::Closed, _response, config.maxResponseBytes)) {
-      case Http1ResponseParser::Status::NeedMore:
-        if (inputEnd == InputEnd::None) {
-          continue;
-        }
-        assert(inputEnd == InputEnd::Failed);  // once eof is set, the parser always resolves to a final status
-        [[fallthrough]];
-      case Http1ResponseParser::Status::Truncated:
-        log::error("Upgrade handshake: {} closed the connection before the end of the response", _request.originKey());
-        fail(HttpClientErrc::connectionClosed);
-        return;
-      case Http1ResponseParser::Status::Complete:
-        break;
-      case Http1ResponseParser::Status::TooLarge:
-        log::error("Upgrade handshake: response of {} exceeds maxResponseBytes ({}) or the decompression limits",
-                   _request.originKey(), config.maxResponseBytes);
-        fail(HttpClientErrc::responseTooLarge);
-        return;
-      default:
-        // HeadComplete and BodyPiece are only returned to a streaming caller.
-        log::error("Upgrade handshake: malformed response from {}", _request.originKey());
-        fail(HttpClientErrc::malformedResponse);
-        return;
+    if (status != Http1ResponseParser::Status::Complete) {
+      fail(Http1ResponseParser::LogFailure(status, "Upgrade handshake", _request.originKey(), config.maxResponseBytes));
+      return;
     }
     if (config.cookies.enabled()) {
       // A refusal sets its cookies too.

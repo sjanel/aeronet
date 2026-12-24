@@ -1847,6 +1847,28 @@ TEST_F(HttpClientE2ETest, IdleSweepDropsExpiredConnectionsOfOtherOrigins) {
   EXPECT_EQ(HttpClientTest::IdleConnections(client), 2U);
 }
 
+// The connections and the cached responses move with the client, which replaces those of an assigned one.
+TEST_F(HttpClientE2ETest, MovedClientKeepsItsConnectionsAndCache) {
+  const auto config = HttpClientConfig{}.withCache(std::chrono::minutes{1});
+  test::TestServer server2 = CreateSecondOrigin();
+
+  HttpClient client(config);
+  EXPECT_EQ(client.get(Url("/hello")).value().bodyInMemory(), "world");
+  HttpClient moved(std::move(client));
+  EXPECT_EQ(HttpClientTest::IdleConnections(moved), 1U);
+  EXPECT_EQ(HttpClientTest::CacheEntries(moved), 1U);
+
+  HttpClient assigned(config);
+  EXPECT_EQ(assigned.get(Url("/hello")).value().bodyInMemory(), "world");
+  EXPECT_EQ(assigned.get(SecondOriginUrl(server2)).value().bodyInMemory(), "planet");
+  assigned = std::move(moved);
+  EXPECT_EQ(HttpClientTest::IdleConnections(assigned), 1U);
+  EXPECT_EQ(HttpClientTest::CacheEntries(assigned), 1U);
+  assigned.clearResponseCache();
+  EXPECT_EQ(assigned.get(Url("/hello")).value().bodyInMemory(), "world");
+  EXPECT_EQ(HttpClientTest::IdleConnections(assigned), 1U);
+}
+
 // Without idle expiry, there is no automatic sweep and releaseUnusedMemory() keeps every pooled connection.
 TEST_F(HttpClientE2ETest, ReleaseUnusedMemoryWithoutExpiryKeepsPooledConnections) {
   test::TestServer server2 = CreateSecondOrigin();
@@ -2001,6 +2023,18 @@ TEST_F(HttpClientCacheE2ETest, RedirectedRequestIsCachedUnderItsOwnKey) {
   // The target of the redirects has no entry of its own.
   EXPECT_EQ(client.get(Url("/a")).value().bodyInMemory(), "a");
   EXPECT_EQ(_aHits.load(), 3);
+}
+
+// Same when the key is a copy of the request, here with the cookies of the jar.
+TEST_F(HttpClientCacheE2ETest, RedirectedRequestWithCookiesIsCachedUnderItsOwnKey) {
+  HttpClient client(HttpClientConfig{}.withCache(std::chrono::seconds{30}).withCookies());
+  ASSERT_TRUE(client.cookieJar().setCookie(Url("/"), "id=1"));
+  for (int idx = 0; idx < 2; ++idx) {
+    EXPECT_EQ(client.get(Url("/to-a")).value().bodyInMemory(), "a");
+  }
+  EXPECT_EQ(_redirectHits.load(), 1);
+  EXPECT_EQ(_aHits.load(), 1);
+  EXPECT_EQ(HttpClientTest::CacheEntries(client), 1U);
 }
 
 TEST_F(HttpClientCacheE2ETest, RefetchesAfterTtlExpiry) {
@@ -3107,6 +3141,25 @@ TEST_F(HttpClientProxyTlsE2ETest, ProxyDropsConnectReturnsProxyError) {
   const auto result = client.get(secureUrl());
   ASSERT_FALSE(result);
   EXPECT_EQ(result.error(), HttpClientErrc::proxyError);
+}
+
+TEST_F(HttpClientProxyTlsE2ETest, ProxyNotAnsweringConnectTimesOut) {
+  std::atomic<bool> done{false};
+  test::RawServer proxy([&done](NativeHandle fd, int /*connIndex*/) {
+    test::RecvHead(fd);
+    while (!done.load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    }
+  });
+  HttpClientConfig cfg;
+  cfg.connectTimeout = std::chrono::milliseconds{50};
+  cfg.withProxy(ProxyUrl(proxy.port()));
+  HttpClient client(cfg);
+
+  const auto result = client.get(secureUrl());
+  done.store(true);
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error(), HttpClientErrc::timeout);
 }
 
 // A proxy that returns a malformed status line (no status code to parse) is rejected as proxyError.

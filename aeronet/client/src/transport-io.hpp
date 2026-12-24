@@ -20,6 +20,11 @@ constexpr InputEnd InputEndOf(TransportHint want) noexcept {
   return want == TransportHint::None ? InputEnd::Closed : InputEnd::Failed;
 }
 
+// Whether a transport operation that returned `want` can be retried once the socket is ready.
+constexpr bool WouldBlock(TransportHint want) noexcept {
+  return want == TransportHint::ReadReady || want == TransportHint::WriteReady;
+}
+
 // The events to wait for before retrying a transport operation that returned `want`: readability for ReadReady,
 // writability otherwise.
 constexpr EventBmp InterestFor(TransportHint want) noexcept {

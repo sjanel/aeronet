@@ -1914,6 +1914,33 @@ TEST_F(RouterTest, AllowedMethodsFastPathHonorsRedirectPolicy) {
   EXPECT_TRUE(http::IsMethodIdxSet(bmp, MethodToIdx(http::Method::POST)));
 }
 
+// Like the literal routes, and match(), which redirects to the registered variant.
+TEST_F(RouterTest, AllowedMethodsOfAPatternReturnsZeroForRedirectSlashMismatch) {
+  cfg.withTrailingSlashPolicy(RouterConfig::TrailingSlashPolicy::Redirect);
+  router = Router(cfg);
+  router.setPath(http::Method::GET, "/items/{id}", OkHandler);
+  router.setPath(http::Method::POST, "/users/{id}/", CreatedHandler);
+
+  // The variants follow the routes of a node being split, and of a copied router.
+  router.setPath(http::Method::GET, "/items/{id}/details", OkHandler);
+  router.setPath(http::Method::GET, "/it/{id}", OkHandler);
+  Router copy(router);
+  for (Router* pRouter : {&router, &copy}) {
+    EXPECT_EQ(pRouter->allowedMethods("/items/42"), static_cast<http::MethodBmp>(http::Method::GET));
+    EXPECT_EQ(pRouter->allowedMethods("/items/42/"), 0U);
+    EXPECT_EQ(pRouter->match(http::Method::GET, "/items/42/").redirectSlashMode(),
+              Router::RoutingResult::RedirectSlashMode::RemoveSlash);
+    EXPECT_EQ(pRouter->allowedMethods("/users/42/"), static_cast<http::MethodBmp>(http::Method::POST));
+    EXPECT_EQ(pRouter->allowedMethods("/users/42"), 0U);
+    EXPECT_EQ(pRouter->match(http::Method::POST, "/users/42").redirectSlashMode(),
+              Router::RoutingResult::RedirectSlashMode::AddSlash);
+  }
+
+  router.setPath(http::Method::PUT, "/items/{id}/", OkHandler);
+  EXPECT_EQ(router.allowedMethods("/items/42"), http::Method::GET | http::Method::PUT);
+  EXPECT_EQ(router.allowedMethods("/items/42/"), http::Method::GET | http::Method::PUT);
+}
+
 TEST_F(RouterTest, AllowedMethodsDoesNotSynthesizeHeadFromGet) {
   router.setPath(http::Method::GET, "/head-from-get", OkHandler);
 

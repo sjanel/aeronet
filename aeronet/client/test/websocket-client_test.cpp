@@ -628,6 +628,27 @@ TEST_F(WebSocketClientTest, MovedClientKeepsItsConnections) {
   EXPECT_EQ(assigned.httpClient().config().connectTimeout, HttpClientConfig{}.connectTimeout);
 }
 
+TEST_F(WebSocketClientTest, MoveAssignmentClosesTheConnectionsOfTheAssignedClient) {
+  WebSocketClient client(PlainConfig());
+  Events replacedEvents;
+  ASSERT_TRUE(client.connect(url("/echo"), kRecording, &replacedEvents));
+  const uint64_t replacedId = client.connect(url("/echo"), kRecording, &replacedEvents).pConnection->id();
+
+  WebSocketClient source(PlainConfig());
+  Events events;
+  WebSocketConnectResult result = source.connect(url("/echo"), kRecording, &events);
+  ASSERT_TRUE(result);
+  client = std::move(source);
+  EXPECT_EQ(client.nbConnections(), 1U);
+  EXPECT_EQ(client.findConnection(replacedId), nullptr);
+  EXPECT_EQ(replacedEvents.nbClose, 0);
+  EXPECT_TRUE(result.pConnection->sendText("after move"));
+  ASSERT_TRUE(PollUntil(client, [&events] { return !events.messages.empty(); }));
+
+  // The ids go on from those of the source.
+  EXPECT_GT(client.connect(url("/echo"), kRecording, &events).pConnection->id(), result.pConnection->id());
+}
+
 TEST_F(WebSocketClientTest, ClientWithoutConnectionWaitsTheTimeout) {
   WebSocketClient client;
   const auto before = std::chrono::steady_clock::now();

@@ -2,12 +2,13 @@
 
 #include <string_view>
 
+#include "aeronet/decompression-config.hpp"
+#include "aeronet/http-client-codec.hpp"
 #include "aeronet/http-client-error.hpp"
 #include "aeronet/raw-chars.hpp"
 
 namespace aeronet {
 
-struct DecompressionConfig;
 struct DecompressionState;
 class HttpResponse;
 
@@ -26,6 +27,20 @@ struct BodyDecodeContext {
   RawChars* pOut{nullptr};  // receives the decoded body
   RawChars* pTmp{nullptr};  // scratch of the stacked codings
 };
+
+// The decoders of `codec` with the limits of `config`, or none (null state) when the decompression is disabled.
+[[nodiscard]] inline BodyDecodeContext MakeDecodeContext(HttpClientCodec& codec,
+                                                         const DecompressionConfig& config) noexcept {
+  if (!config.enable) {
+    return {};
+  }
+  return {
+      .pState = &codec.decompressionState,
+      .pConfig = &config,
+      .pOut = &codec.decompressOut,
+      .pTmp = &codec.decompressTmp,
+  };
+}
 
 // Decodes `body` when `head` has a Content-Encoding, which is replaced by the x-aeronet-original-* headers (see
 // HttpCodec::RecordOriginalEncoding()). An empty body, or one with identity codings only, has nothing to decode: it is

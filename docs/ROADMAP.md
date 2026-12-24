@@ -168,15 +168,6 @@ Known limit of the existing `FaultInjectingTransport` tests: a simulated read `E
 
 Goals: reduce duplicated code, split oversized multi-responsibility functions, and simplify tangled control flow without regressing hot-path performance. Keep zero-copy / single-allocation `RawChars` appends, SIMD kernels, tight wire parsers and flat switch tables intact; prefer outlining cold paths (`AERONET_NOINLINE`), compile-time templates / CRTP, and `inline` / `static` helpers. Respect module boundaries and compile-time feature flags.
 
-### Medium priority
-
-| Module | Target | Debt and performance-safe fix |
-| --- | --- | --- |
-| `http` | `router.cpp`, `route-constraint.cpp` | Split cold `insertChild()` (138 LOC); share `AERONET_ALWAYS_INLINE` trailing-slash resolver; apply CFG-preserving guard inversions in `matchImpl()` (depth 7 -> 3); collapse 20-LOC duplicated greedy loop + 2 `goto`s in `FastPattern::matches()`. |
-| `client` | `http-client.cpp`, `websocket-client.cpp`, `http11-connection.cpp`, `upgrade-handshake.cpp`, `http2-connection.cpp` | Extract `executeAttempt()` and cold `applyRedirect()`; group trivially-movable fields into a sub-struct to eliminate hand-maintained ~20-member move ops; invert `bytesProcessed > 0` in `exchangeForHttp11()` and share `MakeDecodeContext()`/`MapParserError()`/`StepProxyTunnelRead()`; early-return trailers in `Http2ClientEngine::onHeadersDecoded()`. |
-| `http2` | `http2-stream.cpp`, `hpack.cpp`, `http2-connection.cpp` | Deduplicate `onSend/RecvHeaders/Data` (~65 LOC) and send/recv window helpers (fixes missing `increment != 0` assert on recv); extract `storePseudoHeader()` from `HpackDecoder::storeHeader()` (90 LOC); outline discarded-frame credit replenishment in `handleDataFrame()` (86 LOC, 4x manual calls). |
-| `websocket` | `websocket-endpoint.hpp`, `websocket-deflate.cpp`, `websocket-handler.cpp` | Forward 3 `WebSocketEndpoint` builders to `WithFullConfig` (collapses 4 closure types to 1); share `AppendDeflateParams()`; simplify `handleControlFrame()` close state machine (`CloseReceived` transient hack) and delete dead write-only `_closeCode` (saves 2 bytes/handler). |
-
 ### Low priority
 
 - **Cross-module**: share `http::ConnectionOptions` + `ScanConnectionTokens` in `objects` (`http1-response-parser.cpp` / `http-request-view.cpp`); add a precomputed-digits `WriteContentTypeContentLengthDoubleCRLF` overload and `WriteConcatenatedHeadersTail` (`http-request.cpp` / `http-response.cpp` / `http-message.cpp` / `header-write.hpp`); add `FindHeaderParameter()` in `objects/header-value-parameters.hpp` and `aeronet::isalpha()` in `tech/cctype.hpp`.

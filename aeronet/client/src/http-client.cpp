@@ -76,6 +76,33 @@
 
 namespace aeronet {
 
+namespace internal {
+
+// The state of the redirect chain of a request for the cookies: whether it reached another site, or another origin,
+// than that of the document of a subresource (see PageRequestContext), or than the first URL of a navigation.
+struct CookieChain {
+  // The cookies that the next exchange of 'req' sends and stores.
+  [[nodiscard]] CookieSiteContext context(const HttpRequest& req) const noexcept {
+    if (credentials == RequestCredentials::Omit || (credentials == RequestCredentials::SameOrigin && crossOrigin)) {
+      return CookieSiteContext::Omitted;
+    }
+    if (!crossSite) {
+      return CookieSiteContext::SameSite;
+    }
+    if (subresource) {
+      return CookieSiteContext::CrossSiteSubresource;
+    }
+    return http::IsSafe(req.method()) ? CookieSiteContext::CrossSiteSafe : CookieSiteContext::CrossSiteUnsafe;
+  }
+
+  RequestCredentials credentials{RequestCredentials::Include};
+  bool subresource{false};
+  bool crossSite{false};
+  bool crossOrigin{false};
+};
+
+}  // namespace internal
+
 namespace {
 
 // Fixed, short poll interval so the synchronous driver re-checks its deadlines promptly, unless a timeout is
@@ -146,34 +173,10 @@ bool CleartextSpeaksHttp2([[maybe_unused]] const HttpClientConfig& config) noexc
 #endif
 }
 
-// The state of the redirect chain of a request for the cookies: whether it reached another site, or another origin,
-// than that of the document of a subresource (see PageRequestContext), or than the first URL of a navigation.
-struct CookieChain {
-  // The cookies that the next exchange of 'req' sends and stores.
-  [[nodiscard]] internal::CookieSiteContext context(const HttpRequest& req) const noexcept {
-    if (credentials == RequestCredentials::Omit || (credentials == RequestCredentials::SameOrigin && crossOrigin)) {
-      return internal::CookieSiteContext::Omitted;
-    }
-    if (!crossSite) {
-      return internal::CookieSiteContext::SameSite;
-    }
-    if (subresource) {
-      return internal::CookieSiteContext::CrossSiteSubresource;
-    }
-    return http::IsSafe(req.method()) ? internal::CookieSiteContext::CrossSiteSafe
-                                      : internal::CookieSiteContext::CrossSiteUnsafe;
-  }
-
-  RequestCredentials credentials{RequestCredentials::Include};
-  bool subresource{false};
-  bool crossSite{false};
-  bool crossOrigin{false};
-};
-
 // The cookie chain of the first exchange of 'req', made in the context 'pPage' (null for a navigation), after the
 // redirects of a continued chain.
-CookieChain FirstCookieChain(const HttpRequest& req, const PageRequestContext* pPage) {
-  CookieChain chain;
+internal::CookieChain FirstCookieChain(const HttpRequest& req, const PageRequestContext* pPage) {
+  internal::CookieChain chain;
   if (pPage == nullptr) {
     return chain;
   }
@@ -208,8 +211,13 @@ class FlushTelemetryOnExit {
 
 }  // namespace
 
-HttpClient::HttpClient()
-    : _loop(CreatePollTimeoutPolicy(_config)), _codec(_config.requestCompression.codec), _telemetry(_config.telemetry) {
+internal::HttpClientMembers::HttpClientMembers(HttpClientConfig config)
+    : _config(std::move(config)),
+      _loop(CreatePollTimeoutPolicy(_config)),
+      _codec(_config.requestCompression.codec),
+      _telemetry(_config.telemetry) {}
+
+HttpClient::HttpClient() : HttpClientMembers(HttpClientConfig{}) {
 #ifndef NDEBUG
   _config.validate();  // default constructed HttpClientConfig should never throw on validate.
 #endif
@@ -220,11 +228,7 @@ HttpClient::HttpClient()
   _proxyPort = proxyRes.port;
 }
 
-HttpClient::HttpClient(HttpClientConfig config)
-    : _config(std::move(config)),
-      _loop(CreatePollTimeoutPolicy(_config)),
-      _codec(_config.requestCompression.codec),
-      _telemetry(_config.telemetry) {
+HttpClient::HttpClient(HttpClientConfig config) : HttpClientMembers(std::move(config)) {
   // Fail fast on inconsistent configuration (mirrors the server's validate-on-construct policy): timeouts,
   // HTTP version selection (Http2 requires a build with AERONET_ENABLE_HTTP2) and HTTP/2 settings.
   _config.validate();
@@ -240,65 +244,14 @@ HttpClient::HttpClient(HttpClientConfig config)
   _proxyPort = proxyRes.port;
 }
 
-// Not defaulted: the compression state points into _config, whose address changes with the move.
-HttpClient::HttpClient(HttpClient&& rhs) noexcept
-    : _config(std::move(rhs._config)),
-      _loop(std::move(rhs._loop)),
-      _loopFd(rhs._loopFd),
-      _cachePruneCounter(rhs._cachePruneCounter),
-      _loopInterest(rhs._loopInterest),
-      _proxyPort(rhs._proxyPort),
-      _jitterState(rhs._jitterState),
-      _nextIdleSweep(rhs._nextIdleSweep),
-      _idle(std::move(rhs._idle)),
-      _cache(std::move(rhs._cache)),
-      _cacheKeyScratch(std::move(rhs._cacheKeyScratch)),
-      _cookieJar(std::move(rhs._cookieJar)),
-      _reqBodyScratch(std::move(rhs._reqBodyScratch)),
-      _responseBuffer(std::move(rhs._responseBuffer)),
-// _streamer only holds state during a request: default-constructed.
-#ifdef AERONET_ENABLE_HTTP2
-      _outputFragmentsScratch(std::move(rhs._outputFragmentsScratch)),
-#endif
-      // Still valid: it views the heap storage of the config strings, which the config move transfers.
-      _proxyHost(rhs._proxyHost),
-      _codec(std::move(rhs._codec)),
-#ifdef AERONET_ENABLE_OPENSSL
-      _tls(std::move(rhs._tls)),
-#endif
-      _telemetry(std::move(rhs._telemetry)) {
-  _codec.compressionState.pCompressionConfig = &_config.requestCompression.codec;
-}
+HttpClient::HttpClient(HttpClient&& rhs) noexcept : HttpClientMembers(std::move(rhs)) { bindCompressionConfig(); }
 
 HttpClient::HttpClient(const HttpClient& rhs) : HttpClient(rhs._config) {}
 
 HttpClient& HttpClient::operator=(HttpClient&& rhs) noexcept {
   if (&rhs != this) [[likely]] {
-    _config = std::move(rhs._config);
-    _loop = std::move(rhs._loop);
-    _loopFd = rhs._loopFd;
-    _cachePruneCounter = rhs._cachePruneCounter;
-    _loopInterest = rhs._loopInterest;
-    _proxyPort = rhs._proxyPort;
-    _jitterState = rhs._jitterState;
-    _nextIdleSweep = rhs._nextIdleSweep;
-    _idle = std::move(rhs._idle);
-    _cache = std::move(rhs._cache);
-    _cacheKeyScratch = std::move(rhs._cacheKeyScratch);
-    _cookieJar = std::move(rhs._cookieJar);
-    _reqBodyScratch = std::move(rhs._reqBodyScratch);
-    _responseBuffer = std::move(rhs._responseBuffer);
-    _streamer = internal::ResponseStreamer{};  // only holds state during a request
-#ifdef AERONET_ENABLE_HTTP2
-    _outputFragmentsScratch = std::move(rhs._outputFragmentsScratch);
-#endif
-    _proxyHost = rhs._proxyHost;
-    _codec = std::move(rhs._codec);
-#ifdef AERONET_ENABLE_OPENSSL
-    _tls = std::move(rhs._tls);
-#endif
-    _telemetry = std::move(rhs._telemetry);
-    _codec.compressionState.pCompressionConfig = &_config.requestCompression.codec;
+    HttpClientMembers::operator=(std::move(rhs));
+    bindCompressionConfig();
   }
   return *this;
 }
@@ -470,9 +423,9 @@ void HttpClient::releaseUnusedMemory() {
 #endif
 }
 
-HttpClient::ActiveConnection::~ActiveConnection() { internal::SendCloseNotify(transport); }
+internal::HttpClientMembers::ActiveConnection::~ActiveConnection() { internal::SendCloseNotify(transport); }
 
-void HttpClient::ActiveConnection::reset() noexcept {
+void internal::HttpClientMembers::ActiveConnection::reset() noexcept {
   internal::SendCloseNotify(transport);
   transport.reset();
   idleSince = {};
@@ -629,12 +582,10 @@ HttpClientErrc HttpClient::establishProxyTunnel(Transport& transport, NativeHand
     }
   }
 
-  // Read the proxy response up to the end-of-headers marker.
-  static constexpr std::size_t kReadChunk = 512;
   RawChars& respBuffer = _responseBuffer;
   respBuffer.clear();
   for (;;) {
-    const internal::ProxyTunnelResponse response = internal::CheckProxyTunnelResponse(respBuffer);
+    const internal::ProxyTunnelResponse response = internal::ReadProxyTunnelResponse(transport, respBuffer);
     switch (response.status) {
       case internal::ProxyTunnelStatus::Open:
         // Only the bytes received after the responses stay: the origin speaking first (see connectNew()).
@@ -643,18 +594,10 @@ HttpClientErrc HttpClient::establishProxyTunnel(Transport& transport, NativeHand
       case internal::ProxyTunnelStatus::Refused:
         return HttpClientErrc::proxyError;
       default:
+        if (!waitIo(fd, internal::InterestFor(response.want), deadline)) {
+          return HttpClientErrc::timeout;
+        }
         break;
-    }
-    const TransportResult rd = internal::ReadAppend(transport, respBuffer, kReadChunk);
-    if (rd.bytesProcessed > 0) {
-      continue;
-    }
-    if (rd.want != TransportHint::ReadReady && rd.want != TransportHint::WriteReady) {
-      // 0 bytes and no want => the proxy closed before completing the tunnel handshake.
-      return HttpClientErrc::proxyError;
-    }
-    if (!waitIo(fd, internal::InterestFor(rd.want), deadline)) {
-      return HttpClientErrc::timeout;
     }
   }
 }
@@ -877,6 +820,54 @@ class HttpClient::UnregisterOnUnwind {
   int _uncaughtExceptions;
 };
 
+HttpClientResult HttpClient::executeAttempt(HttpRequest& req, ActiveConnection& conn,
+                                            internal::CookieSiteContext siteContext, AttemptOutcome& outcome) {
+  const NativeHandle fd = conn.cnx.fd();
+  // An exception escaping the exchange (thrown by a ResponseBodySink, or std::bad_alloc) closes the connection: its
+  // fd must not stay registered in the event loop, where the next connection, likely given the same fd number, would
+  // otherwise be considered already registered.
+  const UnregisterOnUnwind unregisterOnUnwind(*this, fd);
+  // The fd is registered with the event loop lazily, on the first would-block wait (armLoop). A reused
+  // keep-alive connection is already the loop's registered fd, so it costs no syscall; a request whose
+  // I/O never blocks touches the loop not at all.
+  const auto now = SteadyClock::now();
+  const auto connectDeadline = now + _config.connectTimeout;
+  const SteadyClock::time_point ioDeadline = DeadlineAfter(now, _config.requestTimeout);
+  bool requestSent = false;
+  if (_config.cookies.enabled()) {
+    // Each attempt sends the cookies of the jar at this time: a retried response may have set some.
+    _cookieJar.prepareRequestCookies(req, siteContext, SysClock::now());
+  }
+
+  // Drive the connection to a full exchange: finish the (TLS) connect, ensure a protocol engine, then hand
+  // it the connection. `requestSent` flips to true as soon as any request byte is written, even when the
+  // exchange later returns an error. Any step short-circuits to its HttpClientErrc.
+  HttpClientResult result =
+      check(finishConnect(conn, req.isTlsRequest(), connectDeadline))
+          .and_then([&] { return check(ensureProtocolHandler(conn)); })
+          .and_then([&] { return conn.proto.exchange(*this, conn.transport, fd, req, ioDeadline, requestSent); });
+
+  // Read before the connection leaves.
+  outcome.reused = conn.reused;
+  outcome.closedUnanswered = conn.proto.closedUnanswered();
+  // A request refused by the server was not processed (HTTP/2, RFC 9113 §8.7): retried like one never sent, whatever
+  // its method.
+  outcome.unsent = !requestSent || conn.proto.refused();
+  // The connection goes back to the pool when it stays usable (also after a failure confined to its HTTP/2 stream,
+  // which was reset), for a retry or a later request.
+  if (_config.keepAlive && conn.proto.keepAlive()) {
+    releaseConnection(req, std::move(conn));
+  } else {
+    dropConnection(conn);  // close the socket / transport (and unregister its fd from the loop)
+  }
+
+  if (result && _config.cookies.enabled()) {
+    // Every response sets its cookies: those of redirects and of retried statuses too.
+    _cookieJar.storeResponseCookies(req, *result, siteContext, SysClock::now());
+  }
+  return result;
+}
+
 HttpClientResult HttpClient::performExchange(HttpRequest& req, bool redirectFollowed,
                                              internal::CookieSiteContext siteContext, AddressSpace minAddressSpace,
                                              AddressSpace& serverAddressSpace) {
@@ -913,55 +904,15 @@ HttpClientResult HttpClient::performExchange(HttpRequest& req, bool redirectFoll
       }
       return std::unexpected(acquired.error());
     }
-    ActiveConnection conn = std::move(*acquired);
-    const bool reused = conn.reused;
-    serverAddressSpace = conn.addressSpace;
-    const NativeHandle fd = conn.cnx.fd();
-    // An exception escaping the exchange (thrown by a ResponseBodySink, or std::bad_alloc) closes the connection: its
-    // fd must not stay registered in the event loop, where the next connection, likely given the same fd number, would
-    // otherwise be considered already registered.
-    const UnregisterOnUnwind unregisterOnUnwind(*this, fd);
-    // The fd is registered with the event loop lazily, on the first would-block wait (armLoop). A reused
-    // keep-alive connection is already the loop's registered fd, so it costs no syscall; a request whose
-    // I/O never blocks touches the loop not at all.
-    const auto now = SteadyClock::now();
-    const auto connectDeadline = now + _config.connectTimeout;
-    const SteadyClock::time_point ioDeadline = DeadlineAfter(now, _config.requestTimeout);
-    bool requestSent = false;
+    serverAddressSpace = acquired->addressSpace;
     if (_streamer.active()) {
       // A response this loop would retry for its status is never given to a sink.
       _streamer.beginExchange(redirectFollowed, canBackoff(), req.expectsContinue());
     }
-    if (_config.cookies.enabled()) {
-      // Each attempt sends the cookies of the jar at this time: a retried response may have set some.
-      _cookieJar.prepareRequestCookies(req, siteContext, SysClock::now());
-    }
 
-    // Drive the connection to a full exchange: finish the (TLS) connect, ensure a protocol engine, then hand
-    // it the connection. `requestSent` flips to true as soon as any request byte is written, even when the
-    // exchange later returns an error. Any step short-circuits to its HttpClientErrc.
-    HttpClientResult result =
-        check(finishConnect(conn, req.isTlsRequest(), connectDeadline))
-            .and_then([&] { return check(ensureProtocolHandler(conn)); })
-            .and_then([&] { return conn.proto.exchange(*this, conn.transport, fd, req, ioDeadline, requestSent); });
-
-    const bool closedUnanswered = conn.proto.closedUnanswered();
-    // A request refused by the server was not processed (HTTP/2, RFC 9113 §8.7): retried like one never sent, whatever
-    // its method.
-    const bool unsent = !requestSent || conn.proto.refused();
-    // The connection goes back to the pool when it stays usable (also after a failure confined to its HTTP/2 stream,
-    // which was reset), for a retry or a later request.
-    if (_config.keepAlive && conn.proto.keepAlive()) {
-      releaseConnection(req, std::move(conn));
-    } else {
-      dropConnection(conn);  // close the socket / transport (and unregister its fd from the loop)
-    }
-
+    AttemptOutcome outcome;
+    HttpClientResult result = executeAttempt(req, *acquired, siteContext, outcome);
     if (result) {
-      if (_config.cookies.enabled()) {
-        // Every response sets its cookies: those of redirects and of retried statuses too.
-        _cookieJar.storeResponseCookies(req, *result, siteContext, SysClock::now());
-      }
       // Such responses are buffered by the streamer, never delivered to a sink (see beginExchange above).
       if (result->status() == http::StatusCodeExpectationFailed && req.expectsContinue()) {
         // RFC 9110 §10.1.1: a 417 only tells that a server along the way does not support expectations (such as an
@@ -986,12 +937,12 @@ HttpClientResult HttpClient::performExchange(HttpRequest& req, bool redirectFoll
     // The stale keep-alive race: the server closed the pooled connection before the request reached it, or when it did
     // (its idle timeout), without answering. Free retry on another connection (no backoff), when the request was not
     // sent or refused, or for an idempotent method (RFC 9112 §9.3.1). Bounded: each retry consumes a pooled connection.
-    if (reused && (unsent || (closedUnanswered && http::IsIdempotent(req.method())))) {
+    if (outcome.reused && (outcome.unsent || (outcome.closedUnanswered && http::IsIdempotent(req.method())))) {
       continue;
     }
     // Genuine failure on a connection we cannot reuse. A pre-send failure (or a refused request) is always safe to
     // retry; a post-send failure only for an idempotent method when the caller explicitly opted in (a re-submission).
-    const bool safeToRetry = unsent || (retry.retryIdempotentAfterSend && http::IsIdempotent(req.method()));
+    const bool safeToRetry = outcome.unsent || (retry.retryIdempotentAfterSend && http::IsIdempotent(req.method()));
     if (canBackoff() && safeToRetry) {
       sleepBackoff(computedBackoff());
       continue;
@@ -1217,10 +1168,77 @@ void HttpClient::cacheStore(std::string_view key, HttpResponse resp) {
   }
 }
 
+HttpClient::RedirectAction HttpClient::applyRedirect(HttpRequest& req, const HttpResponse& resp,
+                                                     std::string_view location, std::string_view* pCacheKey,
+                                                     const PageRequestContext* pPage,
+                                                     internal::CookieChain& cookieChain) {
+  // Method/body rewriting per RFC 9110 §15.4 and the Fetch Standard, applied once the redirect is accepted: a
+  // rejected one leaves the request unchanged. A 303 asks for a retrieval (GET, or HEAD for a HEAD), a 301 or 302
+  // turns only a POST into a GET: the other methods are redirected with their content.
+  const http::StatusCode code = resp.status();
+  const http::Method method = req.method();
+  const bool dropContent =
+      code == http::StatusCodeSeeOther ||
+      ((code == http::StatusCodeMovedPermanently || code == http::StatusCodeFound) && method == http::Method::POST);
+
+  if (pCacheKey != nullptr && pCacheKey->data() == req._data.data()) {
+    // The cache key is the request itself (see buildCacheKey()), which the redirect rewrites in place: the response
+    // is stored under a copy of it, the key of the request made by the caller.
+    _cacheKeyScratch.assign(*pCacheKey);
+    *pCacheKey = _cacheKeyScratch;
+  }
+  const HttpRequest::RedirectOutcome outcome = req.resolveRedirect(location);
+
+  switch (outcome) {
+    case HttpRequest::RedirectOutcome::Invalid:
+      return RedirectAction::InvalidUrl;
+    case HttpRequest::RedirectOutcome::Downgrade:
+      // Following it would send the request, and receive its response, in clear over the network.
+      log::warn("Not following the redirect of {} to the cleartext URL '{}'", req.originKey(), location);
+      return RedirectAction::ReturnResponse;
+    case HttpRequest::RedirectOutcome::CrossSite:
+      cookieChain.crossSite = true;
+      [[fallthrough]];
+    case HttpRequest::RedirectOutcome::SameSite:
+      cookieChain.crossOrigin = true;
+      // Credentials are meant for the origin the request was made for, not for an origin chosen by a redirect. The
+      // cookies of the jar are chosen again for each URL.
+      req.headerRemoveAllLines(http::Authorization).headerRemoveAllLines(http::Cookie);
+      break;
+    default:
+      assert(outcome == HttpRequest::RedirectOutcome::SameOrigin);
+      break;
+  }
+
+  if (dropContent) {
+    // Not body({}), which refuses to change a body after its trailers: the trailers go with the content.
+    if (req.hasBodyHeaders()) {
+      req.removeBodyAndItsHeaders();
+    }
+    if (method != http::Method::HEAD) {
+      req.method(http::Method::GET);
+    }
+    // A request without content must not carry the 100-continue expectation (RFC 9110 §10.1.1).
+    req.headerRemoveLine(http::Expect);
+  }
+
+  if (pPage != nullptr) {
+    if (pPage->onRedirect != nullptr && !pPage->onRedirect(pPage->pRedirectData, req, resp, outcome)) {
+      return RedirectAction::ReturnResponse;
+    }
+    // The fragment is never sent: the request drops it, the URL of the page keeps it.
+    if (const std::size_t hashPos = location.find('#');
+        pPage->pFragment != nullptr && hashPos != std::string_view::npos) {
+      pPage->pFragment->assign(location.substr(hashPos));
+    }
+  }
+  return RedirectAction::Follow;
+}
+
 HttpClientResult HttpClient::requestUncached(HttpRequest&& req, std::string_view* pCacheKey,
                                              const PageRequestContext* pPage) {
   uint32_t redirectsLeft = _config.maxRedirects;
-  CookieChain cookieChain = FirstCookieChain(req, pPage);
+  internal::CookieChain cookieChain = FirstCookieChain(req, pPage);
   // The requests of a page reach the servers of its address space or of a more public one, the other requests every
   // server.
   AddressSpace minAddressSpace = pPage == nullptr ? AddressSpace::Loopback : pPage->addressSpace;
@@ -1253,65 +1271,13 @@ HttpClientResult HttpClient::requestUncached(HttpRequest&& req, std::string_view
       return result;  // 3xx without a Location: hand the response back rather than following.
     }
 
-    // Method/body rewriting per RFC 9110 §15.4 and the Fetch Standard, applied once the redirect is accepted: a
-    // rejected one leaves the request unchanged. A 303 asks for a retrieval (GET, or HEAD for a HEAD), a 301 or 302
-    // turns only a POST into a GET: the other methods are redirected with their content.
-    const http::StatusCode code = resp.status();
-    const http::Method method = req.method();
-    const bool dropContent =
-        code == http::StatusCodeSeeOther ||
-        ((code == http::StatusCodeMovedPermanently || code == http::StatusCodeFound) && method == http::Method::POST);
-
-    if (pCacheKey != nullptr && pCacheKey->data() == req._data.data()) {
-      // The cache key is the request itself (see buildCacheKey()), which the redirect rewrites in place: the response
-      // is stored under a copy of it, the key of the request made by the caller.
-      _cacheKeyScratch.assign(*pCacheKey);
-      *pCacheKey = _cacheKeyScratch;
-    }
-    HttpRequest::RedirectOutcome outcome = req.resolveRedirect(location);
-
-    switch (outcome) {
-      case HttpRequest::RedirectOutcome::Invalid:
-        return std::unexpected(HttpClientErrc::invalidUrl);
-      case HttpRequest::RedirectOutcome::Downgrade:
-        // Following it would send the request, and receive its response, in clear over the network.
-        log::warn("Not following the redirect of {} to the cleartext URL '{}'", req.originKey(), location);
-        return result;
-      case HttpRequest::RedirectOutcome::CrossSite:
-        cookieChain.crossSite = true;
-        [[fallthrough]];
-      case HttpRequest::RedirectOutcome::SameSite:
-        cookieChain.crossOrigin = true;
-        // Credentials are meant for the origin the request was made for, not for an origin chosen by a redirect. The
-        // cookies of the jar are chosen again for each URL.
-        req.headerRemoveAllLines(http::Authorization).headerRemoveAllLines(http::Cookie);
+    switch (applyRedirect(req, resp, location, pCacheKey, pPage, cookieChain)) {
+      case RedirectAction::Follow:
         break;
+      case RedirectAction::ReturnResponse:
+        return result;
       default:
-        assert(outcome == HttpRequest::RedirectOutcome::SameOrigin);
-        break;
-    }
-
-    if (dropContent) {
-      // Not body({}), which refuses to change a body after its trailers: the trailers go with the content.
-      if (req.hasBodyHeaders()) {
-        req.removeBodyAndItsHeaders();
-      }
-      if (method != http::Method::HEAD) {
-        req.method(http::Method::GET);
-      }
-      // A request without content must not carry the 100-continue expectation (RFC 9110 §10.1.1).
-      req.headerRemoveLine(http::Expect);
-    }
-
-    if (pPage != nullptr) {
-      if (pPage->onRedirect != nullptr && !pPage->onRedirect(pPage->pRedirectData, req, resp, outcome)) {
-        return result;
-      }
-      // The fragment is never sent: the request drops it, the URL of the page keeps it.
-      if (const std::size_t hashPos = location.find('#');
-          pPage->pFragment != nullptr && hashPos != std::string_view::npos) {
-        pPage->pFragment->assign(location.substr(hashPos));
-      }
+        return std::unexpected(HttpClientErrc::invalidUrl);
     }
 
     --redirectsLeft;

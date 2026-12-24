@@ -454,7 +454,7 @@ void WebSocketConnection::read(SteadyClock::time_point now) {
     const std::size_t available = _in.capacity() - _in.size();
     const TransportResult res = _transport.read(_in.data() + _in.size(), available);
     if (res.bytesProcessed == 0) {
-      if (res.want == TransportHint::ReadReady || res.want == TransportHint::WriteReady) {
+      if (internal::WouldBlock(res.want)) {
         // TLS may have to write before it reads again (the answer to a TLS 1.3 KeyUpdate, while the socket takes no
         // more bytes): the read is then retried once the socket is writable.
         _pendingInput = false;
@@ -670,57 +670,46 @@ void WebSocketConnection::checkTimeouts(SteadyClock::time_point now) {
 
 WebSocketClient::WebSocketClient() : WebSocketClient(websocket::WebSocketConfig{}) {}
 
-WebSocketClient::WebSocketClient(websocket::WebSocketConfig config, HttpClientConfig httpConfig,
-                                 WebSocketReconnectConfig reconnectConfig)
+internal::WebSocketClientMembers::WebSocketClientMembers(websocket::WebSocketConfig config, HttpClientConfig httpConfig,
+                                                         WebSocketReconnectConfig reconnectConfig)
     : _config(ClientSideConfig(std::move(config))),
       _reconnect(ValidatedReconnectConfig(std::move(reconnectConfig))),
       _http(std::move(httpConfig)),
       _loop(PollTimeoutPolicy{.baseTimeout = std::chrono::milliseconds{1}}, kNbInitialEvents),
-      _shared(std::make_unique<internal::WebSocketClientShared>()),
-      _readChunkBytes(_http.config().minReadChunkBytes) {
+      _shared(std::make_unique<WebSocketClientShared>()),
+      _readChunkBytes(_http.config().minReadChunkBytes) {}
+
+internal::WebSocketClientMembers::WebSocketClientMembers(WebSocketClientMembers&&) noexcept = default;
+internal::WebSocketClientMembers& internal::WebSocketClientMembers::operator=(WebSocketClientMembers&&) noexcept =
+    default;
+internal::WebSocketClientMembers::~WebSocketClientMembers() = default;
+
+WebSocketClient::WebSocketClient(websocket::WebSocketConfig config, HttpClientConfig httpConfig,
+                                 WebSocketReconnectConfig reconnectConfig)
+    : WebSocketClientMembers(std::move(config), std::move(httpConfig), std::move(reconnectConfig)) {
   _loop.addOrThrow(EventLoop::EventFd{_shared->wakeup.fd(), EventIn});
 }
 
-WebSocketClient::WebSocketClient(WebSocketClient&& rhs) noexcept
-    : _config(std::move(rhs._config)),
-      _reconnect(std::move(rhs._reconnect)),
-      _http(std::move(rhs._http)),
-      _loop(std::move(rhs._loop)),
-      _connections(std::move(rhs._connections)),
-      _fds(std::move(rhs._fds)),
-      _fragments(std::move(rhs._fragments)),
-      _hostAttempts(std::move(rhs._hostAttempts)),
-      _shared(std::move(rhs._shared)),
-      _nextId(rhs._nextId),
-      _readChunkBytes(rhs._readChunkBytes),
-      _pollTimeoutMs(rhs._pollTimeoutMs) {
+WebSocketClient::WebSocketClient(WebSocketClient&& rhs) noexcept : WebSocketClientMembers(std::move(rhs)) {
   assert(!rhs._inPoll);
-  for (const auto& pCnx : _connections) {
-    pCnx->_pClient = this;
-  }
+  adoptConnections();
 }
 
 WebSocketClient& WebSocketClient::operator=(WebSocketClient&& rhs) noexcept {
   if (this != &rhs) {
     assert(!_inPoll && !rhs._inPoll);
     // The connections of this client close with their sockets, which leave the event loop by themselves.
-    _connections = std::move(rhs._connections);
-    _fds = std::move(rhs._fds);
-    _config = std::move(rhs._config);
-    _reconnect = std::move(rhs._reconnect);
-    _http = std::move(rhs._http);
-    _loop = std::move(rhs._loop);
-    _fragments = std::move(rhs._fragments);
-    _hostAttempts = std::move(rhs._hostAttempts);
-    _shared = std::move(rhs._shared);
-    _nextId = rhs._nextId;
-    _readChunkBytes = rhs._readChunkBytes;
-    _pollTimeoutMs = rhs._pollTimeoutMs;
-    for (const auto& pCnx : _connections) {
-      pCnx->_pClient = this;
-    }
+    _connections.clear();
+    WebSocketClientMembers::operator=(std::move(rhs));
+    adoptConnections();
   }
   return *this;
+}
+
+void WebSocketClient::adoptConnections() noexcept {
+  for (const auto& pCnx : _connections) {
+    pCnx->_pClient = this;
+  }
 }
 
 WebSocketClient::~WebSocketClient() = default;

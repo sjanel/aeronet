@@ -330,6 +330,22 @@ TEST(UpgradeHandshake, ProxyRefusingTheTunnel) {
   }
 }
 
+// The bytes that a proxy sends right behind its response are not the response of the server, which speaks second.
+TEST(UpgradeHandshake, BytesFollowingTheAnswerOfTheProxyAreDropped) {
+  test::RawServer proxy([](NativeHandle fd, int /*connIndex*/) {
+    test::RecvHead(fd);
+    test::sendAll(fd, "HTTP/1.1 200 OK\r\n\r\nHTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+    test::RecvHead(fd);
+    test::sendAll(fd, kSwitchingProtocols);
+  });
+  HttpClientConfig config;
+  config.withProxy("http://127.0.0.1:" + std::to_string(proxy.port()));
+  HttpClient client(config);
+  HttpUpgradeResult result = client.upgrade(client.makeUpgradeRequest(Url(ClosedPort()), "tcp"));
+  ASSERT_TRUE(result);
+  EXPECT_EQ(result->response.status(), http::StatusCodeSwitchingProtocols);
+}
+
 TEST(UpgradeHandshake, ProxyNotAnsweringTimesOut) {
   const SilentServer proxy;
   HttpClientConfig config = ShortTimeouts();

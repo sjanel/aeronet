@@ -362,6 +362,44 @@ struct WebSocketConnectResult {
   HttpClientErrc httpError{HttpClientErrc::noError};
 };
 
+namespace internal {
+
+// The data members of WebSocketClient that its default move operations transfer to the new client.
+struct WebSocketClientMembers {
+  // The last connection attempt started to a host (minConnectInterval).
+  struct HostAttempt {
+    using trivially_relocatable = std::true_type;
+
+    RawChars32 host;
+    SteadyClock::time_point time;
+  };
+
+  WebSocketClientMembers(websocket::WebSocketConfig config, HttpClientConfig httpConfig,
+                         WebSocketReconnectConfig reconnectConfig);
+
+  // Defined where WebSocketClientShared is.
+  WebSocketClientMembers(WebSocketClientMembers&&) noexcept;
+  WebSocketClientMembers& operator=(WebSocketClientMembers&&) noexcept;
+  ~WebSocketClientMembers();
+
+  websocket::WebSocketConfig _config;
+  WebSocketReconnectConfig _reconnect;
+  HttpClient _http;
+  EventLoop _loop;
+  vector<std::unique_ptr<WebSocketConnection>> _connections;
+  // The socket watched for each connection, at its index: find() scans them without dereferencing the connections.
+  vector<NativeHandle> _fds;
+  StringViewBuffer _fragments;        // reused to write the pending output of a connection in one call
+  vector<HostAttempt> _hostAttempts;  // the last attempt to each host, while within minConnectInterval
+  // Shared with other threads: the wakeup of poll(), the frames they post, the host resolver (stable address).
+  std::unique_ptr<WebSocketClientShared> _shared;
+  uint64_t _nextId{1};
+  uint32_t _readChunkBytes;  // HttpClientConfig::minReadChunkBytes
+  int _pollTimeoutMs{-1};    // timeout of the poll policy of _loop
+};
+
+}  // namespace internal
+
 // Synchronous WebSocket client (RFC 6455, with permessage-deflate of RFC 7692 when zlib is enabled), serving any number
 // of connections from the thread calling poll(). The opening handshakes go through an HttpClient, whose configuration
 // applies: timeouts, TLS, forward proxy (always through a CONNECT tunnel), global headers, cookies. That HttpClient
@@ -379,7 +417,7 @@ struct WebSocketConnectResult {
 // scan of their sockets (contiguous) on each event: the client is meant for a few tens of connections.
 // Thread-safety: like HttpClient, a client runs on one thread at a time, except postText(), postBinary(), postClose()
 // and wakeup(), which any thread may call while the client exists (and is not moved).
-class WebSocketClient {
+class WebSocketClient : private internal::WebSocketClientMembers {
  public:
   // A client with the default configurations.
   WebSocketClient();
@@ -495,14 +533,6 @@ class WebSocketClient {
   // of each handshake is only added on the wire).
   static constexpr std::size_t kHandshakeHeadersSize = 27U + 156U;
 
-  // The last connection attempt started to a host (minConnectInterval).
-  struct HostAttempt {
-    using trivially_relocatable = std::true_type;
-
-    RawChars32 host;
-    SteadyClock::time_point time;
-  };
-
   // A new connection of 'upgradeRequest' (with the handshake headers of the client), not started.
   WebSocketConnection& addConnection(HttpRequest&& upgradeRequest, const WebSocketClientCallbacks& callbacks,
                                      void* pUserData);
@@ -580,24 +610,14 @@ class WebSocketClient {
   // report yet stay).
   void removeEndedConnections();
 
+  // Make the connections belong to this client, once moved.
+  void adoptConnections() noexcept;
+
   // Destroy the connection at 'pos', closing its socket.
   void removeConnection(uint32_t pos);
 
-  websocket::WebSocketConfig _config;
-  WebSocketReconnectConfig _reconnect;
-  HttpClient _http;
-  EventLoop _loop;
-  vector<std::unique_ptr<WebSocketConnection>> _connections;
-  // The socket watched for each connection, at its index: find() scans them without dereferencing the connections.
-  vector<NativeHandle> _fds;
-  StringViewBuffer _fragments;        // reused to write the pending output of a connection in one call
-  vector<HostAttempt> _hostAttempts;  // the last attempt to each host, while within minConnectInterval
-  // Shared with other threads: the wakeup of poll(), the frames they post, the host resolver (stable address).
-  std::unique_ptr<internal::WebSocketClientShared> _shared;
-  WebSocketConnection* _pServed{nullptr};  // the connection being served by poll(), ended if a callback throws
-  uint64_t _nextId{1};
-  uint32_t _readChunkBytes;  // HttpClientConfig::minReadChunkBytes
-  int _pollTimeoutMs{-1};    // timeout of the poll policy of _loop
+  // Only set during poll(): not moved with the client.
+  WebSocketConnection* _pServed{nullptr};  // the connection being served, ended if a callback throws
   bool _inPoll{false};
 };
 
