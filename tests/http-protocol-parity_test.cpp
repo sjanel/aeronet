@@ -14,6 +14,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/client-protocol.hpp"
@@ -23,6 +24,7 @@
 #include "aeronet/file.hpp"
 #include "aeronet/format-lite.hpp"
 #include "aeronet/http-client-config.hpp"
+#include "aeronet/http-client-error.hpp"
 #include "aeronet/http-client.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-method.hpp"
@@ -931,6 +933,71 @@ TEST_P(ProtocolParity, AsyncHandlerExceptionAnswers500ThroughResponseMiddleware)
   // The server still serves requests.
   EXPECT_EQ(send(http::Method::GET, "/missing").status(), http::StatusCodeNotFound);
 }
+
+#if defined(AERONET_ENABLE_BROTLI) || defined(AERONET_ENABLE_ZLIB) || defined(AERONET_ENABLE_ZSTD)
+// The responses of an event loop share its encoders: those built at the same time by suspended async handlers each keep
+// their own compressed body, set before the coroutine starts or in it, then appended to or not.
+TEST_P(ProtocolParity, SuspendedAsyncHandlersKeepTheirOwnCompressedBody) {
+  static constexpr int kNbClients = 2;
+  std::atomic<int> nbBodiesSet{0};
+  const std::string digits = test::MakeDigitsPayload(20000);
+  const auto bodyOf = [&digits](std::string_view client) { return std::string(client) + digits; };
+  // Resumes once each client has its body set, so that they are built at the same time.
+  const auto waitForAll = [&nbBodiesSet] {
+    for (int nbWaits = 0; nbBodiesSet.load() % kNbClients != 0 && nbWaits < 5000; ++nbWaits) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    return 0;
+  };
+  const auto finish = [&nbBodiesSet, waitForAll](HttpRequestView& req, HttpResponse resp,
+                                                 std::string_view more) -> RequestTask<HttpResponse> {
+    ++nbBodiesSet;
+    co_await req.deferWork(waitForAll);
+    resp.bodyAppend(more);
+    co_return resp;
+  };
+  ts.router().setPath(http::Method::GET, "/coroutine/{client}",
+                      [&nbBodiesSet, bodyOf, waitForAll](HttpRequestView& req) -> RequestTask<HttpResponse> {
+                        HttpResponse resp = req.makeResponse();
+                        resp.body(std::string_view(bodyOf(req.pathParams().find("client")->second)));
+                        ++nbBodiesSet;
+                        co_await req.deferWork(waitForAll);
+                        co_return resp;
+                      });
+  // Not a coroutine itself: the body is set as the handler is called.
+  ts.router().setPath(http::Method::GET, "/function/{client}", [bodyOf, finish](HttpRequestView& req) {
+    HttpResponse resp = req.makeResponse();
+    resp.body(std::string_view(bodyOf(req.pathParams().find("client")->second)));
+    return finish(req, std::move(resp), {});
+  });
+  ts.router().setPath(http::Method::GET, "/appended/{client}", [bodyOf, finish](HttpRequestView& req) {
+    HttpResponse resp = req.makeResponse();
+    resp.body(std::string_view(bodyOf(req.pathParams().find("client")->second)));
+    return finish(req, std::move(resp), " and more");
+  });
+
+  for (const Encoding encoding : test::SupportedEncodings()) {
+    for (const std::string_view path : {"/coroutine", "/function", "/appended"}) {
+      SCOPED_TRACE(Format("{} {}", GetEncodingStr(encoding), path));
+      std::vector<std::jthread> clients;
+      for (int idx = 0; idx < kNbClients; ++idx) {
+        clients.emplace_back([this, idx, path, encoding, &bodyOf] {
+          HttpClientConfig cfg;
+          cfg.withHttpVersion(GetParam());
+          cfg.withDecompression(false).withDefaultAcceptEncoding(GetEncodingStr(encoding));
+          HttpClient client(std::move(cfg));
+          const std::string name(1, static_cast<char>('a' + idx));
+          const auto resp = client.get(url(Format("{}/{}", path, name)));
+          ASSERT_TRUE(resp) << ErrcToStr(resp.error());
+          EXPECT_EQ(resp->headerValueOrEmpty(http::ContentEncoding), GetEncodingStr(encoding));
+          EXPECT_EQ(std::string_view(test::Decompress(encoding, resp->bodyInMemory())),
+                    bodyOf(name) + (path == "/appended" ? " and more" : ""));
+        });
+      }
+    }
+  }
+}
+#endif
 
 #ifdef AERONET_ENABLE_ZLIB
 TEST_P(ProtocolParity, AsyncHandlerReadsACompressedBodyInChunks) {

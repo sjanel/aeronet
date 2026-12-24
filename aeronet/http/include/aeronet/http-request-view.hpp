@@ -944,6 +944,7 @@ class HttpRequestView {
 #endif
 
     _headPinned = false;
+    _asyncHandler = false;
   }
 
   enum class BodyAccessMode : uint8_t { Undecided, Streaming, Aggregated };
@@ -1004,6 +1005,7 @@ class HttpRequestView {
   Encoding _responsePossibleEncoding{Encoding::none};
   uint8_t _framingFields{0};  // a bit per FramingField, see mayHaveFramingField()
   bool _headPinned{false};
+  bool _asyncHandler{false};  // answered by an async handler, set just before it is called
   bool _addTrailerHeader{false};
   bool _addVaryAcceptEncoding{false};
 #ifdef AERONET_ENABLE_HTTP2

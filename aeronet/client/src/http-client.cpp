@@ -265,17 +265,68 @@ HttpClient& HttpClient::operator=(const HttpClient& rhs) {
 
 HttpClient::~HttpClient() = default;
 
-HttpClientResult HttpClient::requestProcess(HttpRequest&& req, ResponseBodySink* sink,
+class HttpClient::SentRequest {
+ public:
+  // A request changed in place.
+  explicit SentRequest(HttpRequest& req) noexcept : _pSent(&req), _pChangeable(&req) {}
+
+  // A request that the caller keeps unchanged.
+  explicit SentRequest(const HttpRequest& req) noexcept : _pSent(&req) {}
+
+  SentRequest(const SentRequest&) = delete;
+  SentRequest(SentRequest&&) = delete;
+  SentRequest& operator=(const SentRequest&) = delete;
+  SentRequest& operator=(SentRequest&&) = delete;
+
+  ~SentRequest() = default;
+
+  // The request to send, valid until the next call of toChange().
+  [[nodiscard]] const HttpRequest& get() const noexcept { return *_pSent; }
+
+  // The request to send, to be changed: from the first call, a copy of the one that the caller keeps.
+  [[nodiscard]] HttpRequest& toChange() {
+    if (_pChangeable == nullptr) {
+      _copy = *_pSent;
+      _pChangeable = &_copy;
+      _pSent = &_copy;
+    }
+    return *_pChangeable;
+  }
+
+ private:
+  const HttpRequest* _pSent;
+  HttpRequest* _pChangeable{nullptr};  // same as _pSent, null while it is the one that the caller keeps
+  HttpRequest _copy{HttpRequest::Check::No};
+};
+
+HttpClientResult HttpClient::requestKept(const HttpRequest& req, ResponseBodySink* sink) {
+  SentRequest sent(req);
+#ifdef AERONET_WINDOWS
+  if (req.hasBodyFile()) {
+    // Reading a file moves its position there, which the threads sending this request would share: the file of a copy
+    // has its own.
+    sent.toChange();
+  }
+#endif
+  return requestProcess(sent, sink, nullptr);
+}
+
+HttpClientResult HttpClient::requestInPlace(HttpRequest& req, ResponseBodySink* sink, const PageRequestContext* pPage) {
+  SentRequest sent(req);
+  return requestProcess(sent, sink, pPage);
+}
+
+HttpClientResult HttpClient::requestProcess(SentRequest& sent, ResponseBodySink* sink,
                                             const PageRequestContext* pPage) {
   // The client has no periodic tick: the counters of a request are exported when it ends.
   const FlushTelemetryOnExit flushTelemetryOnExit(_telemetry);
 
-  maybeCompressBody(req);
+  maybeCompressBody(sent);
 
   // Reset at every request, so that a request interrupted by an exception leaves no sink behind.
   _streamer.beginRequest(sink, _config, _codec);
   if (sink != nullptr) {
-    HttpClientResult result = requestUncached(std::move(req));
+    HttpClientResult result = requestUncached(sent);
     // A final response received whole (bodyless, or not streamed) is given to the sink now.
     if (result && !_streamer.headDelivered()) {
       if (const HttpClientErrc err = _streamer.deliverBuffered(*result); err != HttpClientErrc::noError) {
@@ -287,9 +338,10 @@ HttpClientResult HttpClient::requestProcess(HttpRequest&& req, ResponseBodySink*
 
   if (pPage != nullptr) {
     // A cached response does not tell the URL it came from, nor the cookies of the page context it was received in.
-    return requestUncached(std::move(req), nullptr, pPage);
+    return requestUncached(sent, nullptr, pPage);
   }
 
+  const HttpRequest& req = sent.get();
   const bool isCacheEligible = cacheEligible(req);
 
   std::string_view cacheKey;
@@ -306,7 +358,7 @@ HttpClientResult HttpClient::requestProcess(HttpRequest&& req, ResponseBodySink*
     }
   }
 
-  HttpClientResult result = requestUncached(std::move(req), isCacheEligible ? &cacheKey : nullptr);
+  HttpClientResult result = requestUncached(sent, isCacheEligible ? &cacheKey : nullptr);
   // Cache only genuine 2xx responses; transport errors and non-success statuses are never stored.
   // Both HTTP/1.1 (Http1ResponseParser::decideFraming(), gated on _statusCode >= 200) and HTTP/2 (interim HEADERS are
   // consumed before a final response completes the exchange) guarantee a completed exchange never surfaces status() <
@@ -471,6 +523,30 @@ EventBmp HttpClient::waitExchangeEvents(NativeHandle fd, EventBmp interest, Stea
   return waitEvents(fd, interest, deadline);
 }
 
+// Unregisters `fd` from the client event loop when destroyed by stack unwinding only (a normal exit keeps the
+// registration of a pooled keep-alive connection, reused by the next request).
+class HttpClient::UnregisterOnUnwind {
+ public:
+  UnregisterOnUnwind(HttpClient& client, NativeHandle fd) noexcept
+      : _client(client), _fd(fd), _uncaughtExceptions(std::uncaught_exceptions()) {}
+
+  UnregisterOnUnwind(const UnregisterOnUnwind&) = delete;
+  UnregisterOnUnwind(UnregisterOnUnwind&&) = delete;
+  UnregisterOnUnwind& operator=(const UnregisterOnUnwind&) = delete;
+  UnregisterOnUnwind& operator=(UnregisterOnUnwind&&) = delete;
+
+  ~UnregisterOnUnwind() {
+    if (std::uncaught_exceptions() > _uncaughtExceptions) {
+      _client.unregisterIfCurrent(_fd);
+    }
+  }
+
+ private:
+  HttpClient& _client;
+  NativeHandle _fd;
+  int _uncaughtExceptions;
+};
+
 std::expected<HttpClient::ActiveConnection, HttpClientErrc> HttpClient::connectNew(const HttpRequest& req,
                                                                                    AddressSpace minAddressSpace) {
   // For https, build (and thereby validate) the shared TLS context up front -- before spending a connect on
@@ -489,7 +565,7 @@ std::expected<HttpClient::ActiveConnection, HttpClientErrc> HttpClient::connectN
 
   // With a forward proxy configured, connect to the proxy instead of the origin (the origin is reached
   // through it -- via CONNECT for https, absolute-form requests for http). Otherwise connect straight to the
-  // origin. Both host spans keep a spare writable byte for ConnectTCP's transient null-termination.
+  // origin.
   const bool proxied = usesProxy();
   const auto hostWithoutPort = req.host();
 
@@ -504,13 +580,13 @@ std::expected<HttpClient::ActiveConnection, HttpClientErrc> HttpClient::connectN
     minAddressSpace = AddressSpace::Loopback;
   }
 
+  // getaddrinfo (via ConnectTCP) needs a writable host buffer with one spare byte at the end: the configuration of this
+  // client has one after the host of the proxy.
   const std::span<char> connectHost =
-      proxied ? std::span<char>(const_cast<char*>(_proxyHost.data()), _proxyHost.size())
-              : std::span<char>(const_cast<char*>(hostWithoutPort.data()), hostWithoutPort.size());
+      proxied ? std::span<char>(const_cast<char*>(_proxyHost.data()), _proxyHost.size()) : hostInScratch(req);
   const uint16_t connectPort = proxied ? _proxyPort : req.port();
 
-  // getaddrinfo (via ConnectTCP) needs a writable host buffer with one spare byte at the end (done at
-  // construction). Opt into ConnectTCP's blocking multi-address fallback (bounded by the connect timeout): a host
+  // Opt into ConnectTCP's blocking multi-address fallback (bounded by the connect timeout): a host
   // that resolves to several addresses (e.g. "localhost" -> ::1 then 127.0.0.1) must try them in turn instead of
   // committing to the first, whose non-blocking connect would otherwise hide a deferred ECONNREFUSED.
   const auto connectTimeoutMs = static_cast<int>(_config.connectTimeout.count());
@@ -523,6 +599,8 @@ std::expected<HttpClient::ActiveConnection, HttpClientErrc> HttpClient::connectN
   conn.cnx = std::move(cr.cnx);
   conn.addressSpace = proxied ? proxiedAddressSpace : cr.addressSpace;
   const NativeHandle fd = conn.cnx.fd();
+  // The proxy tunnel may register the fd, which an exception thrown after it (by the setup of TLS) closes.
+  const UnregisterOnUnwind unregisterOnUnwind(*this, fd);
   // Disable Nagle unless explicitly turned off: a request/response client wants the request flushed
   // without waiting for more data to coalesce (Auto resolves to enabled here).
   if (_config.tcpNoDelay != TcpNoDelayMode::Disabled) {
@@ -542,7 +620,8 @@ std::expected<HttpClient::ActiveConnection, HttpClientErrc> HttpClient::connectN
 #ifdef AERONET_ENABLE_OPENSSL
   if (isTls) {
     // The context is already built above; makeTransport only wraps the freshly connected fd.
-    conn.transport = tlsContext().makeTransport(fd, req.hostCStr().c_str(), _config.tlsVerifyPeer);
+    // Copied again: the proxy tunnel uses the scratch buffer.
+    conn.transport = tlsContext().makeTransport(fd, hostInScratch(req).data(), _config.tlsVerifyPeer);
   } else
 #endif
   {
@@ -557,6 +636,15 @@ std::expected<HttpClient::ActiveConnection, HttpClientErrc> HttpClient::connectN
 #endif
   }
   return conn;
+}
+
+std::span<char> HttpClient::hostInScratch(const HttpRequest& req) {
+  const std::string_view host = req.host();
+  _reqBodyScratch.clear();
+  _reqBodyScratch.ensureAvailableCapacity(host.size() + 1U);
+  char* const pHost = _reqBodyScratch.data();
+  *Append(host, pHost) = '\0';
+  return {pHost, host.size()};
 }
 
 HttpClientErrc HttpClient::establishProxyTunnel(Transport& transport, NativeHandle fd, const HttpRequest& req) {
@@ -796,31 +884,7 @@ namespace {
 
 }  // namespace
 
-// Unregisters `fd` from the client event loop when destroyed by stack unwinding only (a normal exit keeps the
-// registration of a pooled keep-alive connection, reused by the next request).
-class HttpClient::UnregisterOnUnwind {
- public:
-  UnregisterOnUnwind(HttpClient& client, NativeHandle fd) noexcept
-      : _client(client), _fd(fd), _uncaughtExceptions(std::uncaught_exceptions()) {}
-
-  UnregisterOnUnwind(const UnregisterOnUnwind&) = delete;
-  UnregisterOnUnwind(UnregisterOnUnwind&&) = delete;
-  UnregisterOnUnwind& operator=(const UnregisterOnUnwind&) = delete;
-  UnregisterOnUnwind& operator=(UnregisterOnUnwind&&) = delete;
-
-  ~UnregisterOnUnwind() {
-    if (std::uncaught_exceptions() > _uncaughtExceptions) {
-      _client.unregisterIfCurrent(_fd);
-    }
-  }
-
- private:
-  HttpClient& _client;
-  NativeHandle _fd;
-  int _uncaughtExceptions;
-};
-
-HttpClientResult HttpClient::executeAttempt(HttpRequest& req, ActiveConnection& conn,
+HttpClientResult HttpClient::executeAttempt(const HttpRequest& req, ActiveConnection& conn,
                                             internal::CookieSiteContext siteContext, AttemptOutcome& outcome) {
   const NativeHandle fd = conn.cnx.fd();
   // An exception escaping the exchange (thrown by a ResponseBodySink, or std::bad_alloc) closes the connection: its
@@ -868,14 +932,14 @@ HttpClientResult HttpClient::executeAttempt(HttpRequest& req, ActiveConnection& 
   return result;
 }
 
-HttpClientResult HttpClient::performExchange(HttpRequest& req, bool redirectFollowed,
+HttpClientResult HttpClient::performExchange(SentRequest& sent, bool redirectFollowed,
                                              internal::CookieSiteContext siteContext, AddressSpace minAddressSpace,
                                              AddressSpace& serverAddressSpace) {
 #ifdef AERONET_LINUX
   // TLS (OpenSSL writes on the socket itself) and file bodies (sendfile()) may raise SIGPIPE if the server resets the
   // connection, terminating the process by default: keep it pending in this thread during the exchange, then discard
   // it. Plain in-memory requests are sent with MSG_NOSIGNAL and need no system call for this.
-  const SigpipeBlocker sigpipeBlocker(req.isTlsRequest() || req.hasBodyFile());
+  const SigpipeBlocker sigpipeBlocker(sent.get().isTlsRequest() || sent.get().hasBodyFile());
 #endif
   const RetryConfig& retry = _config.retry;
   uint32_t attempt = 0;  // backoff retries already consumed (0-based index of the next one)
@@ -894,6 +958,7 @@ HttpClientResult HttpClient::performExchange(HttpRequest& req, bool redirectFoll
   const auto computedBackoff = [&] { return retry.delayFor(attempt, retry.jitter > 0.0F ? nextJitterUnit() : 0.0); };
 
   for (;;) {
+    const HttpRequest& req = sent.get();  // for each attempt: a 417 response changes it
     std::expected<ActiveConnection, HttpClientErrc> acquired = acquireConnection(req, minAddressSpace);
     if (!acquired) {
       // A fresh connect failed (acquireConnection already drained any stale pool entry and reconnected).
@@ -918,7 +983,7 @@ HttpClientResult HttpClient::performExchange(HttpRequest& req, bool redirectFoll
         // RFC 9110 §10.1.1: a 417 only tells that a server along the way does not support expectations (such as an
         // HTTP/1.0 one): the request is repeated without its expectation.
         assert(!_streamer.headDelivered());
-        req.headerRemoveLine(http::Expect);
+        sent.toChange().headerRemoveLine(http::Expect);
         continue;
       }
       // A retryable status (e.g. 429 / 503) is a *successful* exchange we choose to retry: back off (honoring
@@ -1183,7 +1248,8 @@ HttpClient::RedirectAction HttpClient::applyRedirect(HttpRequest& req, const Htt
 
   if (pCacheKey != nullptr && pCacheKey->data() == req._data.data()) {
     // The cache key is the request itself (see buildCacheKey()), which the redirect rewrites in place: the response
-    // is stored under a copy of it, the key of the request made by the caller.
+    // is stored under a copy of it, the key of the request made by the caller. The one of a request that the caller
+    // keeps views its buffer, still unchanged.
     _cacheKeyScratch.assign(*pCacheKey);
     *pCacheKey = _cacheKeyScratch;
   }
@@ -1235,10 +1301,10 @@ HttpClient::RedirectAction HttpClient::applyRedirect(HttpRequest& req, const Htt
   return RedirectAction::Follow;
 }
 
-HttpClientResult HttpClient::requestUncached(HttpRequest&& req, std::string_view* pCacheKey,
+HttpClientResult HttpClient::requestUncached(SentRequest& sent, std::string_view* pCacheKey,
                                              const PageRequestContext* pPage) {
   uint32_t redirectsLeft = _config.maxRedirects;
-  internal::CookieChain cookieChain = FirstCookieChain(req, pPage);
+  internal::CookieChain cookieChain = FirstCookieChain(sent.get(), pPage);
   // The requests of a page reach the servers of its address space or of a more public one, the other requests every
   // server.
   AddressSpace minAddressSpace = pPage == nullptr ? AddressSpace::Loopback : pPage->addressSpace;
@@ -1247,8 +1313,8 @@ HttpClientResult HttpClient::requestUncached(HttpRequest&& req, std::string_view
     // performExchange owns the (idempotent-safe) transparent retry of a stale pooled connection; any
     // failure it surfaces here is terminal.
     AddressSpace serverAddressSpace = minAddressSpace;
-    HttpClientResult result = performExchange(req, _config.followRedirects && redirectsLeft != 0,
-                                              cookieChain.context(req), minAddressSpace, serverAddressSpace);
+    HttpClientResult result = performExchange(sent, _config.followRedirects && redirectsLeft != 0,
+                                              cookieChain.context(sent.get()), minAddressSpace, serverAddressSpace);
     if (!result) {
       return result;
     }
@@ -1271,7 +1337,7 @@ HttpClientResult HttpClient::requestUncached(HttpRequest&& req, std::string_view
       return result;  // 3xx without a Location: hand the response back rather than following.
     }
 
-    switch (applyRedirect(req, resp, location, pCacheKey, pPage, cookieChain)) {
+    switch (applyRedirect(sent.toChange(), resp, location, pCacheKey, pPage, cookieChain)) {
       case RedirectAction::Follow:
         break;
       case RedirectAction::ReturnResponse:
@@ -1285,28 +1351,25 @@ HttpClientResult HttpClient::requestUncached(HttpRequest&& req, std::string_view
   }
 }
 
-void HttpClient::maybeCompressBody(HttpRequest& req) {
+void HttpClient::maybeCompressBody(SentRequest& sent) {
   const HttpClientConfig::RequestCompression& rc = _config.requestCompression;
-  if (!rc.enabled()) {
+  // Checked first: a request to compress is copied when the caller keeps it.
+  if (!rc.enabled() || !IsEncodingEnabled(rc.encoding) || !HttpCodec::IsCompressible(rc.codec, sent.get())) {
     return;
   }
-  if (IsEncodingEnabled(rc.encoding)) {
-    const CompressResponseResult result = HttpCodec::TryCompressBody(_codec.compressionState, rc.encoding, req);
-
-    switch (result) {
-      case CompressResponseResult::Uncompressed:
-        break;
-      case CompressResponseResult::Compressed:
-        _telemetry.counterAdd("aeronet.http_requests.compression.total", 1);
-        break;
-      case CompressResponseResult::ExceedsMaxRatio:
-        _telemetry.counterAdd("aeronet.http_requests.compression.exceeds_max_ratio_total", 1);
-        break;
-      default:
-        assert(result == CompressResponseResult::Error);
-        _telemetry.counterAdd("aeronet.http_requests.compression.errors_total", 1);
-        break;
-    }
+  const CompressResponseResult result =
+      HttpCodec::TryCompressBody(_codec.compressionState, rc.encoding, sent.toChange());
+  switch (result) {
+    case CompressResponseResult::Compressed:
+      _telemetry.counterAdd("aeronet.http_requests.compression.total", 1);
+      break;
+    case CompressResponseResult::ExceedsMaxRatio:
+      _telemetry.counterAdd("aeronet.http_requests.compression.exceeds_max_ratio_total", 1);
+      break;
+    default:
+      assert(result == CompressResponseResult::Error);  // never Uncompressed for a compressible body
+      _telemetry.counterAdd("aeronet.http_requests.compression.errors_total", 1);
+      break;
   }
 }
 

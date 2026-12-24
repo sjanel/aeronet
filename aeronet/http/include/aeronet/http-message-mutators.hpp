@@ -217,6 +217,8 @@ class HttpMessageMutators : public HttpMessage {
   // Override the direct compression mode for this message.
   // Note that this will not have any effect on a message not made by HttpRequestView::makeResponse() (a response) or
   // HttpClient::makeRequest() (a request).
+  // The body of a request, or of the response of an async handler, is only compressed directly by body(): bodyAppend()
+  // leaves it uncompressed (decoding it first if needed) until the message is sent.
   // A HEAD response is compressed like the GET one, so that it carries the same Content-Encoding and Content-Length,
   // and its body is dropped when it is sent.
   Derived& directCompressionMode(DirectCompressionMode mode) & {

@@ -19,10 +19,8 @@
 #include "aeronet/compression-config.hpp"
 #include "aeronet/compression-test-helpers.hpp"
 #include "aeronet/concatenated-headers.hpp"
-#include "aeronet/decompression-config.hpp"
 #include "aeronet/direct-compression-mode.hpp"
 #include "aeronet/file.hpp"
-#include "aeronet/http-client-codec.hpp"
 #include "aeronet/http-client-config.hpp"
 #include "aeronet/http-codec.hpp"
 #include "aeronet/http-constants.hpp"
@@ -132,13 +130,6 @@ class HttpRequestTest : public ::testing::Test {
     CompressionState ret{*config};
     ret.pCompressionConfig = config;
     return ret;
-  }
-
-  static void FinalizeHeadersAndBody(HttpRequest& req) { req.HttpMessage::finalizeHeadersAndBody(); }
-
-  static HttpRequest FinalizeHeadersAndBody(const HttpRequest& req, internal::HttpClientCodec& clientCodec,
-                                            const DecompressionConfig& decompressionConfig) {
-    return req.finalizeHeadersAndBody(clientCodec, decompressionConfig);
   }
 
   static HttpRequest FinalizeTrailersForHttp11(
@@ -1041,115 +1032,171 @@ TEST_F(HttpRequestTest, AutomaticDirectCompressionHonorsThresholdAndMode) {
   EXPECT_TRUE(IsAutomaticDirectCompression(forced));
   EXPECT_EQ(forced.headerValueOrEmpty(http::ContentEncoding), GetEncodingStr(encoding));
 
-  FinalizeHeadersAndBody(forced);
-
   const RawChars decoded = test::Decompress(encoding, forced.bodyInMemory());
   EXPECT_EQ(std::string_view(decoded.data(), decoded.size()), forcedPayload);
   EXPECT_EQ(forced.headerValueOrEmpty(http::ContentLength), std::to_string(forced.bodyInMemory().size()));
 }
 
-TEST_F(HttpRequestTest, InPlaceFinalizeCompletesAutomaticCompression) {
-  const Encoding encoding = test::SupportedEncodings().front();
+// The requests of a client share its encoders: the body of a request is compressed whole by the call setting it, so
+// that the requests built at the same time, in any order, keep their own body.
+TEST_F(HttpRequestTest, RequestsBuiltAtTheSameTimeKeepTheirCompressedBody) {
   config.requestCompression.codec.minBytes = 1;
-  const std::string firstChunk(4096, 'A');
-  const std::string secondChunk(2048, 'B');
-  const std::string expected = firstChunk + secondChunk;
-  auto req = makeRequest(http::Method::POST, "http://h/compressed");
-  req.body(firstChunk).bodyAppend(secondChunk);
-  ASSERT_TRUE(IsAutomaticDirectCompression(req));
-
-  FinalizeHeadersAndBody(req);
-
-  EXPECT_EQ(req.headerValueOrEmpty(http::ContentEncoding), GetEncodingStr(encoding));
-  EXPECT_EQ(req.headerValueOrEmpty(http::ContentLength), std::to_string(req.bodyInMemory().size()));
-  EXPECT_LT(req.bodyInMemory().size(), expected.size());
-  const RawChars decoded = test::Decompress(encoding, req.bodyInMemory());
-  EXPECT_EQ(std::string_view(decoded.data(), decoded.size()), expected);
-}
-
-TEST_F(HttpRequestTest, ConstFinalizePreservesCompressionStateForReuse) {
-  const Encoding encoding = test::SupportedEncodings().front();
-  config.requestCompression.codec.minBytes = 1;
-  const std::string firstChunk(4096, 'A');
-  const std::string secondChunk(2048, 'B');
-  auto req = makeRequest(http::Method::POST, "http://h/reusable").body(firstChunk);
-  ASSERT_TRUE(IsAutomaticDirectCompression(req));
-  const std::string originalCompressedPrefix(req.bodyInMemory());
-  internal::HttpClientCodec clientCodec(config.requestCompression.codec);
-
-  const auto firstFinalized = FinalizeHeadersAndBody(std::as_const(req), clientCodec, config.decompression);
-
-  EXPECT_EQ(req.bodyInMemory(), originalCompressedPrefix);
-  EXPECT_EQ(firstFinalized.headerValueOrEmpty(http::ContentLength),
-            std::to_string(firstFinalized.bodyInMemory().size()));
-  const RawChars firstDecoded = test::Decompress(encoding, firstFinalized.bodyInMemory());
-  EXPECT_EQ(std::string_view(firstDecoded.data(), firstDecoded.size()), firstChunk);
-
-  req.bodyAppend(secondChunk);
-  const auto secondFinalized = FinalizeHeadersAndBody(std::as_const(req), clientCodec, config.decompression);
-
-  const RawChars secondDecoded = test::Decompress(encoding, secondFinalized.bodyInMemory());
-  EXPECT_EQ(std::string_view(secondDecoded.data(), secondDecoded.size()), firstChunk + secondChunk);
-  EXPECT_EQ(secondFinalized.headerValueOrEmpty(http::ContentLength),
-            std::to_string(secondFinalized.bodyInMemory().size()));
-}
-
-// brotli and zstd write their output in bursts, larger than the room one body piece gives them: a directly compressed
-// body of a few MiB of incompressible data, set then appended in pieces, is compressed whole, and a const finalization
-// restores the encoder state for the next appends.
-TEST_F(HttpRequestTest, LargeIncompressibleDirectlyCompressedBody) {
-  static constexpr std::size_t kPieceSize = 64UL << 10U;
-  static constexpr std::size_t kNbPieces = 32;
-  CompressionConfig codecConfig;
-  codecConfig.minBytes = 1;
-  const RawChars payload = test::MakeRandomPayload((kNbPieces + 1) * kPieceSize);
-  const std::string_view firstPart(payload.data(), (kNbPieces / 2) * kPieceSize);
-  internal::HttpClientCodec clientCodec(codecConfig);
   for (const Encoding encoding : test::SupportedEncodings()) {
     SCOPED_TRACE(GetEncodingStr(encoding));
-    CompressionState state = CreateResponseCompressionState(&codecConfig);
+    CompressionState state = CreateResponseCompressionState(&config.requestCompression.codec);
+    const auto expectBody = [encoding](const HttpRequest& req, std::string_view expected) {
+      EXPECT_TRUE(IsAutomaticDirectCompression(req));
+      EXPECT_EQ(req.headerValueOrEmpty(http::ContentEncoding), GetEncodingStr(encoding));
+      EXPECT_EQ(req.headerValueOrEmpty(http::ContentLength), std::to_string(req.bodyInMemory().size()));
+      EXPECT_EQ(std::string_view(test::Decompress(encoding, req.bodyInMemory())), expected);
+    };
+    const std::string payloadA(8192, 'A');
+    const std::string payloadB(5000, 'B');
+    const std::string payloadC(100, 'C');
+
+    auto reqA = makeCompressedRequest(http::Method::POST, "http://h/a", state, encoding).body(payloadA);
+    auto reqB = makeCompressedRequest(http::Method::POST, "http://h/b", state, encoding).body(payloadB);
+    const HttpRequest copyA = reqA;
+    expectBody(reqA, payloadA);
+    expectBody(reqB, payloadB);
+
+    reqA.body(payloadC);
+    reqB.headerAddLine("x-after", "body");
+    expectBody(copyA, payloadA);
+    expectBody(reqA, payloadC);
+    expectBody(reqB, payloadB);
+  }
+}
+
+// More can be appended to a body already compressed: it is decoded, whatever its expansion ratio (more than 1000 here,
+// the default limit of the responses), to be compressed whole with the rest when the request is sent.
+TEST_F(HttpRequestTest, AppendingToACompressedBodyRestoresIt) {
+  config.requestCompression.codec.minBytes = 1;
+  const std::string payload(8UL << 20U, 'A');
+  static constexpr std::string_view kMore = "the rest";
+  for (const Encoding encoding : test::SupportedEncodings()) {
+    CompressionState state = CreateResponseCompressionState(&config.requestCompression.codec);
+    for (const bool inlineAppend : {false, true}) {
+      SCOPED_TRACE(std::string(GetEncodingStr(encoding)) + (inlineAppend ? " inline" : ""));
+      auto req = makeCompressedRequest(http::Method::POST, "http://h/append", state, encoding);
+      req.headerAddLine("x-before", "1").body(payload, "text/x-custom");
+      ASSERT_TRUE(IsAutomaticDirectCompression(req));
+
+      const auto append = [&req, inlineAppend] {
+        if (inlineAppend) {
+          req.bodyInlineAppend(kMore.size(), [](char* out) {
+            std::ranges::copy(kMore, out);
+            return kMore.size();
+          });
+        } else {
+          req.bodyAppend(kMore);
+        }
+      };
+      append();
+      append();
+      EXPECT_FALSE(IsAutomaticDirectCompression(req));
+      EXPECT_FALSE(req.hasHeader(http::ContentEncoding));
+      EXPECT_EQ(req.headerValueOrEmpty(http::ContentType), "text/x-custom");
+      EXPECT_EQ(req.headerValueOrEmpty(http::ContentLength), std::to_string(payload.size() + (2 * kMore.size())));
+      EXPECT_EQ(req.headerValueOrEmpty("x-before"), "1");
+      EXPECT_TRUE(req.bodyInMemory() == payload + std::string(kMore) + std::string(kMore));
+      EXPECT_EQ(req.directCompressionMode(), DirectCompressionMode::Auto);
+
+      req.body(payload);  // replaced: compressed again
+      EXPECT_TRUE(IsAutomaticDirectCompression(req));
+      EXPECT_TRUE(std::string_view(test::Decompress(encoding, req.bodyInMemory())) == payload);
+    }
+  }
+}
+
+TEST_F(HttpRequestTest, AppendingToACompressedBodyKeepsOrReplacesContentType) {
+  config.requestCompression.codec.minBytes = 1;
+  const std::string payload(4096, 'A');
+  const std::string longType = "application/vnd.aeronet." + std::string(300, 'x') + "+json; charset=utf-8";
+  for (const Encoding encoding : test::SupportedEncodings()) {
+    CompressionState state = CreateResponseCompressionState(&config.requestCompression.codec);
+    for (const std::string& type :
+         {std::string("text/plain"), std::string("application/json; charset=utf-8"), longType}) {
+      for (const std::string_view given : {std::string_view{}, std::string_view("\t text/other \t")}) {
+        for (const bool inlineAppend : {false, true}) {
+          auto req = makeCompressedRequest(http::Method::POST, "http://h/append", state, encoding);
+          req.headerAddLine("x-before", "1").body(payload, type);
+          ASSERT_TRUE(IsAutomaticDirectCompression(req));
+          if (inlineAppend) {
+            req.bodyInlineAppend(
+                1,
+                [](char* out) {
+                  *out = 'B';
+                  return std::size_t{1};
+                },
+                given);
+          } else {
+            req.bodyAppend("B", given);
+          }
+          EXPECT_EQ(req.headerValueOrEmpty(http::ContentType), given.empty() ? std::string_view(type) : "text/other");
+          EXPECT_FALSE(req.hasHeader(http::ContentEncoding));
+          EXPECT_EQ(req.headerValueOrEmpty(http::ContentLength), "4097");
+          EXPECT_TRUE(req.bodyInMemory() == payload + "B");
+          EXPECT_EQ(req.headerValueOrEmpty("x-before"), "1");
+        }
+      }
+    }
+  }
+}
+
+TEST_F(HttpRequestTest, FailedAppendKeepsDirectCompressionMode) {
+  config.requestCompression.codec.minBytes = 1;
+  auto req = makeRequest(http::Method::POST, "http://h/append");
+  ASSERT_EQ(req.directCompressionMode(), DirectCompressionMode::Auto);
+  EXPECT_THROW(req.bodyAppend("abc", "text/\r\nplain"), std::invalid_argument);
+  EXPECT_EQ(req.directCompressionMode(), DirectCompressionMode::Auto);
+}
+
+// A body started by an append is not compressed yet, as more may follow: it is when the request is sent.
+TEST_F(HttpRequestTest, AppendedBodyIsNotCompressedAsItIsSet) {
+  config.requestCompression.codec.minBytes = 1;
+  const std::string piece(4096, 'A');
+  auto req = makeRequest(http::Method::POST, "http://h/append").bodyAppend(piece);
+  req.bodyAppend(piece, "text/x-custom");
+  EXPECT_FALSE(IsAutomaticDirectCompression(req));
+  EXPECT_FALSE(req.hasHeader(http::ContentEncoding));
+  EXPECT_EQ(req.bodyInMemory(), piece + piece);
+  EXPECT_EQ(req.headerValueOrEmpty(http::ContentType), "text/x-custom");
+  EXPECT_EQ(req.directCompressionMode(), DirectCompressionMode::Auto);
+}
+
+// brotli and zstd write their output in bursts, larger than the room the body gives them: a directly compressed body of
+// a few MiB of incompressible data is compressed whole.
+TEST_F(HttpRequestTest, LargeIncompressibleDirectlyCompressedBody) {
+  config.requestCompression.codec.minBytes = 1;
+  const RawChars payload = test::MakeRandomPayload(2UL << 20U);
+  for (const Encoding encoding : test::SupportedEncodings()) {
+    SCOPED_TRACE(GetEncodingStr(encoding));
+    CompressionState state = CreateResponseCompressionState(&config.requestCompression.codec);
     auto req = makeCompressedRequest(http::Method::POST, "http://h/large", state, encoding);
-    req.body(std::string_view(payload.data(), kPieceSize));
+    req.body(std::string_view(payload));
     ASSERT_TRUE(IsAutomaticDirectCompression(req));
-    for (std::size_t pos = kPieceSize; pos < firstPart.size(); pos += kPieceSize) {
-      req.bodyAppend(std::string_view(payload.data() + pos, kPieceSize));
-    }
-
-    const auto firstFinalized = FinalizeHeadersAndBody(std::as_const(req), clientCodec, config.decompression);
-    EXPECT_EQ(std::string_view(test::Decompress(encoding, firstFinalized.bodyInMemory())), firstPart);
-
-    for (std::size_t pos = firstPart.size(); pos < payload.size(); pos += kPieceSize) {
-      req.bodyAppend(std::string_view(payload.data() + pos, kPieceSize));
-    }
-    FinalizeHeadersAndBody(req);
-    EXPECT_EQ(std::string_view(test::Decompress(encoding, req.bodyInMemory())), std::string_view(payload));
+    EXPECT_TRUE(std::string_view(test::Decompress(encoding, req.bodyInMemory())) == std::string_view(payload));
     EXPECT_EQ(req.headerValueOrEmpty(http::ContentLength), std::to_string(req.bodyInMemory().size()));
   }
 }
 
-TEST_F(HttpRequestTest, AutomaticDirectCompressionWithTrailersIsFinalizedOnce) {
+TEST_F(HttpRequestTest, TrailersKeepTheCompressedBody) {
   const Encoding encoding = test::SupportedEncodings().front();
   config.requestCompression.codec.minBytes = 1;
   const std::string largePayload(1024UL * 1024, 'x');
   auto req = makeRequest(http::Method::POST, "http://h/p").body(largePayload);
   ASSERT_TRUE(IsAutomaticDirectCompression(req));
+  const std::string compressedBody(req.bodyInMemory());
 
   req.trailerAddLine("x-trailer-1", "v1").trailerAddLine("x-trailer-2", "v2");
-  const std::string compressedBody(req.bodyInMemory());
+  EXPECT_EQ(req.bodyInMemory(), compressedBody);
   EXPECT_LT(compressedBody.size(), largePayload.size());
   EXPECT_EQ(req.headerValueOrEmpty(http::ContentEncoding), GetEncodingStr(encoding));
   EXPECT_EQ(req.headerValueOrEmpty(http::ContentLength), std::to_string(compressedBody.size()));
   const RawChars decoded = test::Decompress(encoding, compressedBody);
   EXPECT_EQ(std::string_view(decoded), largePayload);
 
-  internal::HttpClientCodec clientCodec(config.requestCompression.codec);
-  const auto finalizedCopy = FinalizeHeadersAndBody(req, clientCodec, config.decompression);
-  ASSERT_EQ(finalizedCopy.bodyInMemory(), compressedBody);
-  EXPECT_EQ(req.bodyInMemory(), compressedBody);
-
-  FinalizeHeadersAndBody(req);
-
-  EXPECT_EQ(req.bodyInMemory(), compressedBody);
   EXPECT_EQ(req.trailerValueOrEmpty("x-trailer-1"), "v1");
   EXPECT_EQ(req.trailerValueOrEmpty("x-trailer-2"), "v2");
 }

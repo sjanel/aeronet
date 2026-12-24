@@ -63,7 +63,8 @@ class Http1ResponseParser {
   // the bytes following its head (consumed() onwards) belonging to the new protocol (RFC 9110 §15.2.2).
   void reset(bool headRequest, bool streamHead = false, bool upgradeRequest = false) noexcept;
 
-  // Parse as much as possible. Header names are normalized in-place in `buffer`. On Complete, `resp` is fully
+  // Parse as much as possible. Header names are normalized in-place in `buffer`. `resp` is replaced once the status
+  // line of the final response is parsed (never by an interim one): it needs no buffer before. On Complete, it is fully
   // populated (without body with streamHead).
   Status parse(std::span<char> buffer, bool eof, HttpResponse& resp, std::size_t maxResponseBytes);
 
@@ -94,6 +95,9 @@ class Http1ResponseParser {
   [[nodiscard]] std::size_t announcedBodySize() const noexcept {
     return _framing == Framing::Length ? _bodyRemaining : ResponseBodyInfo::kUnknownSize;
   }
+
+  // After HeadComplete: whether the response has a Content-Encoding line.
+  [[nodiscard]] bool hasContentEncoding() const noexcept { return _headerFlags.hasContentEncoding; }
 
   // After NeedMore: the body bytes still to receive of a buffered body of known length (Content-Length), or
   // ResponseBodyInfo::kUnknownSize (head not parsed yet, chunked or closing-delimited body, streamed body).

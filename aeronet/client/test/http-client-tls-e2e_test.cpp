@@ -1032,6 +1032,40 @@ TEST(HttpClientTlsRawServerTest, EarlyRejectionStopsTheUpload) {
   }
 }
 
+#if AERONET_WANT_MALLOC_OVERRIDES
+// A request given as a const reference is sent from its own buffers: no allocation has room for a copy of its body.
+TEST(HttpClientTlsRawServerTest, ReusedRequestIsSentWithoutCopy) {
+  static constexpr std::size_t kBodySize = 2UL << 20U;
+  for (const bool captured : {false, true}) {
+    RawTlsServer server([](SSL* ssl) {
+      const std::string received = RecvTlsHead(ssl);
+      std::size_t bodySize = received.size() - received.find(http::DoubleCRLF) - http::DoubleCRLF.size();
+      char buf[16384];
+      std::size_t nbRead = 0;
+      while (bodySize < kBodySize && ::SSL_read_ex(ssl, buf, sizeof(buf), &nbRead) == 1) {
+        bodySize += nbRead;
+      }
+      EXPECT_EQ(bodySize, kBodySize);
+      EXPECT_TRUE(TlsWrite(ssl, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"));
+    });
+    HttpClientConfig cfg;
+    cfg.tlsVerifyPeer = false;  // self-signed server cert
+    HttpClient client(cfg);
+    const std::string url = "https://localhost:" + std::to_string(server.port()) + "/upload";
+    std::string body(kBodySize, 'b');
+    const HttpRequest req = captured ? client.makeRequest(http::Method::POST, url, std::move(body))
+                                     : client.makeRequest(http::Method::POST, url, std::string_view(body));
+    for (int idx = 0; idx < 2; ++idx) {
+      test::FailMallocsOfAtLeast(kBodySize);
+      const auto result = client.request(req);
+      test::ResetToSysMalloc();
+      ASSERT_TRUE(result) << ErrcToStr(result.error());
+      EXPECT_EQ(result->bodyInMemory(), "ok");
+    }
+  }
+}
+#endif
+
 // Over TLS, a 2xx response sent while the server reads the request (full duplex), here an echo of its body, is read
 // during the upload, buffered or streamed to a sink, in reads smaller than a record for the latter. A file body is
 // staged in the scratch buffer that the response parser takes.

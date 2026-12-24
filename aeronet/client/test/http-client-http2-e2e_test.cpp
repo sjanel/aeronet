@@ -85,11 +85,6 @@
 
 namespace aeronet {
 
-class HttpRequestTest {
- public:
-  static void Finalize(HttpRequest& req) { req.HttpMessage::finalizeHeadersAndBody(); }
-};
-
 namespace {
 
 constexpr std::size_t kLargeBodySize = 1UL << 20U;  // 1 MiB: many DATA frames, several flow-control windows
@@ -662,7 +657,6 @@ class LoopbackHttp2Transport final : public TransportBackend<LoopbackHttp2Transp
 
 HttpRequest MakeFinalizedHttp2Request(HttpClient& client, http::Method method = http::Method::GET) {
   auto req = client.makeRequest(method, "http://example.test/resource");
-  HttpRequestTest::Finalize(req);
   return req;
 }
 
@@ -922,6 +916,7 @@ TEST(HttpClientHttp2TransportTest, RepeatedContentEncodingIsASingleList) {
   ASSERT_TRUE(result) << ErrcToStr(result.error());
   EXPECT_EQ(result->bodyInMemory(), "coded");
   EXPECT_EQ(result->headerValueOrEmpty(http::ContentEncoding), "gzip, br");
+  EXPECT_TRUE(result->hasContentEncoding());
   uint32_t nbLinks = 0;
   for (const auto& [name, value] : result->headers()) {
     EXPECT_FALSE(name == http::ContentEncoding && value != "gzip, br") << value;
@@ -965,7 +960,6 @@ TEST(HttpClientHttp2TransportTest, RequestIsWrittenAtOnce) {
       if (hasTrailers) {
         req.trailerAddLine("x-checksum", "abc");
       }
-      HttpRequestTest::Finalize(req);
       ByteStreamTransport transport(ServerWindows(1U << 20U) + ResponseFrames({}, "ok"));
       internal::ClientConnection connection(client.config());
       bool requestSent = false;
@@ -998,7 +992,6 @@ TEST(HttpClientHttp2TransportTest, LargeUploadIsWrittenByBatches) {
     } else {
       req.bodyStatic(body, "text/plain");
     }
-    HttpRequestTest::Finalize(req);
     ByteStreamTransport transport(ResponseFrames({}, "ok"));
     internal::ClientConnection connection(client.config(), ServerWindows(1U << 20U));
     bool requestSent = false;
@@ -1023,7 +1016,6 @@ TEST(HttpClientHttp2TransportTest, InvalidFramesReceivedWithTheConnectionFailThe
     if (hasBody) {
       req.body("body", "text/plain");
     }
-    HttpRequestTest::Finalize(req);
     ByteStreamTransport transport({});
     internal::ClientConnection connection(client.config(), ToString(frame));
     bool requestSent = false;
@@ -1198,7 +1190,6 @@ TEST(HttpClientHttp2TransportTest, FirstReadWaitsForTheResponse) {
   config.withHttpVersion(HttpVersionMode::Http2);
   HttpClient client(config);
   auto req = client.makeRequest(http::Method::GET, Url("/delayed-hello"));
-  HttpRequestTest::Finalize(req);
   test::ClientConnection socket(port);
   ASSERT_TRUE(SetNonBlocking(socket.fd()));
   test::FirstReadRecordingTransport transport(socket.fd());
@@ -1376,7 +1367,6 @@ TEST(HttpClientHttp2TransportTest, ExchangeEndingDuringTheLastWriteDoesNotWaitFo
     HttpClient client = MakeHttp2Client();  // destroyed before the socket that its event loop watches
     auto req = client.makeRequest(http::Method::POST, "http://example.test/upload");
     req.body(PatternBody(5000), "text/plain");
-    HttpRequestTest::Finalize(req);
     internal::ClientConnection connection(client.config());
     bool requestSent = false;
 
@@ -1900,7 +1890,6 @@ TEST(HttpClientHttp2TransportTest, EarlyResponseResetsUnfinishedUpload) {
   HttpClient client(config);
   auto req = client.makeRequest(http::Method::POST, "http://example.test/upload");
   req.body(std::string(1UL << 20U, 'x'), "application/octet-stream");
-  HttpRequestTest::Finalize(req);
   LoopbackHttp2Transport transport(config.http2, LoopbackHttp2Transport::ResponseMode::EarlyResponse);
   internal::ClientConnection connection(config);
   bool requestSent = false;
@@ -1925,7 +1914,6 @@ TEST(HttpClientHttp2TransportTest, NoErrorResetAfterCompleteResponseKeepsIt) {
     HttpClient client(config);
     auto req = client.makeRequest(http::Method::POST, "http://example.test/upload");
     req.body(std::string(1UL << 20U, 'x'), "application/octet-stream");
-    HttpRequestTest::Finalize(req);
     LoopbackHttp2Transport transport(config.http2, mode);
     internal::ClientConnection connection(config);
     bool requestSent = false;
@@ -2257,7 +2245,6 @@ TEST(HttpClientHttp2E2ETest, PostFileBodyReadErrorFailsExchange) {
   HttpClient client = MakeHttp2Client();
   auto req = client.makeRequest(http::Method::POST, "http://example.test/upload")
                  .file(std::move(file), "application/octet-stream");
-  HttpRequestTest::Finalize(req);
   // Truncate under us: the open fd now reads 0 bytes though the body length was 1 MiB.
   std::filesystem::resize_file(tmp.filePath(), 0);
 
@@ -2330,7 +2317,6 @@ TEST(HttpClientHttp2E2ETest, PostFileBodyShortReadFailsWithoutSendingStaleBytes)
     HttpClient client = MakeHttp2Client();
     auto req = client.makeRequest(http::Method::POST, "http://example.test/upload")
                    .file(std::move(file), "application/octet-stream");
-    HttpRequestTest::Finalize(req);
     std::filesystem::resize_file(tmp.filePath(), testCase.truncatedSize);
 
     ByteStreamTransport transport({});

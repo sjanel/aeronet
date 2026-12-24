@@ -348,6 +348,13 @@ if(AERONET_ENABLE_HTTP_CLIENT)
   AeronetAddProjectBenchmark(response-streamer_bench ${AERONET_BENCH_INTERNAL_RESPONSE_STREAMER}
                              LIBRARIES aeronet_client aeronet_test_support
                              FOLDER "benchmarks/internal")
+
+  # HttpClient against a loopback server thread (Linux sockets).
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    AeronetAddProjectBenchmark(http-client-request_bench ${AERONET_BENCH_ROOT}/internal/http-client-request_bench.cpp
+                               LIBRARIES aeronet_client
+                               FOLDER "benchmarks/internal")
+  endif()
 endif()
 
 # HTTP/2 micro-benchmarks (guarded by HTTP/2 feature flag)

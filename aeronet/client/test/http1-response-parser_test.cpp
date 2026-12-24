@@ -20,6 +20,8 @@
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-status-code.hpp"
+#include "aeronet/internal/http-response-access.hpp"
+#include "aeronet/lower-ascii-key.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/response-body-sink.hpp"
 #include "aeronet/toupperlower.hpp"
@@ -166,6 +168,7 @@ TEST(ResponseParserTest, ContentEncodingValueIsLowerCased) {
       resp);
   EXPECT_EQ(st, Http1ResponseParser::Status::Complete);
   EXPECT_EQ(resp.headerValueOrEmpty(http::ContentEncoding), "gzip, identity, deflate, zstd, br");
+  EXPECT_TRUE(resp.hasContentEncoding());
   // Without decompression, the head stays as received.
   EXPECT_FALSE(resp.headerValue(http::OriginalEncodingHeaderName));
   EXPECT_FALSE(resp.headerValue(http::OriginalEncodedLengthHeaderName));
@@ -1233,6 +1236,100 @@ TEST(ResponseParserTest, ChunkedTrailersPendingNeedsMore) {
   EXPECT_TRUE(resp.bodyInMemory().empty());
 }
 
+// The parser makes the response, once it has the status line of the final one: a small response received whole takes a
+// single allocation, of the size of what was received (plus the Date line that HttpResponse keeps room for).
+TEST(ResponseParserTest, SmallResponseTakesASingleAllocation) {
+  static constexpr std::string_view kInterim = "HTTP/1.1 103 Early Hints\r\nlink: </a>\r\n\r\n";
+  static constexpr std::string_view kStatusLine = "HTTP/1.1 200 OK\r\n";
+  static constexpr std::string_view kRest =
+      "Date: Thu, 05 Nov 2026 10:00:00 GMT\r\nContent-Type: text/plain\r\nX-One: 1\r\nX-Two: 2\r\n"
+      "Content-Length: 5\r\n\r\nhello";
+  const std::size_t emptyHeadSize = HttpResponse().headSize();
+  for (const bool interim : {false, true}) {
+    std::string raw(interim ? kInterim : std::string_view{});
+    raw.append(kStatusLine).append(kRest);
+    HttpResponse resp = internal::HttpResponseAccess::MakeUnallocated();
+    ASSERT_EQ(parseAll(raw, resp), Http1ResponseParser::Status::Complete);
+    EXPECT_EQ(resp.status(), http::StatusCodeOK);
+    EXPECT_EQ(resp.reason(), "OK");
+    EXPECT_FALSE(resp.hasHeader("link"));
+    EXPECT_EQ(resp.headerValueOrEmpty(http::Date), "Thu, 05 Nov 2026 10:00:00 GMT");
+    EXPECT_EQ(resp.headerValueOrEmpty("x-one"), "1");
+    EXPECT_EQ(resp.headerValueOrEmpty("x-two"), "2");
+    EXPECT_EQ(resp.bodyInMemory(), "hello");
+    EXPECT_EQ(resp.capacityInlined(), emptyHeadSize + std::string_view("OK").size() + kRest.size());
+  }
+}
+
+// The room made for a response does not count its large body, which stays in its own buffer.
+TEST(ResponseParserTest, LargeBodyMakesNoRoomInTheHead) {
+  static constexpr std::size_t kBodySize = 256UL << 10U;
+  RawChars received;
+  received.append("HTTP/1.1 200 OK\r\ncontent-length: ");
+  received.append(std::to_string(kBodySize));
+  received.append("\r\n\r\n");
+  received.append(std::string(kBodySize, 'b'));
+  RawChars bodyBuf;
+  Http1ResponseParser parser(bodyBuf);
+  parser.reset(false);
+  HttpResponse resp = internal::HttpResponseAccess::MakeUnallocated();
+  ASSERT_EQ(parser.parse(received, false, resp, kMax), Http1ResponseParser::Status::Complete);
+  EXPECT_EQ(resp.bodyInMemory().size(), kBodySize);
+  EXPECT_LE(resp.capacityInlined(), 2048U);
+}
+
+// Received byte by byte, a response grows as its headers come: they are all kept.
+TEST(ResponseParserTest, ManyHeadersReceivedByteByByte) {
+  std::string raw("HTTP/1.1 404 Not Found\r\n");
+  static constexpr int kNbHeaders = 40;
+  for (int idx = 0; idx < kNbHeaders; ++idx) {
+    raw.append("X-Header-").append(std::to_string(idx)).append(":").append(static_cast<std::size_t>(idx), 'v');
+    raw.append(http::CRLF);
+  }
+  raw.append("Content-Length: 2\r\n\r\nno");
+  RawChars bodyBuf;
+  Http1ResponseParser parser(bodyBuf);
+  parser.reset(false);
+  HttpResponse resp = internal::HttpResponseAccess::MakeUnallocated();
+  std::string received;
+  auto status = Http1ResponseParser::Status::NeedMore;
+  for (const char ch : raw) {
+    ASSERT_EQ(status, Http1ResponseParser::Status::NeedMore);
+    received.push_back(ch);
+    status = parser.parse(received, /*eof=*/false, resp, kMax);
+  }
+  ASSERT_EQ(status, Http1ResponseParser::Status::Complete);
+  EXPECT_EQ(resp.status(), http::StatusCodeNotFound);
+  EXPECT_EQ(resp.reason(), "Not Found");
+  int idx = 0;
+  for (const auto& [name, value] : resp.headers()) {
+    if (idx < kNbHeaders) {
+      EXPECT_EQ(name, "x-header-" + std::to_string(idx));
+      EXPECT_EQ(value, std::string(static_cast<std::size_t>(idx), 'v'));
+    }
+    ++idx;
+  }
+  EXPECT_EQ(idx, kNbHeaders + 2);  // then the content-type and content-length of the body
+  EXPECT_EQ(resp.bodyInMemory(), "no");
+}
+
+// The names of all sizes are lower-cased and checked, whatever the position of their invalid character.
+TEST(ResponseParserTest, HeaderNamesOfAllSizes) {
+  for (std::size_t size = 1; size <= 40; ++size) {
+    const std::string name(size, 'N');
+    HttpResponse resp;
+    ASSERT_EQ(parseAll("HTTP/1.1 204\r\n" + name + ": v\r\n\r\n", resp), Http1ResponseParser::Status::Complete) << size;
+    const std::string lowerName(size, 'n');
+    EXPECT_EQ(resp.headerValueOrEmpty(LowerAsciiKey{lowerName}), "v") << size;
+    for (std::size_t pos = 0; pos < size; ++pos) {
+      std::string invalidName = name;
+      invalidName[pos] = ' ';
+      EXPECT_EQ(parseAll("HTTP/1.1 204\r\n" + invalidName + ": v\r\n\r\n", resp), Http1ResponseParser::Status::Error)
+          << size << ' ' << pos;
+    }
+  }
+}
+
 // A status line with no reason phrase ("HTTP/1.1 200") is accepted: the code is parsed and the (absent)
 // reason is simply left empty.
 TEST(ResponseParserTest, StatusLineWithoutReasonPhrase) {
@@ -1420,6 +1517,7 @@ TEST(ResponseParserDecompress, DecodesCodingsOfRepeatedContentEncodingLines) {
       EXPECT_EQ(parser.parse(raw, false, resp, kMaxResponseBytes), Http1ResponseParser::Status::Complete)
           << GetEncodingStr(first) << ' ' << GetEncodingStr(second);
       EXPECT_EQ(resp.bodyInMemory(), payload) << GetEncodingStr(first) << ' ' << GetEncodingStr(second);
+      EXPECT_FALSE(resp.hasContentEncoding());
       EXPECT_FALSE(resp.headerValue(http::ContentEncoding)) << GetEncodingStr(first) << ' ' << GetEncodingStr(second);
       EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodingHeaderName),
                 std::string(GetEncodingStr(first)) + ", " + std::string(GetEncodingStr(second)));

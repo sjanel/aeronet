@@ -11,6 +11,7 @@
 #include "aeronet/http-client-error.hpp"
 #include "aeronet/http-request.hpp"
 #include "aeronet/http-response.hpp"
+#include "aeronet/internal/http-response-access.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/tcp-connector.hpp"
@@ -173,7 +174,7 @@ class UpgradeHandshake {
   void exchangeProgressed(const HttpClient& client) noexcept;
 
   HttpRequest _request;
-  HttpResponse _response;
+  HttpResponse _response = HttpResponseAccess::MakeUnallocated();  // made by the parser, once its head is received
   RawChars _out;         // the CONNECT request to the proxy (_proxyRequestSize first bytes), then the request
   RawChars _in;          // the answer of the proxy, then the response and the first bytes of the new protocol
   RawChars _bodyBuffer;  // reassembly of a chunked body (of a refusal)

@@ -95,7 +95,8 @@ using test::WaitReadable;
 
 class HttpRequestTest {
  public:
-  static void Finalize(HttpRequest& req) { req.HttpMessage::finalizeHeadersAndBody(); }
+  // The bytes of the request: its origin key, its head and its inline body, if any.
+  static std::string_view Data(const HttpRequest& req) { return req._data; }
 };
 
 namespace {
@@ -537,7 +538,6 @@ TEST_F(HttpClientE2ETest, Http11PartialScatterWriteContinuesWithBodyOnly) {
   HttpClient client(HttpClientConfig{}.withMinCapturedBodySize(64));
   const std::string payload(128, 'p');
   auto req = client.makeRequest(http::Method::POST, Url("/echo")).body(std::string(payload), "text/plain");
-  HttpRequestTest::Finalize(req);
   ScriptedHttp11Transport transport(ScriptedHttp11Transport::WriteMode::SplitAfterHead);
   test::ClientConnection socket(ts.port());
   internal::ClientConnection connection(internal::ClientConnection::Type::Http11);
@@ -558,7 +558,6 @@ TEST_F(HttpClientE2ETest, Http11PartialScatterWriteContinuesWithBodyOnly) {
 TEST_F(HttpClientE2ETest, Http11FirstReadWaitsForTheResponse) {
   HttpClient client;
   auto req = client.makeRequest(http::Method::GET, Url("/delayed-hello"));
-  HttpRequestTest::Finalize(req);
   test::ClientConnection socket(ts.port());
   ASSERT_TRUE(SetNonBlocking(socket.fd()));
   test::FirstReadRecordingTransport transport(socket.fd());
@@ -614,7 +613,6 @@ class ReadBufferMovesTransport final : public TransportBackend<ReadBufferMovesTr
 TEST_F(HttpClientE2ETest, Http11ReceiveBufferDoublesUpToTheBodyLength) {
   HttpClient client(HttpClientConfig{}.withDecompression(false));
   auto req = client.makeRequest(http::Method::GET, Url("/large-identity"));
-  HttpRequestTest::Finalize(req);
   test::ClientConnection socket(ts.port());
   ASSERT_TRUE(SetNonBlocking(socket.fd()));
   ReadBufferMovesTransport transport(socket.fd());
@@ -638,7 +636,6 @@ TEST_F(HttpClientE2ETest, Http11ReceiveBufferDoublesUpToTheBodyLength) {
 TEST_F(HttpClientE2ETest, Http11WriteErrorBeforeAnyBytesLeavesRequestUnsent) {
   HttpClient client;
   auto req = client.makeRequest(http::Method::GET, Url("/hello"));
-  HttpRequestTest::Finalize(req);
   ScriptedHttp11Transport transport(ScriptedHttp11Transport::WriteMode::Error);
   internal::ClientConnection connection(internal::ClientConnection::Type::Http11);
   bool requestSent = false;
@@ -655,7 +652,6 @@ TEST_F(HttpClientE2ETest, Http11ExpectContinueHeadWriteErrorLeavesRequestUnsent)
   HttpClient client;
   auto req = client.makeRequest(http::Method::POST, Url("/echo"));
   req.headerAddLine(http::Expect, http::h100_continue).body("payload");
-  HttpRequestTest::Finalize(req);
   ScriptedHttp11Transport transport(ScriptedHttp11Transport::WriteMode::Error);
   internal::ClientConnection connection(internal::ClientConnection::Type::Http11);
   bool requestSent = false;
@@ -683,7 +679,6 @@ TEST_F(HttpClientE2ETest, Http11KeepAliveOffSplicesConnectionCloseBeforeBody) {
     } else {
       req.body(std::string_view(payload), "text/plain");
     }
-    HttpRequestTest::Finalize(req);
     ASSERT_EQ(req.hasBodyCaptured(), captured);
     ASSERT_EQ(req.hasBodyInlined(), !captured);
     ScriptedHttp11Transport transport(ScriptedHttp11Transport::WriteMode::SplitAfterHead);
@@ -709,7 +704,6 @@ TEST_F(HttpClientE2ETest, Http11KeepAliveOffWriteErrorFailsExchange) {
   cfg.keepAlive = false;
   HttpClient client(cfg);
   auto req = client.makeRequest(http::Method::GET, Url("/hello"));
-  HttpRequestTest::Finalize(req);
   ScriptedHttp11Transport transport(ScriptedHttp11Transport::WriteMode::Error);
   internal::ClientConnection connection(internal::ClientConnection::Type::Http11);
   bool requestSent = false;
@@ -724,7 +718,6 @@ TEST_F(HttpClientE2ETest, Http11KeepAliveOffWriteErrorFailsExchange) {
 TEST_F(HttpClientE2ETest, Http11ReadAndWriteReadinessCanTimeoutBeforeSend) {
   HttpClient client;
   auto req = client.makeRequest(http::Method::GET, Url("/hello"));
-  HttpRequestTest::Finalize(req);
 
   for (const auto mode :
        {ScriptedHttp11Transport::WriteMode::ReadReady, ScriptedHttp11Transport::WriteMode::WriteReady}) {
@@ -743,7 +736,6 @@ TEST_F(HttpClientE2ETest, Http11ReadAndWriteReadinessCanTimeoutBeforeSend) {
 TEST_F(HttpClientE2ETest, Http11ReadWriteReadinessCanTimeoutAfterSend) {
   HttpClient client;
   auto req = client.makeRequest(http::Method::GET, Url("/hello"));
-  HttpRequestTest::Finalize(req);
   ScriptedHttp11Transport transport(ScriptedHttp11Transport::WriteMode::ReadWriteReady);
   internal::ClientConnection connection(internal::ClientConnection::Type::Http11);
   bool requestSent = false;
@@ -1096,6 +1088,66 @@ TEST_F(HttpClientE2ETest, RedirectRewritesTheMethodAsTheFetchStandard) {
   }
 }
 
+// A request given as a const reference is sent from its own buffers, and copied by the redirects that rewrite it: the
+// next calls send the same request again.
+TEST_F(HttpClientE2ETest, RedirectsLeaveAReusedRequestUnchanged) {
+  HttpClient client;
+  for (const bool captured : {false, true}) {
+    for (const std::string_view status : {"303", "302", "307"}) {
+      const std::string url = Url("/method-redirect?status=").append(status);
+      HttpRequest made = captured ? client.makeRequest(http::Method::POST, url, std::string("payload"))
+                                  : client.makeRequest(http::Method::POST, url, "payload");
+      made.headerAddLine("x-custom", "value");
+      const HttpRequest req = std::move(made);
+      const std::string data(HttpRequestTest::Data(req));
+      const char* const pData = HttpRequestTest::Data(req).data();
+      for (const bool withSink : {false, true, false}) {
+        SCOPED_TRACE(std::string(status) + (captured ? " captured" : " inline") + (withSink ? " sink" : ""));
+        test::CollectingBodySink sink;
+        const auto result = withSink ? client.request(req, sink) : client.request(req);
+        ASSERT_TRUE(result) << ErrcToStr(result.error());
+        EXPECT_EQ(result->status(), http::StatusCodeOK);
+        EXPECT_EQ(result->headerValueOrEmpty("x-method"), status == "307" ? "POST" : "GET");
+        EXPECT_EQ(withSink ? std::string_view(sink.body) : result->bodyInMemory(), status == "307" ? "payload" : "");
+        EXPECT_EQ(HttpRequestTest::Data(req).data(), pData);
+        if (!captured) {
+          EXPECT_EQ(HttpRequestTest::Data(req), data);
+        }
+        EXPECT_EQ(req.method(), http::Method::POST);
+        EXPECT_TRUE(req.target().starts_with("/method-redirect"));
+        EXPECT_EQ(req.bodyInMemory(), "payload");
+      }
+    }
+  }
+}
+
+// Clients of several threads send the same request at the same time: connecting (a connection per request here) only
+// reads it, its host being null-terminated in a copy.
+TEST_F(HttpClientE2ETest, RequestSharedByTheClientsOfSeveralThreads) {
+  static constexpr int kNbThreads = 4;
+  static constexpr int kNbRequests = 25;
+  HttpClientConfig cfg;
+  cfg.keepAlive = false;
+  HttpClient maker(cfg);
+  const HttpRequest req = maker.makeRequest(http::Method::POST, Url("/echo"), "payload");
+  std::atomic<int> nbEchoes{0};
+  {
+    vector<std::jthread> threads;
+    for (int idx = 0; idx < kNbThreads; ++idx) {
+      threads.emplace_back([&req, &cfg, &nbEchoes] {
+        HttpClient client(cfg);
+        for (int nth = 0; nth < kNbRequests; ++nth) {
+          const auto result = client.request(req);
+          if (result && result->bodyInMemory() == "payload") {
+            ++nbEchoes;
+          }
+        }
+      });
+    }
+  }
+  EXPECT_EQ(nbEchoes, kNbThreads * kNbRequests);
+}
+
 TEST_F(HttpClientE2ETest, RedirectWithoutLocationReturnsAsIs) {
   HttpClient client;
   auto resp = client.get(Url("/redirect-no-location")).value();
@@ -1294,7 +1346,6 @@ TEST_F(HttpClientE2ETest, FileBodySendfileWouldBlockThenResumes) {
 
   HttpClient client;
   auto req = client.makeRequest(http::Method::POST, Url("/echo")).file(std::move(file), "application/octet-stream");
-  HttpRequestTest::Finalize(req);
   ScriptedSendfileTransport transport(ScriptedSendfileTransport::Mode::WouldBlockThenSuccess);
   test::ClientConnection socket(ts.port());  // a real, writable fd so waitIo(EventOut) returns promptly
   internal::ClientConnection connection(internal::ClientConnection::Type::Http11);
@@ -1318,7 +1369,6 @@ TEST_F(HttpClientE2ETest, FileBodySendfileErrorFailsExchange) {
 
   HttpClient client;
   auto req = client.makeRequest(http::Method::POST, Url("/echo")).file(std::move(file), "application/octet-stream");
-  HttpRequestTest::Finalize(req);
   ScriptedSendfileTransport transport(ScriptedSendfileTransport::Mode::Error);
   internal::ClientConnection connection(internal::ClientConnection::Type::Http11);
   bool requestSent = false;
@@ -1340,7 +1390,6 @@ TEST_F(HttpClientE2ETest, FileBodySendfileErrorReturnsTheResponseAlreadyReceived
 
   HttpClient client;
   auto req = client.makeRequest(http::Method::POST, Url("/echo")).file(std::move(file), "application/octet-stream");
-  HttpRequestTest::Finalize(req);
   ScriptedSendfileTransport transport(ScriptedSendfileTransport::Mode::ErrorAfterResponse);
   internal::ClientConnection connection(internal::ClientConnection::Type::Http11);
   bool requestSent = false;
@@ -1363,7 +1412,6 @@ TEST_F(HttpClientE2ETest, FileBodySendfileTimesOut) {
 
   HttpClient client;
   auto req = client.makeRequest(http::Method::POST, Url("/echo")).file(std::move(file), "application/octet-stream");
-  HttpRequestTest::Finalize(req);
   ScriptedSendfileTransport transport(ScriptedSendfileTransport::Mode::AlwaysWouldBlock);
   internal::ClientConnection connection(internal::ClientConnection::Type::Http11);
   bool requestSent = false;
@@ -1387,7 +1435,6 @@ TEST_F(HttpClientE2ETest, FileBodyFallbackReadErrorFailsExchange) {
 
   HttpClient client;
   auto req = client.makeRequest(http::Method::POST, Url("/echo")).file(std::move(file), "application/octet-stream");
-  HttpRequestTest::Finalize(req);
   // Truncate under us: the open fd now reads 0 bytes though Content-Length was 4096.
   std::filesystem::resize_file(tmp.filePath(), 0);
 
@@ -1410,7 +1457,6 @@ TEST_F(HttpClientE2ETest, FileBodyFallbackWriteErrorFailsExchange) {
 
   HttpClient client;
   auto req = client.makeRequest(http::Method::POST, Url("/echo")).file(std::move(file), "application/octet-stream");
-  HttpRequestTest::Finalize(req);
   ScriptedFallbackTransport transport(ScriptedFallbackTransport::Mode::WriteError);
   internal::ClientConnection connection(internal::ClientConnection::Type::Http11);
   bool requestSent = false;
@@ -1430,7 +1476,6 @@ TEST_F(HttpClientE2ETest, FileBodyFallbackWriteErrorReturnsTheResponseAlreadyRec
 
   HttpClient client;
   auto req = client.makeRequest(http::Method::POST, Url("/echo")).file(std::move(file), "application/octet-stream");
-  HttpRequestTest::Finalize(req);
   ScriptedFallbackTransport transport(ScriptedFallbackTransport::Mode::WriteErrorAfterResponse);
   internal::ClientConnection connection(internal::ClientConnection::Type::Http11);
   bool requestSent = false;
@@ -1452,7 +1497,6 @@ TEST_F(HttpClientE2ETest, FileBodyHeadWriteErrorFailsExchange) {
 
   HttpClient client;
   auto req = client.makeRequest(http::Method::POST, Url("/echo")).file(std::move(file), "application/octet-stream");
-  HttpRequestTest::Finalize(req);
   ScriptedHttp11Transport transport(ScriptedHttp11Transport::WriteMode::Error);
   internal::ClientConnection connection(internal::ClientConnection::Type::Http11);
   bool requestSent = false;
@@ -1473,7 +1517,6 @@ TEST_F(HttpClientE2ETest, FileBodyFallbackWriteTimesOut) {
 
   HttpClient client;
   auto req = client.makeRequest(http::Method::POST, Url("/echo")).file(std::move(file), "application/octet-stream");
-  HttpRequestTest::Finalize(req);
   ScriptedFallbackTransport transport(ScriptedFallbackTransport::Mode::WriteWouldBlock);
   internal::ClientConnection connection(internal::ClientConnection::Type::Http11);
   bool requestSent = false;
@@ -2037,6 +2080,20 @@ TEST_F(HttpClientCacheE2ETest, RedirectedRequestWithCookiesIsCachedUnderItsOwnKe
   EXPECT_EQ(HttpClientTest::CacheEntries(client), 1U);
 }
 
+// Same for a request that the caller keeps, whose own buffer is the key.
+TEST_F(HttpClientCacheE2ETest, ReusedRedirectedRequestIsCachedUnderItsOwnKey) {
+  HttpClient client(HttpClientConfig{}.withCache(std::chrono::seconds{30}));
+  const HttpRequest req = client.makeRequest(http::Method::GET, Url("/to-a-long"));
+  for (int idx = 0; idx < 3; ++idx) {
+    const auto result = client.request(req);
+    ASSERT_TRUE(result) << ErrcToStr(result.error());
+    EXPECT_EQ(result->bodyInMemory(), "a");
+  }
+  EXPECT_EQ(_redirectHits.load(), 1);
+  EXPECT_EQ(_aHits.load(), 1);
+  EXPECT_EQ(HttpClientTest::CacheEntries(client), 1U);
+}
+
 TEST_F(HttpClientCacheE2ETest, RefetchesAfterTtlExpiry) {
   HttpClient client(HttpClientConfig{}.withCache(std::chrono::milliseconds{50}));
   EXPECT_EQ(client.get(Url("/counter")).value().bodyInMemory(), "1");
@@ -2445,9 +2502,10 @@ TEST_F(HttpClientCompressionE2E, CompressesMidSizeModeratelyCompressibleRequestB
   }
 }
 
-// A directly compressed request body of a few MiB of incompressible data, appended in pieces, reaches the server whole
-// whatever the encoding: brotli and zstd write their output in bursts larger than the room one piece gives them.
-TEST_F(HttpClientCompressionE2E, LargeIncompressibleDirectlyCompressedRequestBody) {
+// A directly compressed request body of a few MiB of incompressible data reaches the server whole whatever the
+// encoding: brotli and zstd write their output in bursts larger than the room given at first. The same body appended in
+// pieces is compressed when the request is sent, or sent as is when it does not shrink enough.
+TEST_F(HttpClientCompressionE2E, LargeIncompressibleRequestBodies) {
   static constexpr std::size_t kPieceSize = 64UL << 10U;
   static constexpr std::size_t kNbPieces = 40;
   const RawChars payload = test::MakeRandomPayload(kPieceSize * kNbPieces);
@@ -2456,14 +2514,67 @@ TEST_F(HttpClientCompressionE2E, LargeIncompressibleDirectlyCompressedRequestBod
     HttpClientConfig cfg;
     cfg.withRequestCompression(enc);
     HttpClient client(cfg);
-    auto req = client.makeRequest(http::Method::POST, Url("/echo"));
+    auto direct = client.makeRequest(http::Method::POST, Url("/echo"));
+    direct.body(std::string_view(payload));
+    ASSERT_EQ(direct.headerValueOrEmpty(http::ContentEncoding), GetEncodingStr(enc));  // directly compressed
+    auto appended = client.makeRequest(http::Method::POST, Url("/echo"));
     for (std::size_t pos = 0; pos < payload.size(); pos += kPieceSize) {
-      req.bodyAppend(std::string_view(payload.data() + pos, kPieceSize));
+      appended.bodyAppend(std::string_view(payload.data() + pos, kPieceSize));
     }
-    ASSERT_EQ(req.headerValueOrEmpty(http::ContentEncoding), GetEncodingStr(enc));  // directly compressed
-    const auto echo = client.request(req).value();
-    EXPECT_EQ(echo.status(), 200);
-    EXPECT_EQ(echo.bodyInMemory(), std::string_view(payload));
+    ASSERT_FALSE(appended.hasHeader(http::ContentEncoding));
+    for (const HttpRequest* pReq : {&direct, &appended}) {
+      const auto echo = client.request(*pReq).value();
+      EXPECT_EQ(echo.status(), 200);
+      EXPECT_TRUE(echo.bodyInMemory() == std::string_view(payload));
+    }
+  }
+}
+
+// The requests of a client share its encoders: several requests built before being sent, kept or moved, each reach the
+// server with their own body, sent again and again, also when more is appended to it in between.
+TEST_F(HttpClientCompressionE2E, RequestsBuiltTogetherKeepTheirOwnBody) {
+  const std::string digits = test::MakeDigitsPayload(20000);
+  const std::string payloadA = "A" + digits.substr(0, 8192);
+  const std::string payloadB = "B" + digits.substr(8192, 5000);
+  for (const Encoding enc : test::SupportedEncodings()) {
+    SCOPED_TRACE(GetEncodingStr(enc));
+    HttpClientConfig cfg;
+    cfg.withRequestCompression(enc);
+    HttpClient client(cfg);
+    auto reqA = client.makeRequest(http::Method::POST, Url("/echo")).body(payloadA);
+    auto reqB = client.makeRequest(http::Method::POST, Url("/echo")).body(payloadB);
+    ASSERT_EQ(reqA.headerValueOrEmpty(http::ContentEncoding), GetEncodingStr(enc));
+    for (int idx = 0; idx < 2; ++idx) {
+      EXPECT_EQ(client.request(reqA).value().bodyInMemory(), payloadA);
+      EXPECT_EQ(client.request(reqB).value().bodyInMemory(), payloadB);
+    }
+    reqA.bodyAppend("more");
+    EXPECT_EQ(client.request(reqB).value().bodyInMemory(), payloadB);
+    EXPECT_EQ(client.request(reqA).value().bodyInMemory(), payloadA + "more");
+    auto reqC = client.makeRequest(http::Method::POST, Url("/echo")).body(payloadA);
+    EXPECT_EQ(client.request(std::move(reqB)).value().bodyInMemory(), payloadB);
+    EXPECT_EQ(client.request(std::move(reqC)).value().bodyInMemory(), payloadA);
+  }
+}
+
+// The body of a request that the caller keeps is compressed in a copy, when it is captured (it is then not compressed
+// as it is set), and the same request is sent again.
+TEST_F(HttpClientCompressionE2E, ReusedRequestWithACapturedBodyIsCompressedInACopy) {
+  const std::string payload = test::MakeDigitsPayload(64UL << 10U);
+  for (const Encoding enc : test::SupportedEncodings()) {
+    SCOPED_TRACE(GetEncodingStr(enc));
+    HttpClientConfig cfg;
+    cfg.withRequestCompression(enc);
+    HttpClient client(cfg);
+    const HttpRequest req =
+        client.makeRequest(http::Method::POST, Url("/original-encoding"), std::string(payload), "text/plain");
+    for (int idx = 0; idx < 2; ++idx) {
+      const auto resp = client.request(req).value();
+      EXPECT_EQ(resp.status(), 200);
+      EXPECT_EQ(resp.bodyInMemory(), GetEncodingStr(enc));
+      EXPECT_FALSE(req.hasHeader(http::ContentEncoding));
+      EXPECT_EQ(req.bodyInMemory(), payload);
+    }
   }
 }
 
@@ -3116,6 +3227,24 @@ TEST_F(HttpClientProxyTlsE2ETest, HttpsOriginVerifiedAgainstProxyCa) {
 
 // A proxy that refuses the CONNECT (403) surfaces as HttpClientErrc::proxyError -- the tunnel never opens,
 // so the TLS handshake is never attempted.
+// An exception thrown while TLS is set up through the tunnel (a host too long for the SNI) closes the connection, whose
+// descriptor must leave the event loop: the next connection, likely given the same one, is then waited for as usual.
+TEST_F(HttpClientProxyTlsE2ETest, FailedTlsSetupThroughTheTunnelLeavesTheClientUsable) {
+  TinyProxy proxy;
+  HttpClientConfig cfg;
+  cfg.tlsVerifyPeer = false;
+  cfg.withProxy(ProxyUrl(proxy.port()));
+  cfg.requestTimeout = std::chrono::seconds{5};
+  HttpClient client(cfg);
+  const std::string tooLongForSni = "https://" + std::string(300, 'a') + ":" + std::to_string(_port) + "/secure";
+  for (int idx = 0; idx < 3; ++idx) {
+    EXPECT_ANY_THROW((void)client.get(tooLongForSni));
+    const auto result = client.get(secureUrl());
+    ASSERT_TRUE(result) << ErrcToStr(result.error());
+    EXPECT_EQ(result->bodyInMemory(), "secret");
+  }
+}
+
 TEST_F(HttpClientProxyTlsE2ETest, ProxyRefusesConnectReturnsProxyError) {
   TinyProxy proxy("", "HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n");
   HttpClientConfig cfg;
@@ -4086,6 +4215,44 @@ TEST(HttpClientRawServerTest, ExpectationFailedRepeatsTheRequestWithoutExpectati
     EXPECT_TRUE(entries[0].ends_with(http::DoubleCRLF)) << entries[0];  // the head only
     EXPECT_FALSE(entries[1].contains("expect:")) << entries[1];
     EXPECT_TRUE(entries[1].ends_with(kBody)) << entries[1];
+  }
+}
+
+// Same for a request that the caller keeps: it still has its expectation, sent again by the next call.
+TEST(HttpClientRawServerTest, ExpectationFailedLeavesAReusedRequestUnchanged) {
+  static constexpr std::string_view kBody = "payload";
+  ReceivedLog received;
+  {
+    RawServer server([&received](NativeHandle fd, int) {
+      std::string request = test::RecvHead(fd);
+      const bool expects = request.contains("\r\nexpect:");
+      if (!expects) {
+        RecvBody(fd, request, kBody.size());
+      }
+      received.add(std::move(request));
+      SendAll(fd, expects ? "HTTP/1.1 417 Expectation Failed\r\ncontent-length: 0\r\n\r\n"
+                          : "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok");
+      if (expects) {
+        test::RecvUntilEnd(fd);
+      }
+    });
+    HttpClientConfig cfg;
+    cfg.expectContinueTimeout = std::chrono::seconds{20};
+    HttpClient client(cfg);
+    HttpRequest made = client.makeRequest(http::Method::POST, MakeUrl(server.port()));
+    made.headerAddLine(http::Expect, http::h100_continue).body(kBody);
+    const HttpRequest req = std::move(made);
+    for (int idx = 0; idx < 2; ++idx) {
+      const auto result = client.request(req);
+      ASSERT_TRUE(result) << idx << ' ' << ErrcToStr(result.error());
+      EXPECT_EQ(result->bodyInMemory(), "ok");
+      EXPECT_EQ(req.headerValueOrEmpty(http::Expect), http::h100_continue);
+    }
+  }
+  const auto entries = received.entries();
+  ASSERT_EQ(entries.size(), 4U);
+  for (std::size_t idx = 0; idx < 4U; ++idx) {
+    EXPECT_EQ(entries[static_cast<uint32_t>(idx)].contains("\r\nexpect:"), idx % 2U == 0) << idx;
   }
 }
 

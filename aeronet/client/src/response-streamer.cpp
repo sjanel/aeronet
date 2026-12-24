@@ -101,7 +101,8 @@ ResponseStreamer::Coding ResponseStreamer::selectDecoder(std::string_view conten
   return Coding::Streamed;
 }
 
-HttpClientErrc ResponseStreamer::startResponse(HttpResponse& head, ResponseBodyInfo body, bool& stream) {
+HttpClientErrc ResponseStreamer::startResponse(HttpResponse& head, ResponseBodyInfo body, bool hasContentEncoding,
+                                               bool& stream) {
   assert(active());
   stream = false;
   const http::StatusCode status = head.status();
@@ -110,8 +111,11 @@ HttpClientErrc ResponseStreamer::startResponse(HttpResponse& head, ResponseBodyI
       (_bufferExpectationFailed && status == http::StatusCodeExpectationFailed)) {
     return HttpClientErrc::noError;  // this response will be followed or retried, not delivered
   }
-  const std::string_view contentEncoding = head.headerValueOrEmpty(http::ContentEncoding);
-  if (!contentEncoding.empty() && _pConfig->decompression.enable) {
+  assert(hasContentEncoding == head.hasHeader(http::ContentEncoding));
+  const std::string_view contentEncoding = hasContentEncoding && _pConfig->decompression.enable
+                                               ? head.headerValueOrEmpty(http::ContentEncoding)
+                                               : std::string_view{};
+  if (!contentEncoding.empty()) {
     switch (selectDecoder(contentEncoding)) {
       case Coding::Buffered:
         return HttpClientErrc::noError;

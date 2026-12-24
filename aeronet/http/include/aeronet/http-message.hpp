@@ -648,7 +648,7 @@ class HttpMessage {
       bodyCapturedAppend(maxLen, HttpPayload::WriterRef(charWriter), contentType);
       return;
     }
-    bodyPrecheckContentType(contentType);
+    prepareBodyAppend(contentType);
 
     // Accept writers callable as either: std::size_t(char*) or std::size_t(std::byte*)
     // and select a sensible default Content-Type based on the pointer type.
@@ -661,9 +661,9 @@ class HttpMessage {
       static_assert(false, "Writer must be callable with either (char*) or (std::byte*) and return std::size_t");
     }
 
-    const auto contentTypeValueSize = contentType.empty() ? defaultContentType.size() : contentType.size();
+    const std::size_t contentTypeValueSize = contentType.empty() ? defaultContentType.size() : contentType.size();
     const std::size_t oldBodyLen = pPayload != nullptr ? pPayload->size() : inlinedBodyAndTrailersLen();
-    const auto maxBodyLen = oldBodyLen + maxLen;
+    const std::size_t maxBodyLen = oldBodyLen + maxLen;
 
     // Remove embedded size only payload if any, we stored its size in oldBodyLen.
     destroyEmbeddedPayload();
@@ -869,6 +869,15 @@ class HttpMessage {
 
   void setBodyInternal(std::string_view newBody);
 
+  // Same as bodyImpl(), without direct compression.
+  void setUncompressedBody(std::string_view body, std::string_view contentType);
+
+  // Whether the encoder still has to end the body: of an open direct compression (see Options::compressesBodyAtOnce()),
+  // that the first trailer ends when there is one (see trailerAddLineImpl()).
+  [[nodiscard]] bool hasBodyToFinalize() const noexcept {
+    return _opts.hasOpenDirectCompression() && trailersSize() == 0;
+  }
+
   void finalizeHeadersAndBody();
 
   // Simple bitmap class to pass finalization options with strong typing and better readability (passing several bools
@@ -893,6 +902,8 @@ class HttpMessage {
     // accepting no coding, or found it there (see identityVariantVaries()). Set by HttpRequestView::makeResponse() for
     // a body given to the constructor, which then writes the line (see HttpResponse::IdentityVaryLineSize()).
     static constexpr BmpType VaryAcceptEncodingListed = 1U << 12U;
+    // See compressesBodyAtOnce(), which holds for all requests too.
+    static constexpr BmpType CompressBodyAtOnce = 1U << 13U;
 
     Options() noexcept = default;
 
@@ -925,6 +936,18 @@ class HttpMessage {
 #else
     [[nodiscard]] static constexpr bool isAutomaticDirectCompression() noexcept { return false; }
 #endif
+
+    // Whether a direct compression ends in the call setting the body, instead of staying open for the next appends
+    // until the message is finalized. The messages of a client, or of an event loop, share one encoder per coding: it
+    // cannot stay open in those built at the same time as others (requests, and responses of async handlers), which
+    // would otherwise write in the body of each other.
+    [[nodiscard]] constexpr bool compressesBodyAtOnce() const noexcept {
+      return (_optionsBitmap & static_cast<BmpType>(IsHttpRequest | CompressBodyAtOnce)) != 0;
+    }
+
+    [[nodiscard]] constexpr bool hasOpenDirectCompression() const noexcept {
+      return isAutomaticDirectCompression() && !compressesBodyAtOnce();
+    }
 
     [[nodiscard]] constexpr bool isStreamingBody() const noexcept { return (_optionsBitmap & StreamingBody) != 0; }
 
@@ -973,6 +996,8 @@ class HttpMessage {
     constexpr void resetAutomaticDirectCompression() noexcept {
       _optionsBitmap &= static_cast<BmpType>(~AutomaticDirectCompression);
     }
+
+    constexpr void setCompressBodyAtOnce() noexcept { _optionsBitmap |= CompressBodyAtOnce; }
 
     // Streaming responses only ever set this (never clear it), so a set-only setter like setPrepared().
     constexpr void setStreamingBody() noexcept { _optionsBitmap |= StreamingBody; }
@@ -1253,9 +1278,22 @@ class HttpMessage {
   std::size_t appendEncodedFromScratchOrThrow(std::size_t gap, std::size_t written);
 
   AERONET_NOINLINE void finalizeInlineBody(std::size_t additionalCapacity = 0);
+
+  // Replaces the body, whose direct compression is over (see Options::compressesBodyAtOnce()), by its decoded bytes, so
+  // that more can be appended: it is then compressed whole when the message is sent.
+  AERONET_NOINLINE void restoreUncompressedBody();
 #else
   static constexpr void finalizeInlineBody(std::size_t = 0) noexcept {}
+  static constexpr void restoreUncompressedBody() noexcept {}
 #endif
+
+  // Checks 'contentType' as bodyPrecheckContentType(), and restores a body compressed at once, before an append.
+  void prepareBodyAppend(std::string_view& contentType) {
+    bodyPrecheckContentType(contentType);
+    if (_opts.isAutomaticDirectCompression() && _opts.compressesBodyAtOnce()) {
+      restoreUncompressedBody();
+    }
+  }
 
   struct DirectCompressionPlan;
 

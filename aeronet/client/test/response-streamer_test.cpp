@@ -43,7 +43,8 @@ StreamResult Stream(const HttpClientConfig& config, Encoding enc, std::string_vi
   HttpResponse head(http::StatusCodeOK);
   head.headerAddLine(http::ContentEncoding, GetEncodingStr(enc));
   bool stream = false;
-  EXPECT_EQ(streamer.startResponse(head, {.contentType = {}, .size = encoded.size()}, stream), HttpClientErrc::noError);
+  EXPECT_EQ(streamer.startResponse(head, {.contentType = {}, .size = encoded.size()}, true, stream),
+            HttpClientErrc::noError);
   EXPECT_TRUE(stream);
   std::size_t trailingPieces = 0;
   for (std::size_t pos = 0; pos < encoded.size(); pos += pieceSize) {
