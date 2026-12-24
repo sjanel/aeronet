@@ -31,19 +31,22 @@ namespace {
 #ifdef AERONET_LINUX
 // Report EPIPE instead of raising SIGPIPE when the peer is gone (macOS sockets carry SO_NOSIGPIPE instead).
 constexpr int kSendFlags = MSG_NOSIGNAL;
+// The write is followed at once by another one, completing its last partial segment.
+constexpr int kSendMoreFlags = MSG_NOSIGNAL | MSG_MORE;
 #else
 constexpr int kSendFlags = 0;
+constexpr int kSendMoreFlags = 0;
 #endif
 
 // Sends 'data' until it is fully written or the socket would block / fails.
-TransportResult SendAll(NativeHandle fd, std::string_view data) {
+TransportResult SendAll(NativeHandle fd, std::string_view data, int flags = kSendFlags) {
   TransportResult ret;
   while (ret.bytesProcessed < data.size()) {
 #ifdef AERONET_POSIX
-    const auto nbWritten = ::send(fd, data.data() + ret.bytesProcessed, data.size() - ret.bytesProcessed, kSendFlags);
+    const auto nbWritten = ::send(fd, data.data() + ret.bytesProcessed, data.size() - ret.bytesProcessed, flags);
 #elifdef AERONET_WINDOWS
     const auto nbWritten =
-        ::send(fd, data.data() + ret.bytesProcessed, SaturateCast<int>(data.size() - ret.bytesProcessed), kSendFlags);
+        ::send(fd, data.data() + ret.bytesProcessed, SaturateCast<int>(data.size() - ret.bytesProcessed), flags);
 #endif
     if (nbWritten == -1) {
       const int err = LastSystemError();
@@ -89,15 +92,15 @@ inline void RemovePrefix(IoVec& ioVec, std::size_t nbBytes) {
 }
 
 // Returns the number of bytes written, or -1 on error.
-inline int64_t SendIoVecs(NativeHandle fd, std::span<IoVec> ioVecs) {
+inline int64_t SendIoVecs(NativeHandle fd, std::span<IoVec> ioVecs, int flags) {
   if (ioVecs.size() == 1) {
     // A single remaining buffer (for instance a WebSocket handler's contiguous output): send() is cheaper.
-    return ::send(fd, ioVecs.front().iov_base, ioVecs.front().iov_len, kSendFlags);
+    return ::send(fd, ioVecs.front().iov_base, ioVecs.front().iov_len, flags);
   }
   msghdr msg{};
   msg.msg_iov = ioVecs.data();
   msg.msg_iovlen = static_cast<decltype(msg.msg_iovlen)>(ioVecs.size());
-  return ::sendmsg(fd, &msg, kSendFlags);
+  return ::sendmsg(fd, &msg, flags);
 }
 
 #elifdef AERONET_WINDOWS
@@ -118,7 +121,7 @@ inline void RemovePrefix(IoVec& ioVec, std::size_t nbBytes) {
 }
 
 // Returns the number of bytes written, or -1 on error.
-inline int64_t SendIoVecs(NativeHandle fd, std::span<IoVec> ioVecs) {
+inline int64_t SendIoVecs(NativeHandle fd, std::span<IoVec> ioVecs, [[maybe_unused]] int flags) {
   DWORD bytesSent = 0;
   if (::WSASend(fd, ioVecs.data(), static_cast<DWORD>(ioVecs.size()), &bytesSent, 0, nullptr, nullptr) != 0) {
     return -1;
@@ -130,9 +133,9 @@ inline int64_t SendIoVecs(NativeHandle fd, std::span<IoVec> ioVecs) {
 
 // Sends 'ioVecs' in order until they are fully written or the socket would block / fails, adding to 'result'.
 // Returns true when they are fully written.
-bool SendAllIoVecs(NativeHandle fd, std::span<IoVec> ioVecs, TransportResult& result) {
+bool SendAllIoVecs(NativeHandle fd, std::span<IoVec> ioVecs, int flags, TransportResult& result) {
   while (!ioVecs.empty()) {
-    const int64_t nbWritten = SendIoVecs(fd, ioVecs);
+    const int64_t nbWritten = SendIoVecs(fd, ioVecs, flags);
     if (nbWritten == -1) {
       const int err = LastSystemError();
       if (err == error::kInterrupted) {
@@ -193,12 +196,13 @@ TransportResult SocketTransportState::socketWrite(std::string_view firstBuf, std
   return socketWrite(std::span<const std::string_view>(buffers));
 }
 
-TransportResult SocketTransportState::socketWrite(std::span<const std::string_view> buffers) const {
+TransportResult SocketTransportState::socketWrite(std::span<const std::string_view> buffers, bool moreFollows) const {
   static constexpr std::size_t kMaxGatherBuffers = 64;
 
   IoVec ioVecs[kMaxGatherBuffers];
   TransportResult result;
   std::size_t bufIdx = 0;  // next buffer to consider
+  const int flags = moreFollows ? kSendMoreFlags : kSendFlags;
 
   // Kernel-copy scatter I/O: HTTP/2 releases accepted fragments immediately, which is earlier than a MSG_ZEROCOPY
   // completion.
@@ -216,7 +220,7 @@ TransportResult SocketTransportState::socketWrite(std::span<const std::string_vi
           if (nbIoVecs != 0) {
             break;  // keeps bufIdx on this buffer, for the next batch
           }
-          const TransportResult bufferResult = SendAll(_fd, buffer);
+          const TransportResult bufferResult = SendAll(_fd, buffer, flags);
           result.bytesProcessed += bufferResult.bytesProcessed;
           if (bufferResult.bytesProcessed != buffer.size()) {
             result.want = bufferResult.want;
@@ -228,7 +232,7 @@ TransportResult SocketTransportState::socketWrite(std::span<const std::string_vi
       ioVecs[nbIoVecs++] = MakeIoVec(buffer);
     }
 
-    if (!SendAllIoVecs(_fd, std::span<IoVec>(ioVecs, nbIoVecs), result)) {
+    if (!SendAllIoVecs(_fd, std::span<IoVec>(ioVecs, nbIoVecs), flags, result)) {
       break;  // the next batches cannot be sent before the rest of this one
     }
   }

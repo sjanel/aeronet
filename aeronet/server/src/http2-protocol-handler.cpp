@@ -832,15 +832,16 @@ ErrorCode Http2ProtocolHandler::sendFileBody(Http2Stream& stream, FilePayload fi
   // A file body has no trailers (HttpResponse::trailerAddLine() requires an in-memory body, and the writer refuses them
   // after file()): its last DATA frame ends the stream.
   static constexpr bool kEndStreamAfterBody = true;
-  const ErrorCode err = sendPendingFileBody(stream, filePayload, kEndStreamAfterBody, fileReadBudget(1));
-  if (err == ErrorCode::NoError && filePayload.length != 0) {
-    deferSend(stream.id(), PendingFileSend{std::move(filePayload)});
+  PendingFileSend fileSend{.filePayload = std::move(filePayload), .loadProgress = {}};
+  const ErrorCode err = sendPendingFileBody(stream, fileSend, kEndStreamAfterBody, fileReadBudget(1));
+  if (err == ErrorCode::NoError && fileSend.filePayload.length != 0) {
+    deferSend(stream.id(), std::move(fileSend));
   }
   return err;
 }
 
-ErrorCode Http2ProtocolHandler::sendPendingFileBody(Http2Stream& stream, FilePayload& pending, bool endStreamAfterBody,
-                                                    std::size_t maxBytes) {
+ErrorCode Http2ProtocolHandler::sendPendingFileBody(Http2Stream& stream, PendingFileSend& fileSend,
+                                                    bool endStreamAfterBody, std::size_t maxBytes) {
   // Largest read of the file: its bytes are sent in as many DATA frames as needed, sharing its allocation. Reading
   // frame by frame would cost a read syscall and an allocation per 16 KiB (the default maximum frame size).
   static constexpr std::size_t kMaxReadSize = ChunkBufferPool::kBufferCapacity;
@@ -851,8 +852,10 @@ ErrorCode Http2ProtocolHandler::sendPendingFileBody(Http2Stream& stream, FilePay
   static constexpr std::size_t kMaxOutputForPartialBuffers = 2U * kMaxReadSize;
 
   // Its last DATA frame ends the stream: a file without bytes is answered by headers ending it.
+  FilePayload& pending = fileSend.filePayload;
   assert(pending.length != 0);
 
+  std::size_t nbLoadedBytes = 0;
   while (pending.length != 0 && maxBytes != 0) {
     const int32_t streamWin = stream.sendWindow();
     const int32_t connWin = _connection.connectionSendWindow();
@@ -860,10 +863,17 @@ ErrorCode Http2ProtocolHandler::sendPendingFileBody(Http2Stream& stream, FilePay
       break;  // wait for WINDOW_UPDATE
     }
 
-    const std::size_t windowLimit = static_cast<std::size_t>(std::min(streamWin, connWin));
-    const std::size_t chunkSize = std::min({pending.length, windowLimit, kMaxReadSize, maxBytes});
+    if (nbLoadedBytes == 0) {
+      nbLoadedBytes = _pCtx->loadedFileBytes(pending, fileSend.loadProgress, maxBytes, _fd, stream.id());
+      if (nbLoadedBytes == 0) {
+        break;  // resumed by onFileLoaded()
+      }
+    }
 
-    // All min() inputs are > 0: pending.length and maxBytes (loop condition), windowLimit (checked > 0).
+    const std::size_t windowLimit = static_cast<std::size_t>(std::min(streamWin, connWin));
+    const std::size_t chunkSize = std::min({windowLimit, kMaxReadSize, nbLoadedBytes});
+
+    // All min() inputs are > 0.
     assert(chunkSize != 0 && "chunkSize cannot be 0 when all inputs are positive");
 
     // A small one is read directly in the output.
@@ -900,6 +910,7 @@ ErrorCode Http2ProtocolHandler::sendPendingFileBody(Http2Stream& stream, FilePay
     pending.offset += readCount;
     pending.length -= readCount;
     maxBytes -= readCount;
+    nbLoadedBytes -= readCount;
   }
 
   return ErrorCode::NoError;
@@ -923,6 +934,38 @@ void Http2ProtocolHandler::onOutputWritten(std::size_t bytesWritten) {
   if (!_pendingSends.empty() && !_connection.hasPendingOutput() && !_streamingHandlerRuns) {
     flushPendingSends();
   }
+}
+
+void Http2ProtocolHandler::discardPendingOutput() noexcept {
+  _connection.discardPendingOutput();
+  for (const uint32_t streamId : _pendingSends) {
+    if (PendingFileSend* pFileSend = _streams.find(streamId)->second.fileSend(); pFileSend != nullptr) {
+      pFileSend->loadProgress.loading = 0;
+    }
+  }
+}
+
+bool Http2ProtocolHandler::onFileLoaded(uint32_t streamId, std::size_t offset) {
+  const auto it = _streams.find(streamId);
+  if (it == _streams.end()) {
+    return false;
+  }
+  PendingFileSend* pFileSend = it->second.fileSend();
+  if (pFileSend == nullptr || !pFileSend->loadProgress.complete(offset)) {
+    return false;
+  }
+  // Otherwise once its output is written (see onOutputWritten()).
+  if (!_connection.hasPendingOutput()) {
+    flushPendingSends();
+  }
+  return true;
+}
+
+bool Http2ProtocolHandler::isLoadingFile() const noexcept {
+  return std::ranges::any_of(_pendingSends, [this](uint32_t streamId) {
+    const PendingFileSend* pFileSend = _streams.find(streamId)->second.fileSend();
+    return pFileSend != nullptr && pFileSend->loadProgress.loading != 0;
+  });
 }
 
 void Http2ProtocolHandler::flushPendingSends() {
@@ -992,7 +1035,7 @@ Http2ProtocolHandler::ResumedSend Http2ProtocolHandler::resumePendingSend(Http2S
     // file() clears): its last DATA frame always ends the stream.
     static constexpr bool kEndStreamAfterBody = true;
     const std::size_t lengthBefore = pFileSend->filePayload.length;
-    ret.err = sendPendingFileBody(stream, pFileSend->filePayload, kEndStreamAfterBody, maxFileBytes);
+    ret.err = sendPendingFileBody(stream, *pFileSend, kEndStreamAfterBody, maxFileBytes);
     ret.progressed = pFileSend->filePayload.length != lengthBefore;
     ret.completed = pFileSend->filePayload.length == 0;
     return ret;
@@ -1805,6 +1848,13 @@ bool Http2ProtocolHandler::onSweep(std::chrono::steady_clock::time_point now, bo
     const uint32_t streamId = it->first;
     Http2Stream* pStream = _connection.getStream(streamId);
     assert(pStream != nullptr);  // a stream waiting for something is open
+    if (const PendingFileSend* pFileSend = streamState.fileSend();
+        pFileSend != nullptr && pFileSend->loadProgress.blocks(pFileSend->filePayload.offset)) {
+      // The disk is late, not the client.
+      streamState.deadline = streamIdleDeadline();
+      ++it;
+      continue;
+    }
     if (streamState.hasPendingSend()) {
       // A response whose frames wait in the output progresses as the client reads it. So does a response with credit of
       // its own: it waits for the output (a flush only starts once it is written) or for its turn with the credit of

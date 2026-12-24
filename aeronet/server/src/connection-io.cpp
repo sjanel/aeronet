@@ -14,6 +14,7 @@
 #include "aeronet/connection-state.hpp"
 #include "aeronet/event-loop.hpp"
 #include "aeronet/event.hpp"
+#include "aeronet/file-loader.hpp"  // IWYU pragma: keep (destruction of ServerContext::fileLoader)
 #include "aeronet/file-payload.hpp"
 #include "aeronet/http-message-data.hpp"
 #include "aeronet/http-server-config.hpp"
@@ -70,6 +71,12 @@ void NotifyWebSocketTransportClosing(IProtocolHandler& handler, NativeHandle fd)
 }
 #endif
 
+// Fairness budget of a flush, for the output that no write of the application bounds: the bytes of files, and those
+// that a protocol handler reads from its files as its output is written. A client reading as fast as they are sent
+// would otherwise hold the event loop until the end of its files. Large enough for the cost of the additional event
+// loop iterations to be negligible.
+constexpr std::size_t kMaxBytesPerFlush = 1UL << 20U;
+
 // Several buffers of at most this size together are copied to be written as a single one: cheaper than a gather write.
 constexpr std::size_t kMaxCopiedWriteSize = 4096;
 
@@ -84,7 +91,11 @@ char* CopyBuffers(std::span<const std::string_view> buffers, std::size_t nbSkipp
 }
 
 // A single buffer is written directly, without setting up a gather write.
-TransportResult WriteBuffers(ConnectionState& state, std::span<const std::string_view> buffers) {
+TransportResult WriteBuffers(ConnectionState& state, std::span<const std::string_view> buffers,
+                             bool sendfileFollows = false) {
+  if (sendfileFollows) {
+    return state.transport.get<PlainTransport>()->writeBeforeMore(buffers);
+  }
   return buffers.size() == 1 ? state.transportWrite(buffers.front()) : state.transportWrite(buffers);
 }
 
@@ -94,17 +105,18 @@ TransportResult WriteBuffers(ConnectionState& state, std::span<const std::string
 // Output
 // ============================================================================
 
-TransportResult ConnectionIo::writeMessage(ConnectionIt cnxIt, const HttpMessageData& data, bool& zerocopySent) {
+TransportResult ConnectionIo::writeMessage(ConnectionIt cnxIt, const HttpMessageData& data, bool sendfileFollows,
+                                           bool& zerocopySent) {
   const std::string_view buffers[]{data.firstBuffer(), data.secondBuffer()};
   // Most messages are a single buffer, their body being stored after their head.
   const std::size_t nbBuffers = buffers[1].empty() ? 1 : 2;
   return writeMessages(cnxIt, std::span<const std::string_view>(buffers, nbBuffers),
-                       {data.remainingSize(), data.retainedSize(), 1}, zerocopySent);
+                       {data.remainingSize(), data.retainedSize(), 1}, sendfileFollows, zerocopySent);
 }
 
 TransportResult ConnectionIo::writeMessages(ConnectionIt cnxIt, std::span<const std::string_view> buffers,
                                             [[maybe_unused]] const ConnectionState::GatheredOutput& output,
-                                            [[maybe_unused]] bool& zerocopySent) {
+                                            bool sendfileFollows, [[maybe_unused]] bool& zerocopySent) {
   ServerContext& ctx = *_pCtx;
   ConnectionState& state = ctx.connections.connectionState(cnxIt);
 #ifdef AERONET_LINUX
@@ -152,7 +164,7 @@ TransportResult ConnectionIo::writeMessages(ConnectionIt cnxIt, std::span<const 
     }
   }
 #endif
-  return WriteBuffers(state, buffers);
+  return WriteBuffers(state, buffers, sendfileFollows);
 }
 
 #ifdef AERONET_LINUX
@@ -246,13 +258,18 @@ void ConnectionIo::queueData(ConnectionIt cnxIt, HttpMessageData httpResponseDat
     return;
   }
 
-  // Cork the socket to coalesce the writes of the response (its head then its file, or several TLS records) into fewer
-  // TCP segments. The guard uncorks on scope exit, flushing any accumulated data.
-  const TcpCorkGuard corkGuard(state.needsCork(bufferedSz, pFilePayload != nullptr) ? cnxIt->fd() : kInvalidHandle);
+  // The writes of the response are coalesced into fewer TCP segments. A plain socket holds the end of its head for its
+  // file, without TCP_CORK (see PlainTransport::writeBeforeMore()): an empty file would leave it held.
+  const bool isPlain = state.transport.isPlain();
+  const bool sendfileFollows = isPlain && extraQueuedBytes != 0;
+  // TLS corks the socket (several records, or its head then its file): the guard uncorks on scope exit, flushing any
+  // accumulated data.
+  const TcpCorkGuard corkGuard(state.needsCork(bufferedSz, pFilePayload != nullptr && !isPlain) ? cnxIt->fd()
+                                                                                                : kInvalidHandle);
 
   // Plain TCP path: try immediate write optimization
   bool zerocopySent = false;
-  const auto [written, want] = writeMessage(cnxIt, httpResponseData, zerocopySent);
+  const auto [written, want] = writeMessage(cnxIt, httpResponseData, sendfileFollows, zerocopySent);
   if (want == TransportHint::Error) {
     // A failed write sent nothing with MSG_ZEROCOPY: the data can be released.
     state.requestDrainAndClose();
@@ -272,7 +289,8 @@ void ConnectionIo::queueData(ConnectionIt cnxIt, HttpMessageData httpResponseDat
     }
 #endif
     if (sendFile) {
-      flushFilePayload(cnxIt);
+      std::size_t budget = kMaxBytesPerFlush;
+      flushFilePayload(cnxIt, budget);
     }
     return;
   }
@@ -340,11 +358,11 @@ std::size_t ConnectionIo::writeOutput(ConnectionIt cnxIt, TransportHint& want) {
   bool zerocopySent = false;
   TransportResult result;
   if (state.outQueue.size() == 1) {
-    result = writeMessage(cnxIt, state.outQueue.front(), zerocopySent);
+    result = writeMessage(cnxIt, state.outQueue.front(), false, zerocopySent);
   } else {
     StringViewBuffer& buffers = ctx.sharedBuffers.sv;
     const ConnectionState::GatheredOutput output = state.gatherOutput(buffers, kMaxGatheredBuffers);
-    result = writeMessages(cnxIt, buffers, output, zerocopySent);
+    result = writeMessages(cnxIt, buffers, output, false, zerocopySent);
   }
   want = result.want;
   ctx.stats.totalBytesWrittenFlush += result.bytesProcessed;
@@ -372,9 +390,10 @@ bool ConnectionIo::flushOutbound(ConnectionIt cnxIt) {
   // The HTTP/1 output, in order: the file being sent (if any), then the queued entries (each file being sent after the
   // head of its response).
   const uint64_t bytesWrittenBefore = ctx.stats.totalBytesWrittenFlush.load();
+  std::size_t budget = kMaxBytesPerFlush;
   for (;;) {
     if (state.isSendingFile()) {
-      flushFilePayload(cnxIt);
+      flushFilePayload(cnxIt, budget);
       if (state.isSendingFile()) {
         break;
       }
@@ -398,6 +417,9 @@ bool ConnectionIo::flushOutbound(ConnectionIt cnxIt) {
   if (state.protocolHandler != nullptr && state.outQueue.empty()) {
     // The output of the protocol handler follows the HTTP/1 one (its 101 Switching Protocols response).
     StringViewBuffer& fragments = ctx.sharedBuffers.sv;
+    // The output that it already holds is written as far as the socket takes it: a streaming handler makes room for its
+    // next bytes this way.
+    budget = std::max(budget, state.protocolHandler->pendingOutputSize());
     while (state.protocolHandler->hasPendingOutput()) {
       state.protocolHandler->getPendingOutputFragments(fragments);
       assert(!fragments.empty());
@@ -420,6 +442,11 @@ bool ConnectionIo::flushOutbound(ConnectionIt cnxIt) {
         assert(want != TransportHint::WriteReady || state.protocolHandler->hasPendingOutput());
         break;
       }
+      budget -= std::min(budget, written);
+      if (budget == 0 && state.protocolHandler->hasPendingOutput()) {
+        deferOutput(fd, state);
+        break;
+      }
     }
   }
 
@@ -436,7 +463,8 @@ bool ConnectionIo::flushOutbound(ConnectionIt cnxIt) {
       !hasPendingOutput && !state.isSendingFile() && (!state.isTunneling() || state.tunnelOrFileBuffer.empty());
 
   if (hasPendingOutput) {
-    if (!state.waitingWritable && !enableWritableInterest(cnxIt)) {
+    // A deferred output does not wait for the socket.
+    if (!state.outputDeferred && !state.waitingWritable && !enableWritableInterest(cnxIt)) {
       return httpOutputWritten;
     }
   } else if (outputDrained) {
@@ -523,7 +551,7 @@ bool ConnectionIo::flushUserSpaceTlsBuffer(ConnectionIt cnxIt) {
   }
 }
 
-void ConnectionIo::flushFilePayload(ConnectionIt cnxIt) {
+void ConnectionIo::flushFilePayload(ConnectionIt cnxIt, std::size_t& budget) {
   ServerContext& ctx = *_pCtx;
   ConnectionState& state = ctx.connections.connectionState(cnxIt);
 
@@ -545,6 +573,7 @@ void ConnectionIo::flushFilePayload(ConnectionIt cnxIt) {
   const bool userSpaceTls = state.encryptsOutputInUserSpace();
 
   // Loop to drain file payload while we can make progress (edge-triggered epoll requires this)
+  std::size_t nbLoadedBytes = 0;
   for (;;) {
     if (userSpaceTls && flushUserSpaceTlsBuffer(cnxIt)) {
       // Pending TLS bytes were not fully flushed (would block or error); return and wait for next writable event.
@@ -557,7 +586,22 @@ void ConnectionIo::flushFilePayload(ConnectionIt cnxIt) {
       return;
     }
 
-    const auto res = state.transportFile(cnxIt->fd(), userSpaceTls);
+    if (budget == 0) {
+      deferOutput(cnxIt->fd(), state);
+      return;
+    }
+
+    if (nbLoadedBytes == 0) {
+      nbLoadedBytes =
+          ctx.loadedFileBytes(state.fileSend.filePayload, state.fileSend.loadProgress, budget, cnxIt->fd(), 0);
+      if (nbLoadedBytes == 0) {
+        return;
+      }
+    }
+
+    const auto res = state.transportFile(cnxIt->fd(), userSpaceTls, nbLoadedBytes);
+    budget -= res.bytesDone;
+    nbLoadedBytes -= res.bytesDone;
     switch (res.code) {
       case ConnectionState::FileResult::Code::Read:
         // Read case: data read from file into buffer; now try to write it immediately.
@@ -586,7 +630,9 @@ void ConnectionIo::flushFilePayload(ConnectionIt cnxIt) {
           // Edge-triggered epoll fix: immediately retry ONCE after enabling writable interest.
           // If the socket became writable between sendfile() returning EAGAIN and epoll_ctl(),
           // we would miss the edge. This immediate retry catches that case.
-          const auto retryRes = state.transportFile(cnxIt->fd(), userSpaceTls);
+          const auto retryRes = state.transportFile(cnxIt->fd(), userSpaceTls, nbLoadedBytes);
+          budget -= retryRes.bytesDone;
+          nbLoadedBytes -= retryRes.bytesDone;
           if (retryRes.code == ConnectionState::FileResult::Code::Sent) {
             ctx.stats.totalBytesWrittenFlush += static_cast<std::uint64_t>(retryRes.bytesDone);
 #ifdef AERONET_ENABLE_OPENSSL
@@ -659,21 +705,19 @@ bool ConnectionIo::updateReadInterest(ConnectionIt cnxIt) {
 // Input
 // ============================================================================
 
-void ConnectionIo::enableTcpNoDelay(NativeHandle fd, ConnectionState& state) {
-  state.corkable = SetTcpNoDelay(fd);
-  if (!state.corkable) [[unlikely]] {
-    const auto err = LastSystemError();
-    log::error("setsockopt(TCP_NODELAY) failed for fd # {} err={}", fd, err);
-    _pCtx->telemetry.counterAdd("aeronet.connections.errors.tcp_nodelay_failed", 1UL);
-  }
-}
-
 void ConnectionIo::deferInput(NativeHandle fd, ConnectionState& state) {
   // No wakeup needed: the next poll does not wait while there are deferred inputs (see SingleHttpServer::eventLoop()).
-  if (!state.inputDeferred) {
-    state.inputDeferred = true;
-    _pendingReadFds.push_back(fd);
+  if (!state.inputDeferred && !state.outputDeferred) {
+    _deferredFds.push_back(fd);
   }
+  state.inputDeferred = true;
+}
+
+void ConnectionIo::deferOutput(NativeHandle fd, ConnectionState& state) {
+  if (!state.inputDeferred && !state.outputDeferred) {
+    _deferredFds.push_back(fd);
+  }
+  state.outputDeferred = true;
 }
 
 // ============================================================================
@@ -867,6 +911,7 @@ void ConnectionIo::closeAllConnections() {
 #endif
   // Without connections, no tunnel is left: the resolver threads exit once their current resolution completes.
   _pCtx->tunnels.reset();
+  _pCtx->fileLoader.reset();
 }
 
 }  // namespace aeronet::internal

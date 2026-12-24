@@ -20,6 +20,7 @@
 #include "aeronet/connection.hpp"
 #include "aeronet/event-loop.hpp"
 #include "aeronet/event.hpp"
+#include "aeronet/file-loader.hpp"
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/internal/connection-io.hpp"
 #include "aeronet/internal/connection-storage.hpp"
@@ -35,6 +36,7 @@
 #include "aeronet/tcp-no-delay-mode.hpp"
 #include "aeronet/transport-result.hpp"
 #include "aeronet/transport.hpp"
+#include "aeronet/vector.hpp"
 #include "tunnel-manager.hpp"
 
 #ifdef AERONET_ENABLE_HTTP2
@@ -53,17 +55,8 @@ namespace aeronet {
 
 namespace {
 
-// Whether the accepted sockets get TCP_NODELAY (under Auto, an h2c connection gets it once it switches to HTTP/2, see
-// ProtocolDispatch::processConnectionInput()). Auto enables it with TLS: OpenSSL writes each record on its own, so the
-// last partial segment of a record waits, under Nagle's algorithm, for the acknowledgment of the previous one - 40 ms
-// with delayed acknowledgments, for the first response of each connection and for each response of several records.
-bool TcpNoDelayActive(const HttpServerConfig& config) {
-  return config.tcpNoDelay == TcpNoDelayMode::Enabled
-#ifdef AERONET_ENABLE_OPENSSL
-         || (config.tcpNoDelay == TcpNoDelayMode::Auto && config.tls.enabled)
-#endif
-      ;
-}
+// Whether the accepted sockets get TCP_NODELAY (see TcpNoDelayMode).
+bool TcpNoDelayActive(const HttpServerConfig& config) { return config.tcpNoDelay != TcpNoDelayMode::Disabled; }
 
 }  // namespace
 
@@ -78,10 +71,14 @@ void SingleHttpServer::eventLoop() {
   if (_ctx.tunnels != nullptr && _ctx.tunnels->hasResolvedTargets()) {
     _ctx.tunnels->completeResolvedTunnels();
   }
+  if (_ctx.fileLoader != nullptr && _ctx.fileLoader->hasLoaded()) {
+    resumeFileSends();
+  }
 
-  // Poll for events. The connections deferred by ConnectionIo::deferInput() are served at the end of this iteration:
-  // the poll then only collects the events already ready, without waiting.
-  const std::span<const EventLoop::EventFd> events = _ctx.eventLoop.poll(!_ctx.io.hasDeferredInputs());
+  // Poll for events. The connections deferred by ConnectionIo::deferInput() and deferOutput() are served at the end of
+  // this iteration: the poll then only collects the events already ready, without waiting.
+  const bool waitForEvents = !_ctx.io.hasDeferredConnections();
+  const std::span<const EventLoop::EventFd> events = _ctx.eventLoop.poll(waitForEvents);
 
   // Update cached now time. The Date header is not derived from it: each response reads its own second (see
   // internal::DateHeaderCache), the handlers run after this point and may block.
@@ -136,12 +133,13 @@ void SingleHttpServer::eventLoop() {
   } else {
     // timeout / error::kInterrupted (treated as timeout). Retry pending writes to handle edge-triggered epoll timing
     // issues. With EPOLLET, if a socket becomes writable after sendfile() returns EAGAIN but before
-    // epoll_ctl(EPOLL_CTL_MOD), we miss the edge. Periodic retries ensure we eventually resume.
-    maintenanceTick = true;
+    // epoll_ctl(EPOLL_CTL_MOD), we miss the edge. Periodic retries ensure we eventually resume. Not for a poll that did
+    // not wait: there is one for each MiB of a download.
+    maintenanceTick = waitForEvents;
   }
 
-  if (_ctx.io.hasDeferredInputs()) {
-    resumeDeferredInputs();
+  if (_ctx.io.hasDeferredConnections()) {
+    resumeDeferredConnections();
   }
 
   // Under high load epoll_wait may return immediately and never hit the timeout path.
@@ -220,20 +218,39 @@ AERONET_ALWAYS_INLINE void SingleHttpServer::handleConnectionEvent(EventLoop::Ev
   }
 }
 
-void SingleHttpServer::resumeDeferredInputs() {
+void SingleHttpServer::resumeFileSends() {
+  vector<internal::FileLoader::Requester> requesters;
+  _ctx.fileLoader->takeLoaded(requesters);
+  for (const auto [fd, streamId, offset] : requesters) {
+    const auto cnxIt = _ctx.connections.findConnection(fd);
+    if (cnxIt == _ctx.connections.end()) {
+      continue;
+    }
+    // Possibly a newer connection with the same descriptor. If it is loading a region at the same offset, it is taken
+    // for loaded: at worst, the event loop reads it.
+    ConnectionState& state = _ctx.connections.connectionState(cnxIt);
+    if (streamId == 0 ? state.isSendingFile() && state.fileSend.loadProgress.complete(offset) &&
+                            state.fileSend.filePayload.offset >= offset
+                      : state.protocolHandler != nullptr && state.protocolHandler->onFileLoaded(streamId, offset)) {
+      _ctx.io.deferOutput(fd, state);
+    }
+  }
+}
+
+void SingleHttpServer::resumeDeferredConnections() {
   // Re-process connections deferred by the per-event fairness cap, or whose input was left by the output backpressure.
   // Edge-triggered polling (EPOLLET / EV_CLEAR) only fires on state transitions;
   // a connection that still had TCP data after hitting the cap won't generate a new
   // read event, so we must re-read it here before waiting for events again.
   //
-  // Taken out of ConnectionIo so that resumeDeferredInput can safely defer inputs again without invalidating our
+  // Taken out of ConnectionIo so that resumeDeferredConnection can safely defer inputs again without invalidating our
   // iteration and without losing them to a blanket clear().
-  for (const NativeHandle pendingFd : _ctx.io.takeDeferredInputs()) {
-    const auto pendingIt = _ctx.connections.iterator(pendingFd);
-    if (!IsValid(_ctx.connections, pendingIt)) {
+  for (const NativeHandle pendingFd : _ctx.io.takeDeferredConnections()) {
+    const auto pendingIt = _ctx.connections.findConnection(pendingFd);
+    if (pendingIt == _ctx.connections.end()) {
       continue;
     }
-    completeOutOfBatchRead(pendingFd, resumeDeferredInput(pendingIt));
+    completeOutOfBatchRead(pendingFd, resumeDeferredConnection(pendingIt));
   }
 }
 
@@ -475,7 +492,12 @@ void SingleHttpServer::acceptNewConnections() {
     state.corkable = _listenerTcpNoDelay;
 #else
     if (TcpNoDelayActive(config)) {
-      _ctx.io.enableTcpNoDelay(cnxFd, state);
+      state.corkable = SetTcpNoDelay(cnxFd);
+      if (!state.corkable) [[unlikely]] {
+        const auto err = LastSystemError();
+        log::error("setsockopt(TCP_NODELAY) failed for fd # {} err={}", cnxFd, err);
+        _ctx.telemetry.counterAdd("aeronet.connections.errors.tcp_nodelay_failed", 1UL);
+      }
     }
 #endif
 
@@ -524,8 +546,7 @@ bool SingleHttpServer::finalizeTlsHandshakeIfReady([[maybe_unused]] NativeHandle
   _ctx.tls.finalizeHandshake(fd, state);
 #ifdef AERONET_ENABLE_HTTP2
   if (_ctx.config.http2.enable && state.tlsInfo.selectedAlpn() == http2::kAlpnH2) {
-    // The server sends its SETTINGS right away, flushed by the caller through the protocol gather path. TCP_NODELAY
-    // was set at the accept, as for any TLS connection under the default TcpNoDelayMode::Auto.
+    // The server sends its SETTINGS right away, flushed by the caller through the protocol gather path.
     _ctx.dispatch.installHttp2Handler(fd, state, true);
   }
 #endif
@@ -554,12 +575,21 @@ SingleHttpServer::CloseStatus SingleHttpServer::handleWritableClient(ConnectionI
   return state.canCloseConnectionForDrain() ? CloseStatus::Close : CloseStatus::Keep;
 }
 
-SingleHttpServer::CloseStatus SingleHttpServer::resumeDeferredInput(ConnectionIt cnxIt) {
+SingleHttpServer::CloseStatus SingleHttpServer::resumeDeferredConnection(ConnectionIt cnxIt) {
   const auto fd = cnxIt->fd();
   ConnectionState& deferredState = _ctx.connections.connectionState(cnxIt);
+  const bool inputDeferred = deferredState.inputDeferred;
+  const bool outputDeferred = deferredState.outputDeferred;
   deferredState.inputDeferred = false;
+  deferredState.outputDeferred = false;
   if (deferredState.isLingering()) {
     return _ctx.io.discardLingeringInput(cnxIt);
+  }
+  if (outputDeferred) {
+    _ctx.io.flushOutbound(cnxIt);
+    if (!inputDeferred) {
+      return deferredState.canCloseConnectionForDrain() ? CloseStatus::Close : CloseStatus::Keep;
+    }
   }
   _ctx.dispatch.processBufferedInput(fd);
   ConnectionState& state = _ctx.connections.connectionState(_ctx.connections.iterator(fd));
@@ -600,8 +630,9 @@ SingleHttpServer::CloseStatus SingleHttpServer::handleReadableClient(ConnectionI
   if (pCnx->hasPendingOutputOrFile()) {
     _ctx.io.flushOutbound(cnxIt);
     if (pCnx->outputBlocksInput()) {
-      // The flush waits for the writable event (a failure to register it drops the output).
-      assert(pCnx->waitingWritable);
+      // The flush waits for the writable event (a failure to register it drops the output), for the end of this
+      // iteration once it used its budget up, or for its file to be loaded.
+      assert(pCnx->waitingWritable || pCnx->outputDeferred || pCnx->fileSend.loadProgress.loading != 0);
       pCnx->inputBlockedByOutput = true;
       return CloseStatus::Keep;
     }
@@ -613,8 +644,8 @@ SingleHttpServer::CloseStatus SingleHttpServer::handleReadableClient(ConnectionI
   }
 
   // The input is resumed at the end of this event loop iteration: the complete requests or frames left in the input
-  // buffer are served, then the socket is read (see resumeDeferredInput()). Read now, the end of the input of a client
-  // half-closing its connection would close it before they are.
+  // buffer are served, then the socket is read (see resumeDeferredConnection()). Read now, the end of the input of a
+  // client half-closing its connection would close it before they are.
   if (pCnx->inputDeferred) {
     return CloseStatus::Keep;
   }
@@ -678,10 +709,10 @@ SingleHttpServer::CloseStatus SingleHttpServer::handleReadableClient(ConnectionI
       // its connection right after its requests is only read once their responses are written.
       assert(pCnx->outQueue.empty() && !pCnx->isSendingFile());
       pCnx->eofReceived = true;
-      if (pCnx->hasPendingOutput()) {
-        // HTTP/2 reads on while its output waits for the socket (see ConnectionState::outputBlocksInput()): its
-        // responses are written (flushed below), then it closes. (So is the server preface queued by the TLS handshake
-        // that this read completed.)
+      if (pCnx->hasPendingOutput() || pCnx->isLoadingProtocolFile()) {
+        // HTTP/2 reads on while its output waits for the socket (see ConnectionState::outputBlocksInput()), or for the
+        // disk: its responses are written (flushed below), then it closes. (So is the server preface queued by the TLS
+        // handshake that this read completed.)
         pCnx->requestDrainAndClose();
         break;
       }

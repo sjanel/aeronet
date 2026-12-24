@@ -13,6 +13,7 @@
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/compiler-config.hpp"
 #include "aeronet/cors-policy.hpp"
+#include "aeronet/file-load-progress.hpp"
 #include "aeronet/file-payload.hpp"
 #include "aeronet/file.hpp"
 #include "aeronet/hash-map.hpp"
@@ -119,7 +120,8 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// of its response itself (see Http2WriterTransport), and they resume after it.
   void onOutputWritten(std::size_t bytesWritten) override;
 
-  void discardPendingOutput() noexcept override { _connection.discardPendingOutput(); }
+  /// Also stops waiting for the files being loaded, whose bytes could not be sent.
+  void discardPendingOutput() noexcept override;
 
   /// Ends every stream without another frame, as the connection fails: its transport closes, or its GOAWAY for a
   /// connection error is its last frame (RFC 9113 §5.4.1). The tunnels fail (RFC 9113 §8.5), the targets still being
@@ -145,6 +147,10 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// Sends a graceful GOAWAY (NO_ERROR) naming the last stream processed: the client knows that the requests it sent
   /// meanwhile were not, and may send them again on another connection, whatever their method (RFC 9113 §8.7).
   void onKeepAliveTimeout() override { initiateGoAway(ErrorMsg::IdleTimeout); }
+
+  [[nodiscard]] bool onFileLoaded(uint32_t streamId, std::size_t offset) override;
+
+  [[nodiscard]] bool isLoadingFile() const noexcept override;
 
   // ============================
   // HTTP/2 specific
@@ -255,6 +261,7 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
 
   struct PendingFileSend {
     FilePayload filePayload;
+    internal::FileLoadProgress loadProgress;
   };
 
   /// In-memory body data (and trailers) waiting for flow-control credit.
@@ -476,8 +483,9 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// the read-ahead budget allow: its first DATA frames are written with the HEADERS. The rest is deferred.
   [[nodiscard]] ErrorCode sendFileBody(Http2Stream& stream, FilePayload filePayload);
 
-  /// Read and send up to 'maxBytes' of the file of a response, as far as the flow-control windows allow.
-  [[nodiscard]] ErrorCode sendPendingFileBody(Http2Stream& stream, FilePayload& pending, bool endStreamAfterBody,
+  /// Read and send up to 'maxBytes' of the file of a response, as far as the flow-control windows allow, and as its
+  /// bytes are in the page cache: the missing ones are loaded in the background (see onFileLoaded()).
+  [[nodiscard]] ErrorCode sendPendingFileBody(Http2Stream& stream, PendingFileSend& fileSend, bool endStreamAfterBody,
                                               std::size_t maxBytes);
 
   /// Send the buffered body (then the trailers) of a pending streaming send as far as the flow-control windows allow.

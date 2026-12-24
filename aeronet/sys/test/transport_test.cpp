@@ -28,6 +28,8 @@
 #include "aeronet/zerocopy.hpp"
 
 #ifdef AERONET_POSIX
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -686,6 +688,40 @@ TEST(PlainTransport, SendFileTransfersFileToSocketPeer) {
   ASSERT_EQ(nbRead, static_cast<int64_t>(kPayload.size()));
   EXPECT_EQ(std::string_view(buf, kPayload.size()), kPayload);
 }
+
+#ifdef AERONET_LINUX
+// The end of a write announced as followed by another one is held for it, whatever its number of buffers.
+TEST(PlainTransport, WriteBeforeMoreIsHeldUntilTheNextWrite) {
+  const BaseFd listener(::socket(AF_INET, SOCK_STREAM, 0));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t addrLen = sizeof(addr);
+  auto* pAddr = reinterpret_cast<sockaddr*>(&addr);
+  ASSERT_EQ(::bind(listener.fd(), pAddr, addrLen), 0);
+  ASSERT_EQ(::listen(listener.fd(), 1), 0);
+  ASSERT_EQ(::getsockname(listener.fd(), pAddr, &addrLen), 0);
+  const BaseFd client(::socket(AF_INET, SOCK_STREAM, 0));
+  ASSERT_EQ(::connect(client.fd(), pAddr, addrLen), 0);
+  const BaseFd server(::accept(listener.fd(), nullptr, nullptr));
+  ASSERT_TRUE(server);
+
+  PlainTransport transport(server.fd());
+  static constexpr std::string_view kBuffers[]{"he", "ad"};
+  char received[16];
+  for (const std::size_t nbBuffers : {1UL, 2UL}) {
+    const auto [written, want] = transport.writeBeforeMore(std::span(kBuffers, nbBuffers));
+    EXPECT_EQ(written, 2 * nbBuffers);
+    EXPECT_EQ(want, TransportHint::None);
+    EXPECT_EQ(::recv(client.fd(), received, sizeof(received), MSG_DONTWAIT), -1) << "not held";
+
+    EXPECT_EQ(transport.write("file").bytesProcessed, 4U);
+    const auto nbReceived = ::recv(client.fd(), received, sizeof(received), 0);
+    ASSERT_GT(nbReceived, 0);
+    EXPECT_EQ(std::string_view(received, static_cast<std::size_t>(nbReceived)), nbBuffers == 1 ? "hefile" : "headfile");
+  }
+}
+#endif
 
 TEST(PlainTransport, SendFileReportsWriteReadyOnWouldBlockAndRetriesOnEINTR) {
   int sv[2];

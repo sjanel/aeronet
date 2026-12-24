@@ -68,7 +68,7 @@ struct HttpServerConfig {
   // kernel to send data immediately, reducing latency in applications that require low latency and send small packets
   // frequently, such as interactive services or request-response protocols. This favors lower latency over network
   // efficiency, which is good for some use cases but can lead to more network overhead if overused.
-  // Default: Auto (enabled with TLS and for HTTP/2, see TcpNoDelayMode).
+  // Default: Auto (enabled, see TcpNoDelayMode).
   TcpNoDelayMode tcpNoDelay{TcpNoDelayMode::Auto};
 
   // ===========================================
@@ -204,13 +204,19 @@ struct HttpServerConfig {
 
   // HTTP/1.x responses with a file (HttpResponse::file(), HttpResponseWriter::file()) of at most this size read it into
   // the buffer of their head, written with it at once. A larger file is sent after its head with sendfile() (read in
-  // chunks over TLS without kTLS): a second write, which, unless TCP_NODELAY is set, Nagle's algorithm holds until the
-  // client acknowledges the head when the file fits in a TCP segment, up to 40 ms with delayed acknowledgments (see
-  // TcpNoDelayMode). The default covers the segments of a loopback interface (64 KiB), as between a reverse proxy and
-  // the server on the same host. 0 never reads a file. The bytes read count in the output of the connection, like an
-  // in-memory body: a file that would take it over maxOutboundBufferBytes is sent as a larger one, the server not
-  // reading files into memory beyond that limit. HTTP/2 always reads files to frame them. Default: 64 KiB.
-  std::size_t inlineFileThresholdBytes{64UL << 10U};  // 64 KiB
+  // chunks over TLS without kTLS): more system calls, but no copy of the file. 0 never reads a file. The bytes read
+  // count in the output of the connection, like an in-memory body: a file that would take it over
+  // maxOutboundBufferBytes is sent as a larger one, the server not reading files into memory beyond that limit. HTTP/2
+  // always reads files to frame them. Default: 16 KiB.
+  std::size_t inlineFileThresholdBytes{16UL << 10U};  // 16 KiB
+
+  // Most background threads of each event loop loading in the page cache the files to send that it does not hold: the
+  // event loop then serves its other connections instead of waiting for the disk. They start on demand, and stop once
+  // idle for 10 s: a server whose files are cached has none. 0 reads all the files on the event loop, as on the systems
+  // that cannot tell whether a file is cached (macOS, Windows, some file systems). Files sent with the head of their
+  // response are always read on it (see inlineFileThresholdBytes and StaticFileConfig::inlineFileThresholdBytes).
+  // Default: 4.
+  std::uint16_t maxFileLoadThreads{4};
 
   // =============================================
   // Outbound buffering & backpressure management
@@ -483,6 +489,9 @@ struct HttpServerConfig {
 
   // Adjust the size (bytes) up to which the file of an HTTP/1.x response is read into the buffer of its head.
   HttpServerConfig& withInlineFileThresholdBytes(std::size_t bytes);
+
+  // Set the most background threads of each event loop loading files from the disk (see maxFileLoadThreads).
+  HttpServerConfig& withMaxFileLoadThreads(std::uint16_t maxThreads);
 
   // Adjust per-connection outbound queue cap
   HttpServerConfig& withMaxOutboundBufferBytes(uint32_t maxOutbound);

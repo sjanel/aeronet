@@ -169,6 +169,17 @@ class ConnectionStorage {
 #endif
   }
 
+  // Returns the iterator of the active connection with a descriptor kept aside, or end() if it was closed since (its fd
+  // possibly reused by another connection): iterator() needs a descriptor just polled.
+  ConnectionIt findConnection(NativeHandle fd) {
+#ifdef AERONET_WINDOWS
+    return iterator(fd);
+#else
+    const auto idx = static_cast<ConnectionIdx>(fd - 1);
+    return idx < _activeConnections.size() && _activeConnections[idx] ? _activeConnections.begin() + idx : end();
+#endif
+  }
+
   [[nodiscard]] std::size_t size() const {
 #ifdef AERONET_WINDOWS
     return _activeConnections.size();
@@ -212,15 +223,7 @@ class ConnectionStorage {
   // Returns the iterator of the active connection with given fd and generation, or end() if it was closed since (its fd
   // possibly reused by another connection).
   ConnectionIt findConnection(NativeHandle fd, uint32_t generation) {
-#ifdef AERONET_WINDOWS
-    auto it = iterator(fd);
-#else
-    const auto idx = static_cast<ConnectionIdx>(fd - 1);
-    if (idx >= _activeConnections.size() || !_activeConnections[idx]) {
-      return end();
-    }
-    auto it = _activeConnections.begin() + idx;
-#endif
+    const auto it = findConnection(fd);
     if (it == end() || connectionState(it).generation != generation) {
       return end();
     }

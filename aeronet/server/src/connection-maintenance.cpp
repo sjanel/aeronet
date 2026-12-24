@@ -226,8 +226,9 @@ bool ConnectionMaintenance::closeExpiredKeepAliveConnections() {
     if (state.hasPendingOutputOrFile()) {
       // The writes retried by the sweeps may not have refreshed the last activity in time: a sweep runs this check
       // before its own retry (a tick period of keepAliveTimeout would always find it expired), and a sweep retries at
-      // most kMaxFlushRetriesPerSweep connections. Retry once more: a client still reading is kept.
-      if (ctx.io.flushOutbound(cnxIt)) {
+      // most kMaxFlushRetriesPerSweep connections. Retry once more: a client still reading is kept, and so is one whose
+      // file waits for the disk (possibly since this retry).
+      if (ctx.io.flushOutbound(cnxIt) || state.isFileSendWaitingForDisk()) {
         _deadlines.upsert(state, expired.fd, now + config.keepAliveTimeout);
         continue;
       }
