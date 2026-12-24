@@ -68,9 +68,7 @@ void UpgradeHandshake::start(HttpClient& client, std::string_view extraLines) {
 #endif
   }
   const HttpClientConfig& config = client.config();
-  _response = HttpResponse();
   _parser.reset(false, false, true);  // a 101 ends the response, the bytes after its head belong to the new protocol
-  _request.HttpMessage::finalizeHeadersAndBody();
   // See CheckRequest(), and WebSocketClient::addConnection(), which refuses any body.
   assert(!_request.hasBodyFile() && _request.trailersSize() == 0);
 

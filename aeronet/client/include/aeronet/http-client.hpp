@@ -5,6 +5,7 @@
 #include <expected>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -26,7 +27,6 @@
 #include "aeronet/http-client-config.hpp"
 #include "aeronet/http-client-error.hpp"
 #include "aeronet/http-constants.hpp"
-#include "aeronet/http-message-data.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-payload.hpp"
 #include "aeronet/http-request.hpp"
@@ -419,29 +419,23 @@ class HttpClient : private internal::HttpClientMembers {
   }
 
   // Execute an arbitrary request (method + url + headers + body), following redirects per config.
-  HttpClientResult request(const HttpRequest& req) {
-    return requestProcess(req.finalizeHeadersAndBody(_codec, _config.decompression), nullptr);
-  }
+  // `req` is sent from its own buffers, and copied when something has to change in what is sent (a followed redirect, a
+  // body to compress, trailers over HTTP/1.1, an Expect header refused by the server). It can be sent again and again,
+  // but must not change before this call returns. The clients of other threads can send it at the same time.
+  HttpClientResult request(const HttpRequest& req) { return requestKept(req, nullptr); }
 
   // Rvalue overload: execute an arbitrary request (method + url + headers + body), following redirects per config.
-  HttpClientResult request(HttpRequest&& req) {
-    req.HttpMessage::finalizeHeadersAndBody();
-    return requestProcess(std::move(req), nullptr);
-  }
+  HttpClientResult request(HttpRequest&& req) { return requestInPlace(req, nullptr); }
 
   // Execute a request, delivering the body of its final response to `sink` as it arrives instead of buffering it (see
   // ResponseBodySink). The returned response then holds the status and headers only, with the
   // x-aeronet-original-encoded-length of a body decoded without Content-Length, only known at its end. The response
-  // cache is not used. An exception thrown by the sink propagates out of this call.
-  HttpClientResult request(const HttpRequest& req, ResponseBodySink& sink) {
-    return requestProcess(req.finalizeHeadersAndBody(_codec, _config.decompression), &sink);
-  }
+  // cache is not used. An exception thrown by the sink propagates out of this call. As above, `req` must not change
+  // before this call returns: neither in the sink.
+  HttpClientResult request(const HttpRequest& req, ResponseBodySink& sink) { return requestKept(req, &sink); }
 
   // Rvalue overload of request(const HttpRequest&, ResponseBodySink&).
-  HttpClientResult request(HttpRequest&& req, ResponseBodySink& sink) {
-    req.HttpMessage::finalizeHeadersAndBody();
-    return requestProcess(std::move(req), &sink);
-  }
+  HttpClientResult request(HttpRequest&& req, ResponseBodySink& sink) { return requestInPlace(req, &sink); }
 
   // Execute a request as request(HttpRequest&&) does, leaving 'req' as the last request sent: after the redirects
   // followed, its URL (originKey() and target()) is the final one, the URL of the returned response, and its method and
@@ -449,9 +443,7 @@ class HttpClient : private internal::HttpClientMembers {
   // cached response does not tell the URL it came from. 'context' gives the cookie rules of a browser for a request of
   // a web page (see PageRequestContext).
   HttpClientResult requestUpdating(HttpRequest& req, const PageRequestContext& context = {}) {
-    req.HttpMessage::finalizeHeadersAndBody();
-    // An rvalue of 'req' itself, not a moved-from copy: the redirects update it in place.
-    return requestProcess(std::move(req), nullptr, &context);
+    return requestInPlace(req, nullptr, &context);
   }
 
   // Build a GET request to `url` asking the server to switch the connection to `protocol`, the value of its Upgrade
@@ -531,15 +523,25 @@ class HttpClient : private internal::HttpClientMembers {
  private:
   friend class HttpClientTest;
 
-  // Run a request, with its final response delivered to `sink` when not null (the cache is then bypassed). `pPage` is
-  // the context of a request of requestUpdating(), which bypasses the cache too, null for the others.
-  HttpClientResult requestProcess(HttpRequest&& req, ResponseBodySink* sink, const PageRequestContext* pPage = nullptr);
+  // The request of a call as its exchanges send it: the one of the caller, or a copy of it once changed when the caller
+  // keeps its own (defined in http-client.cpp).
+  class SentRequest;
+
+  // Run a request that the caller keeps unchanged, see requestProcess().
+  HttpClientResult requestKept(const HttpRequest& req, ResponseBodySink* sink);
+
+  // Run a request changed in place by the redirects and the compression, see requestProcess().
+  HttpClientResult requestInPlace(HttpRequest& req, ResponseBodySink* sink, const PageRequestContext* pPage = nullptr);
+
+  // Run a finalized request, with its final response delivered to `sink` when not null (the cache is then bypassed).
+  // `pPage` is the context of a request of requestUpdating(), which bypasses the cache too, null for the others.
+  HttpClientResult requestProcess(SentRequest& sent, ResponseBodySink* sink, const PageRequestContext* pPage);
 
   // Run a request end to end (URL parse + redirect following), bypassing the response cache. request() wraps
   // this with the cache lookup/store when caching is enabled and the request is eligible, giving `pCacheKey`: when it
   // views the request (see buildCacheKey()), a followed redirect first copies it into _cacheKeyScratch. `pPage` is the
   // context of a request of requestUpdating(), null for the others (navigations).
-  HttpClientResult requestUncached(HttpRequest&& req, std::string_view* pCacheKey = nullptr,
+  HttpClientResult requestUncached(SentRequest& sent, std::string_view* pCacheKey = nullptr,
                                    const PageRequestContext* pPage = nullptr);
 
   // What a redirect response leads to.
@@ -556,12 +558,12 @@ class HttpClient : private internal::HttpClientMembers {
                                                 internal::CookieChain& cookieChain);
 
   // Perform a single (non-redirect) exchange against an absolute URL, returning the HttpResponse or an
-  // HttpClientErrc on transport failure. Redirect rewrites are already applied to `req` by requestUncached.
+  // HttpClientErrc on transport failure. Redirect rewrites are already applied to `sent` by requestUncached.
   // `redirectFollowed` tells whether a redirect response would be followed (so is never given to a sink).
   // `siteContext` tells which cookies of the jar the exchange sends and stores. The exchange only connects to servers
   // of `minAddressSpace` or of a more public one (see PageRequestContext::addressSpace), and sets `serverAddressSpace`
   // to that of the server of its connection.
-  HttpClientResult performExchange(HttpRequest& req, bool redirectFollowed, internal::CookieSiteContext siteContext,
+  HttpClientResult performExchange(SentRequest& sent, bool redirectFollowed, internal::CookieSiteContext siteContext,
                                    AddressSpace minAddressSpace, AddressSpace& serverAddressSpace);
 
   // What an attempt of performExchange() tells about its retry, apart from its result.
@@ -572,8 +574,8 @@ class HttpClient : private internal::HttpClientMembers {
   };
 
   // Send `req` once on `conn`, store the cookies of the response, and give the connection back to the pool or close it.
-  HttpClientResult executeAttempt(HttpRequest& req, ActiveConnection& conn, internal::CookieSiteContext siteContext,
-                                  AttemptOutcome& outcome);
+  HttpClientResult executeAttempt(const HttpRequest& req, ActiveConnection& conn,
+                                  internal::CookieSiteContext siteContext, AttemptOutcome& outcome);
 
   // --- Built-in response cache (see HttpClientConfig::cache) ---
   // Whether `req` is eligible for caching (cache enabled and its method is in cache.methods).
@@ -606,6 +608,11 @@ class HttpClient : private internal::HttpClientMembers {
   // Establish a fresh connection for `req` to an address of `minAddressSpace` or of a more public one (see
   // PageRequestContext::addressSpace).
   std::expected<ActiveConnection, HttpClientErrc> connectNew(const HttpRequest& req, AddressSpace minAddressSpace);
+
+  // Copies the host of `req` into the request scratch buffer, followed by a null terminator (out of the returned span):
+  // the resolver and OpenSSL need one, that cannot be written in a request that the caller keeps. Valid until the next
+  // use of the buffer.
+  std::span<char> hostInScratch(const HttpRequest& req);
 
   // Whether a forward proxy is configured (see HttpClientConfig::withProxy). When true, connectNew connects
   // to the proxy and, for an https or h2c origin, opens a CONNECT tunnel (before the TLS handshake for https).
@@ -714,7 +721,7 @@ class HttpClient : private internal::HttpClientMembers {
             makeRequestOptions(), std::move(body), contentType};
   }
 
-  void maybeCompressBody(HttpRequest& req);
+  void maybeCompressBody(SentRequest& sent);
 
   // Make the compression state use the configuration of this client, once moved.
   void bindCompressionConfig() noexcept {

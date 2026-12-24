@@ -1108,6 +1108,10 @@ HttpResponse::Options HttpRequestView::makeResponseOptions() const noexcept {
   assert(_pCompressionState != nullptr);
 #if defined(AERONET_ENABLE_BROTLI) || defined(AERONET_ENABLE_ZLIB) || defined(AERONET_ENABLE_ZSTD)
   HttpResponse::Options opts(*_pCompressionState, _responsePossibleEncoding);
+  // The event loop may build other responses with the same encoder while an async handler is suspended.
+  if (_asyncHandler) {
+    opts.setCompressBodyAtOnce();
+  }
   // For a client accepting no coding, only used for the bodies that would be compressed for a client accepting one.
   if (_addVaryAcceptEncoding && (_responsePossibleEncoding != Encoding::none ||
                                  _pCompressionState->pCompressionConfig->addVaryAcceptEncodingToUncompressed)) {

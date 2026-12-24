@@ -51,6 +51,7 @@
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/http-version.hpp"
+#include "aeronet/internal/http-response-access.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/lower-ascii-key.hpp"
 #include "aeronet/nchars.hpp"
@@ -334,6 +335,33 @@ TEST_F(HttpResponseTest, StatusOnly) {
   EXPECT_TRUE(full.contains(MakeHttp1HeaderLine(http::Connection, "close")));
   EXPECT_TRUE(full.contains(kExpectedDateRaw));
   EXPECT_TRUE(full.ends_with(http::DoubleCRLF));
+}
+
+// A received response is the same as one made with the setters, also once sent (by a proxy).
+TEST_F(HttpResponseTest, ReceivedResponse) {
+  for (const std::string_view reason : {"", "Not Found"}) {
+    HttpResponse resp = internal::HttpResponseAccess::MakeReceived(0, http::StatusCodeNotFound, reason);
+    HttpResponse expected(http::StatusCodeNotFound);
+    expected.reason(reason);
+    EXPECT_EQ(resp.hasReason(), !reason.empty());
+    for (const std::string_view value : {"1", "", "a longer value, for the buffer to grow"}) {
+      internal::HttpResponseAccess::ReceivedHeaderAddLineUnchecked(resp, "x-value", value);
+      expected.headerAddLine("x-value", value);
+    }
+    EXPECT_EQ(resp.status(), http::StatusCodeNotFound);
+    EXPECT_EQ(resp.reason(), reason);
+    EXPECT_EQ(resp.headersFlatView(), expected.headersFlatView());
+    EXPECT_EQ(resp.headSize(), expected.headSize());
+    resp.body("body").headerAddLine("x-last", "2");
+    expected.body("body").headerAddLine("x-last", "2");
+    EXPECT_EQ(concatenated(std::move(resp)), concatenated(std::move(expected)));
+  }
+}
+
+TEST_F(HttpResponseTest, TooLongReceivedReasonIsTruncated) {
+  const std::string longReason(1UL << 24U, 'A');
+  const HttpResponse resp = internal::HttpResponseAccess::MakeReceived(0, http::StatusCodeOK, longReason);
+  EXPECT_EQ(resp.reason(), HttpResponse(http::StatusCodeOK).reason(longReason).reason());
 }
 
 TEST_F(HttpResponseTest, TooLongReasonShouldBeTruncated) {

@@ -65,7 +65,8 @@ void BM_StreamDecodedBody(benchmark::State& state) {
     HttpResponse head(http::StatusCodeOK);
     head.headerAddLine(http::ContentEncoding, GetEncodingStr(encoding));
     bool stream = false;
-    if (streamer.startResponse(head, {.contentType = {}, .size = body.size()}, stream) != HttpClientErrc::noError ||
+    if (streamer.startResponse(head, {.contentType = {}, .size = body.size()}, true, stream) !=
+            HttpClientErrc::noError ||
         !stream) {
       state.SkipWithError("response not streamed");
       return;

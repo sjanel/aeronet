@@ -82,8 +82,9 @@ class ClientConnection {
   // is set to true (even when the call later returns an error) as soon as any request byte reaches the
   // transport, so the caller can tell a pre-send failure (safe to retry) from a post-send one (never retried,
   // to avoid re-submitting a non-idempotent request).
-  [[nodiscard]] HttpClientResult exchange(HttpClient& client, Transport& transport, NativeHandle fd, HttpRequest& req,
-                                          SteadyClock::time_point ioDeadline, bool& requestSent) {
+  [[nodiscard]] HttpClientResult exchange(HttpClient& client, Transport& transport, NativeHandle fd,
+                                          const HttpRequest& req, SteadyClock::time_point ioDeadline,
+                                          bool& requestSent) {
 #ifdef AERONET_ENABLE_HTTP2
     if (_type == Type::Http2) {
       return exchangeForHttp2(client, transport, fd, req, ioDeadline, requestSent);
@@ -94,7 +95,7 @@ class ClientConnection {
 
   template <typename Backend>
     requires std::derived_from<Backend, ErasedTransportBackend>
-  [[nodiscard]] HttpClientResult exchange(HttpClient& client, Backend& backend, NativeHandle fd, HttpRequest& req,
+  [[nodiscard]] HttpClientResult exchange(HttpClient& client, Backend& backend, NativeHandle fd, const HttpRequest& req,
                                           SteadyClock::time_point ioDeadline, bool& requestSent) {
     Transport transport = Transport::Borrow(backend);
     return exchange(client, transport, fd, req, ioDeadline, requestSent);
@@ -151,7 +152,7 @@ class ClientConnection {
   enum class Unanswered : uint8_t { No, Closed, Refused };
 
   [[nodiscard]] HttpClientResult exchangeForHttp11(HttpClient& client, Transport& transport, NativeHandle fd,
-                                                   HttpRequest& req, SteadyClock::time_point ioDeadline,
+                                                   const HttpRequest& req, SteadyClock::time_point ioDeadline,
                                                    bool& requestSent);
 
   // Writes the request of an HTTP/1.1 exchange, watching the connection for an early response (defined in

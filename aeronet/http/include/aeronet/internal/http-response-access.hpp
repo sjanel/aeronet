@@ -1,15 +1,20 @@
 #pragma once
 
+#include <cassert>
 #include <cstddef>
 #include <string_view>
 #include <utility>
 
 #include "aeronet/compiler-config.hpp"
+#include "aeronet/header-write.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-message.hpp"
 #include "aeronet/http-response.hpp"
+#include "aeronet/http-status-code.hpp"
 #include "aeronet/lower-ascii-key.hpp"
+#include "aeronet/memory-utils-sv.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/string-trim.hpp"
 
 namespace aeronet::internal {
 
@@ -17,9 +22,25 @@ class HttpResponseAccess {
  public:
   AERONET_ALWAYS_INLINE static HttpResponse MakeUnallocated() noexcept { return HttpResponse(HttpResponse::Check::No); }
 
+  // The start of a received response, without headers nor body yet, with room for 'additionalCapacity' bytes of them.
+  // 'reason' is its reason phrase, already checked (see HttpResponse::reason()), empty if none.
+  [[nodiscard]] static HttpResponse MakeReceived(std::size_t additionalCapacity, http::StatusCode code,
+                                                 std::string_view reason) {
+    return {HttpResponse::Check::No, additionalCapacity, code, reason};
+  }
+
   AERONET_ALWAYS_INLINE static void HeaderAddLineUnchecked(HttpResponse& response, LowerAsciiKey key,
                                                            std::string_view value) {
     response.headerAddLineUnchecked(key, value);
+  }
+
+  // Same for a received response, without body yet: the line goes at the end of its buffer.
+  static void ReceivedHeaderAddLineUnchecked(HttpResponse& response, LowerAsciiKey key, std::string_view value) {
+    assert(IsOwsTrimmed(value));
+    assert(!response.hasBodyHeaders() && response._data.size() == response.bodyStartPos());
+    response._data.ensureAvailableCapacityExponential(http::HeaderSize(key.size(), value.size()));
+    char* pData = WriteHeaderCRLF(key, value, response._data.end() - http::CRLF.size());
+    response.setBodyStartPosAndDataEnd(AppendFixed<http::CRLF>(pData));
   }
 
   // See HttpResponse::LocationHeaderSize
@@ -31,6 +52,11 @@ class HttpResponseAccess {
   AERONET_ALWAYS_INLINE static void HeaderAddLocationUnchecked(HttpResponse& response, std::string_view location,
                                                                bool addSlash) {
     response.headerAddLocationUnchecked(location, addSlash);
+  }
+
+  // Tells that a Content-Encoding line was added to 'response' (see HttpMessage::hasContentEncoding()).
+  AERONET_ALWAYS_INLINE static void SetHasContentEncoding(HttpResponse& response) noexcept {
+    response._opts.setHasContentEncoding();
   }
 
   // Append the lower-case 'codings' of a repeated Content-Encoding line to the Content-Encoding line of 'response'.

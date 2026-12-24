@@ -439,8 +439,8 @@ class Http2ClientEngine : private EventSink {
     } else if (_streamer != nullptr && !_bodyless) {
       // Final response head of a sink request, with a body to come: deliver it as it arrives, unless it is buffered. A
       // response without content is received whole, even when its HEADERS frame does not end the stream.
-      if (_streamer->startResponse(*_resp, {.contentType = _contentType, .size = _contentLength}, _streamingBody) !=
-          HttpClientErrc::noError) {
+      if (_streamer->startResponse(*_resp, {.contentType = _contentType, .size = _contentLength}, _hasContentEncoding,
+                                   _streamingBody) != HttpClientErrc::noError) {
         setFailure(Failure::Sink);
       }
     } else if (receivesInline(_contentLength)) {
@@ -563,6 +563,7 @@ class Http2ClientEngine : private EventSink {
           continue;
         }
         contentEncodingAdded = true;
+        aeronet::internal::HttpResponseAccess::SetHasContentEncoding(*_resp);
       }
       addHeadField(name, value);
     }
@@ -596,7 +597,7 @@ class Http2ClientEngine : private EventSink {
         return;
       }
     }
-    aeronet::internal::HttpResponseAccess::HeaderAddLineUnchecked(*_resp, LowerAsciiKey{name}, value);
+    aeronet::internal::HttpResponseAccess::ReceivedHeaderAddLineUnchecked(*_resp, LowerAsciiKey{name}, value);
   }
 
   // Record the content-length of the final response, failing the exchange when it is invalid.

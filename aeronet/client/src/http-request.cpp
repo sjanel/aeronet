@@ -12,18 +12,14 @@
 
 #include "aeronet/char-hexadecimal-converter.hpp"
 #include "aeronet/decimal-writer.hpp"
-#include "aeronet/decompression-config.hpp"
 #include "aeronet/embedded-payload.hpp"
 #include "aeronet/header-write.hpp"
-#include "aeronet/http-client-codec.hpp"
-#include "aeronet/http-codec.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-message-common.hpp"
 #include "aeronet/http-message-mutators.hpp"
 #include "aeronet/http-message.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-payload.hpp"
-#include "aeronet/http-status-code.hpp"
 #include "aeronet/internal/url-parsed-result.hpp"
 #include "aeronet/memory-utils-sv.hpp"
 #include "aeronet/memory-utils.hpp"
@@ -546,46 +542,6 @@ HttpRequest::RedirectOutcome HttpRequest::resolveRedirect(std::string_view locat
   _data.adjustSize(diffLen);
 
   return RedirectOutcome::SameOrigin;
-}
-
-// Finalizes the HttpRequest and returns an HttpMessageData object that can be sent over the network.
-// After calling this function, the HttpRequest object is still valid and can be reused to build another request,
-// but the HttpMessageData has been created by copy. To avoid the copy, use the rvalue overload below.
-[[nodiscard]] HttpRequest HttpRequest::finalizeHeadersAndBody(
-    [[maybe_unused]] internal::HttpClientCodec& clientCodec,
-    [[maybe_unused]] const DecompressionConfig& decompressionConfig) const {
-  HttpRequest copy = *this;
-
-  copy.HttpMessage::finalizeHeadersAndBody();
-
-#if defined(AERONET_ENABLE_BROTLI) || defined(AERONET_ENABLE_ZLIB) || defined(AERONET_ENABLE_ZSTD)
-  if (_opts.isAutomaticDirectCompression() && copy.trailersSize() == 0) {
-    // We need to restore current HttpRequest compression state to make it as if finalize() was never called, so that
-    // the current HttpRequest can be reused. This is because the compression state is shared between the current
-    // HttpRequest and the copy, and finalizeInlineBody() modifies the compression state.
-    CompressionState& compressionState = *_opts._pCompressionState;
-
-    // Then, we need to decompress the compressed data in the copy and restore the encoder state to what it was before
-    // finalizeInlineBody() was called
-    std::string_view decoded;
-    const auto decodeRes = HttpCodec::DecompressFullBody(clientCodec.decompressionState, decompressionConfig,
-                                                         headerValueOrEmpty(http::ContentEncoding), copy.bodyInMemory(),
-                                                         clientCodec.decompressOut, clientCodec.decompressTmp, decoded);
-    if (decodeRes.status != http::StatusCodeOK) {
-      // Should not happen, it would either be a logic bug in the HTTP client code or a bad allocation.
-      throw std::runtime_error("Failed to decompress body during finalize() of HttpRequest");
-    }
-
-    // Finally simulate the encode of the decoded data to restore the encoder state to what it was before
-    // finalizeInlineBody() was called. Its output replaces the body, which grows if it does not fit.
-    compressionState.makeContext(_opts._pickedEncoding);
-    auto& self = const_cast<HttpRequest&>(*this);
-    self._data.setSize(bodyStartPos());
-    self.appendEncodedInlineOrThrow(decoded);
-  }
-#endif
-
-  return copy;
 }
 
 bool HttpRequest::expectsContinue() const noexcept {

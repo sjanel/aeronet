@@ -21,6 +21,7 @@
 #include "aeronet/internal/http-response-access.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/lower-ascii-key.hpp"
+#include "aeronet/lower-header-name.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/search-crlf.hpp"
 #include "aeronet/string-equal-ignore-case.hpp"
@@ -34,6 +35,10 @@
 namespace aeronet {
 
 namespace {
+
+// Largest room made in a response for the bytes received after its status line. A small response received whole then
+// takes a single allocation; a large body, which has its own buffer most of the time, does not count for more.
+constexpr std::size_t kMaxReceivedRoom = 1024;
 
 // Scan a (possibly comma-separated) Connection token list, flagging the close / keep-alive directives.
 // Connection is defined as a list of options (e.g. "close, foo" / "keep-alive, Upgrade"), so each token
@@ -429,12 +434,12 @@ Http1ResponseParser::Status Http1ResponseParser::parseResponse(std::span<char> b
       // processed as the highest version we conform to, HTTP/1.1.
       _http11 = statusLine.version >= http::HTTP_1_1;
       _statusCode = statusLine.code;
-      resp.status(_statusCode);
-      // The reason phrase of a discarded interim response is replaced, even by an absent one.
-      if (!statusLine.reason.empty() || resp.hasReason()) {
+      if (!isInterim()) {
         // HttpResponse only holds the characters aeronet sends: a reason phrase with obs-text is ignored, as a client
         // SHOULD ignore any (RFC 9112 §4).
-        resp.reason(http::IsValidHeaderValue(statusLine.reason) ? statusLine.reason : std::string_view{});
+        resp = internal::HttpResponseAccess::MakeReceived(
+            std::min(buffer.size() - _pos, kMaxReceivedRoom), _statusCode,
+            http::IsValidHeaderValue(statusLine.reason) ? statusLine.reason : std::string_view{});
       }
       _state = State::Headers;
       continue;
@@ -467,7 +472,9 @@ Http1ResponseParser::Status Http1ResponseParser::parseResponse(std::span<char> b
       return Status::Error;
     }
     char* const lineFirst = buffer.data() + static_cast<std::size_t>(line.data() - bufferBegin);
-    tolower(lineFirst, colon);
+    if (!http::LowerHeaderName(lineFirst, colon).isValid) {
+      return Status::Error;
+    }
     const LowerAsciiKey name(line.substr(0, colon));
     const std::string_view value = TrimOws(line.substr(colon + 1));
 
@@ -489,7 +496,7 @@ Http1ResponseParser::Status Http1ResponseParser::parseResponse(std::span<char> b
         _contentTypeOff = static_cast<std::size_t>(value.data() - buffer.data());
         _contentTypeLen = value.size();
         if (isBodyless()) {
-          internal::HttpResponseAccess::HeaderAddLineUnchecked(resp, name, value);
+          internal::HttpResponseAccess::ReceivedHeaderAddLineUnchecked(resp, name, value);
         }
       }
     } else if (name == http::ContentLength) {
@@ -506,7 +513,7 @@ Http1ResponseParser::Status Http1ResponseParser::parseResponse(std::span<char> b
       }
       _headerFlags.hasContentLength = true;
       if (isBodyless()) {
-        internal::HttpResponseAccess::HeaderAddLineUnchecked(resp, name, value);
+        internal::HttpResponseAccess::ReceivedHeaderAddLineUnchecked(resp, name, value);
       }
     } else if (name == http::TransferEncoding) {
       // A repeated field continues the list of codings (RFC 9110 §5.3): the last one decides the framing.
@@ -524,13 +531,14 @@ Http1ResponseParser::Status Http1ResponseParser::parseResponse(std::span<char> b
           internal::HttpResponseAccess::AppendContentCodings(resp, value);
           continue;
         }
-        _headerFlags.hasContentEncoding = !isInterim();
-      } else if (!http::IsValidHeaderName(name)) {
-        return Status::Error;
+        if (!isInterim()) {
+          _headerFlags.hasContentEncoding = true;
+          internal::HttpResponseAccess::SetHasContentEncoding(resp);
+        }
       }
 
       if (!isInterim()) {
-        internal::HttpResponseAccess::HeaderAddLineUnchecked(resp, name, value);
+        internal::HttpResponseAccess::ReceivedHeaderAddLineUnchecked(resp, name, value);
       }
     }
   }

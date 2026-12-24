@@ -275,6 +275,7 @@ bool RequestPipeline::CallStreamingHandler(const HttpRequestView& request, const
 RequestTask<HttpResponse> RequestPipeline::CallAsyncHandler(const AsyncRequestHandler& handler,
                                                             HttpRequestView& request) {
   RequestTask<HttpResponse> task;
+  request._asyncHandler = true;
   try {
     task = handler(request);
   } catch (const std::exception& ex) {

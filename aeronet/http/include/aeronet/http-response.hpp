@@ -398,6 +398,9 @@ class HttpResponse final : public HttpMessageMutators<HttpResponse> {
   // Use with care! All setters currently take the assumption that the internal buffer is allocated.
   explicit constexpr HttpResponse([[maybe_unused]] Check check) noexcept : HttpMessageMutators(check) {}
 
+  // A received response, without body yet: 'reason' is a valid reason phrase (see reason(), not checked), or empty.
+  HttpResponse(Check check, std::size_t additionalCapacity, http::StatusCode code, std::string_view reason);
+
   // Private constructor bypassing checks for internal use only. The response takes the empty buffer 'pRecycledBuffer'
   // (nullptr if none) when it is large enough.
   HttpResponse(RawChars* pRecycledBuffer, std::size_t additionalCapacity, http::StatusCode code,
@@ -428,9 +431,10 @@ class HttpResponse final : public HttpMessageMutators<HttpResponse> {
                 std::string_view contentType);
 
   // Implementation of initHead(), also inlined in the constructors of http-response.cpp: each gets a copy specialized
-  // for its constant arguments (HttpResponse(code) has neither headers nor body to write).
-  AERONET_ALWAYS_INLINE void initHeadInline(http::StatusCode code, std::string_view concatenatedHeaders,
-                                            std::size_t bodySize, std::string_view contentType);
+  // for its constant arguments (HttpResponse(code) has neither headers nor body to write). 'reason' must be valid.
+  AERONET_ALWAYS_INLINE void initHeadInline(http::StatusCode code, std::string_view reason,
+                                            std::string_view concatenatedHeaders, std::size_t bodySize,
+                                            std::string_view contentType);
 
   [[nodiscard]] std::string_view headersFlatViewWithDate() const noexcept {
     return {_data.data() + dateHeaderStartPos() + http::CRLF.size(), _data.data() + bodyStartPos() - http::CRLF.size()};

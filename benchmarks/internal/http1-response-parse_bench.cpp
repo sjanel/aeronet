@@ -15,6 +15,7 @@
 
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-response.hpp"
+#include "aeronet/internal/http-response-access.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/response-body-sink.hpp"
 #include "http1-response-parser.hpp"
@@ -23,6 +24,9 @@ namespace aeronet {
 namespace {
 
 constexpr std::size_t kMaxResponseBytes = 64UL * 1024UL * 1024UL;
+
+// The response that the HTTP/1.1 engine gives to the parser.
+HttpResponse MakeEngineResponse() { return internal::HttpResponseAccess::MakeUnallocated(); }
 
 // Build a chunked HTTP/1.1 response whose body is `bodyBytes` bytes split into `chunkBytes`-sized chunks.
 std::string MakeChunkedResponse(std::size_t bodyBytes, std::size_t chunkBytes) {
@@ -110,6 +114,39 @@ void BM_ResponseHeadScan(benchmark::State& state) {
   state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) * static_cast<int64_t>(response.size()));
 }
 BENCHMARK(BM_ResponseHeadScan)->Args({32UL, 64UL});
+
+// Parses a typical small response, received whole in the receive buffer of the client: status line with a reason, the
+// usual headers, state.range(0) more ones, and a body of state.range(1) bytes. Its names come in the spelling of most
+// HTTP/1.1 servers, lower-cased by the parser.
+void BM_ResponseHead(benchmark::State& state) {
+  static constexpr std::size_t kReadBytes = 16384;
+  const auto bodyBytes = static_cast<std::size_t>(state.range(1));
+  std::string response =
+      "HTTP/1.1 200 OK\r\nDate: Thu, 05 Nov 2026 10:00:00 GMT\r\nServer: aeronet\r\nContent-Type: text/plain\r\n"
+      "Content-Length: ";
+  response.append(std::to_string(bodyBytes));
+  response.append(http::CRLF);
+  for (int64_t idx = 0; idx < state.range(0); ++idx) {
+    response.append("X-Response-Header-").append(std::to_string(idx)).append(": some-header-value-");
+    response.append(std::to_string(idx)).append(http::CRLF);
+  }
+  response.append(http::CRLF);
+  response.append(bodyBytes, 'x');
+
+  RawChars bodyBuf;
+  RawChars receiveBuffer(kReadBytes);
+  for ([[maybe_unused]] auto iter : state) {
+    receiveBuffer.assign(response);
+    HttpResponse resp = MakeEngineResponse();
+    Http1ResponseParser parser(bodyBuf);
+    parser.reset(false);
+    auto status = parser.parse(receiveBuffer, false, resp, kMaxResponseBytes);
+    benchmark::DoNotOptimize(status);
+    benchmark::DoNotOptimize(resp.bodyInMemory().data());
+  }
+  state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) * static_cast<int64_t>(response.size()));
+}
+BENCHMARK(BM_ResponseHead)->ArgsProduct({{0, 4, 16}, {13, 512, 4096, 65536}})->ArgNames({"headers", "body"});
 
 // Connection header values of typical responses, indexed by the benchmark argument (0: no Connection header).
 constexpr std::string_view kConnectionValues[]{

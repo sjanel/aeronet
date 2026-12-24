@@ -18,6 +18,7 @@
 #include "aeronet/compression-config.hpp"
 #include "aeronet/concatenated-headers.hpp"
 #include "aeronet/decimal-writer.hpp"
+#include "aeronet/decompression-config.hpp"
 #include "aeronet/direct-compression-mode.hpp"
 #include "aeronet/embedded-payload.hpp"
 #include "aeronet/encoder.hpp"
@@ -41,6 +42,7 @@
 #include "aeronet/memory-utils.hpp"
 #include "aeronet/nchars.hpp"
 #include "aeronet/ndigits.hpp"
+#include "aeronet/raw-chars.hpp"
 #include "aeronet/reserved-headers.hpp"
 #include "aeronet/safe-cast.hpp"
 #include "aeronet/search-crlf.hpp"
@@ -454,6 +456,9 @@ void HttpMessage::setBodyInternal(std::string_view newBody) {
     _data.setSize(bodyStartPos());
 
     appendEncodedInlineOrThrow(newBody);
+    if (_opts.compressesBodyAtOnce()) {
+      finalizeInlineBody();
+    }
     return;
   }
 #endif
@@ -479,18 +484,23 @@ void HttpMessage::bodyAppendImpl(std::string_view body, std::string_view content
     throw std::logic_error("Cannot append to a captured file body");
   }
 
-  const auto oldBodyLen = bodyLength();
   if (!hasBodyHeaders()) {
     if (contentType.empty()) {
       contentType = http::ContentTypeTextPlain;
     }
-    bodyImpl(body, contentType);
+    if (_opts.compressesBodyAtOnce()) {
+      // More may be appended: the body is compressed whole when the message is sent.
+      setUncompressedBody(body, contentType);
+    } else {
+      bodyImpl(body, contentType);
+    }
     return;
   }
 
-  bodyPrecheckContentType(contentType);
+  prepareBodyAppend(contentType);
 
-  const auto newBodyLen = oldBodyLen + body.size();
+  const std::size_t oldBodyLen = bodyLength();
+  const std::size_t newBodyLen = oldBodyLen + body.size();
   const bool capturedBody = hasBodyCaptured();
 
   int64_t neededCapacity = bodyHeadersGrowth(oldBodyLen, newBodyLen, contentType);
@@ -1006,9 +1016,7 @@ void HttpMessage::headerRemoveValueImpl(LowerAsciiKey key, std::string_view valu
 }
 
 void HttpMessage::finalizeHeadersAndBody() {
-  // If the response has trailers, the finalization of the body was made at the first added trailer in
-  // trailerAddLineImpl.
-  if (_opts.isAutomaticDirectCompression() && trailersSize() == 0) {
+  if (hasBodyToFinalize()) {
     finalizeInlineBody();
   }
 }
@@ -1093,7 +1101,7 @@ void HttpMessage::trailerAddLineImpl(LowerAsciiKey name, std::string_view value)
     neededCapacity += TransferEncodingHeaderSizeDiff(nchars(bodyInMemoryLength()));
 
 #if defined(AERONET_ENABLE_BROTLI) || defined(AERONET_ENABLE_ZLIB) || defined(AERONET_ENABLE_ZSTD)
-    if (_opts.isAutomaticDirectCompression()) {
+    if (_opts.hasOpenDirectCompression()) {
       // At this point, for an enormous body size and a tiny trailer line (more than 17 digits size), neededCapacity
       // can theoretically be negative (minimum value of -3).
       finalizeInlineBody(static_cast<std::size_t>(std::max<int64_t>(0, neededCapacity)));
@@ -1282,7 +1290,48 @@ void HttpMessage::finalizeInlineBody(std::size_t additionalCapacity) {
   replaceContentLengthValueNoRealloc(bodyLen);
 }
 
+void HttpMessage::restoreUncompressedBody() {
+  assert(_opts.isAutomaticDirectCompression() && _opts.compressesBodyAtOnce() && trailersSize() == 0);
+  // The limits protect from the bodies of a peer: this one was given by the caller.
+  static constexpr DecompressionConfig kUnlimited{
+      .maxCompressedBytes = std::numeric_limits<std::size_t>::max(),
+      .maxDecompressedBytes = std::numeric_limits<std::size_t>::max(),
+      .maxExpansionRatio = std::numeric_limits<double>::infinity(),
+  };
+  DecompressionState decompressionState;
+  RawChars out;
+  RawChars tmp;
+  std::string_view decoded;
+  const auto result = HttpCodec::DecompressFullBody(
+      decompressionState, kUnlimited, GetEncodingStr(_opts._pickedEncoding), bodyInMemory(), out, tmp, decoded);
+  if (result.status != http::StatusCodeOK) [[unlikely]] {
+    // Compressed by this message: only for lack of memory.
+    throw std::runtime_error("HttpMessage: unable to decode the compressed body to append to it");
+  }
+
+  // Reserved first: nothing throws once the message is modified. The Content-Type line stays in place.
+  _data.ensureAvailableCapacityExponential(decoded.size() + nchars(decoded.size()));
+  _data.setSize(bodyStartPos());
+
+  removeContentEncodingHeaders();
+  replaceContentLengthValueNoRealloc(decoded.size());
+
+  _data.unchecked_append(decoded);
+}
+
 #endif
+
+void HttpMessage::setUncompressedBody(std::string_view body, std::string_view contentType) {
+  // Restored if setting the body throws too.
+  struct ModeRestorer {
+    ~ModeRestorer() { opts.setDirectCompressionMode(mode); }
+
+    Options& opts;
+    DirectCompressionMode mode;
+  } restorer{_opts, _opts._directCompressionMode};
+  _opts.setDirectCompressionMode(DirectCompressionMode::Off);
+  bodyImpl(body, contentType);
+}
 
 void HttpMessage::removeBodyAndItsHeaders() {
   // Clear any payload variant
@@ -1665,7 +1714,7 @@ void HttpMessage::finalizeForHttp1(http::Version version, Options opts, const Co
   } else {  // body > 0 && !isHeadMethod && !hasFileBody()
     const bool moveBodyInline = hasBodyCaptured && bodySz + trailersSize() <= minCapturedBodySize;
     if (trailersSize() == 0) [[likely]] {
-      if (_opts.isAutomaticDirectCompression()) [[unlikely]] {
+      if (_opts.hasOpenDirectCompression()) [[unlikely]] {
         finalizeInlineBody(totalNewHeadersSize);
         bodySz = bodyInlinedSize();
       } else {

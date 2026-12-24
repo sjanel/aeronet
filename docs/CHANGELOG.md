@@ -135,6 +135,10 @@ Found by the new fuzz tests, and by a review of their fixes.
 - **A duration too large for 64 bits of milliseconds in a configuration file (`"99999999999999999999s"`, `"300000000y"`) is an error**: it was silently read as `0` or another duration, or failed an assertion in Debug builds. See [Configuration files](modules/json-and-config-files.md).
 - **A duration beyond 64 bits of milliseconds is dumped saturated in a configuration file**, instead of as another one (`-1s` for `std::chrono::seconds::max()`), and is an error as a JSON integer. See [Configuration files](modules/json-and-config-files.md).
 - **OpenTelemetry: the name of a gauge, a timing or a histogram can be a temporary string**: `TelemetryContext` kept a view of it, so that later values could be recorded for another metric. See [Metric labels](operations/observability.md#metric-labels).
+- **Security: a compressed response of an async handler no longer receives the body of another one**: when a handler called `body()` on a response of `makeResponse()` then suspended (`co_await`), the responses built meanwhile on the same event loop used the same encoder: a client could receive the response of another one, or an empty body. Upgrade if you use async handlers with a codec compiled in. See [Direct compression](guides/compression.md#direct-compression).
+- **HTTP client: requests built at the same time with `requestCompression` keep their own body**: the body of the second one could be sent for the first, or the request throw `std::runtime_error`, as did a kept request whose body compressed more than 1000 times. See [Direct compression](guides/compression.md#direct-compression).
+- **HTTP client: a request following a TLS setup failure through a proxy** (a host too long for the SNI) no longer times out.
+- **HTTP client: a response whose `Content-Encoding` is kept (decompression disabled)**, returned by a handler, is no longer compressed again by the server.
 
 ### Performance
 
@@ -150,6 +154,8 @@ Found by the new fuzz tests, and by a review of their fixes.
 - **Route constraints made of characters and classes (`[0-9]+`, `[a-z0-9-]{3,32}`) match about twice as fast**, and 20 times with `^` and `$` around them, no longer matched by `std::regex`. Those with groups or alternations take about 0.2 µs more, the price of a bounded time and stack.
 - **HTTP/1.1 streamed responses are written from the data of the handler**, without copying it first: 17% more requests per second (loopback) with writes of 256 KiB, up to 4% with smaller ones. See [How it works](guides/streaming-responses.md#how-it-works).
 - **HTTP client: HTTP/2 requests with a body take less CPU**: about 25% less for bodies of 100 B to 4 KB, and for 1 MiB more than 40% less in cleartext and 20% over TLS (loopback). The headers, body and trailers are written together, and a body in memory is sent without copy. The responses are received with fewer copies and allocations: a single one for a small response. See [HTTP/2](modules/http-client.md#http2).
+- **HTTP client: a request given by const reference is sent without copy**, over HTTP/1.1 and HTTP/2: it was copied with its body at each call. 24% less client CPU to send a body of 1 MiB again (loopback), about 12% for 64 KiB, no measurable change up to 1 KiB. A body compressed by `body()` is no longer decoded and compressed again at each call. See [Sending a request several times](modules/http-client.md#sending-a-request-several-times).
+- **HTTP client: HTTP/1.1 responses take 10 to 17% less CPU to parse** when their body is small: their status line and headers are stored in a single allocation, instead of a buffer that grew as headers were added.
 
 ### Others
 

@@ -51,12 +51,14 @@ class ResponseStreamer {
 
   // Called once the head of a final response announcing a body is received, `body` holding its raw Content-Type value
   // (empty when absent) and its Content-Length (ResponseBodyInfo::kUnknownSize when absent, or for chunked framing).
+  // `hasContentEncoding` tells whether `head` has a Content-Encoding line, that is not searched otherwise.
   // Sets `stream` when the body must go through feed() / finish(): onHead() was then called, and when the body is
   // decoded, the Content-Encoding header replaced by x-aeronet-original-encoding, plus
   // x-aeronet-original-encoded-length for a non-empty Content-Length (see HttpCodec::RecordOriginalEncoding()). Clears
   // it when the body must be buffered. Returns an error (also reported by error()) when the sink refused the head
   // (aborted), or when the content coding is not supported (malformedResponse, without receiving the body).
-  [[nodiscard]] HttpClientErrc startResponse(HttpResponse& head, ResponseBodyInfo body, bool& stream);
+  [[nodiscard]] HttpClientErrc startResponse(HttpResponse& head, ResponseBodyInfo body, bool hasContentEncoding,
+                                             bool& stream);
 
   // Deliver the next received bytes of the body (as received, so still content-coded). Returns false on failure, whose
   // cause is then given by error().

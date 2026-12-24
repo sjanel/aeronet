@@ -95,8 +95,6 @@ class HttpCodec {
   [[nodiscard]] static bool IsContentTypeAllowed(const CompressionConfig& compressionConfig,
                                                  const HttpMessage& msg) noexcept;
 
-  // Whether the body in memory of 'msg' is compressed for a peer accepting a coding, provided that it shrinks enough
-  // (see TryCompressBody()): 'msg' has no Content-Encoding, and a body of at least minBytes of an allowed Content-Type.
   // Whether a body of 'bodySize' bytes of type 'contentType', set when a response with status 'statusCode' is made, is
   // compressed for a peer accepting a coding when the response is finalized, provided that it shrinks enough: sent
   // uncompressed to a client accepting no coding, the response varies on Accept-Encoding too (RFC 9110 §12.5.5).
@@ -106,6 +104,8 @@ class HttpCodec {
            compressionConfig.isContentTypeAllowed(TrimOws(contentType));
   }
 
+  // Whether the body in memory of 'msg' is compressed for a peer accepting a coding, provided that it shrinks enough
+  // (see TryCompressBody()): 'msg' has no Content-Encoding, and a body of at least minBytes of an allowed Content-Type.
   // Inline: checked for every response sent uncompressed, which is usually too small (see
   // HttpRequestView::prefinalizeHttpResponse()).
   [[nodiscard]] static bool IsCompressible(const CompressionConfig& compressionConfig,

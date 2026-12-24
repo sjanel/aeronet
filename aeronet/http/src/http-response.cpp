@@ -44,19 +44,24 @@ namespace {
 // Date header will always be present at headersStartPos.
 constexpr std::size_t kDateHeaderLenWithCRLF = http::HeaderSize(http::Date.size(), RFC7231DateStrLen);
 
-constexpr void InitData(char* data) {
+constexpr void InitData(char* data, std::string_view reason) {
   data[http::HTTP10Sv.size()] = ' ';          // SP after the HTTP version
   data[HttpResponse::kReasonBeg - 1U] = ' ';  // mandatory SP before the reason-phrase (RFC 9112 §4)
 #ifndef NDEBUG
   // In debug, this allows for easier inspection of the response data before finalization.
   // In release, it's not needed because the final HTTP version and date will be written at finalization step.
   http::HTTP_1_1.writeFull(data);
-  TimeToStringRFC7231(SysClock::now(), AppendFixed<http::CRLFDateHeaderSep>(data + HttpResponse::kReasonBeg));
+  TimeToStringRFC7231(SysClock::now(),
+                      AppendFixed<http::CRLFDateHeaderSep>(data + HttpResponse::kReasonBeg + reason.size()));
 #endif
-  // Set last, so the debug pre-write above lands on this byte;
-  // the marker must win so hasReason() stays correct before finalization (it is overwritten by the
-  // status-line CRLF at finalization anyway).
-  data[HttpResponse::kReasonBeg] = '\n';  // marker for 'no reason'
+  if (reason.empty()) {
+    // Set last, so the debug pre-write above lands on this byte;
+    // the marker must win so hasReason() stays correct before finalization (it is overwritten by the
+    // status-line CRLF at finalization anyway).
+    data[HttpResponse::kReasonBeg] = '\n';  // marker for 'no reason'
+  } else {
+    Copy(reason, data + HttpResponse::kReasonBeg);
+  }
 }
 
 // Checks the headers given to the public constructors, with the same rules as headerAddLine(): their syntax, and the
@@ -113,16 +118,16 @@ constexpr std::string_view kVaryAcceptEncodingCRLF =
 
 }  // namespace
 
-void HttpResponse::initHeadInline(http::StatusCode code, std::string_view concatenatedHeaders, std::size_t bodySize,
-                                  std::string_view contentType) {
+void HttpResponse::initHeadInline(http::StatusCode code, std::string_view reason, std::string_view concatenatedHeaders,
+                                  std::size_t bodySize, std::string_view contentType) {
   if (!concatenatedHeaders.empty() && !_opts.isPrepared() && CheckConcatenatedHeaders(concatenatedHeaders)) {
     _opts.setHasContentEncoding();
   }
   char* const pFirst = _data.data();
-  InitData(pFirst);
+  InitData(pFirst, reason);
   status(code);
 
-  char* pData = pFirst + kInitialSize - http::DoubleCRLF.size();
+  char* pData = pFirst + kInitialSize + reason.size() - http::DoubleCRLF.size();
   if (!concatenatedHeaders.empty()) {
     pData = AppendFixed<http::CRLF>(pData);
     pData = Append(concatenatedHeaders, pData);
@@ -144,17 +149,25 @@ void HttpResponse::initHeadInline(http::StatusCode code, std::string_view concat
       pData = AppendFixed<http::DoubleCRLF>(pData);
     }
   }
-  setHeadPositions(kReasonBeg + kDateHeaderLenWithCRLF, static_cast<std::uint64_t>(pData - pFirst));
+  setHeadPositions(kReasonBeg + reason.size() + kDateHeaderLenWithCRLF, static_cast<std::uint64_t>(pData - pFirst));
 }
 
 void HttpResponse::initHead(http::StatusCode code, std::string_view concatenatedHeaders, std::size_t bodySize,
                             std::string_view contentType) {
-  initHeadInline(code, concatenatedHeaders, bodySize, contentType);
+  initHeadInline(code, {}, concatenatedHeaders, bodySize, contentType);
 }
 
 HttpResponse::HttpResponse(std::size_t additionalCapacity, http::StatusCode code)
     : HttpMessageMutators(kInitialSize + additionalCapacity, Options()) {
-  initHeadInline(code, {}, 0, {});
+  initHeadInline(code, {}, {}, 0, {});
+}
+
+HttpResponse::HttpResponse([[maybe_unused]] Check check, std::size_t additionalCapacity, http::StatusCode code,
+                           std::string_view reason)
+    : HttpMessageMutators(kInitialSize + std::min<std::size_t>(reason.size(), kMaxReasonLength) + additionalCapacity,
+                          Options()) {
+  assert(http::IsValidHeaderValue(reason));
+  initHeadInline(code, reason.substr(0, kMaxReasonLength), {}, 0, {});
 }
 
 HttpResponse::HttpResponse(RawChars* pRecycledBuffer, std::size_t additionalCapacity, http::StatusCode code,

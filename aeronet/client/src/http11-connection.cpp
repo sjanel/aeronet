@@ -21,6 +21,7 @@
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request.hpp"
 #include "aeronet/http-response.hpp"
+#include "aeronet/internal/http-response-access.hpp"
 #include "aeronet/internal/response-streamer.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/memory-utils-sv.hpp"
@@ -121,7 +122,8 @@ class ClientConnection::Http11ResponseReader {
       // follow, a status to retry, stacked content codings).
       bool stream;
       _sinkError = streamer.startResponse(
-          _resp, {.contentType = _parser.contentType(received), .size = _parser.announcedBodySize()}, stream);
+          _resp, {.contentType = _parser.contentType(received), .size = _parser.announcedBodySize()},
+          _parser.hasContentEncoding(), stream);
       if (_sinkError != HttpClientErrc::noError) {
         _status = Status::Error;
         return _status;
@@ -482,7 +484,7 @@ class ClientConnection::Http11RequestWriter {
 };
 
 HttpClientResult ClientConnection::exchangeForHttp11(HttpClient& client, Transport& transport, NativeHandle fd,
-                                                     HttpRequest& req, SteadyClock::time_point ioDeadline,
+                                                     const HttpRequest& req, SteadyClock::time_point ioDeadline,
                                                      bool& requestSent) {
   using Status = Http1ResponseParser::Status;
   _keepAlive = false;  // until the response is complete: a failed exchange never leaves the connection reusable
@@ -492,7 +494,7 @@ HttpClientResult ClientConnection::exchangeForHttp11(HttpClient& client, Transpo
   // The chunked-body reassembly and raw receive buffers are borrowed from the client. Suitably-sized allocations move
   // into the response and get an equal-capacity replacement; oversized scratch stays with the client while its small
   // body is copied. Both paths preserve reuse without making a later request invalidate the returned response.
-  HttpResponse resp;
+  HttpResponse resp = HttpResponseAccess::MakeUnallocated();  // made by the parser, once the final head is received
   Http11ResponseReader reader(client, transport, req, resp);
   Http11RequestWriter writer(client, transport, reader, fd, ioDeadline, requestSent);
   if (const HttpClientErrc writeErr = writer.write(req); writeErr != HttpClientErrc::noError) {

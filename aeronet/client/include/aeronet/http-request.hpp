@@ -17,12 +17,9 @@
 
 namespace aeronet {
 
-struct DecompressionConfig;
-
 namespace internal {
 class ClientConnection;
 class UpgradeHandshake;
-struct HttpClientCodec;
 struct UrlParseResult;
 }  // namespace internal
 
@@ -170,6 +167,9 @@ class HttpRequest final : public HttpMessageMutators<HttpRequest> {
   friend class Http1WriterTransport;  // HTTP/1.1 transport for streaming
   friend class HttpRequestTest;
 
+  // Without buffer, to be assigned to before any other use.
+  explicit HttpRequest(Check check) noexcept : HttpMessageMutators(check), _hostLen(0), _port(0), _originKeyLen(0) {}
+
   HttpRequest(std::size_t additionalCapacity, http::Method method, std::string_view url,
               std::string_view concatenatedHeaders, Options opts)
       : HttpMessageMutators(opts) {
@@ -239,11 +239,9 @@ class HttpRequest final : public HttpMessageMutators<HttpRequest> {
   // Point this request to the 'location' of a redirect response (absolute URL, network-path or relative reference).
   RedirectOutcome resolveRedirect(std::string_view location);
 
-  // Get a null-terminated host C-string for the lifetime of the returned RAII object, without port.
+  // Get a null-terminated host C-string for the lifetime of the returned RAII object, without port. It writes into the
+  // buffer of this request: not for one that the caller of HttpClient keeps, which other threads may read.
   [[nodiscard]] TempCStr hostCStr() const noexcept { return {const_cast<char*>(host().data()), _hostLen}; }
-
-  [[nodiscard]] HttpRequest finalizeHeadersAndBody(internal::HttpClientCodec& clientCodec,
-                                                   const DecompressionConfig& decompressionConfig) const;
 
   [[nodiscard]] HttpRequest finalizeTrailersForHttp11(std::size_t minCapturedBodySize) const {
     HttpRequest copy = *this;
