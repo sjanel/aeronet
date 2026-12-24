@@ -58,6 +58,13 @@
 #include "aeronet/test_util.hpp"
 #include "aeronet/vector.hpp"
 
+#ifdef AERONET_LINUX
+#include "aeronet/system-error.hpp"
+
+#define AERONET_WANT_SENDFILE_PREAD_OVERRIDES
+#include "aeronet/sys-test-support.hpp"
+#endif
+
 #ifdef AERONET_ENABLE_OPENSSL
 #include "aeronet/test_server_http2_tls_fixture.hpp"
 #include "aeronet/test_tls_client.hpp"
@@ -1268,6 +1275,83 @@ TEST(Http2Core, HalfCloseBehindRequestsLeftAtTheOutputLimitStillGetsTheirRespons
   EXPECT_FALSE(client.goAwayReceived) << ErrorCodeName(client.goAwayErrorCode);
   EXPECT_TRUE(AllAnswered200(client, kNbRequests, kSmallResponseSize));
 }
+
+#ifdef AERONET_LINUX
+// Downloads over h2c a file that is not in the page cache, whose loads from the disk last as long as heldPreads.
+class Http2FileLoad : public ::testing::Test {
+ protected:
+  Http2FileLoad()
+      : content(MakePositionedContent(3UL << 20U)),
+        file(tmpDir, std::string_view(content)),
+        server(HttpServerConfig{}.withHttp2(
+            Http2Config{}.withEnableH2c(true).withStreamIdleTimeout(std::chrono::milliseconds{50}))) {
+    server.router().setPath(http::Method::GET, "/file",
+                            [path = filePath()](const HttpRequestView&) { return HttpResponse(200).file(File(path)); });
+  }
+
+  [[nodiscard]] std::string filePath() const { return file.filePath().string(); }
+
+  // Requests the file on stream 1, and waits until it is being loaded.
+  void requestFile(SlowDownload& download) const {
+    download.h2.roundTrip();
+    test::g_preadv2_path_actions.push(filePath(), {-1, error::kWouldBlock});
+    download.h2.sendRequest(1, http::Method::GET, "/file", true);
+    for (int attempt = 0; attempt < 5000 && test::g_preadv2_path_actions.size(filePath()) != 0; ++attempt) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    EXPECT_EQ(test::g_preadv2_path_actions.size(filePath()), 0U);
+  }
+
+  test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> guard{test::g_preadv2_path_actions};
+  RawChars content;
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile file;
+  test::TestServer server;
+  // Last: the server stops once its loads in progress end.
+  test::HeldPreads heldPreads;
+};
+
+// The stream idle timeout is the one of the client: it does not count the time that the disk takes.
+TEST_F(Http2FileLoad, SlowDiskDoesNotTimeOut) {
+  SlowDownload download(server.port());
+  requestFile(download);
+  std::this_thread::sleep_for(std::chrono::milliseconds{300});
+  test::HeldPreads::release();
+  download.pause = {};
+  download.readUntilEnded({1});
+  EXPECT_TRUE(download.responses[1].ended);
+  EXPECT_TRUE(download.responses[1].body == std::string_view(content)) << download.responses[1].body.size();
+}
+
+// The load of a connection reset meanwhile, whose descriptor is closed, is ignored.
+TEST_F(Http2FileLoad, ConnectionResetWhileLoading) {
+  {
+    SlowDownload download(server.port());
+    requestFile(download);
+    ASSERT_TRUE(SetAbortiveClose(download.h2.cnx.fd()));
+  }
+  // Closed by the server, then trimmed from its connections by the maintenance sweeps.
+  std::this_thread::sleep_for(std::chrono::milliseconds{50});
+  test::HeldPreads::release();
+  std::this_thread::sleep_for(std::chrono::milliseconds{20});
+
+  EXPECT_TRUE(test::simpleGet(server.port(), "/file").ends_with(std::string_view(content)));
+}
+
+// A client that ends its side after its request still gets the file.
+TEST_F(Http2FileLoad, HalfClosedClientReceivesTheWholeFile) {
+  SlowDownload download(server.port());
+  requestFile(download);
+  ASSERT_TRUE(ShutdownWrite(download.h2.cnx.fd()));
+  std::this_thread::sleep_for(std::chrono::milliseconds{20});
+  test::HeldPreads::release();
+  download.pause = {};
+  while (!download.responses[1].ended && download.h2.receiveAtMost(256UL << 10U)) {
+  }
+  EXPECT_TRUE(download.responses[1].ended);
+  EXPECT_TRUE(download.responses[1].body == std::string_view(content)) << download.responses[1].body.size();
+}
+#endif
 
 TEST(Http2Core, StreamedResponseLargerThanTheOutputLimitsIsWrittenWhileItsHandlerRuns) {
   // Three times maxOutboundBufferBytes and maxStreamPendingBytes (4 MiB), to a client granting the credit of the whole

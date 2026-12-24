@@ -139,6 +139,15 @@ class IProtocolHandler {
   /// requests, does not close it meanwhile (a response waiting for flow-control credit produces no socket event).
   [[nodiscard]] virtual bool hasRequestsInProgress() const noexcept { return false; }
 
+  /// Called once the region at 'offset' of the file sent on stream 'streamId' (possibly closed since) was loaded from
+  /// the disk (see internal::FileLoader). Returns true if a file waited for it: its output is written next.
+  [[nodiscard]] virtual bool onFileLoaded([[maybe_unused]] uint32_t streamId, [[maybe_unused]] std::size_t offset) {
+    return false;
+  }
+
+  /// Tells whether a file is being loaded, onFileLoaded() being called next.
+  [[nodiscard]] virtual bool isLoadingFile() const noexcept { return false; }
+
   /// Called when the connection reached its keep-alive idle timeout, without request in progress: the handler queues
   /// what announces the close to its peer, the connection closing once its output is written.
   virtual void onKeepAliveTimeout() {}

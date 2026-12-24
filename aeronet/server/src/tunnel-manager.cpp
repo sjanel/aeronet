@@ -200,8 +200,8 @@ void TunnelManager::refuseHttp1Tunnel(NativeHandle clientFd, std::size_t consume
   // ConnectionMaintenance::closeExpiredKeepAliveConnections()). A client that never reads would keep the connection
   // forever otherwise.
   _ctx.maintenance.refreshKeepAliveDeadline(cnxIt);
-  // Closed once its response is written (see SingleHttpServer::resumeDeferredInput()), not right away: the event or the
-  // resolution refusing the tunnel would not expect it.
+  // Closed once its response is written (see SingleHttpServer::resumeDeferredConnection()), not right away: the event
+  // or the resolution refusing the tunnel would not expect it.
   _ctx.io.deferInput(clientFd, state);
 }
 

@@ -90,15 +90,11 @@ Sorted by category, then by priority.
 
 None of these gains is proven: measure before changing code.
 
-### Medium priority
-
-- **Cold file reads** block the whole event loop for 80 µs to 0.8 ms per page-cache miss: [design notes](#asynchronous-reads-of-cold-files).
-- **TCP cork policy**: count packets and syscalls with and without `TcpCorkGuard`. Without `TCP_NODELAY` nothing is corked, so files above `inlineFileThresholdBytes` can wait 40 ms for an ACK. Corking them removed the waits up to 140 KB, but gave 64 KiB files a p99 of 36 ms (1.1 ms without): understand that first.
-
 ### Low priority
 
 #### CPU and memory
 
+- **Files still read from the disk by the event loop** (see [Files read from the disk](operations/performance.md#files-read-from-the-disk)): those read with the head of their response, up to 128 KiB in the static file handler (83 to 176 µs each on NVMe), `open()` and `stat()`, and all of them on macOS, Windows and the file systems without `RWF_NOWAIT`. Measure on cloud and network storage first.
 - **`Connection: close` and HTTP/1.0 response finalization**: `HttpRequestView::makeResponse(body)` allocates exact head + body capacity without room for `connection: close` / `connection: keep-alive`. `HttpMessage::finalizeForHttp1()` then triggers a `realloc` and `std::memmove`s the entire inline body (up to 64 KiB for inline static files). Reserve or emit the `Connection` header up front when non-persistence is already known from the request and server config.
 - **Static file handler syscalls and path allocations**: every regular file hit in `StaticFileHandler::operator()` allocates `std::filesystem::path` segments in `resolveTarget()` and runs `stat()` (`std::filesystem::status()`), then `File` runs `open(O_RDONLY | O_CLOEXEC | O_NONBLOCK)` + `fstat()` + `DetermineMIMETypeIdx()` (even on a `_headerCache` hit) + `pread()` + `close()`. Build paths in a stack / scratch buffer, open directly (or Linux `openat2(RESOLVE_BENEATH)` on a root dirfd, skipping `canonical()` on misses) so the single `fstat()` classifies regular files vs directories, skip redundant MIME detection on cache hits, and evaluate an opt-in bounded in-memory content cache for hot small files (`<= inlineFileThresholdBytes`).
 - **Inline disabled fast path on `TelemetryContext`**: `createSpan()`, `counterAdd()`, and `flush()` are out-of-line calls even when `_impl == nullptr` (default disabled config), yet run on every event batch, `accept()`, `recv()`, request head (`initTrySetHead()`), middleware hook, and `HttpClient` request (`FlushTelemetryOnExit`). Guard `_impl == nullptr` inline in `tracing/tracer.hpp` and forward only enabled calls out of line.
@@ -291,23 +287,3 @@ Not implemented. **Do it in stages, and expect to stop after the first one.**
 3. Each gated by its own measurement: registered files, `SEND_ZC`, TLS memory BIO (measure it on epoll first).
 
 **Open questions**: ceiling and io_uring availability on CI hardware, buffer pool size at 10k connections, delayed socket release on close, visibility of ring operations to security tools, and whether to decide IOCP first.
-
-### Asynchronous reads of cold files
-
-Not implemented. `pread()` and `sendfile()` run on the loop thread, in the static file handler, `flushFilePayload()` and `sendPendingFileBody()`. Measured cold on a laptop NVMe: 83 µs for 16 KiB, 778 µs for 2 MiB (warm: 1 to 54 µs).
-
-**Design**: an `internal::FileReader` backed first by a thread pool (portable, no kernel feature), and by io_uring only if it later wins on CPU.
-
-- Detect misses without blocking: `preadv2(RWF_NOWAIT)` for reads, `cachestat()` (Linux 6.5) before `sendfile()`.
-- An in-flight read owns its buffer and `File`; a connection close only orphans it (generation check).
-- A missed inline file becomes a file payload. HTTP/1 pauses the connection output; HTTP/2 pauses that stream only.
-- Bounded: one read per file send, 256 KiB chunks, a byte limit per loop beyond which reads stay synchronous.
-
-**Stages**:
-
-- F0: measure the p99.9 of hot requests with cold file requests alongside. Stop if it stays within twice the hot-only run at 10 cold requests per second.
-- F1 (HTTP/1), then F2 (HTTP/2): merged only if hot p99.9 is at least halved at 10 and 100 cold requests per second, with warm files within 1% and no loss of cold throughput.
-- F3: io_uring reader, only with 20% less CPU per miss than the pool.
-- F4: cold `open` / `stat`, only if F0 shows they matter.
-
-**Open questions**: latencies of cloud and network storage, small compressed files, sharing the `deferWork()` pool or not, macOS and Windows.

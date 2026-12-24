@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string_view>
@@ -9,6 +10,7 @@
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/connection-info.hpp"
+#include "aeronet/file-load-progress.hpp"
 #include "aeronet/file-payload.hpp"
 #include "aeronet/http-message-data.hpp"
 #include "aeronet/http-request-view.hpp"
@@ -92,11 +94,23 @@ struct ConnectionState : public ConnectionInfo {
   // needsCork() for a flush of all the pending output: the HTTP/1 output with its files, then the protocol handler one.
   [[nodiscard]] bool flushNeedsCork() const noexcept;
 
-  // Tells whether a requested drain close can proceed. Besides buffered output, it waits for the completion of the
-  // zerocopy sends: after close, the kernel would still send from their buffers, released with the connection.
+  // Tells whether a requested drain close can proceed. Besides buffered output, it waits for the files being loaded,
+  // and for the completion of the zerocopy sends: after close, the kernel would still send from their buffers, released
+  // with the connection.
   [[nodiscard]] bool canCloseConnectionForDrain() const noexcept {
     return isDrainCloseRequested() && !hasPendingOutput() && tunnelOrFileBuffer.empty() && !isSendingFile() &&
-           !hasZerocopySendsInFlight();
+           !hasZerocopySendsInFlight() && !isLoadingProtocolFile();
+  }
+
+  // Tells whether the protocol handler waits for a file to be loaded from the disk: its output then goes on, without
+  // any event of the connection.
+  [[nodiscard]] bool isLoadingProtocolFile() const noexcept {
+    return protocolHandler != nullptr && protocolHandler->isLoadingFile();
+  }
+
+  // Tells whether the file being sent waits for the disk, not for the client.
+  [[nodiscard]] bool isFileSendWaitingForDisk() const noexcept {
+    return isSendingFile() && tunnelOrFileBuffer.empty() && fileSend.loadProgress.blocks(fileSend.filePayload.offset);
   }
 
   // Tells whether some zerocopy sends were not completed yet, as of their last poll (pollZerocopyCompletions()).
@@ -147,7 +161,9 @@ struct ConnectionState : public ConnectionInfo {
   //   Read up to `maxBytes` from the tracked file into `tunnelOrFileBuffer`. The method
   //   will not request EPOLL changes or log; it simply fills the buffer and returns a
   //   structured result so callers can decide on logging/closing/enabling writable interest.
-  FileResult transportFile(NativeHandle clientFd, bool tlsFlow);
+  // At most 'maxBytes' (not 0) are sent or read.
+  FileResult transportFile(NativeHandle clientFd, bool tlsFlow,
+                           std::size_t maxBytes = std::numeric_limits<std::size_t>::max());
 
   // Helper to set up request body streaming bridges for aggregated body reading.
   void installAggregatedBodyBridge();
@@ -329,6 +345,9 @@ struct ConnectionState : public ConnectionInfo {
   // True while the connection waits for its input to be resumed (see internal::ConnectionIo::deferInput()).
   bool inputDeferred : 1 {false};
 
+  // True while the connection waits for its output to be resumed (see internal::ConnectionIo::deferOutput()).
+  bool outputDeferred : 1 {false};
+
   // True when the input processing stopped on output backpressure, leaving input in inBuffer, in the transport or in
   // the socket: no read event reports it, so it is resumed once the output drained, whatever drained it (see
   // internal::ConnectionIo::flushOutbound()).
@@ -441,6 +460,7 @@ struct ConnectionState : public ConnectionInfo {
 
   struct FileSendState {
     FilePayload filePayload;
+    internal::FileLoadProgress loadProgress;
   };
 
   FileSendState fileSend;

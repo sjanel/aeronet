@@ -1,14 +1,12 @@
 #pragma once
 
 #ifdef AERONET_POSIX
-#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 #endif
 
 #include <cerrno>
-#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
@@ -30,13 +28,11 @@ struct ReadAction {
 inline test::KeyedActionQueue<std::string, ReadAction> gReadOverrides;
 inline test::KeyedActionQueue<std::string, int> gLseekErrnos;
 inline test::KeyedActionQueue<std::string, std::int64_t> gFstatSizes;
-inline test::KeyedActionQueue<std::string, int> gFcntlErrnos;
 
 inline void ResetFsHooks() {
   gReadOverrides.reset();
   gLseekErrnos.reset();
   gFstatSizes.reset();
-  gFcntlErrnos.reset();
   ResetDupActions();
 }
 
@@ -46,10 +42,6 @@ inline void SetReadActions(std::string_view path, std::initializer_list<ReadActi
 
 inline void SetLseekErrors(std::string_view path, std::initializer_list<int> errs) {
   gLseekErrnos.setActions(std::string(path), errs);
-}
-
-inline void SetFcntlErrors(std::string_view path, std::initializer_list<int> errs) {
-  gFcntlErrnos.setActions(std::string(path), errs);
 }
 
 class FileSyscallHookGuard {
@@ -112,22 +104,6 @@ extern "C" int fstat(int __fd, struct stat* __buf) {
     return 0;
   }
   return real_fstat(__fd, __buf);
-}
-
-// NOLINTNEXTLINE(bugprone-reserved-identifier,clang-diagnostic-reserved-identifier)
-extern "C" int fcntl(int __fd, int __cmd, ...) {
-  static const auto real_fcntl = aeronet::test::ResolveNext<int (*)(int, int, ...)>("fcntl");
-  const auto err = aeronet::test::PopPathAction(aeronet::test::gFcntlErrnos, __fd);
-  if (err && __cmd == F_DUPFD_CLOEXEC) {
-    errno = *err == 0 ? EBADF : *err;
-    return -1;
-  }
-
-  va_list ap;
-  va_start(ap, __cmd);
-  int arg = va_arg(ap, int);
-  va_end(ap);
-  return real_fcntl(__fd, __cmd, arg);
 }
 
 #ifdef __clang__

@@ -732,32 +732,31 @@ std::chrono::microseconds MedianRequestDuration(std::string_view target, int nbR
   return durations[static_cast<std::size_t>(nbRequests / 2)];
 }
 
-// Without TCP_NODELAY (tcpNoDelay Auto on cleartext HTTP/1.1 connections), Nagle's algorithm holds a partial segment
-// until the previous data is acknowledged, up to 40 ms with delayed acknowledgments: the server must write each of
-// these responses so that none waits for an acknowledgment. Real networks have segments of about 1.4 KiB, instead of 64
-// KiB on loopback.
-TEST_F(LanTest, NagleNeverDelaysAResponse) {
+// With Nagle's algorithm, the end of a response written in several times would wait for the acknowledgment of its
+// previous partial segment, up to 40 ms with delayed acknowledgments. Real networks have segments of about 1.4 KiB,
+// instead of 64 KiB on loopback.
+TEST_F(LanTest, NoResponseWaitsForAnAcknowledgment) {
   struct Case {
     std::string_view name;
     std::string_view target;
   };
   static constexpr Case kCases[]{
-      {"small body", "/lan/bytes?size=2048&seed=1"},
       {"body of a few segments", "/lan/bytes?size=10000&seed=2"},
-      {"file just above inlineFileThresholdBytes (head, then sendfile)", "/lan/file?size=65537&seed=3"},
+      {"file just above inlineFileThresholdBytes (head, then sendfile)", "/lan/file?size=16385&seed=3"},
+      {"file of 64 KiB", "/lan/file?size=65537&seed=3"},
       {"file of 300 KB", "/lan/file?size=300007&seed=4"},
+      {"streamed body", "/lan/stream?chunks=4&chunkSize=100&seed=5"},
   };
   static constexpr int kNbRequests = 21;
   // A delayed acknowledgment holds a response for 40 ms at least.
   static constexpr auto kMaxExtraDelay = 20ms;
+  ASSERT_NO_FATAL_FAILURE(Configure("tcpNoDelay=auto"));
+  const auto smallBody = MedianRequestDuration("/lan/bytes?size=2048&seed=1", kNbRequests);
   for (const Case& testCase : kCases) {
-    ASSERT_NO_FATAL_FAILURE(Configure("tcpNoDelay=enabled"));
-    const auto withNoDelay = MedianRequestDuration(testCase.target, kNbRequests);
-    ASSERT_NO_FATAL_FAILURE(Configure("tcpNoDelay=disabled"));
-    const auto withNagle = MedianRequestDuration(testCase.target, kNbRequests);
-    std::cout << "[lan] " << testCase.name << ": median " << withNoDelay.count() << " us with TCP_NODELAY, "
-              << withNagle.count() << " us without\n";
-    EXPECT_LT(withNagle, withNoDelay + kMaxExtraDelay) << testCase.name;
+    const auto duration = MedianRequestDuration(testCase.target, kNbRequests);
+    std::cout << "[lan] " << testCase.name << ": median " << duration.count() << " us, small body " << smallBody.count()
+              << " us\n";
+    EXPECT_LT(duration, smallBody + kMaxExtraDelay) << testCase.name;
   }
 }
 

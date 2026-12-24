@@ -84,20 +84,19 @@ class ConnectionIo {
   // Number of connections waiting for writable events.
   [[nodiscard]] uint32_t nbWritableConnections() const noexcept { return _nbWritableConnections; }
 
-  // Sets TCP_NODELAY on the socket of the connection, which is then corkable. A failure is logged: the connection keeps
-  // Nagle's algorithm.
-  void enableTcpNoDelay(NativeHandle fd, ConnectionState& state);
-
-  // Resumes the input of the connection at the end of the event loop iteration (see takeDeferredInputs()), once: those
-  // that hit the per-event fairness cap with data still in their TCP buffer (edge-triggered polling - EPOLLET on Linux,
-  // EV_CLEAR on macOS - only fires on state transitions), or requests in their input buffer, or records read ahead by
-  // their TLS transport.
+  // Resumes the input of the connection at the end of the event loop iteration (see takeDeferredConnections()), once:
+  // those that hit the per-event fairness cap with data still in their TCP buffer (edge-triggered polling - EPOLLET on
+  // Linux, EV_CLEAR on macOS - only fires on state transitions), or requests in their input buffer, or records read
+  // ahead by their TLS transport.
   void deferInput(NativeHandle fd, ConnectionState& state);
 
-  [[nodiscard]] bool hasDeferredInputs() const noexcept { return !_pendingReadFds.empty(); }
+  // Same for the output of the connection, that its socket could still take: it reached the fairness budget of a flush.
+  void deferOutput(NativeHandle fd, ConnectionState& state);
 
-  // The fds whose input was deferred, leaving none: the input of a resumed connection can be deferred again.
-  [[nodiscard]] vector<NativeHandle> takeDeferredInputs() noexcept { return std::exchange(_pendingReadFds, {}); }
+  [[nodiscard]] bool hasDeferredConnections() const noexcept { return !_deferredFds.empty(); }
+
+  // The fds whose input or output was deferred, leaving none: a resumed connection can be deferred again.
+  [[nodiscard]] vector<NativeHandle> takeDeferredConnections() noexcept { return std::exchange(_deferredFds, {}); }
 
   // Resumes the input processing stopped by the output backpressure (see ConnectionState::inputBlockedByOutput) once
   // the output and file payload drained.
@@ -178,12 +177,15 @@ class ConnectionIo {
  private:
   // Writes the unsent bytes of 'data' to the connection, with MSG_ZEROCOPY when eligible (Linux): sets 'zerocopySent'
   // in that case, the kernel then reading the buffers of 'data' until the completion of the send (see
-  // ConnectionState::retainZerocopyBuffer()).
-  TransportResult writeMessage(ConnectionIt cnxIt, const HttpMessageData& data, bool& zerocopySent);
+  // ConnectionState::retainZerocopyBuffer()). 'sendfileFollows' tells that a plain connection sends the file of the
+  // message right after it.
+  TransportResult writeMessage(ConnectionIt cnxIt, const HttpMessageData& data, bool sendfileFollows,
+                               bool& zerocopySent);
 
   // Same for the unsent bytes of messages, as 'buffers' (at most ZeroCopyState::kMaxBuffers), of the sizes in 'output'.
   TransportResult writeMessages(ConnectionIt cnxIt, std::span<const std::string_view> buffers,
-                                const ConnectionState::GatheredOutput& output, bool& zerocopySent);
+                                const ConnectionState::GatheredOutput& output, bool sendfileFollows,
+                                bool& zerocopySent);
 
   // Writes the first entries of the queued HTTP/1 output, gathered up to the head of the first file response (its file
   // is sent before what follows it). Always gathered, so that a write retried after it would block starts with the same
@@ -191,7 +193,9 @@ class ConnectionIo {
   // with fewer bytes). Returns the number of bytes written, 'want' being set to the hint of the transport.
   std::size_t writeOutput(ConnectionIt cnxIt, TransportHint& want);
 
-  void flushFilePayload(ConnectionIt cnxIt);
+  // Sends the file of the connection, up to 'budget' bytes (decreased by the bytes sent): the rest of a longer file is
+  // sent after the other ready connections were served (see deferOutput()).
+  void flushFilePayload(ConnectionIt cnxIt, std::size_t& budget);
 
   // Queues 'data' behind the output of the connection not written yet, its buffer being recycled if it was copied into
   // that output. Returns true in that case.
@@ -252,8 +256,8 @@ class ConnectionIo {
   ServerContext* _pCtx;
   // See batchOutputOf().
   ConnectionState* _pOutputBatch{nullptr};
-  // See deferInput().
-  vector<NativeHandle> _pendingReadFds;
+  // See deferInput() and deferOutput().
+  vector<NativeHandle> _deferredFds;
   // Input buffer of the event loop, lent to the reads of the connections that have no pending input (see
   // lendInBuffer()).
   RawChars _lentInBuffer;

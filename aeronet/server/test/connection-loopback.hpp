@@ -37,6 +37,9 @@ class ConnectionLoopback {
   // closed the connection, the data is dropped.
   void feed(std::string_view data);
 
+  // Writes the output of the connection once, as on a writable event.
+  void flush() { ctx.io.flushOutbound(ctx.connections.iterator(_fd)); }
+
   // The client closes its connection after the data fed: the server reads the end of the input, then closes it once
   // its responses are written.
   void closeClient();
@@ -53,6 +56,9 @@ class ConnectionLoopback {
   // Whether the server closed the connection.
   [[nodiscard]] bool closed() const noexcept { return ctx.connections.empty(); }
 
+  // The server end of the connection, until it is closed.
+  [[nodiscard]] NativeHandle fd() const noexcept { return _fd; }
+
   // The state of the connection, until it is closed.
   [[nodiscard]] ConnectionState& state() { return ctx.connections.connectionState(_fd); }
 
@@ -63,8 +69,8 @@ class ConnectionLoopback {
   // Serves a readable event of the connection, as SingleHttpServer::handleReadableClient() for a plaintext connection.
   [[nodiscard]] internal::CloseStatus readAndServe();
 
-  // Serves the deferred input of the connection, as SingleHttpServer::resumeDeferredInput().
-  [[nodiscard]] internal::CloseStatus resumeDeferredInput();
+  // Serves the deferred input of the connection, as SingleHttpServer::resumeDeferredConnection().
+  [[nodiscard]] internal::CloseStatus resumeDeferredConnection();
 
  public:
   // The server context of the connection: its configuration and callbacks can be changed between two feeds.

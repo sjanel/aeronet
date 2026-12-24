@@ -3,6 +3,7 @@
 #ifdef AERONET_POSIX
 #include <arpa/inet.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <netdb.h>  // IWYU pragma: keep (struct addrinfo)
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -36,6 +37,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -78,7 +80,7 @@ extern "C" void* __libc_calloc(size_t, size_t) noexcept;  // NOLINT(bugprone-res
 
 namespace aeronet::test {
 // Resolve a file descriptor back to the filesystem path it was opened with. Both the read/lseek/
-// fstat/fcntl overrides in file-sys-test-support.hpp and the pread/sendfile overrides below key
+// fstat overrides in file-sys-test-support.hpp and the pread/sendfile/fcntl overrides below key
 // their action queues by path, so this single definition keeps them in agreement.
 #ifdef AERONET_POSIX
 inline std::optional<std::string> PathForFd(int fd) {
@@ -607,6 +609,7 @@ class QueueResetGuard {
 }  // namespace aeronet::test
 
 namespace aeronet::test {
+// The duplications of descriptors (fcntl(F_DUPFD_CLOEXEC)), keyed by file path.
 inline KeyedActionQueue<std::string, int> g_dup_path_errnos;
 
 inline void ResetDupActions() { g_dup_path_errnos.reset(); }
@@ -1148,6 +1151,37 @@ namespace aeronet::test {
 inline KeyedActionQueue<int, IoAction> g_pread_actions;
 inline KeyedActionQueue<int, IoAction> g_sendfile_actions;            // keyed by out_fd (destination)
 inline KeyedActionQueue<std::string, IoAction> g_pread_path_actions;  // keyed by file path
+#ifdef AERONET_LINUX
+// The reads limited to the page cache (preadv2(RWF_NOWAIT)), keyed by file path. WouldBlock: not in the page cache.
+inline KeyedActionQueue<std::string, IoAction> g_preadv2_path_actions;
+#endif
+
+// While it lives, the pread() calls wait: a file being loaded by a background thread stays so.
+class HeldPreads {
+ public:
+  HeldPreads() noexcept { Held().store(true, std::memory_order_release); }
+
+  HeldPreads(const HeldPreads&) = delete;
+  HeldPreads(HeldPreads&&) = delete;
+  HeldPreads& operator=(const HeldPreads&) = delete;
+  HeldPreads& operator=(HeldPreads&&) = delete;
+
+  ~HeldPreads() { release(); }
+
+  static void release() noexcept { Held().store(false, std::memory_order_release); }
+
+  static void wait() {
+    while (Held().load(std::memory_order_acquire)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+  }
+
+ private:
+  static std::atomic<bool>& Held() noexcept {
+    static std::atomic<bool> held{false};
+    return held;
+  }
+};
 
 inline void SetSendfileActions(int outFd, std::initializer_list<IoAction> actions) {
   g_sendfile_actions.setActions(outFd, actions);
@@ -1160,6 +1194,7 @@ inline void SetPreadPathActions(std::string_view path, std::initializer_list<IoA
 
 // NOLINTNEXTLINE
 extern "C" __attribute__((no_sanitize("address"))) ssize_t pread(int fd, void* buf, size_t count, off_t offset) {
+  aeronet::test::HeldPreads::wait();
   auto act = aeronet::test::g_pread_actions.pop(fd);
   if (!act) {
     act = aeronet::test::PopPathAction(aeronet::test::g_pread_path_actions, fd);
@@ -1170,6 +1205,19 @@ extern "C" __attribute__((no_sanitize("address"))) ssize_t pread(int fd, void* b
   static const auto real = aeronet::test::ResolveNext<ssize_t (*)(int, void*, size_t, off_t)>("pread");
   return real(fd, buf, count, offset);
 }
+
+#ifdef AERONET_LINUX
+// NOLINTNEXTLINE
+extern "C" __attribute__((no_sanitize("address"))) ssize_t preadv2(int fd, const struct iovec* iov, int iovcnt,
+                                                                   off_t offset, int flags) {
+  if (auto act = aeronet::test::PopPathAction(aeronet::test::g_preadv2_path_actions, fd)) {
+    return aeronet::test::PlayReadAction(*act, iov->iov_base, iov->iov_len, 'B');
+  }
+  static const auto real =
+      aeronet::test::ResolveNext<ssize_t (*)(int, const struct iovec*, int, off_t, int)>("preadv2");
+  return real(fd, iov, iovcnt, offset, flags);
+}
+#endif
 
 // NOLINTNEXTLINE
 extern "C" __attribute__((no_sanitize("address"))) ssize_t sendfile(int out_fd, int in_fd, off_t* offset,
@@ -1187,13 +1235,19 @@ extern "C" __attribute__((no_sanitize("address"))) ssize_t sendfile(int out_fd, 
 }
 
 // NOLINTNEXTLINE
-extern "C" __attribute__((no_sanitize("address"))) int dup(int fd) {
-  if (auto error = aeronet::test::PopPathAction(aeronet::test::g_dup_path_errnos, fd)) {
-    errno = *error;
-    return -1;
+extern "C" __attribute__((no_sanitize("address"))) int fcntl(int fd, int cmd, ...) {
+  if (cmd == F_DUPFD_CLOEXEC) {
+    if (auto error = aeronet::test::PopPathAction(aeronet::test::g_dup_path_errnos, fd)) {
+      errno = *error;
+      return -1;
+    }
   }
-  static const auto real = aeronet::test::ResolveNext<int (*)(int)>("dup");
-  return real(fd);
+  va_list args;
+  va_start(args, cmd);
+  void* pArg = va_arg(args, void*);  // or an int, or none
+  va_end(args);
+  static const auto real = aeronet::test::ResolveNext<int (*)(int, int, ...)>("fcntl");
+  return real(fd, cmd, pArg);
 }
 
 #endif  // AERONET_WANT_SENDFILE_PREAD_OVERRIDES

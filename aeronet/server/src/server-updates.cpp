@@ -17,6 +17,7 @@
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/connection-state.hpp"
 #include "aeronet/event-loop.hpp"
+#include "aeronet/file-loader.hpp"
 #include "aeronet/http-message.hpp"
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/http-response-writer.hpp"
@@ -330,6 +331,9 @@ void SingleHttpServer::applyPendingConfigUpdates() {
       if (accessLogChanged) {
         // The previous writer, swapped into newAccessLog, flushes its buffered lines when destroyed.
         std::swap(_ctx.accessLog, newAccessLog);
+      }
+      if (_ctx.fileLoader && _ctx.config.maxFileLoadThreads != 0) {
+        _ctx.fileLoader->setMaxThreads(_ctx.config.maxFileLoadThreads);
       }
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
       // None before the first run, created from the updated configuration. Each server of a MultiHttpServer applies the

@@ -38,6 +38,7 @@
 #include "aeronet/features.hpp"
 #include "aeronet/file.hpp"
 #include "aeronet/format-lite.hpp"
+#include "aeronet/heap-usage.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-helpers.hpp"
 #include "aeronet/http-method.hpp"
@@ -597,8 +598,8 @@ TEST(HttpTlsBackpressure, SmallChunksStreamedToSlowReaderAreIntact) {
       std::this_thread::sleep_for(1ms);
       continue;
     }
-    // A slow reader: the server writes are blocked again and again. Spinning rather than sleeping, as a sleep this short
-    // lasts a whole timer tick (~15 ms) on Windows, which makes the transfer crawl.
+    // A slow reader: the server writes are blocked again and again. Spinning rather than sleeping, as a sleep this
+    // short lasts a whole timer tick (~15 ms) on Windows, which makes the transfer crawl.
     for (const auto pause = std::chrono::steady_clock::now() + 100us; std::chrono::steady_clock::now() < pause;) {
       std::this_thread::yield();
     }
@@ -1122,6 +1123,53 @@ TEST(HttpTlsIdleBuffers, IdleConnectionReleasesItsBuffersAndIsServedAgain) {
       EXPECT_TRUE(response.ends_with(kIdleBody)) << releases;
     }
   }
+}
+
+// So is the buffer of a file encrypted in user space, sent after its head.
+TEST(HttpTlsIdleBuffers, IdleConnectionReleasesTheBufferOfItsLastFile) {
+  static constexpr std::size_t kFileSize = 128UL << 10U;  // as large as that buffer
+  if (!test::AllocatedHeapBytes()) {
+    GTEST_SKIP() << "no allocator statistics";
+  }
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, std::string(kFileSize - kIdleBody.size(), 'f') + std::string(kIdleBody));
+  test::TlsTestServer localTs({"http/1.1"}, [](HttpServerConfig& cfg) {
+    cfg.withTlsKtlsMode(TLSConfig::KtlsMode::Disabled).withTlsIdleBufferReleaseDelay(30ms);
+  });
+  localTs.setDefault([](const HttpRequestView&) { return HttpResponse(kIdleBody); });
+  localTs.router().setPath(http::Method::GET, "/file", [path = tmp.filePath().string()](const HttpRequestView&) {
+    return HttpResponse(200).file(File(path));
+  });
+  test::TlsClient client(localTs.port());
+  ASSERT_TRUE(client.handshakeOk());
+  EXPECT_TRUE(KeepAliveExchange(client, kIdleBodyRequest, kIdleBody).starts_with("HTTP/1.1 200"));
+  ASSERT_TRUE(WaitForIdleBufferReleases(localTs, 1));
+  const std::size_t nbBytesBefore = *test::AllocatedHeapBytes();
+  for (uint64_t releases = 2; releases <= 3; ++releases) {
+    EXPECT_GT(KeepAliveExchange(client, "GET /file HTTP/1.1\r\nHost: x\r\n\r\n", kIdleBody).size(), kFileSize);
+    ASSERT_TRUE(WaitForIdleBufferReleases(localTs, releases));
+    EXPECT_LT(*test::AllocatedHeapBytes(), nbBytesBefore + (kFileSize / 2));
+  }
+}
+
+// The bytes of a file waiting for a client that does not read are kept.
+TEST(HttpTlsIdleBuffers, StalledFileIsSentWhole) {
+  std::string payload(16UL << 20U, '\0');
+  for (std::size_t pos = 0; pos < payload.size(); ++pos) {
+    payload[pos] = static_cast<char>('a' + ((pos >> 12U) % 26U));
+  }
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, payload);
+  test::TlsTestServer localTs({"http/1.1"}, [](HttpServerConfig& cfg) {
+    cfg.withTlsKtlsMode(TLSConfig::KtlsMode::Disabled).withTlsIdleBufferReleaseDelay(10ms);
+  });
+  localTs.setDefault(
+      [path = tmp.filePath().string()](const HttpRequestView&) { return HttpResponse(200).file(File(path)); });
+  test::TlsClient client(localTs.port());
+  ASSERT_TRUE(client.handshakeOk());
+  ASSERT_TRUE(client.writeAll("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
+  std::this_thread::sleep_for(100ms);
+  EXPECT_TRUE(client.readAll().ends_with(payload));
 }
 
 // The buffers are kept with a delay not shorter than keepAliveTimeout: std::chrono::milliseconds::max() never releases

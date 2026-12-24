@@ -3,16 +3,37 @@
 #include <gtest/gtest.h>
 
 #include <cstddef>
+#include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
+#include "aeronet/connection-state.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-server-config.hpp"
+#include "aeronet/protocol-handler.hpp"
 #include "aeronet/router.hpp"
 #include "test-server-context.hpp"
+
+#ifdef AERONET_LINUX
+#include <thread>
+
+#include "aeronet/chrono-lite.hpp"
+#include "aeronet/file-load-progress.hpp"
+#include "aeronet/file-loader.hpp"
+#include "aeronet/file-payload.hpp"
+#include "aeronet/file.hpp"
+#include "aeronet/system-error.hpp"
+#include "aeronet/temp-file.hpp"
+#include "aeronet/vector.hpp"
+
+#define AERONET_WANT_SENDFILE_PREAD_OVERRIDES
+#include "aeronet/sys-test-support.hpp"
+#endif
 
 namespace aeronet::test {
 namespace {
@@ -42,6 +63,36 @@ std::string Serve(std::string_view input, std::size_t pieceSize, HttpServerConfi
   EXPECT_TRUE(loop.closed());
   return loop.takeOutput();
 }
+
+// A protocol handler with output to write, then the same number of bytes again 'nbRefills' times: what an HTTP/2 one
+// reads from its files as its output is written.
+class RefillingHandler final : public IProtocolHandler {
+ public:
+  RefillingHandler(std::size_t nbBytes, int nbRefills) : _output(nbBytes), _pending(nbBytes), _nbRefills(nbRefills) {}
+
+  [[nodiscard]] ProtocolType type() const noexcept override { return ProtocolType::Http2; }
+
+  [[nodiscard]] ProtocolProcessResult processInput(std::span<const std::byte> /*data*/) override { return {}; }
+
+  [[nodiscard]] std::span<const std::byte> getPendingOutput() const noexcept override {
+    return std::span(_output).first(_pending);
+  }
+
+  void onOutputWritten(std::size_t bytesWritten) override {
+    _pending -= bytesWritten;
+    if (_pending == 0 && _nbRefills != 0) {
+      --_nbRefills;
+      _pending = _output.size();
+    }
+  }
+
+  void onTransportClosing() override {}
+
+ private:
+  std::vector<std::byte> _output;
+  std::size_t _pending;
+  int _nbRefills;
+};
 
 std::string_view::size_type Count(std::string_view str, std::string_view pattern) {
   std::string_view::size_type count = 0;
@@ -143,9 +194,148 @@ TEST(ConnectionLoopbackTest, InputDeferredByTheFairnessBudgetIsServed) {
   }
 }
 
+// The output that a protocol handler holds is written at once, however large: a streaming handler makes room for its
+// next bytes this way. What it adds to it meanwhile is written after the other ready connections were served.
+TEST(ConnectionLoopbackTest, OnlyTheRefilledOutputIsDeferred) {
+  static constexpr std::size_t kNbBytes = 3UL << 20U;
+  ConnectionLoopback loop;
+  ConnectionState& state = loop.state();
+
+  state.protocolHandler = std::make_unique<RefillingHandler>(kNbBytes, 0);
+  loop.flush();
+  EXPECT_EQ(loop.takeOutput().size(), kNbBytes);
+  EXPECT_FALSE(state.outputDeferred);
+
+  state.protocolHandler = std::make_unique<RefillingHandler>(kNbBytes, 2);
+  for (int nbFlushesLeft = 2; nbFlushesLeft >= 0; --nbFlushesLeft) {
+    state.outputDeferred = false;
+    loop.flush();
+    EXPECT_EQ(loop.takeOutput().size(), kNbBytes);
+    EXPECT_EQ(state.outputDeferred, nbFlushesLeft != 0);
+    EXPECT_FALSE(state.waitingWritable);
+  }
+  EXPECT_FALSE(state.hasPendingOutput());
+}
+
 TEST(ConnectionLoopbackTest, IncompleteRequestAtCloseIsNotAnswered) {
   EXPECT_TRUE(Serve("POST /echo HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\nabc", 0).empty());
   EXPECT_TRUE(Serve("GET /echo HTTP/1.1\r\nHost:", 0).empty());
 }
+
+#ifdef AERONET_LINUX
+// A connection sending a file, to a socket that only takes the bytes given to flush(). The loads of the file from the
+// disk last until completeLoad().
+class FileSendLoopbackTest : public ::testing::Test {
+ protected:
+  static constexpr std::size_t kRegionSize = internal::FileLoadProgress::kRegionSize;
+  static constexpr IoAction kNotInPageCache{-1, error::kWouldBlock};
+  static constexpr IoAction kInPageCache{1, 0};
+
+  FileSendLoopbackTest() {
+    static constexpr std::size_t kFileSize = 4U * kRegionSize;
+    loop.state().attachFilePayload(FilePayload{.file = File(path), .offset = 0, .length = kFileSize});
+    socketTakes(0);
+  }
+
+  void socketTakes(std::size_t nbBytes) {
+    vector<IoAction> actions(32, IoAction{-1, error::kWouldBlock});
+    if (nbBytes != 0) {
+      actions.front() = {static_cast<int64_t>(nbBytes), 0};
+    }
+    g_sendfile_actions.setActions(loop.fd(), std::move(actions));
+  }
+
+  void flush(std::size_t nbBytes) {
+    socketTakes(nbBytes);
+    loop.flush();
+    socketTakes(0);
+  }
+
+  // Ends the load in progress, as SingleHttpServer::resumeFileSends().
+  void completeLoad() {
+    vector<internal::FileLoader::Requester> requesters;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    while (requesters.empty() && std::chrono::steady_clock::now() < deadline) {
+      loop.ctx.fileLoader->takeLoaded(requesters);
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    ASSERT_EQ(requesters.size(), 1U);
+    EXPECT_TRUE(progress().complete(requesters.front().offset));
+  }
+
+  void sweepAfterKeepAliveTimeout() {
+    loop.ctx.connections.now += loop.ctx.config.keepAliveTimeout + std::chrono::milliseconds{1};
+    loop.ctx.maintenance.sweepIdleConnections();
+  }
+
+  internal::FileLoadProgress& progress() { return loop.state().fileSend.loadProgress; }
+
+  QueueResetGuard<decltype(g_preadv2_path_actions)> preadGuard{g_preadv2_path_actions};
+  QueueResetGuard<decltype(g_sendfile_actions)> sendfileGuard{g_sendfile_actions};
+  ScopedTempDir tmpDir;
+  ScopedTempFile file{tmpDir, std::string(4U * kRegionSize, 'f')};
+  std::string path{file.filePath().string()};
+  ConnectionLoopback loop;
+};
+
+// However many times the output is flushed, a file is not loaded further than the region following the one being sent.
+TEST_F(FileSendLoopbackTest, OnlyTheNextRegionIsLoadedAhead) {
+  g_preadv2_path_actions.setActions(path, {kNotInPageCache});
+  flush(0);
+  completeLoad();
+  EXPECT_EQ(progress().loadedEnd, kRegionSize);
+
+  // Each region found in the page cache takes two of them: its first and last bytes.
+  g_preadv2_path_actions.setActions(path, vector<IoAction>(8, kInPageCache));
+  for (int nbFlushes = 0; nbFlushes < 4; ++nbFlushes) {
+    flush(1000);
+    EXPECT_EQ(progress().loadedEnd, 2U * kRegionSize);
+  }
+  EXPECT_EQ(g_preadv2_path_actions.size(path), 6U);
+
+  flush(kRegionSize - 4000U);
+  EXPECT_EQ(loop.state().fileSend.filePayload.offset, kRegionSize);
+  flush(0);
+  EXPECT_EQ(progress().loadedEnd, 3U * kRegionSize);
+  EXPECT_EQ(g_preadv2_path_actions.size(path), 4U);
+}
+
+// The last write tried once keepAliveTimeout elapsed may find that the next bytes are not in the page cache: the
+// connection then waits for the disk.
+TEST_F(FileSendLoopbackTest, LoadStartedByTheLastWriteKeepsTheConnection) {
+  g_preadv2_path_actions.setActions(path, {kInPageCache, kInPageCache});
+  flush(1000);
+  ASSERT_TRUE(loop.state().waitingWritable);
+  ASSERT_EQ(progress().loading, 0U);
+
+  for (int nbTimeouts = 0; nbTimeouts < 3; ++nbTimeouts) {
+    if (nbTimeouts == 0) {
+      g_preadv2_path_actions.setActions(path, {kNotInPageCache});
+    }
+    sweepAfterKeepAliveTimeout();
+    ASSERT_FALSE(loop.closed());
+    EXPECT_TRUE(loop.state().isFileSendWaitingForDisk());
+  }
+
+  // Once loaded, the client is waited for again.
+  completeLoad();
+  EXPECT_FALSE(loop.state().isFileSendWaitingForDisk());
+  sweepAfterKeepAliveTimeout();
+  EXPECT_TRUE(loop.closed());
+}
+
+// The load of the next region does not keep a connection whose client does not read the current one.
+TEST_F(FileSendLoopbackTest, RegionLoadedAheadDoesNotKeepAStalledClient) {
+  g_preadv2_path_actions.setActions(path, {kNotInPageCache, kNotInPageCache});
+  flush(0);
+  completeLoad();
+  flush(1000);
+  ASSERT_EQ(progress().loading, 1U);
+  EXPECT_FALSE(loop.state().isFileSendWaitingForDisk());
+
+  sweepAfterKeepAliveTimeout();
+  EXPECT_TRUE(loop.closed());
+}
+#endif
 
 }  // namespace aeronet::test

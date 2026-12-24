@@ -223,6 +223,27 @@ TEST(ConnectionStorage, ShrinkToFitTrimsTrailingNulls) {
   EXPECT_FALSE(storage.empty());
 }
 
+#ifndef AERONET_WINDOWS
+// A descriptor kept aside (a deferred connection, a file load) can be the one of a connection closed since, whose slot
+// was trimmed by a maintenance sweep.
+TEST(ConnectionStorage, FindConnectionOfAClosedDescriptor) {
+  ConnectionStorage storage;
+  for (NativeHandle fd = 101; fd <= 110; ++fd) {
+    ASSERT_TRUE(storage.emplace(Connection(BaseFd(fd))) != storage.end());
+  }
+  for (const NativeHandle fd : {105, 109, 110}) {
+    RecycleConnection(storage, 10, storage.iterator(fd));
+  }
+  storage.shrink_to_fit();
+  ASSERT_EQ(storage.end() - storage.begin(), 108);
+
+  EXPECT_EQ(storage.findConnection(108)->fd(), 108);
+  for (const NativeHandle closedFd : {50, 105, 109, 110, 1000}) {
+    EXPECT_TRUE(storage.findConnection(closedFd) == storage.end()) << closedFd;
+  }
+}
+#endif
+
 // macOS only: this reproduces the out-of-bounds read behind the crash observed there during graceful
 // drain, where a late kqueue event references a connection whose trailing vector slot shrink_to_fit()
 // has already trimmed. On macOS iterator(fd) must map such an out-of-range fd to end() so IsValid()

@@ -182,6 +182,46 @@ TEST(FileTest, ReadAtRetriesOnEintr) {
   EXPECT_EQ(readBytes, sizeof(buf));
 }
 
+TEST(FileTest, IsLoadedChecksBothEndsOfALargeRegion) {
+  test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> guard(test::g_preadv2_path_actions);
+  static constexpr std::size_t kSmallSize = 128UL << 10U;
+  ScopedTempDir dir("aeronet-file-is-loaded");
+  ScopedTempFile tmp(dir, std::string(kSmallSize + 1U, 'f'));
+  const std::string path = tmp.filePath().string();
+  const File file(path);
+
+  EXPECT_TRUE(file.isLoaded(0, 1));
+  EXPECT_TRUE(file.isLoaded(0, kSmallSize + 1U));
+
+  static constexpr IoAction kMissing{-1, error::kWouldBlock};
+  test::g_preadv2_path_actions.setActions(path, {kMissing, {1, 0}, kMissing, {1, 0}, kMissing});
+  EXPECT_FALSE(file.isLoaded(0, kSmallSize + 1U));
+  EXPECT_FALSE(file.isLoaded(0, kSmallSize + 1U));
+  EXPECT_TRUE(file.isLoaded(0, kSmallSize));  // its first byte only
+  EXPECT_EQ(test::g_preadv2_path_actions.size(path), 1U);
+
+  // The file system cannot tell: nothing is read.
+  test::g_preadv2_path_actions.setActions(path, {{-1, EOPNOTSUPP}, {-1, EOPNOTSUPP}});
+  EXPECT_TRUE(file.isLoaded(0, kSmallSize + 1U));
+  EXPECT_EQ(test::g_preadv2_path_actions.size(path), 0U);
+}
+
+TEST(FileTest, LoadReadsTheWholeRegionAndStopsAtTheFirstError) {
+  test::QueueResetGuard<decltype(test::g_pread_path_actions)> guard(test::g_pread_path_actions);
+  ScopedTempDir dir("aeronet-file-load");
+  ScopedTempFile tmp(dir, "abcdefgh");
+  const std::string path = tmp.filePath().string();
+  const File file(path);
+
+  test::SetPreadPathActions(path, {{-1, error::kInterrupted}, {3, 0}, {5, 0}, {-1, EIO}, {1, 0}, {0, 0}});
+  file.load(0, 8);
+  EXPECT_EQ(test::g_pread_path_actions.size(path), 3U);
+  file.load(0, 8);  // EIO
+  EXPECT_EQ(test::g_pread_path_actions.size(path), 2U);
+  file.load(7, 8);  // beyond the end of the file
+  EXPECT_EQ(test::g_pread_path_actions.size(path), 0U);
+}
+
 TEST(FileTest, AppendIdentityShouldBeDifferentBetweenTwoFiles) {
   ScopedTempDir dir("aeronet-file-identity");
   ScopedTempFile tmp1(dir, "file1");
@@ -276,6 +316,15 @@ TEST(FileTest, CopyConstructorOnDefault) {
   EXPECT_EQ(copyObj.size(), File::kError);
 }
 
+TEST(FileTest, IsSameFileWhateverItsOpening) {
+  ScopedTempDir dir;
+  ScopedTempFile tmp(dir, "content");
+  ScopedTempFile otherTmp(dir, "content");
+  const File file(tmp.filePath().string());
+  EXPECT_TRUE(file.isSameFile(File(tmp.filePath().string())));
+  EXPECT_FALSE(file.isSameFile(File(otherTmp.filePath().string())));
+}
+
 TEST(FileTest, CopyConstructorNominal) {
   ScopedTempDir dir("aeronet-file-copy");
   ScopedTempFile tmp(dir, "copy-content");
@@ -288,6 +337,29 @@ TEST(FileTest, CopyConstructorNominal) {
   EXPECT_EQ(LoadAllContent(fileObj), "copy-content");
   EXPECT_EQ(LoadAllContent(copyObj), "copy-content");
 }
+
+#ifdef AERONET_LINUX
+// The descriptors of the files, copies included, are not inherited by the programs that the process starts.
+TEST(FileTest, CopyIsClosedOnExec) {
+  ScopedTempDir dir("aeronet-file-copy-cloexec");
+  ScopedTempFile tmp(dir, "content");
+  const std::string path = tmp.filePath().string();
+  const File fileObj(path);
+  // NOLINTNEXTLINE(performance-unnecessary-copy-initialization)
+  const File copyObj(fileObj);
+  ASSERT_TRUE(static_cast<bool>(copyObj));
+
+  int nbDescriptors = 0;
+  for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd")) {
+    const int fd = std::stoi(entry.path().filename().string());
+    if (test::PathForFd(fd) == path) {
+      ++nbDescriptors;
+      EXPECT_EQ(::fcntl(fd, F_GETFD) & FD_CLOEXEC, FD_CLOEXEC);  // NOLINT(bugprone-signed-bitwise)
+    }
+  }
+  EXPECT_EQ(nbDescriptors, 2);
+}
+#endif
 
 TEST(FileTest, CopyConstructorLeavesCopyClosedWhenDupFails) {
   test::FileSyscallHookGuard guard;

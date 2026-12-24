@@ -7,6 +7,8 @@
 #include "aeronet/access-log-writer.hpp"
 #include "aeronet/adaptive-poll-timeout.hpp"
 #include "aeronet/event-loop.hpp"
+#include "aeronet/file-load-progress.hpp"
+#include "aeronet/file-payload.hpp"
 #include "aeronet/http-codec.hpp"
 #include "aeronet/http-request-dispatch.hpp"
 #include "aeronet/http-request-view.hpp"
@@ -22,6 +24,7 @@
 #include "aeronet/internal/protocol-dispatch.hpp"
 #include "aeronet/internal/shared-buffers.hpp"
 #include "aeronet/middleware.hpp"
+#include "aeronet/native-handle.hpp"
 #include "aeronet/router.hpp"
 #include "aeronet/server-callbacks.hpp"
 #include "aeronet/single-writer-counter.hpp"
@@ -31,7 +34,6 @@
 #include <coroutine>
 
 #include "aeronet/async-resume-poster.hpp"
-#include "aeronet/native-handle.hpp"
 #endif
 
 #ifdef AERONET_ENABLE_OPENSSL
@@ -51,6 +53,7 @@ class ThreadPool;
 
 namespace aeronet::internal {
 
+class FileLoader;
 class TunnelManager;
 
 // Updated by the event loop, read by SingleHttpServer::stats() from any thread.
@@ -116,6 +119,12 @@ struct ServerContext {
     return stats.totalBytesWrittenImmediate.load() + stats.totalBytesWrittenFlush.load();
   }
 
+  // Returns how many bytes of 'filePayload' (at most 'maxBytes', and FileLoadProgress::kRegionSize) the event loop can
+  // send now. 0 if they are not in the page cache: they are loaded in the background, the send of the HTTP/1 connection
+  // 'connectionFd' (or of its HTTP/2 stream 'streamId') being then resumed by SingleHttpServer::resumeFileSends().
+  [[nodiscard]] std::size_t loadedFileBytes(const FilePayload& filePayload, FileLoadProgress& progress,
+                                            std::size_t maxBytes, NativeHandle connectionFd, uint32_t streamId);
+
   // Populates and invokes the metrics callback and the access log for a completed request (HTTP/1.x or HTTP/2).
   void emitRequestMetrics(const HttpRequestView& request, http::StatusCode status);
 
@@ -169,6 +178,8 @@ struct ServerContext {
   // CONNECT tunnels: created by the first CONNECT request of a run, and destroyed when the event loop stops (always
   // null when the server does not run, so the special members of the server need not care).
   std::unique_ptr<TunnelManager> tunnels;
+  // Same for the files to send that are not in the page cache: created by the first one of a run.
+  std::unique_ptr<FileLoader> fileLoader;
 
   ConnectionIo io{*this};
   ConnectionMaintenance maintenance{*this};

@@ -4,6 +4,10 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+#ifdef AERONET_LINUX
+#include <sys/uio.h>
+#endif
+
 #ifdef AERONET_POSIX
 #include <unistd.h>
 #elifdef AERONET_WINDOWS
@@ -11,6 +15,8 @@
 #include <windows.h>
 #endif
 
+#include <algorithm>
+#include <cassert>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -141,7 +147,7 @@ inline BaseFd DuplicateFileBaseFd(const BaseFd& src) {
     return BaseFd();
   }
 #ifdef AERONET_POSIX
-  const int fd = ::dup(src.fd());
+  const int fd = ::fcntl(src.fd(), F_DUPFD_CLOEXEC, 0);
   if (fd == -1) [[unlikely]] {
     log::error("Unable to duplicate file descriptor {} (error {}: {})", src.fd(), errno, SystemErrorMessage(errno));
   }
@@ -271,6 +277,43 @@ std::size_t File::readAt(std::span<std::byte> dst, std::size_t offset) const {
     totalRead += static_cast<std::size_t>(readResult);
   }
   return totalRead;
+}
+
+bool File::isLoaded([[maybe_unused]] std::size_t offset, [[maybe_unused]] std::size_t length) const noexcept {
+  assert(length != 0);
+#ifdef AERONET_LINUX
+  // The default read-ahead of the kernel.
+  static constexpr std::size_t kMaxGroupSize = 128UL << 10U;
+  const auto isByteMissing = [this](std::size_t pos) {
+    std::byte byte;
+    const iovec ioVec{&byte, 1};
+    return ::preadv2(_fd.fd(), &ioVec, 1, static_cast<off_t>(pos), RWF_NOWAIT) == -1 && errno == error::kWouldBlock;
+  };
+  return !isByteMissing(offset) && (length <= kMaxGroupSize || !isByteMissing(offset + length - 1U));
+#else
+  return true;
+#endif
+}
+
+void File::load([[maybe_unused]] std::size_t offset, [[maybe_unused]] std::size_t length) const noexcept {
+#ifdef AERONET_LINUX
+  (void)::posix_fadvise(_fd.fd(), static_cast<off_t>(offset), static_cast<off_t>(4U * length), POSIX_FADV_WILLNEED);
+#endif
+#ifdef AERONET_POSIX
+  // Reading is the only way to wait for the pages.
+  char buf[32UL << 10U];
+  while (length != 0) {
+    const auto readResult = ::pread(_fd.fd(), buf, std::min(sizeof(buf), length), static_cast<off_t>(offset));
+    if (readResult <= 0) {
+      if (readResult == -1 && errno == error::kInterrupted) {
+        continue;
+      }
+      break;
+    }
+    offset += static_cast<std::size_t>(readResult);
+    length -= static_cast<std::size_t>(readResult);
+  }
+#endif
 }
 
 std::string_view File::detectedContentType() const {

@@ -322,8 +322,9 @@ class TLSConfig {
   std::chrono::milliseconds handshakeTimeout{std::chrono::seconds{10}};
 
   // Time without activity after which an established connection releases the read and write buffers of OpenSSL (about
-  // 17 KB each), allocated again for its next request. Checked at the maintenance ticks (see
-  // HttpServerConfig::pollInterval). Not released before keepAliveTimeout: std::chrono::milliseconds::max() never does.
+  // 17 KB each) and the one of the files sent without kTLS (up to 128 KiB), allocated again for its next request.
+  // Checked at the maintenance ticks (see HttpServerConfig::pollInterval). Not released before keepAliveTimeout:
+  // std::chrono::milliseconds::max() never does.
   std::chrono::milliseconds idleBufferReleaseDelay{std::chrono::seconds{1}};
 
   TlsRevocationCallback revocationCallback{nullptr};

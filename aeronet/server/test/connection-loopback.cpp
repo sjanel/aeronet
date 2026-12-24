@@ -95,11 +95,11 @@ void ConnectionLoopback::feed(std::string_view data) {
   }
   _pipe.pushToServer(data);
   complete(state().isLingering() ? ctx.io.discardLingeringInput(ctx.connections.iterator(_fd)) : readAndServe());
-  // As SingleHttpServer::resumeDeferredInputs() at the end of an iteration of the event loop: the input deferred once
-  // the responses or the reads of the event reached the fairness budget (HttpServerConfig::maxPerEventReadBytes).
-  while (!closed() && ctx.io.hasDeferredInputs()) {
-    (void)ctx.io.takeDeferredInputs();
-    complete(resumeDeferredInput());
+  // As SingleHttpServer::resumeDeferredConnections() at the end of an iteration of the event loop: the input deferred
+  // once the responses or the reads of the event reached the fairness budget (HttpServerConfig::maxPerEventReadBytes).
+  while (!closed() && ctx.io.hasDeferredConnections()) {
+    (void)ctx.io.takeDeferredConnections();
+    complete(resumeDeferredConnection());
   }
 }
 
@@ -122,11 +122,20 @@ void ConnectionLoopback::complete(internal::CloseStatus closeStatus) {
   }
 }
 
-internal::CloseStatus ConnectionLoopback::resumeDeferredInput() {
+internal::CloseStatus ConnectionLoopback::resumeDeferredConnection() {
   ConnectionState& deferredState = state();
+  const bool inputDeferred = deferredState.inputDeferred;
+  const bool outputDeferred = deferredState.outputDeferred;
   deferredState.inputDeferred = false;
+  deferredState.outputDeferred = false;
   if (deferredState.isLingering()) {
     return ctx.io.discardLingeringInput(ctx.connections.iterator(_fd));
+  }
+  if (outputDeferred) {
+    ctx.io.flushOutbound(ctx.connections.iterator(_fd));
+    if (!inputDeferred) {
+      return deferredState.canCloseConnectionForDrain() ? internal::CloseStatus::Close : internal::CloseStatus::Keep;
+    }
   }
   // The requests (HTTP/2 frames) left in the input buffer.
   ctx.dispatch.processBufferedInput(_fd);
