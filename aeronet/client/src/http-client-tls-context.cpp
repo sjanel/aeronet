@@ -174,6 +174,10 @@ HttpClientTlsContext::HttpClientTlsContext(const HttpClientConfig& cfg) {
   }
   LoadClientCertificate(pSSL, cfg);
   ::SSL_CTX_set_mode(pSSL, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+  // Read as much ciphertext as the read buffer of OpenSSL holds per read syscall, instead of two syscalls per record
+  // (its 5-byte header, then its body). The records received behind the ones asked for are then held by the transport:
+  // see Transport::hasPendingReadData().
+  ::SSL_CTX_set_read_ahead(pSSL, 1);
   // Advertise the application protocols we can actually speak via ALPN (OpenSSL's length-prefixed wire
   // format), driven by cfg.httpVersion: "h2" is offered first (preferred) in Auto, alone in Http2, and
   // not at all in Http1_1 or a build without HTTP/2 support. The negotiated protocol is read back from
@@ -294,6 +298,11 @@ void SendCloseNotify(Transport& transport) noexcept {
 #endif
     pTlsTransport->shutdown();
   }
+}
+
+bool HoldsInput(Transport& transport) noexcept {
+  const TlsTransport* pTlsTransport = transport.get<TlsTransport>();
+  return transport.hasPendingReadData() || (pTlsTransport != nullptr && pTlsTransport->holdsInput());
 }
 
 HttpClientTlsContext::HttpClientTlsContext(HttpClientTlsContext&& rhs) noexcept

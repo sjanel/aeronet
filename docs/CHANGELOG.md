@@ -158,6 +158,7 @@ Found by the new fuzz tests, and by a review of their fixes.
 - **HTTP client: HTTP/1.1 responses take 10 to 17% less CPU to parse** when their body is small: their status line and headers are stored in a single allocation, instead of a buffer that grew as headers were added.
 - **HTTP client: large HTTP/1.1 responses take less CPU**: about 15% less for a body of 32 KiB, 20% for 128 KiB and 25 to 45% for 1 MiB, chunked, streamed to a sink or not (loopback), with fewer reads and no regrowth of the buffer. A buffered chunked body no longer takes twice its size in memory, and a `Content-Length` above `maxResponseBytes` fails at once. See [Responses](modules/http-client.md#responses).
 - **HTTP client: waits without an event loop**: a client no longer opens an epoll or kqueue descriptor, nor wakes up every 25 ms while it waits for a response, and the first request of a client takes about 6% less CPU (loopback).
+- **HTTP and WebSocket clients: TLS connections read ahead**, as the server ones do: the header and the body of a TLS record are read by one system call instead of two. 4 to 8% less client CPU for responses of 1 KiB to 1 MiB over HTTP/1.1 and HTTP/2 (loopback). A TLS 1.3 session ticket received right behind a response no longer prevents the reuse of its HTTP/1.1 connection. See [Connections](modules/http-client.md#connections).
 
 ### Others
 

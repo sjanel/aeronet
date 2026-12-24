@@ -1294,10 +1294,18 @@ class ScriptedSendfileTransport final : public TransportBackend<ScriptedSendfile
 // A transport that reports no sendfile support, so a file body takes the read-into-buffer + write fallback
 // (the TLS path in production). The head write is accepted verbatim; the body write() is scripted so the
 // fallback's write-error and write-would-block branches can be reached deterministically. After a write error, nothing
-// was received (WriteError), or a rejection of the request (WriteErrorAfterResponse).
+// was received (WriteError), or a rejection of the request (WriteErrorAfterResponse). The rejection may also be held by
+// the transport while the writes would block (WriteWouldBlockResponseHeld), like the records that TLS read ahead: no
+// readiness of the socket signals it.
 class ScriptedFallbackTransport final : public TransportBackend<ScriptedFallbackTransport> {
  public:
-  enum class Mode : uint8_t { AcceptWrites, WriteError, WriteErrorAfterResponse, WriteWouldBlock };
+  enum class Mode : uint8_t {
+    AcceptWrites,
+    WriteError,
+    WriteErrorAfterResponse,
+    WriteWouldBlock,
+    WriteWouldBlockResponseHeld,
+  };
 
   explicit ScriptedFallbackTransport(Mode mode) : _mode(mode) {}
 
@@ -1306,6 +1314,7 @@ class ScriptedFallbackTransport final : public TransportBackend<ScriptedFallback
       case Mode::WriteError:
         return {0, TransportHint::ReadReady};
       case Mode::WriteErrorAfterResponse:
+      case Mode::WriteWouldBlockResponseHeld:
         return ServeScriptedResponse(kScriptedEarlyRejection, _responseOffset, buf, len);
       default:
         return ServeScriptedResponse(kScriptedResponse, _responseOffset, buf, len);
@@ -1323,10 +1332,15 @@ class ScriptedFallbackTransport final : public TransportBackend<ScriptedFallback
       case Mode::WriteErrorAfterResponse:
         return {0, TransportHint::Error};
       case Mode::WriteWouldBlock:
+      case Mode::WriteWouldBlockResponseHeld:
         return {0, TransportHint::WriteReady};
       default:
         return {data.size(), TransportHint::None};
     }
+  }
+
+  [[nodiscard]] bool hasPendingReadData() const noexcept {
+    return _mode == Mode::WriteWouldBlockResponseHeld && _responseOffset < kScriptedEarlyRejection.size();
   }
 
   // supportsSendfile() intentionally not overridden -> inherits false (read + write fallback path).
@@ -1527,6 +1541,39 @@ TEST_F(HttpClientE2ETest, FileBodyFallbackWriteTimesOut) {
 
   ASSERT_FALSE(result);
   EXPECT_EQ(result.error(), HttpClientErrc::timeout);
+}
+
+// A response held by the transport (records that TLS read ahead) is read before waiting for the socket, which does not
+// signal it: a rejection stops the upload that its server no longer reads, or the wait for a 100 (Continue).
+TEST_F(HttpClientE2ETest, ResponseHeldByTheTransportStopsTheUpload) {
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, MakeFilePayload(1024));
+  const test::RawServer server([](NativeHandle fd, int) {
+    test::WaitReadable(fd, 5000);  // sends nothing, until the client closes the connection
+  });
+  for (const bool expectContinue : {false, true}) {
+    SCOPED_TRACE(expectContinue ? "expect" : "upload");
+    File file(tmp.filePath().string());
+    ASSERT_TRUE(file);
+    const test::ClientConnection socket(server.port());
+    HttpClientConfig cfg;
+    cfg.expectContinueTimeout = std::chrono::seconds{30};
+    HttpClient client(cfg);  // destroyed before the socket that its event loop watches
+    auto req = client.makeRequest(http::Method::POST, Url("/echo")).file(std::move(file), "application/octet-stream");
+    if (expectContinue) {
+      req.header(http::Expect, http::h100_continue);
+    }
+    ScriptedFallbackTransport transport(ScriptedFallbackTransport::Mode::WriteWouldBlockResponseHeld);
+    internal::ClientConnection connection(internal::ClientConnection::Type::Http11);
+    bool requestSent = false;
+
+    const auto result = connection.exchange(client, transport, socket.fd(), req,
+                                            SteadyClock::now() + std::chrono::seconds{2}, requestSent);
+
+    ASSERT_TRUE(result) << ErrcToStr(result.error());
+    EXPECT_EQ(result->status(), http::StatusCodePayloadTooLarge);
+    EXPECT_FALSE(connection.keepAlive());
+  }
 }
 
 // A request whose body is a captured file must stream the file contents on the wire (the head declares

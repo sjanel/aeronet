@@ -34,7 +34,7 @@ inline void ClearStaleOpenSslErrors() noexcept {
   }
 }
 
-// Callback of the socket BIO of a server SSL object, called around each of its operations: records whether the last
+// Callback of the socket BIO of a read-ahead SSL object, called around each of its operations: records whether the last
 // socket read returned less than OpenSSL asked for (TlsTransport::_socketDrained, the callback argument).
 // NOLINTNEXTLINE(readability-non-const-parameter): the signature of BIO_callback_fn_ex
 long RecordShortSocketReads(BIO* bio, int oper, const char* /*argp*/, std::size_t len, int /*argi*/, long /*argl*/,
@@ -65,6 +65,13 @@ bool TlsTransport::hasPendingReadData() const noexcept {
     default:
       return _handshakeDone && _ssl && (::SSL_has_pending(_ssl.get()) != 0);
   }
+}
+
+bool TlsTransport::holdsInput() const noexcept {
+  // SSL_has_pending() misses a record whose header was read, but nothing of its body: OpenSSL is then no longer between
+  // two records ("RH": reading the header of the next one).
+  const SSL* ssl = _ssl.get();
+  return ::SSL_has_pending(ssl) != 0 || std::string_view(::SSL_rstate_string(ssl)) != "RH";
 }
 
 TransportResult TlsTransport::read(char* buf, std::size_t len) {
@@ -293,10 +300,10 @@ void TlsTransport::shutdown() noexcept {
 
 bool TlsTransport::releaseBuffers() noexcept {
   SSL* ssl = _ssl.get();
-  // Only between two records ("RH": reading the header of the next one). OpenSSL before 3.0.14, 3.1.6, 3.2.2 and 3.3.1
-  // frees the read buffer of a record whose header was read but not its body, as nothing is left to read in it
-  // (CVE-2024-4741, a use after free on the next read).
-  if (!_handshakeDone || ::SSL_has_pending(ssl) != 0 || std::string_view(::SSL_rstate_string(ssl)) != "RH") {
+  // Only between two records. OpenSSL before 3.0.14, 3.1.6, 3.2.2 and 3.3.1 frees the read buffer of a record whose
+  // header was read but not its body, as nothing is left to read in it (CVE-2024-4741, a use after free on the next
+  // read).
+  if (!_handshakeDone || holdsInput()) {
     return false;
   }
   return ::SSL_free_buffers(ssl) == 1;

@@ -404,6 +404,12 @@ class ClientConnection::Http11RequestWriter {
 
   // Wait until the transport can resume the write (`want`), reading the response bytes received meanwhile.
   Step waitWritable(TransportHint want) {
+    // The bytes that TLS read ahead are not signaled by the readiness of the socket.
+    if (_watchResponse && _transport.hasPendingReadData()) {
+      if (const Step step = readResponse(); step != Step::Continue) {
+        return step;
+      }
+    }
     const EventBmp interest = InterestFor(want);
     if (!_watchResponse) {
       return _client.waitExchangeIo(_fd, interest, _deadline) ? Step::Continue : Step::Timeout;
@@ -424,10 +430,13 @@ class ClientConnection::Http11RequestWriter {
   Step awaitContinue() {
     const SteadyClock::time_point continueDeadline =
         std::min(_deadline, DeadlineAfter(SteadyClock::now(), _client.config().expectContinueTimeout));
+    // The bytes that TLS read ahead, during the handshake, are not signaled by the readiness of the socket.
+    bool readable = _transport.hasPendingReadData();
     while (_early == Http1ResponseParser::EarlyResponse::None) {
-      if (_client.waitExchangeEvents(_fd, EventIn, continueDeadline) == 0U) {
+      if (!readable && _client.waitExchangeEvents(_fd, EventIn, continueDeadline) == 0U) {
         return SteadyClock::now() < _deadline ? Step::Continue : Step::Timeout;
       }
+      readable = false;
       if (const Step step = readResponse(); step != Step::Continue) {
         return step;
       }
@@ -601,11 +610,11 @@ HttpClientResult ClientConnection::exchangeForHttp11(HttpClient& client, Transpo
     streamer.setBufferedBody(parser.bufferedBody(), parser.contentType(responseBuffer));
   }
 
-  // Bytes still held by the transport (decrypted by TLS but not read yet) were received after the end of the response,
-  // like the ones following it in the receive buffer (see Http1ResponseParser::keepAlive()). The ones still in the
-  // socket are found by the probe of the idle connection before its reuse. A request not written whole leaves the
-  // server expecting its end.
-  _keepAlive = parser.keepAlive() && !transport.hasPendingReadData() && !writer.interrupted() && !writer.closes();
+  // Bytes still held by the transport (decrypted by TLS but not read yet, or the beginning of a record) were received
+  // after the end of the response, like the ones following it in the receive buffer (see
+  // Http1ResponseParser::keepAlive()). The ones still in the socket are found by the probe of the idle connection
+  // before its reuse. A request not written whole leaves the server expecting its end.
+  _keepAlive = parser.keepAlive() && !writer.interrupted() && !writer.closes() && !HoldsInput(transport);
   return resp;
 }
 

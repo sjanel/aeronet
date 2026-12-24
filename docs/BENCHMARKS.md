@@ -117,6 +117,7 @@ Each internal micro-benchmark is its own executable named `aeronet-bench-interna
 | `http-message-construct_bench`, `-http-message-header-search`, `-http-response-payload`, `-init-try-set-head`, `-reserved-header-check` | none | `HttpResponse` construction, header search and payload handling. |
 | `uri-host_bench` | none | Validation of the `Host` header field value, compared with the scan of any header value. |
 | `http_bench1-response-parse`, `-response-streamer` | HTTP client | Client response parser, response streaming. |
+| `http-client-download_bench` | HTTP client, HTTP server, HTTP/2, Linux | Downloads of `HttpClient` from an aeronet server on one connection, over HTTP/1.1 and HTTP/2, in cleartext and over TLS, with the read system calls of the client per download. Compare the CPU time, the one of the client thread. |
 | `hpack_bench`, `-http2-frame`, `-http2-flow-control` | HTTP/2 | HPACK, frame codec, flow control. |
 | `http_bench2-request` | HTTP/2, HTTP server | Server side of a stream, from its HEADERS frame to its response: request head decoding, routing, response encoding. |
 | `websocket-mask_bench`, `-websocket-utf8`, `-websocket-handler` | WebSocket | WebSocket frame masking, UTF-8 validation of text messages, processing of received messages (single frame, fragmented, compressed). |
