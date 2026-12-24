@@ -239,10 +239,9 @@ class WebSocketHandler final : public IProtocolHandler {
 
   /// Close handshake state machine.
   enum class CloseState : uint8_t {
-    Open,           // Normal operation
-    CloseSent,      // We sent Close, waiting for peer's Close
-    CloseReceived,  // Peer sent Close, we need to respond
-    Closed,         // Close handshake complete
+    Open,       // Normal operation
+    CloseSent,  // We sent Close, waiting for peer's Close
+    Closed,     // Close handshake complete
   };
 
   /// Masking keys of the next frames sent on the client side (defined in the source file).
@@ -326,7 +325,6 @@ class WebSocketHandler final : public IProtocolHandler {
 #endif
   // Masking keys of the frames sent on the client side, allocated with the first one (none on the server side).
   std::unique_ptr<MaskingKeys> _maskingKeys;
-  CloseCode _closeCode{CloseCode::Normal};
   CloseState _closeState{CloseState::Open};
   bool _messageCompressed{false};  // True if current message was received with RSV1 set
   bool _inputPaused{false};        // processInput() stops after the current frame (pauseInput())

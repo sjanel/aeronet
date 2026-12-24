@@ -548,5 +548,101 @@ TEST(RouteConstraintTest, BacktrackInnerLoopHitsEndOfString) {
   EXPECT_FALSE(Matches(rc, ""));
 }
 
+// ============================================================================
+// Same matches as std::regex, whether the fast matcher supports the pattern or not
+// ============================================================================
+
+TEST(RouteConstraintTest, MatchesTheSameValuesAsStdRegex) {
+  static constexpr const char* kPatterns[]{
+      // several ways to share the value between the characters and classes
+      R"([a-z]+b)", R"([a-z]*[0-9]{2,3}a?)", R"(a{2,}b{0,1})", R"(a*a{1,2}[ab]*b)", R"(.*a.*b?)", R"(.?.{2}a{0})",
+      // shorthands and special characters of the classes
+      R"(\S+)", R"(\s)", R"([\s]+)", R"(\W\D)", R"([\w-]+)", R"([-a]+)", R"([a\-z]+)", R"([+--]+)", R"([^\d]+)",
+      R"([\D]+)", R"([\W_]+)", R"([^\S]+)", R"([^]+)", R"([]a*)",
+      // lazy quantifiers and anchors
+      R"(\d+?)", R"([0-9]*?a)", R"(a??b)", R"(a{2}?)", R"(^a+$)", R"(^$)", R"(a$b)", R"(a^b)", R"(^a|b$)",
+      // escapes
+      R"(a\.b)", R"(\t)", R"([\t\n-\r]+)", R"(\n)", R"(\x41)", R"(\u0041)", R"(\bab)", R"([a-\x7A]+)",
+      // std::regex
+      R"([[:alpha:]]+)", R"((a|b)+)", R"((a|aa)b?)", R"((?=a)\w+)", R"((a)\1b?)",
+      // refused by some standard libraries
+      R"([\w-~]+)", R"([a-\d]+)", R"([.-[:]+)", R"(a{2}{3})", R"(a+??)"};
+  static constexpr std::string_view kValues[]{
+      "",   "1",  "123", "123?", "12a", "a",  "aa", "aaa", "aab", "ab", "b",  "a.b", "a]b",   "\t",    "t",    "\n",
+      "\f", "\v", " ",   "n",    "A",   "D",  "W",  "S",   "_",   "-",  "+,", ":",   "alpha", "x41",   "bab",  "z-",
+      "!?", "a1", "é",   "a-z",  "\\",  "a]", "1?", "~",   "zz",  "z",  "x",  "7",   "7A",    "u0041", "aabb", "aa?"};
+  for (const char* pattern : kPatterns) {
+    std::regex regex;
+    try {
+      regex.assign(pattern);
+    } catch (const std::regex_error&) {
+      // Not supported by this standard library
+      EXPECT_THROW(RouteConstraint{pattern}, std::regex_error) << pattern;
+      continue;
+    }
+    const RouteConstraint rc(pattern);
+    for (const std::string_view value : kValues) {
+      EXPECT_EQ(Matches(rc, value), std::regex_match(value.begin(), value.end(), regex)) << pattern << " / " << value;
+    }
+  }
+}
+
+// The time to match must not explode with the size of a value chosen by a client.
+TEST(RouteConstraintTest, LongValuesWithManyWaysToMatch) {
+  const auto rc = RouteConstraint("[a-z0-9]+[a-z0-9-]*[a-z0-9]+.*a.*[a-z0-9]{1,5000}");
+  std::string value(20000, 'a');
+  EXPECT_TRUE(Matches(rc, value));
+  value.push_back('!');
+  EXPECT_FALSE(Matches(rc, value));
+}
+
+#ifndef AERONET_WINDOWS  // std::regex gives up after millions of steps, slow in Debug
+TEST(RouteConstraintTest, NestedQuantifiersDoNotTakeAnExponentialTime) {
+  const auto rc = RouteConstraint("(a+)+b");
+  EXPECT_TRUE(Matches(rc, "aaab"));
+  EXPECT_FALSE(Matches(rc, std::string(64, 'a')));
+}
+#endif
+
+#ifdef __GLIBCXX__
+// The stack used must not grow with the size of the value either: by default, std::regex recurses for each character.
+TEST(RouteConstraintTest, LongValuesDoNotOverflowTheStack) {
+  const auto rc = RouteConstraint("(a|b)+");
+  EXPECT_TRUE(Matches(rc, std::string(100000, 'a')));
+}
+
+// The size of a value is limited where std::regex can only recurse.
+TEST(RouteConstraintTest, BackReferencesLimitTheSizeOfTheValue) {
+  const auto rc = RouteConstraint(R"((a+)-\1)");
+  const std::string part(63, 'a');
+  EXPECT_TRUE(Matches(rc, part + '-' + part));
+  EXPECT_FALSE(Matches(rc, part + "a-" + part + 'a'));
+}
+#endif
+
+TEST(RouteConstraintTest, NulCharacterOfAPatternIsNotIgnored) {
+  using namespace std::string_view_literals;
+  for (const std::string_view pattern : {"a\0b"sv, "a[\0]b"sv}) {
+    try {
+      const auto rc = RouteConstraint(pattern);
+      EXPECT_TRUE(Matches(rc, "a\0b"sv));
+      EXPECT_FALSE(Matches(rc, "ab"));
+    } catch (const std::regex_error&) {  // not supported by every standard library
+    }
+  }
+}
+
+TEST(RouteConstraintTest, UnescapedClosingBracketAndBraceAreLiteral) {
+  EXPECT_TRUE(Matches(RouteConstraint("a]b"), "a]b"));
+  EXPECT_TRUE(Matches(RouteConstraint("a}b"), "a}b"));
+}
+
+TEST(RouteConstraintTest, InvalidPatternsThrow) {
+  for (const char* pattern :
+       {"[[", "[\\d", "a{2", "[z-a]", "a{3,2}", "a{,2}", "a{}", "a{4294967297}", "a{1,4294967297}", "*a", "+", "?"}) {
+    EXPECT_THROW(RouteConstraint{pattern}, std::regex_error) << pattern;
+  }
+}
+
 }  // namespace
 }  // namespace aeronet

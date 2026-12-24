@@ -53,24 +53,12 @@ struct WebSocketEndpoint {
   /// Create an endpoint with callbacks shared across all connections: each connection gets a copy of them.
   /// This is the simplest way to create a WebSocket endpoint.
   static WebSocketEndpoint WithCallbacks(websocket::WebSocketCallbacks callbacks) {
-    WebSocketEndpoint ep;
-    ep.factory = [cb = std::move(callbacks)](const HttpRequestView& /*request*/, std::string_view /*subprotocol*/) {
-      return std::make_unique<websocket::WebSocketHandler>(websocket::WebSocketConfig(), cb);
-    };
-    return ep;
+    return WithConfigAndCallbacks({}, std::move(callbacks));
   }
 
   /// Create an endpoint with config and callbacks.
   static WebSocketEndpoint WithConfigAndCallbacks(websocket::WebSocketConfig config,
-                                                  websocket::WebSocketCallbacks callbacks) {
-    WebSocketEndpoint ep;
-    ep.config = config;
-    ep.factory = [cfg = config, cb = std::move(callbacks)](const HttpRequestView& /*request*/,
-                                                           std::string_view /*subprotocol*/) {
-      return std::make_unique<websocket::WebSocketHandler>(cfg, cb);
-    };
-    return ep;
-  }
+                                                  websocket::WebSocketCallbacks callbacks);
 
   /// Create an endpoint with subprotocols and callbacks.
   /// @param protocols  Subprotocols supported by this endpoint, in preference order
@@ -78,12 +66,7 @@ struct WebSocketEndpoint {
   template <std::ranges::input_range R = std::initializer_list<std::string_view>>
     requires std::convertible_to<std::ranges::range_reference_t<R>, std::string_view>
   static WebSocketEndpoint WithProtocolsAndCallbacks(R&& protocols, websocket::WebSocketCallbacks callbacks) {
-    WebSocketEndpoint ep;
-    ep.supportedProtocols.assign(protocols);
-    ep.factory = [cb = std::move(callbacks)](const HttpRequestView& /*request*/, std::string_view /*subprotocol*/) {
-      return std::make_unique<websocket::WebSocketHandler>(websocket::WebSocketConfig(), cb);
-    };
-    return ep;
+    return WithFullConfig({}, std::forward<R>(protocols), std::move(callbacks));
   }
 
   /// Create a fully configured endpoint.
@@ -94,13 +77,8 @@ struct WebSocketEndpoint {
     requires std::convertible_to<std::ranges::range_reference_t<R>, std::string_view>
   static WebSocketEndpoint WithFullConfig(websocket::WebSocketConfig config, R&& protocols,
                                           websocket::WebSocketCallbacks callbacks) {
-    WebSocketEndpoint ep;
-    ep.config = config;
-    ep.supportedProtocols.assign(protocols);
-    ep.factory = [cfg = config, cb = std::move(callbacks)](const HttpRequestView& /*request*/,
-                                                           std::string_view /*subprotocol*/) {
-      return std::make_unique<websocket::WebSocketHandler>(cfg, cb);
-    };
+    WebSocketEndpoint ep = WithConfigAndCallbacks(std::move(config), std::move(callbacks));
+    ep.supportedProtocols.assign(std::forward<R>(protocols));
     return ep;
   }
 };

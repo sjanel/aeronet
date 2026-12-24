@@ -58,6 +58,30 @@ constexpr uint8_t DeflateWindowBits(DeflateNegotiatedParams params, bool isServe
 
 constexpr std::string_view kSemicolonSpace = "; ";
 
+char* AppendParam(std::string_view name, char* pData) { return Append(name, AppendFixed<kSemicolonSpace>(pData)); }
+
+char* AppendWindowBitsValue(char* pData, uint8_t windowBits) {
+  *pData++ = '=';
+  return WriteUInt(pData, windowBits, ndigits(windowBits));
+}
+
+// Appends the extension with the parameters of an offer (DeflateConfig) or of a response (DeflateNegotiatedParams),
+// except client_max_window_bits: the default values are left out.
+template <class Params>
+char* AppendDeflateParams(const Params& params, char* pData) {
+  pData = AppendFixed<kPermessageDeflate>(pData);
+  if (params.serverNoContextTakeover) {
+    pData = AppendParam(kServerNoContextTakeover, pData);
+  }
+  if (params.clientNoContextTakeover) {
+    pData = AppendParam(kClientNoContextTakeover, pData);
+  }
+  if (params.serverMaxWindowBits < ZStreamRAII::kMaxWindowBits) {
+    pData = AppendWindowBitsValue(AppendParam(kServerMaxWindowBits, pData), params.serverMaxWindowBits);
+  }
+  return pData;
+}
+
 // Parses 'extension', the offer of a client (isOffer) or the response of a server. Returns empty parameters if it is
 // another extension, or if a parameter is unknown, repeated or has an invalid value (RFC 7692 §7).
 DeflateNegotiatedParams ParseDeflateParameters(std::string_view extension, const DeflateConfig& config, bool isOffer) {
@@ -162,64 +186,29 @@ std::size_t ComputeDeflateResponseSize(DeflateNegotiatedParams params, uint8_t n
   if (params.clientNoContextTakeover) {
     size += kSemicolonSpace.size() + kClientNoContextTakeover.size();
   }
-  if (params.serverMaxWindowBits < 15) {
+  if (params.serverMaxWindowBits < ZStreamRAII::kMaxWindowBits) {
     size += kSemicolonSpace.size() + kServerMaxWindowBits.size() + 1U + nDigitsServerMaxWindowBits;
   }
-  if (params.clientMaxWindowBits < 15) {
+  if (params.clientMaxWindowBits < ZStreamRAII::kMaxWindowBits) {
     size += kSemicolonSpace.size() + kClientMaxWindowBits.size() + 1U + nDigitsClientMaxWindowBits;
   }
   return size;
 }
 
 char* BuildDeflateResponse(DeflateNegotiatedParams params, char* pData) {
-  pData = AppendFixed<kPermessageDeflate>(pData);
-
-  if (params.serverNoContextTakeover) {
-    pData = AppendFixed<kSemicolonSpace>(pData);
-    pData = AppendFixed<kServerNoContextTakeover>(pData);
-  }
-  if (params.clientNoContextTakeover) {
-    pData = AppendFixed<kSemicolonSpace>(pData);
-    pData = AppendFixed<kClientNoContextTakeover>(pData);
-  }
-  if (params.serverMaxWindowBits < 15) {
-    pData = AppendFixed<kSemicolonSpace>(pData);
-    pData = AppendFixed<kServerMaxWindowBits>(pData);
-    *pData++ = '=';
-    pData = WriteUInt(pData, params.serverMaxWindowBits, ndigits(params.serverMaxWindowBits));
-  }
-  if (params.clientMaxWindowBits < 15) {
-    pData = AppendFixed<kSemicolonSpace>(pData);
-    pData = AppendFixed<kClientMaxWindowBits>(pData);
-    *pData++ = '=';
-    pData = WriteUInt(pData, params.clientMaxWindowBits, ndigits(params.clientMaxWindowBits));
+  pData = AppendDeflateParams(params, pData);
+  if (params.clientMaxWindowBits < ZStreamRAII::kMaxWindowBits) {
+    pData = AppendWindowBitsValue(AppendParam(kClientMaxWindowBits, pData), params.clientMaxWindowBits);
   }
   return pData;
 }
 
 char* BuildDeflateOffer(const DeflateConfig& config, char* pData) {
-  pData = AppendFixed<kPermessageDeflate>(pData);
-  if (config.serverNoContextTakeover) {
-    pData = AppendFixed<kSemicolonSpace>(pData);
-    pData = AppendFixed<kServerNoContextTakeover>(pData);
-  }
-  if (config.clientNoContextTakeover) {
-    pData = AppendFixed<kSemicolonSpace>(pData);
-    pData = AppendFixed<kClientNoContextTakeover>(pData);
-  }
-  if (config.serverMaxWindowBits < ZStreamRAII::kMaxWindowBits) {
-    pData = AppendFixed<kSemicolonSpace>(pData);
-    pData = AppendFixed<kServerMaxWindowBits>(pData);
-    *pData++ = '=';
-    pData = WriteUInt(pData, config.serverMaxWindowBits, ndigits(config.serverMaxWindowBits));
-  }
-  // Always offered: the server may then limit the window of the client, which it could not do otherwise (RFC 7692
-  // §7.1.2.2). A value tells the largest window the client will use.
-  pData = AppendFixed<kSemicolonSpace>(pData);
-  pData = AppendFixed<kClientMaxWindowBits>(pData);
+  // client_max_window_bits is always offered: the server may then limit the window of the client, which it could not do
+  // otherwise (RFC 7692 §7.1.2.2). A value tells the largest window the client will use.
+  pData = AppendParam(kClientMaxWindowBits, AppendDeflateParams(config, pData));
   if (config.clientMaxWindowBits < ZStreamRAII::kMaxWindowBits) {
-    *pData++ = '=';
-    pData = WriteUInt(pData, config.clientMaxWindowBits, ndigits(config.clientMaxWindowBits));
+    pData = AppendWindowBitsValue(pData, config.clientMaxWindowBits);
   }
   return pData;
 }

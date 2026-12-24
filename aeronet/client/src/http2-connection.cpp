@@ -19,7 +19,6 @@
 #include "aeronet/file-payload.hpp"
 #include "aeronet/file.hpp"
 #include "aeronet/hpack.hpp"
-#include "aeronet/http-client-codec.hpp"
 #include "aeronet/http-client-config.hpp"
 #include "aeronet/http-client-error.hpp"
 #include "aeronet/http-client.hpp"
@@ -281,9 +280,7 @@ class Http2ClientEngine : private EventSink {
       const TransportResult res = readInput(transport);
       if (res.bytesProcessed == 0) {
         // Nothing to read yet, or the end of the input (an error or a hang-up signaled by the wait).
-        return res.want == TransportHint::ReadReady || res.want == TransportHint::WriteReady
-                   ? HttpClientErrc::noError
-                   : HttpClientErrc::connectionClosed;
+        return aeronet::internal::WouldBlock(res.want) ? HttpClientErrc::noError : HttpClientErrc::connectionClosed;
       }
       if (const HttpClientErrc err = processBufferedInput(); err != HttpClientErrc::noError) {
         return err;
@@ -334,7 +331,7 @@ class Http2ClientEngine : private EventSink {
       if (res.bytesProcessed != 0) {
         return processBufferedInput();
       }
-      if (res.want != TransportHint::ReadReady && res.want != TransportHint::WriteReady) {
+      if (!aeronet::internal::WouldBlock(res.want)) {
         // 0 bytes, no want => orderly close before the exchange completed.
         return HttpClientErrc::connectionClosed;
       }
@@ -404,81 +401,37 @@ class Http2ClientEngine : private EventSink {
       setFailure(Failure::Malformed);
       return;
     }
-    bool finalHead = false;  // this block is the head of the final response (not an interim one, nor trailers)
-    if (!_finalHeadersSeen) {
-      // The head of a response (interim or final) has a :status, its only pseudo-header field (RFC 9113 §8.3.2).
-      if (decodedHeaders.pseudoHeadersMask != DecodedHeaders::PseudoHeaderBit(PseudoHeader::Status)) {
-        log::error("HTTP/2 client: response HEADERS on stream {} {}", streamId,
-                   decodedHeaders.hasPseudoHeader(PseudoHeader::Status) ? "with a request pseudo-header field"
-                                                                        : "without a :status");
-        setFailure(Failure::Malformed);
-        return;
-      }
-
-      const std::string_view statusValue = decodedHeaders.pseudoHeader(PseudoHeader::Status);
-      const auto pBeg = statusValue.data();
-      const auto pEnd = pBeg + statusValue.size();
-      if (pEnd - pBeg != http::StatusCodeLen) {
-        log::error("HTTP/2 client: response HEADERS on stream {} without a valid :status", streamId);
-        setFailure(Failure::Malformed);
-        return;
-      }
-
-      http::StatusCode statusCode;
-      const auto [pActualEnd, err] = std::from_chars(pBeg, pEnd, statusCode);
-      if (err != std::errc{} || pActualEnd != pEnd) {
-        log::error("HTTP/2 client: response HEADERS on stream {} without a valid :status", streamId);
-        setFailure(Failure::Malformed);
-        return;
-      }
-
-      // 1xx interim block: skip it and await the final response headers, which cannot follow an interim block ending
-      // the stream (RFC 9113 §8.1). HTTP/2 has no 101 (Switching Protocols) (RFC 9113 §8.6): it makes the response
-      // malformed, as for nghttp2, instead of being skipped as an interim response.
-      if (statusCode < 200) {
-        if (statusCode < 100 || statusCode == http::StatusCodeSwitchingProtocols || endStream) {
-          log::error("HTTP/2 client: invalid interim response {} on stream {}{}", statusValue, streamId,
-                     endStream ? " (it ends the stream)" : "");
-          setFailure(Failure::Malformed);
-        }
-        return;
-      }
-      _finalStatus = statusCode;
-      _finalHeadersSeen = true;
-      finalHead = true;
-      // A response that has no content (RFC 9110 §6.4.1) is counted against a length of zero: DATA holding content
-      // makes it malformed, as for nghttp2. Its content-length describes another response: it is not checked against
-      // the received DATA (RFC 9113 §8.1.1).
-      _bodyless = _headRequest || statusCode == http::StatusCodeNoContent || statusCode == http::StatusCodeNotModified;
-      if (_bodyless) {
-        _contentLength = 0;
-      }
-    } else if (!endStream || decodedHeaders.hasPseudoHeaders()) {
-      // A HEADERS block after the final head holds the trailers: it ends the stream, without pseudo-header fields
-      // (RFC 9113 §8.1).
-      log::error("HTTP/2 client: response trailers on stream {} {}", streamId,
-                 endStream ? "with a pseudo-header field" : "not ending the stream");
-      setFailure(Failure::Malformed);
+    if (_finalHeadersSeen) {
+      receiveTrailers(streamId, decodedHeaders, endStream);
       return;
     }
-
-    // Count the received bytes of this header block (pseudo-header fields included)
-    if (_receivedBytes + decodedHeaders.namesAndValuesSize > _maxResponseBytes) {
-      log::error("HTTP/2 client: response headers on stream {} exceed maxResponseBytes", streamId);
-      setFailure(Failure::TooBig);
+    const http::StatusCode statusCode = parseStatus(streamId, decodedHeaders);
+    if (statusCode == 0) {
       return;
     }
-    _receivedBytes += decodedHeaders.namesAndValuesSize;
-
-    if (!finalHead) {
-      // Trailers, which end the stream, are discarded as by the HTTP/1.1 response parser: a recipient must not merge
-      // them into the head (RFC 9110 §6.5.2), where a content-type or content-encoding trailer would replace the
-      // description of the body, and set-cookie or location ones would reach the cookie jar and the redirects.
-      endResponse(streamId);
+    // 1xx interim block: skip it and await the final response headers, which cannot follow an interim block ending
+    // the stream (RFC 9113 §8.1). HTTP/2 has no 101 (Switching Protocols) (RFC 9113 §8.6): it makes the response
+    // malformed, as for nghttp2, instead of being skipped as an interim response.
+    if (statusCode < 200) {
+      if (statusCode < 100 || statusCode == http::StatusCodeSwitchingProtocols || endStream) {
+        log::error("HTTP/2 client: invalid interim response {} on stream {}{}",
+                   decodedHeaders.pseudoHeader(PseudoHeader::Status), streamId,
+                   endStream ? " (it ends the stream)" : "");
+        setFailure(Failure::Malformed);
+      }
       return;
     }
+    _finalStatus = statusCode;
+    _finalHeadersSeen = true;
+    // A response that has no content (RFC 9110 §6.4.1) is counted against a length of zero: DATA holding content
+    // makes it malformed, as for nghttp2. Its content-length describes another response: it is not checked against
+    // the received DATA (RFC 9113 §8.1.1).
+    _bodyless = _headRequest || statusCode == http::StatusCodeNoContent || statusCode == http::StatusCodeNotModified;
+    if (_bodyless) {
+      _contentLength = 0;
+    }
 
-    if (!setHead(streamId, decodedHeaders, endStream)) {
+    if (!countFieldSection(streamId, decodedHeaders) || !setHead(streamId, decodedHeaders, endStream)) {
       return;
     }
     if (endStream) {
@@ -492,6 +445,57 @@ class Http2ClientEngine : private EventSink {
       }
     } else if (receivesInline(_contentLength)) {
       startInlineBody(_contentLength);
+    }
+  }
+
+  // The status code of the head of a response (interim or final), or 0, the exchange failing, if it is invalid.
+  [[nodiscard]] http::StatusCode parseStatus(uint32_t streamId, const DecodedHeaders& decodedHeaders) {
+    // The head of a response has a :status, its only pseudo-header field (RFC 9113 §8.3.2).
+    if (decodedHeaders.pseudoHeadersMask != DecodedHeaders::PseudoHeaderBit(PseudoHeader::Status)) {
+      log::error("HTTP/2 client: response HEADERS on stream {} {}", streamId,
+                 decodedHeaders.hasPseudoHeader(PseudoHeader::Status) ? "with a request pseudo-header field"
+                                                                      : "without a :status");
+      setFailure(Failure::Malformed);
+      return 0;
+    }
+    const std::string_view value = decodedHeaders.pseudoHeader(PseudoHeader::Status);
+    const char* const pBeg = value.data();
+    const char* const pEnd = pBeg + value.size();
+    http::StatusCode statusCode = 0;
+    const auto [ptr, err] = std::from_chars(pBeg, pEnd, statusCode);
+    if (err != std::errc{} || ptr != pEnd || value.size() != http::StatusCodeLen || statusCode == 0) {
+      log::error("HTTP/2 client: response HEADERS on stream {} without a valid :status", streamId);
+      setFailure(Failure::Malformed);
+      return 0;
+    }
+    return statusCode;
+  }
+
+  // Count the received bytes of a field section (pseudo-header fields included). Returns false, the exchange failing,
+  // beyond maxResponseBytes.
+  [[nodiscard]] bool countFieldSection(uint32_t streamId, const DecodedHeaders& decodedHeaders) {
+    if (_receivedBytes + decodedHeaders.namesAndValuesSize > _maxResponseBytes) {
+      log::error("HTTP/2 client: response headers on stream {} exceed maxResponseBytes", streamId);
+      setFailure(Failure::TooBig);
+      return false;
+    }
+    _receivedBytes += decodedHeaders.namesAndValuesSize;
+    return true;
+  }
+
+  // A HEADERS block after the final head holds the trailers: it ends the stream, without pseudo-header fields (RFC 9113
+  // §8.1). They are discarded as by the HTTP/1.1 response parser: a recipient must not merge them into the head (RFC
+  // 9110 §6.5.2), where a content-type or content-encoding trailer would replace the description of the body, and
+  // set-cookie or location ones would reach the cookie jar and the redirects.
+  void receiveTrailers(uint32_t streamId, const DecodedHeaders& decodedHeaders, bool endStream) {
+    if (!endStream || decodedHeaders.hasPseudoHeaders()) {
+      log::error("HTTP/2 client: response trailers on stream {} {}", streamId,
+                 endStream ? "with a pseudo-header field" : "not ending the stream");
+      setFailure(Failure::Malformed);
+      return;
+    }
+    if (countFieldSection(streamId, decodedHeaders)) {
+      endResponse(streamId);
     }
   }
 
@@ -1053,15 +1057,8 @@ HttpClientResult ClientConnection::exchangeForHttp2(HttpClient& client, Transpor
 
   BufferedBody body{.data = bodyBuf, .pOwner = &bodyBuf};
   if (config.decompression.enable && engine.codedBody()) {
-    HttpClientCodec& codec = client._codec;
-    const HttpClientErrc decodeErr = DecodeBufferedBody(
-        {
-            .pState = &codec.decompressionState,
-            .pConfig = &config.decompression,
-            .pOut = &codec.decompressOut,
-            .pTmp = &codec.decompressTmp,
-        },
-        resp, body);
+    const HttpClientErrc decodeErr =
+        DecodeBufferedBody(MakeDecodeContext(client._codec, config.decompression), resp, body);
     if (decodeErr != HttpClientErrc::noError) {
       return std::unexpected(decodeErr);
     }

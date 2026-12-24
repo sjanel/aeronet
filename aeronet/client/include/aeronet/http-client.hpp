@@ -16,6 +16,7 @@
 #include "aeronet/city-hash.hpp"
 #include "aeronet/client-connection.hpp"
 #include "aeronet/client-protocol.hpp"
+#include "aeronet/compiler-config.hpp"
 #include "aeronet/connection.hpp"
 #include "aeronet/cookie-jar.hpp"
 #include "aeronet/event-loop.hpp"
@@ -56,6 +57,7 @@ class WebSocketClient;
 
 namespace internal {
 class UpgradeHandshake;  // defined in upgrade-handshake.hpp (opening handshake of upgrade())
+struct CookieChain;      // defined in http-client.cpp (cookie rules of a redirect chain)
 }  // namespace internal
 
 #ifdef AERONET_ENABLE_HTTP2
@@ -126,6 +128,102 @@ struct PageRequestContext {
   bool crossOriginChain{};
 };
 
+namespace internal {
+
+// The data members of HttpClient that its default move operations transfer to the new client.
+struct HttpClientMembers {
+  // A live transport (plain or TLS) plus the socket it owns. A TLS connection is closed after a close_notify alert.
+  struct ActiveConnection {
+    ActiveConnection() = default;
+
+    ActiveConnection(const ActiveConnection&) = delete;
+    ActiveConnection(ActiveConnection&&) noexcept = default;
+    ActiveConnection& operator=(const ActiveConnection&) = delete;
+    ActiveConnection& operator=(ActiveConnection&&) = delete;
+
+    ~ActiveConnection();
+
+    void reset() noexcept;
+
+    using trivially_relocatable = std::bool_constant<amc::is_trivially_relocatable_v<internal::ClientConnection> &&
+                                                     amc::is_trivially_relocatable_v<Connection>>::type;
+
+    Transport transport;
+    SteadyClock::time_point idleSince;  // when this connection was returned to the idle pool
+    internal::ClientConnection proto;
+    // Wire-protocol engine for this connection (HTTP/1.1 or HTTP/2). Created lazily once the protocol is
+    // known (after ALPN), then pooled with the connection so a reused connection keeps its handler/state
+    // (for HTTP/2: negotiated settings, HPACK dynamic tables, stream ids).
+    Connection cnx;
+    ClientProtocol protocol{ClientProtocol::Http1_1};  // negotiated via ALPN (https) or assumed (http)
+    bool reused{false};                                // taken from the idle pool
+    // Of the server (see PageRequestContext::addressSpace): of its address, or of the host of the first request
+    // through a forward proxy.
+    AddressSpace addressSpace{AddressSpace::Loopback};
+  };
+
+  // A cached response plus the timestamp it was last refreshed (for TTL expiry).
+  struct CacheEntry {
+    HttpResponse response;
+    SteadyClock::time_point lastUpdated;
+  };
+
+  explicit HttpClientMembers(HttpClientConfig config);
+
+  HttpClientConfig _config;
+  EventLoop _loop;
+  // Single-fd registration cache for _loop: the fd currently watched (kInvalidHandle if none) and the
+  // interest it is watched for. Keeping only the actively-driven fd registered lets a keep-alive
+  // connection be reused across requests without re-adding / re-arming the loop on every request, while
+  // never leaving idle pooled fds registered (which, level-triggered, could spin the poll loop).
+  NativeHandle _loopFd{kInvalidHandle};
+  uint32_t _cachePruneCounter{0};  // amortizes the periodic sweep of expired cache entries
+  EventBmp _loopInterest{0};
+  uint16_t _proxyPort{0};                        // forward-proxy port (see _proxyHost)
+  uint64_t _jitterState{0x9E3779B97F4A7C15ULL};  // backoff jitter PRNG state (non-zero seed)
+  SteadyClock::time_point _nextIdleSweep;        // earliest time of the next automatic idle pool sweep
+
+  // Idle keep-alive connections keyed by origin ("scheme://host:port"); transparent string_view lookup.
+  HashMap<RawChars32, vector<ActiveConnection>, CityHash, std::equal_to<>> _idle;
+
+  // Built-in response cache keyed by request identity (method + url + headers + body); transparent string_view lookup.
+  // Empty / unused unless HttpClientConfig::cache is enabled.
+  HashMap<RawChars32, CacheEntry, CityHash, std::equal_to<>> _cache;
+
+  // reused buffer to build lookup keys without per-request allocation
+  RawChars32 _cacheKeyScratch;
+
+  // Cookies set by the responses, used when HttpClientConfig::cookies is enabled.
+  CookieJar _cookieJar;
+
+  // Scratch shared by two phases: first the outgoing request (HTTP/1.1 head, HTTP/2 header block or proxy CONNECT
+  // line), then the HTTP/1.1 chunked de-framing target (HTTP/2 only uses the first role), from the end of the write, or
+  // from a 2xx response received during it, the writer then moving what it still sends from here into its own buffer.
+  // Distinct from _responseBuffer, which de-framing reads from while writing here. When the body is
+  // complete, a suitably-sized scratch moves into the response and is replaced by one of equal capacity; an oversized
+  // one is kept and the body copied. See requestBuffer() / bodyBuffer().
+  RawChars _reqBodyScratch;
+
+  // HTTP/1.1 raw receive bytes or the HTTP/2 DATA accumulator. A suitably-sized HTTP/1.1 identity-body suffix or
+  // assembled HTTP/2 body rotates into the response with an equal-capacity replacement; oversized scratch stays
+  // reusable.
+  RawChars _responseBuffer;
+#ifdef AERONET_ENABLE_HTTP2
+  StringViewBuffer _outputFragmentsScratch;  // reused by HTTP/2 gather writes across flushes
+#endif
+  // Forward-proxy host, empty when no proxy is configured (parsed once from HttpClientConfig::proxyUrl at
+  // construction). Valid as long as HttpClientConfig does not change (the client owns the config copy), also once
+  // moved: it views the heap storage of the config strings, which moves with them.
+  std::string_view _proxyHost;
+  HttpClientCodec _codec;
+#ifdef AERONET_ENABLE_OPENSSL
+  HttpClientTlsContext _tls;
+#endif
+  tracing::TelemetryContext _telemetry;
+};
+
+}  // namespace internal
+
 // Synchronous HTTP/1.1 + HTTP/2 client built on aeronet's non-blocking transport + event-loop bricks.
 //
 // Highlights:
@@ -164,7 +262,7 @@ struct PageRequestContext {
 // Protocol handlers borrow HttpClient's event loop, reusable scratch buffers and codec directly from the
 // HttpClient handed to internal::ClientConnection::exchange (see performExchange). ClientConnection is a
 // friend so those resources stay private to HttpClient's public API.
-class HttpClient {
+class HttpClient : private internal::HttpClientMembers {
  public:
   // Create a HttpClient with default configuration.
   HttpClient();
@@ -433,36 +531,6 @@ class HttpClient {
  private:
   friend class HttpClientTest;
 
-  // A live transport (plain or TLS) plus the socket it owns. A TLS connection is closed after a close_notify alert.
-  struct ActiveConnection {
-    ActiveConnection() = default;
-
-    ActiveConnection(const ActiveConnection&) = delete;
-    ActiveConnection(ActiveConnection&&) noexcept = default;
-    ActiveConnection& operator=(const ActiveConnection&) = delete;
-    ActiveConnection& operator=(ActiveConnection&&) = delete;
-
-    ~ActiveConnection();
-
-    void reset() noexcept;
-
-    using trivially_relocatable = std::bool_constant<amc::is_trivially_relocatable_v<internal::ClientConnection> &&
-                                                     amc::is_trivially_relocatable_v<Connection>>::type;
-
-    Transport transport;
-    SteadyClock::time_point idleSince;  // when this connection was returned to the idle pool
-    internal::ClientConnection proto;
-    // Wire-protocol engine for this connection (HTTP/1.1 or HTTP/2). Created lazily once the protocol is
-    // known (after ALPN), then pooled with the connection so a reused connection keeps its handler/state
-    // (for HTTP/2: negotiated settings, HPACK dynamic tables, stream ids).
-    Connection cnx;
-    ClientProtocol protocol{ClientProtocol::Http1_1};  // negotiated via ALPN (https) or assumed (http)
-    bool reused{false};                                // taken from the idle pool
-    // Of the server (see PageRequestContext::addressSpace): of its address, or of the host of the first request
-    // through a forward proxy.
-    AddressSpace addressSpace{AddressSpace::Loopback};
-  };
-
   // Run a request, with its final response delivered to `sink` when not null (the cache is then bypassed). `pPage` is
   // the context of a request of requestUpdating(), which bypasses the cache too, null for the others.
   HttpClientResult requestProcess(HttpRequest&& req, ResponseBodySink* sink, const PageRequestContext* pPage = nullptr);
@@ -474,6 +542,19 @@ class HttpClient {
   HttpClientResult requestUncached(HttpRequest&& req, std::string_view* pCacheKey = nullptr,
                                    const PageRequestContext* pPage = nullptr);
 
+  // What a redirect response leads to.
+  enum class RedirectAction : uint8_t {
+    Follow,          // the request, rewritten for the redirect, is sent again
+    ReturnResponse,  // not followed: the response is the final one
+    InvalidUrl,      // the request fails
+  };
+
+  // Rewrite `req` for the redirect `resp` to `location`, and update the cookie rules of the chain. See
+  // requestUncached() for `pCacheKey` and `pPage`.
+  AERONET_NOINLINE RedirectAction applyRedirect(HttpRequest& req, const HttpResponse& resp, std::string_view location,
+                                                std::string_view* pCacheKey, const PageRequestContext* pPage,
+                                                internal::CookieChain& cookieChain);
+
   // Perform a single (non-redirect) exchange against an absolute URL, returning the HttpResponse or an
   // HttpClientErrc on transport failure. Redirect rewrites are already applied to `req` by requestUncached.
   // `redirectFollowed` tells whether a redirect response would be followed (so is never given to a sink).
@@ -482,6 +563,17 @@ class HttpClient {
   // to that of the server of its connection.
   HttpClientResult performExchange(HttpRequest& req, bool redirectFollowed, internal::CookieSiteContext siteContext,
                                    AddressSpace minAddressSpace, AddressSpace& serverAddressSpace);
+
+  // What an attempt of performExchange() tells about its retry, apart from its result.
+  struct AttemptOutcome {
+    bool reused{false};            // made on a pooled connection
+    bool unsent{false};            // nothing of the request was sent, or the server refused it without processing it
+    bool closedUnanswered{false};  // the server closed the connection without answering
+  };
+
+  // Send `req` once on `conn`, store the cookies of the response, and give the connection back to the pool or close it.
+  HttpClientResult executeAttempt(HttpRequest& req, ActiveConnection& conn, internal::CookieSiteContext siteContext,
+                                  AttemptOutcome& outcome);
 
   // --- Built-in response cache (see HttpClientConfig::cache) ---
   // Whether `req` is eligible for caching (cache enabled and its method is in cache.methods).
@@ -624,64 +716,14 @@ class HttpClient {
 
   void maybeCompressBody(HttpRequest& req);
 
-  // When adding a member, also move it in the move constructor and move assignment operator.
-  HttpClientConfig _config;
-  EventLoop _loop;
-  // Single-fd registration cache for _loop: the fd currently watched (kInvalidHandle if none) and the
-  // interest it is watched for. Keeping only the actively-driven fd registered lets a keep-alive
-  // connection be reused across requests without re-adding / re-arming the loop on every request, while
-  // never leaving idle pooled fds registered (which, level-triggered, could spin the poll loop).
-  NativeHandle _loopFd{kInvalidHandle};
-  uint32_t _cachePruneCounter{0};  // amortizes the periodic sweep of expired cache entries
-  EventBmp _loopInterest{0};
-  uint16_t _proxyPort{0};                        // forward-proxy port (see _proxyHost)
-  uint64_t _jitterState{0x9E3779B97F4A7C15ULL};  // backoff jitter PRNG state (non-zero seed)
-  SteadyClock::time_point _nextIdleSweep;        // earliest time of the next automatic idle pool sweep
+  // Make the compression state use the configuration of this client, once moved.
+  void bindCompressionConfig() noexcept {
+    _codec.compressionState.pCompressionConfig = &_config.requestCompression.codec;
+  }
 
-  // Idle keep-alive connections keyed by origin ("scheme://host:port"); transparent string_view lookup.
-  HashMap<RawChars32, vector<ActiveConnection>, CityHash, std::equal_to<>> _idle;
-
-  // A cached response plus the timestamp it was last refreshed (for TTL expiry).
-  struct CacheEntry {
-    HttpResponse response;
-    SteadyClock::time_point lastUpdated;
-  };
-
-  // Built-in response cache keyed by request identity (method + url + headers + body); transparent string_view lookup.
-  // Empty / unused unless HttpClientConfig::cache is enabled.
-  HashMap<RawChars32, CacheEntry, CityHash, std::equal_to<>> _cache;
-
-  // reused buffer to build lookup keys without per-request allocation
-  RawChars32 _cacheKeyScratch;
-
-  // Cookies set by the responses, used when HttpClientConfig::cookies is enabled.
-  CookieJar _cookieJar;
-
-  // Scratch shared by two phases: first the outgoing request (HTTP/1.1 head, HTTP/2 header block or proxy CONNECT
-  // line), then the HTTP/1.1 chunked de-framing target (HTTP/2 only uses the first role), from the end of the write, or
-  // from a 2xx response received during it, the writer then moving what it still sends from here into its own buffer.
-  // Distinct from _responseBuffer, which de-framing reads from while writing here. When the body is
-  // complete, a suitably-sized scratch moves into the response and is replaced by one of equal capacity; an oversized
-  // one is kept and the body copied. See requestBuffer() / bodyBuffer().
-  RawChars _reqBodyScratch;
-
-  // HTTP/1.1 raw receive bytes or the HTTP/2 DATA accumulator. A suitably-sized HTTP/1.1 identity-body suffix or
-  // assembled HTTP/2 body rotates into the response with an equal-capacity replacement; oversized scratch stays
-  // reusable.
-  RawChars _responseBuffer;
   // Delivery of the final response to the ResponseBodySink of the current request (inactive for regular requests).
+  // Not moved with the client: it only holds state during a request.
   internal::ResponseStreamer _streamer;
-#ifdef AERONET_ENABLE_HTTP2
-  StringViewBuffer _outputFragmentsScratch;  // reused by HTTP/2 gather writes across flushes
-#endif
-  // Forward-proxy host, empty when no proxy is configured (parsed once from HttpClientConfig::proxyUrl at
-  // construction). Valid as long as HttpClientConfig does not change (the client owns the config copy)
-  std::string_view _proxyHost;
-  internal::HttpClientCodec _codec;
-#ifdef AERONET_ENABLE_OPENSSL
-  internal::HttpClientTlsContext _tls;
-#endif
-  tracing::TelemetryContext _telemetry;
 };
 
 }  // namespace aeronet

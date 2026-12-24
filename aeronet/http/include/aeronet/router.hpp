@@ -269,9 +269,12 @@ class Router {
 #endif
     };
 
-    RoutingResult(Handler handler, HandlerKind handlerKind, RedirectSlashMode redirectSlashMode, bool methodNotAllowed,
-                  const PathHandlerEntry* pPathEntry, const PathEntryConfig* pPathConfig,
-                  std::span<const PathParamCapture> pathParams, const CorsPolicy* pCorsPolicy) noexcept;
+    // A path without handlers, redirected unless redirectSlashMode is None.
+    explicit RoutingResult(RedirectSlashMode redirectSlashMode) noexcept : _redirectSlashMode(redirectSlashMode) {}
+
+    RoutingResult(Handler handler, HandlerKind handlerKind, bool methodNotAllowed, const PathHandlerEntry* pPathEntry,
+                  const PathEntryConfig* pPathConfig, std::span<const PathParamCapture> pathParams,
+                  const CorsPolicy* pCorsPolicy) noexcept;
 
     static constexpr PathEntryConfig kDefaultPathConfig{};
 
@@ -365,8 +368,15 @@ class Router {
   struct Route {
     ConcatenatedStrings32 paramNames;
     bool hasWildcard{false};
-    bool hasNoSlashRegistered{false};
-    bool hasWithSlashRegistered{false};
+  };
+
+  // The trailing slash variants (without, with) under which a route is registered.
+  struct SlashVariants {
+    void add(bool withSlash) noexcept { registered[static_cast<uint8_t>(withSlash)] = true; }
+
+    [[nodiscard]] bool has(bool withSlash) const noexcept { return registered[static_cast<uint8_t>(withSlash)]; }
+
+    bool registered[2]{};
   };
 
   // A pattern being registered. The constraints refer to its text: the radix nodes keep their own copies.
@@ -386,8 +396,7 @@ class Router {
 
   struct LiteralRouteEntry {
     PathHandlerEntry handlers;
-    bool hasNoSlashRegistered{false};
-    bool hasWithSlashRegistered{false};
+    SlashVariants slashVariants;
   };
 
   using LiteralRouteEntries = vector<LiteralRouteEntry>;
@@ -397,6 +406,9 @@ class Router {
   struct RadixNode {
     // Increment child priority and reorder if needed, returns new position
     std::size_t incrementChildPrio(std::size_t pos);
+
+    // The static child whose path starts remainingPath (not empty), null if none
+    [[nodiscard]] const RadixNode* findStaticChild(std::string_view remainingPath) const noexcept;
 
     // The path fragment stored at this node (common prefix or param name)
     std::string_view path;
@@ -421,13 +433,16 @@ class Router {
     // True if this node has a param/wildcard child (for quick check during lookup)
     bool hasWildChild{false};
 
+    // Variants of the route of this node, whose handlers are the same
+    SlashVariants slashVariants;
+
     // Pattern info for param nodes (the parts within a segment like "prefix{id}suffix")
     vector<SegmentPart> paramParts;
 
     // Constraints for each parameter part in this segment (empty = unconstrained). Only for param nodes.
     vector<RouteConstraint> segmentConstraints;
 
-    // Handlers registered at this node (single entry, slash variants tracked in CompiledRoute)
+    // Handlers registered at this node
     PathHandlerEntry handlers;
   };
 
@@ -475,6 +490,11 @@ class Router {
   // Insert a child node at the appropriate position based on priority
   RadixNode* insertChild(RadixNode& node, std::string_view path, std::span<const RouteConstraint> constraints);
 
+  // Insert the child of parent holding a segment with parameters, whose constraints are removed from the front of
+  // constraints
+  RadixNode& insertParamNode(RadixNode& parent, std::string_view segment,
+                             std::span<const RouteConstraint>& constraints);
+
   // Match a parameter pattern against a path segment, applying per-param constraints.
   bool matchParamParts(std::span<const SegmentPart> parts, std::string_view segment,
                        std::span<const RouteConstraint> constraints);
@@ -485,11 +505,16 @@ class Router {
   // Match the path after pNode, trying its children from the most to the least specific.
   const RadixNode* matchChildren(const RadixNode* pNode, std::string_view path, bool allowCatchAll);
 
-  const PathHandlerEntry* computePathHandlerEntry(const RadixNode& matchedNode, bool pathHasTrailingSlash,
-                                                  RoutingResult::RedirectSlashMode& redirectSlashMode) const;
+  // The route without parameters of a path, without its trailing slash unless the policy is Strict, null if none
+  [[nodiscard]] const LiteralRouteEntry* findLiteral(std::string_view path) const;
+
+  // The handlers of a matched route for the slash variant of the path. Null if it has none, or if only the other
+  // variant is registered with the Redirect policy, which sets redirectSlashMode.
+  const PathHandlerEntry* resolveSlashVariant(const PathHandlerEntry& handlers, SlashVariants registered,
+                                              bool pathHasTrailingSlash,
+                                              RoutingResult::RedirectSlashMode& redirectSlashMode) const;
 
   [[nodiscard]] RoutingResult makeMatchedResult(http::Method method, const PathHandlerEntry& entry,
-                                                RoutingResult::RedirectSlashMode redirectSlashMode,
                                                 std::span<const PathParamCapture> pathParams = {}) const;
 
   [[nodiscard]] RoutingResult makeDefaultResult() const;

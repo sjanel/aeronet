@@ -450,6 +450,7 @@ class LoopbackHttp2Transport final : public TransportBackend<LoopbackHttp2Transp
     InvalidStatus2,
     InvalidStatus3,
     InvalidStatus4,
+    InvalidStatus5,
     InterimEndingTheStream,
     SwitchingProtocolsThenOk,
     InterimThenOk,
@@ -551,6 +552,13 @@ class LoopbackHttp2Transport final : public TransportBackend<LoopbackHttp2Transp
       case ResponseMode::InvalidStatus4: {
         RawChars headers;
         headers.append(":status: 1000\r\n");
+        EXPECT_EQ(_server.sendHeaders(streamId, http::StatusCode{}, HeadersView(headers), true),
+                  http2::ErrorCode::NoError);
+        break;
+      }
+      case ResponseMode::InvalidStatus5: {
+        RawChars headers;
+        headers.append(":status: 000\r\n");
         EXPECT_EQ(_server.sendHeaders(streamId, http::StatusCode{}, HeadersView(headers), true),
                   http2::ErrorCode::NoError);
         break;
@@ -1415,6 +1423,7 @@ TEST(HttpClientHttp2TransportTest, MissingAndInvalidStatusAreMalformedResponses)
            LoopbackHttp2Transport::ResponseMode::InvalidStatus2,
            LoopbackHttp2Transport::ResponseMode::InvalidStatus3,
            LoopbackHttp2Transport::ResponseMode::InvalidStatus4,
+           LoopbackHttp2Transport::ResponseMode::InvalidStatus5,
            LoopbackHttp2Transport::ResponseMode::InterimEndingTheStream,
            LoopbackHttp2Transport::ResponseMode::SwitchingProtocolsThenOk,
        }) {
@@ -1505,6 +1514,30 @@ TEST(HttpClientHttp2TransportTest, PseudoHeaderFieldsAndOpenTrailersAreMalformed
     EXPECT_TRUE(connection.keepAlive()) << testCase.field.name;  // the malformed response only concerns its stream
     EXPECT_EQ(transport.written().ends_with(protocolErrorResetView), !testCase.trailersEndStream)
         << testCase.field.name;
+  }
+}
+
+// The trailers count against maxResponseBytes, like the head.
+TEST(HttpClientHttp2TransportTest, TrailersBeyondMaxResponseBytesAreTooLarge) {
+  HttpClientConfig config;
+  config.withHttpVersion(HttpVersionMode::Http2);
+  config.maxResponseBytes = 200;
+  HttpClient client(config);
+  HttpRequest req = MakeFinalizedHttp2Request(client);
+  const std::string largeValue(config.maxResponseBytes, 'x');
+
+  for (const std::string_view value : {std::string_view{"abc"}, std::string_view{largeValue}}) {
+    ScriptedHttp2Transport transport("x-checksum", value, /*inTrailers=*/true, /*trailersEndStream=*/true);
+    internal::ClientConnection connection(config);
+    bool requestSent = false;
+    const auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+    if (value.size() < config.maxResponseBytes) {
+      EXPECT_TRUE(result);
+    } else {
+      ASSERT_FALSE(result);
+      EXPECT_EQ(result.error(), HttpClientErrc::responseTooLarge);
+    }
+    EXPECT_TRUE(connection.keepAlive());
   }
 }
 

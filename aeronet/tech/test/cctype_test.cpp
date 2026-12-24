@@ -31,6 +31,15 @@ TEST(Cctype, IsLowerBasic) {
   EXPECT_FALSE(islower('-'));
 }
 
+TEST(Cctype, IsAlnumBasic) {
+  for (const char ch : {'0', '9', 'a', 'z', 'A', 'Z'}) {
+    EXPECT_TRUE(isalnum(ch)) << ch;
+  }
+  for (const char ch : {'/', ':', '@', '[', '`', '{', '_', ' ', '\0', '\xE9'}) {
+    EXPECT_FALSE(isalnum(ch)) << ch;
+  }
+}
+
 TEST(Cctype, IsSpaceBasic) {
   EXPECT_TRUE(isspace(' '));
   EXPECT_TRUE(isspace('\t'));

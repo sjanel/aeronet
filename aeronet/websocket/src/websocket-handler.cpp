@@ -353,21 +353,13 @@ ProtocolProcessResult WebSocketHandler::handleControlFrame(const FrameHeader& he
       // The input is not processed anymore (the loop of processInput() stops here).
       assert(_closeState == CloseState::Open || _closeState == CloseState::CloseSent);
       _end = End::Reported;
-      if (_closeState == CloseState::Open) {
-        // Peer initiated close - respond with Close. Both Close frames are then exchanged: a server closes the TCP
-        // connection right after sending its response, so that it holds the TIME_WAIT state and not the client
-        // (RFC 6455 section 7.1.1).
-        _closeState = CloseState::CloseReceived;
-        _closeCode = closeInfo.code;
-        sendClose(closeInfo.code, closeInfo.reason);
-        _closeState = CloseState::Closed;
-        result.action =
-            _config.isServerSide ? ProtocolProcessResult::Action::Close : ProtocolProcessResult::Action::ResponseReady;
-      } else {
-        // We initiated, peer responded - handshake complete
-        _closeState = CloseState::Closed;
-        result.action = ProtocolProcessResult::Action::Close;
-      }
+      // The Close frame of the peer is answered, unless it answers ours. Both are then exchanged: a server closes the
+      // TCP connection right after sending its response, so that it holds the TIME_WAIT state and not the client (RFC
+      // 6455 section 7.1.1).
+      const bool answered = sendClose(closeInfo.code, closeInfo.reason);
+      _closeState = CloseState::Closed;
+      result.action = answered && !_config.isServerSide ? ProtocolProcessResult::Action::ResponseReady
+                                                        : ProtocolProcessResult::Action::Close;
 
       if (_callbacks.onClose) {
         _callbacks.onClose(closeInfo.code, closeInfo.reason);
@@ -649,7 +641,7 @@ ProtocolProcessResult WebSocketHandler::failConnection(CloseCode code, std::stri
 }
 
 bool WebSocketHandler::sendClose(CloseCode code, std::string_view reason) {
-  if (_closeState == CloseState::CloseSent || _closeState == CloseState::Closed) {
+  if (_closeState != CloseState::Open) {
     return false;
   }
 
@@ -658,12 +650,9 @@ bool WebSocketHandler::sendClose(CloseCode code, std::string_view reason) {
   const MaskingKey mask = shouldMask ? nextMaskingKey() : MaskingKey{};
   BuildCloseFrame(_outputBuffer, code, reason, shouldMask, mask);
 
-  if (_closeState == CloseState::Open) {
-    _closeState = CloseState::CloseSent;
-  }
+  _closeState = CloseState::CloseSent;
   // Also when it answers the Close frame of the peer: closeTimeout bounds its write too.
   _closeInitiatedAt = std::chrono::steady_clock::now();
-  _closeCode = code;
 
   return true;
 }

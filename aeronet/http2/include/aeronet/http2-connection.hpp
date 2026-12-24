@@ -505,6 +505,11 @@ class Http2Connection {
   ProcessResult processFrame(FrameHeader header, std::span<const std::byte> payload);
 
   ProcessResult handleDataFrame(FrameHeader header, std::span<const std::byte> payload);
+
+  /// Outcome of a DATA frame that its stream (null when unknown) cannot receive, giving back the connection-level
+  /// credit that it consumed.
+  AERONET_NOINLINE ProcessResult discardDataFrame(uint32_t streamId, const Http2Stream* pStream);
+
   ProcessResult handleHeadersFrame(FrameHeader header, std::span<const std::byte> payload);
   ProcessResult handlePriorityFrame(FrameHeader header, std::span<const std::byte> payload);
   ProcessResult handleRstStreamFrame(FrameHeader header, std::span<const std::byte> payload);

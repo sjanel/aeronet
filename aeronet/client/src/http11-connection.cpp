@@ -11,7 +11,6 @@
 #include "aeronet/event.hpp"
 #include "aeronet/file-payload.hpp"
 #include "aeronet/file.hpp"
-#include "aeronet/http-client-codec.hpp"
 #include "aeronet/http-client-config.hpp"
 #include "aeronet/http-client-error.hpp"
 #include "aeronet/http-client.hpp"
@@ -33,6 +32,7 @@
 #include "aeronet/timedef.hpp"
 #include "aeronet/transport-result.hpp"
 #include "aeronet/transport.hpp"
+#include "buffered-body.hpp"
 #include "http1-response-parser.hpp"
 #include "request-head-lines.hpp"
 #include "transport-io.hpp"
@@ -95,16 +95,9 @@ class ClientConnection::Http11ResponseReader {
   Http11ResponseReader(HttpClient& client, Transport& transport, const HttpRequest& req, HttpResponse& resp) noexcept
       : _client(client), _transport(transport), _resp(resp), _parser(client.bodyBuffer()) {
     _parser.reset(req.method() == http::Method::HEAD, client._streamer.active());
-    if (client.config().decompression.enable) {
-      // Decode Content-Encoding'd response bodies in place at install time (straight from the receive
-      // buffer / de-framed chunk buffer, no intermediate copy of the compressed bytes).
-      _parser.setDecodeContext({
-          .pState = &client._codec.decompressionState,
-          .pConfig = &client.config().decompression,
-          .pOut = &client._codec.decompressOut,
-          .pTmp = &client._codec.decompressTmp,
-      });
-    }
+    // Content-Encoding'd response bodies are decoded in place at install time (straight from the receive buffer /
+    // de-framed chunk buffer, no intermediate copy of the compressed bytes).
+    _parser.setDecodeContext(MakeDecodeContext(client._codec, client.config().decompression));
   }
 
   // Read the next response bytes at the end of the receive buffer.
@@ -492,7 +485,6 @@ HttpClientResult ClientConnection::exchangeForHttp11(HttpClient& client, Transpo
                                                      HttpRequest& req, SteadyClock::time_point ioDeadline,
                                                      bool& requestSent) {
   using Status = Http1ResponseParser::Status;
-  const HttpClientConfig& config = client.config();
   _keepAlive = false;  // until the response is complete: a failed exchange never leaves the connection reusable
   _unanswered = Unanswered::No;
   RawChars& responseBuffer = client.responseBuffer();
@@ -542,17 +534,17 @@ HttpClientResult ClientConnection::exchangeForHttp11(HttpClient& client, Transpo
   for (bool read = responseBuffer.empty() && inputEnd == InputEnd::None; st == Status::NeedMore; read = true) {
     if (read) {
       const TransportResult transportRes = reader.read();
-      if (transportRes.bytesProcessed == 0) {
-        if (transportRes.want == TransportHint::ReadReady || transportRes.want == TransportHint::WriteReady) {
-          if (writer.writeFailed()) {
-            // No complete response came before the failure of the write, nor will on a broken connection.
-            return closedFailure(HttpClientErrc::writeError);
-          }
-          if (!client.waitExchangeIo(fd, InterestFor(transportRes.want), ioDeadline)) {
-            return std::unexpected(HttpClientErrc::timeout);
-          }
-          continue;
+      if (transportRes.bytesProcessed == 0 && WouldBlock(transportRes.want)) {
+        if (writer.writeFailed()) {
+          // No complete response came before the failure of the write, nor will on a broken connection.
+          return closedFailure(HttpClientErrc::writeError);
         }
+        if (!client.waitExchangeIo(fd, InterestFor(transportRes.want), ioDeadline)) {
+          return std::unexpected(HttpClientErrc::timeout);
+        }
+        continue;
+      }
+      if (transportRes.bytesProcessed == 0) {
         inputEnd = InputEndOf(transportRes.want);
       }
     }
@@ -564,23 +556,15 @@ HttpClientResult ClientConnection::exchangeForHttp11(HttpClient& client, Transpo
       st = Status::Truncated;
     }
   }
-  switch (st) {
-    case Status::Truncated:
-      return closedFailure(writer.writeFailed() ? HttpClientErrc::writeError : HttpClientErrc::connectionClosed);
-    case Status::Complete:
-      break;
-    case Status::TooLarge:
-      log::error("HTTP/1.1 client: response of {} exceeds maxResponseBytes ({}) or the decompression limits",
-                 req.originKey(), config.maxResponseBytes);
-      return std::unexpected(HttpClientErrc::responseTooLarge);
-    default:
-      // HeadComplete and BodyPiece are consumed by the reader.
-      assert(st == Status::Error);
-      if (reader.sinkError() != HttpClientErrc::noError) {
-        return std::unexpected(reader.sinkError());
-      }
-      log::error("HTTP/1.1 client: malformed response from {}", req.originKey());
-      return std::unexpected(HttpClientErrc::malformedResponse);
+  if (st == Status::Truncated) {
+    return closedFailure(writer.writeFailed() ? HttpClientErrc::writeError : HttpClientErrc::connectionClosed);
+  }
+  if (st != Status::Complete) {
+    // HeadComplete and BodyPiece are consumed by the reader.
+    return std::unexpected(
+        reader.sinkError() == HttpClientErrc::noError
+            ? Http1ResponseParser::LogFailure(st, "HTTP/1.1 client", req.originKey(), client.config().maxResponseBytes)
+            : reader.sinkError());
   }
   if (parser.streaming()) {
     if (!streamer.finish(resp)) {

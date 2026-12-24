@@ -5,6 +5,7 @@
 #include <span>
 #include <string_view>
 
+#include "aeronet/http-client-error.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/raw-chars.hpp"
@@ -69,6 +70,11 @@ class Http1ResponseParser {
   // RawChars overload that permits a completed identity body occupying the initialized suffix of `buffer` to
   // transfer that allocation into the response. The buffer receives an equal-capacity empty replacement.
   Status parse(RawChars& buffer, bool eof, HttpResponse& resp, std::size_t maxResponseBytes);
+
+  // Log why parse() ended with `status` (Truncated, TooLarge or Error) for the response of `origin`, `client` being
+  // what reads it, and return the error of the request.
+  static HttpClientErrc LogFailure(Status status, std::string_view client, std::string_view origin,
+                                   std::size_t maxResponseBytes);
 
   // Whether the parsed response permits connection reuse: keep-alive, bounded framing, and no byte received after its
   // end (RFC 9112 §6.3).

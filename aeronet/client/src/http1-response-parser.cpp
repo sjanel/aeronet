@@ -19,6 +19,7 @@
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/http-version.hpp"
 #include "aeronet/internal/http-response-access.hpp"
+#include "aeronet/log.hpp"
 #include "aeronet/lower-ascii-key.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/search-crlf.hpp"
@@ -575,6 +576,23 @@ Http1ResponseParser::EarlyResponse Http1ResponseParser::PeekEarlyResponse(std::s
     received.remove_prefix(headEnd + http::DoubleCRLF.size());
   }
   return early;
+}
+
+HttpClientErrc Http1ResponseParser::LogFailure(Status status, std::string_view client, std::string_view origin,
+                                               std::size_t maxResponseBytes) {
+  switch (status) {
+    case Status::Truncated:
+      log::error("{}: {} closed the connection before the end of the response", client, origin);
+      return HttpClientErrc::connectionClosed;
+    case Status::TooLarge:
+      log::error("{}: response of {} exceeds maxResponseBytes ({}) or the decompression limits", client, origin,
+                 maxResponseBytes);
+      return HttpClientErrc::responseTooLarge;
+    default:
+      assert(status == Status::Error);
+      log::error("{}: malformed response from {}", client, origin);
+      return HttpClientErrc::malformedResponse;
+  }
 }
 
 }  // namespace aeronet

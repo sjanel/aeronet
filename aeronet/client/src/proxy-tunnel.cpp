@@ -10,7 +10,10 @@
 #include "aeronet/memory-utils-sv.hpp"
 #include "aeronet/ndigits.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/transport-result.hpp"
+#include "aeronet/transport.hpp"
 #include "status-line.hpp"
+#include "transport-io.hpp"
 
 namespace aeronet::internal {
 
@@ -70,6 +73,27 @@ ProxyTunnelResponse CheckProxyTunnelResponse(std::string_view received) noexcept
       return {ProxyTunnelStatus::Open, headEnd};
     }
     return {ProxyTunnelStatus::Refused, 0};
+  }
+}
+
+ProxyTunnelResponse ReadProxyTunnelResponse(Transport& transport, RawChars& received) {
+  static constexpr std::size_t kReadChunk = 512;  // the response of a proxy is a few hundred bytes
+
+  for (;;) {
+    ProxyTunnelResponse response = CheckProxyTunnelResponse(received);
+    if (response.status != ProxyTunnelStatus::Incomplete) {
+      return response;
+    }
+    const TransportResult res = ReadAppend(transport, received, kReadChunk);
+    if (res.bytesProcessed != 0) {
+      continue;
+    }
+    if (WouldBlock(res.want)) {
+      response.want = res.want;
+    } else {
+      response.status = ProxyTunnelStatus::Refused;  // closed before the end of the response
+    }
+    return response;
   }
 }
 

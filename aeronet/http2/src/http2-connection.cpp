@@ -1223,9 +1223,8 @@ void Http2Connection::sendWindowUpdate(uint32_t streamId, uint32_t increment) {
   } else {
     Http2Stream* pStream = getStream(streamId);
     if (pStream != nullptr) {
-      // increaseRecvWindow now returns ErrorCode; on the send side (our own
-      // WINDOW_UPDATE) an overflow should not happen, but clamp defensively.
-      (void)pStream->increaseRecvWindow(increment);
+      // Beyond 2^31-1, the window is left as is: replenishStreamRecvWindow() never goes beyond the initial window size.
+      static_cast<void>(pStream->increaseRecvWindow(increment));
     }
   }
 }
@@ -1381,31 +1380,11 @@ Http2Connection::ProcessResult Http2Connection::handleDataFrame(FrameHeader head
   _connectionRecvWindow -= payloadSize;
 
   Http2Stream* pStream = _streams.find(streamId);
-  if (pStream == nullptr) {
-    // RFC 9113 §5.1: DATA on an idle stream is a connection error.
-    if (isIdleStream(streamId)) [[unlikely]] {
-      return connectionError(ErrorCode::ProtocolError, ErrorMsg::DATAOnIdleStream);
-    }
-    // Stream may have been reset. The discarded frame still consumed connection-level credit.
-    replenishConnectionRecvWindow();
-    return ProcessResult{ProcessResult::Action::Continue};
+  if (pStream == nullptr || !pStream->canReceive() || !pStream->consumeRecvWindow(static_cast<uint32_t>(payloadSize)))
+      [[unlikely]] {
+    return discardDataFrame(streamId, pStream);
   }
-
   Http2Stream& stream = *pStream;
-  if (!stream.canReceive()) {
-    replenishConnectionRecvWindow();
-    if (stream.isClosed()) {
-      // Sent before the peer received our RST_STREAM, or after the stream closed: ignored, no frame other than PRIORITY
-      // being sent on a closed stream (RFC 9113 §5.1).
-      return ProcessResult{ProcessResult::Action::Continue};
-    }
-    return streamError(streamId, ErrorCode::StreamClosed, ErrorMsg::DATAOnClosedStream);
-  }
-
-  if (!stream.consumeRecvWindow(static_cast<uint32_t>(payloadSize))) {
-    replenishConnectionRecvWindow();  // The discarded frame still consumed connection-level credit.
-    return streamError(streamId, ErrorCode::FlowControlError, ErrorMsg::StreamFlowControlExceeded);
-  }
 
   // canReceive() above already ensures the stream is Open or HalfClosedLocal,
   // which are exactly the states onRecvData() handles — so this cannot fail.
@@ -1436,6 +1415,22 @@ Http2Connection::ProcessResult Http2Connection::handleDataFrame(FrameHeader head
   }
 
   return ProcessResult{ProcessResult::Action::Continue};
+}
+
+Http2Connection::ProcessResult Http2Connection::discardDataFrame(uint32_t streamId, const Http2Stream* pStream) {
+  // RFC 9113 §5.1: DATA on an idle stream is a connection error.
+  if (pStream == nullptr && isIdleStream(streamId)) {
+    return connectionError(ErrorCode::ProtocolError, ErrorMsg::DATAOnIdleStream);
+  }
+  // The discarded frame still consumed connection-level credit.
+  replenishConnectionRecvWindow();
+  if (pStream == nullptr || pStream->isClosed()) {
+    // Sent before the peer received our RST_STREAM, or after the stream closed: ignored, no frame other than PRIORITY
+    // being sent on a closed stream (RFC 9113 §5.1).
+    return ProcessResult{ProcessResult::Action::Continue};
+  }
+  return pStream->canReceive() ? streamError(streamId, ErrorCode::FlowControlError, ErrorMsg::StreamFlowControlExceeded)
+                               : streamError(streamId, ErrorCode::StreamClosed, ErrorMsg::DATAOnClosedStream);
 }
 
 void Http2Connection::replenishConnectionRecvWindow() {
