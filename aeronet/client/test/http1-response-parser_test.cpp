@@ -65,12 +65,30 @@ Http1ResponseParser::Status ParseByteByByte(std::string_view raw, std::size_t ma
   return Http1ResponseParser::Status::NeedMore;
 }
 
+// Same in the receive buffer of a client, which the parsed chunks leave.
+Http1ResponseParser::Status ParseByteByByteInReceiveBuffer(std::string_view raw, std::size_t maxBytes) {
+  RawChars bodyBuf;
+  RawChars received;
+  Http1ResponseParser parser(bodyBuf);
+  parser.reset(false);
+  HttpResponse resp;
+  for (const char ch : raw) {
+    received.push_back(ch);
+    const Http1ResponseParser::Status status = parser.parse(received, /*eof=*/false, resp, maxBytes);
+    if (status != Http1ResponseParser::Status::NeedMore) {
+      return status;
+    }
+  }
+  return Http1ResponseParser::Status::NeedMore;
+}
+
 // Expects the status of the chunked response whose chunks are 'chunks', received whole and byte by byte.
 void ExpectChunkedStatus(std::string_view chunks, std::size_t maxBytes, Http1ResponseParser::Status expected) {
   const std::string raw = std::string("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n").append(chunks);
   HttpResponse resp;
   EXPECT_EQ(parseAll(raw, resp, false, false, maxBytes), expected) << chunks;
   EXPECT_EQ(ParseByteByByte(raw, maxBytes), expected) << chunks;
+  EXPECT_EQ(ParseByteByByteInReceiveBuffer(raw, maxBytes), expected) << chunks;
 }
 
 }  // namespace
@@ -730,6 +748,26 @@ TEST(ResponseParserTest, LengthBodyExceedsMaxIsTooLarge) {
   EXPECT_EQ(st, Http1ResponseParser::Status::TooLarge);
 }
 
+// Known from the head: the status does not wait for the body, unless it is streamed.
+TEST(ResponseParserTest, AnnouncedLengthAboveMaxIsTooLargeAtOnce) {
+  static constexpr std::size_t kMaxBytes = 100;
+  using enum Http1ResponseParser::Status;
+  HttpResponse resp;
+  EXPECT_EQ(parseAll("HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n", resp, false, false, kMaxBytes), NeedMore);
+  EXPECT_EQ(parseAll("HTTP/1.1 200 OK\r\ncontent-length: 101\r\n\r\n", resp, false, false, kMaxBytes), TooLarge);
+  const std::string largest =
+      "HTTP/1.1 200 OK\r\ncontent-length: " + std::to_string(std::numeric_limits<std::size_t>::max()) + "\r\n\r\nx";
+  EXPECT_EQ(parseAll(largest, resp, false, false, kMaxBytes), TooLarge);
+
+  RawChars bodyBuf;
+  Http1ResponseParser parser(bodyBuf);
+  parser.reset(false, /*streamHead=*/true);
+  std::string raw = "HTTP/1.1 200 OK\r\ncontent-length: 101\r\n\r\n";
+  ASSERT_EQ(parser.parse(raw, false, resp, kMaxBytes), HeadComplete);
+  parser.startStreaming();
+  EXPECT_EQ(parser.parse(raw, false, resp, kMaxBytes), NeedMore);
+}
+
 TEST(ResponseParserTest, UntilCloseBodyExceedsMaxIsTooLarge) {
   HttpResponse resp;
   std::string raw = "HTTP/1.1 200 OK\r\n\r\n" + std::string(100, 'b');
@@ -1154,8 +1192,8 @@ TEST(ResponseParserTest, ChunkedDataCrlfPendingNeedsMore) {
 }
 
 TEST(ResponseParserTest, ChunkedBodyTransfersAllocationAndPreservesScratchCapacity) {
-  const std::string payload(4096, 'x');
-  std::string raw = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n1000\r\n";
+  const std::string payload(16384, 'x');
+  std::string raw = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n4000\r\n";
   raw.append(payload);
 
   RawChars bodyBuf;
@@ -1178,8 +1216,8 @@ TEST(ResponseParserTest, ChunkedBodyTransfersAllocationAndPreservesScratchCapaci
   EXPECT_NE(bodyBuf.data(), firstAllocation);
 
   // The replacement is used directly by the next exchange, while the first response remains independent.
-  const std::string secondPayload(2048, 'y');
-  std::string secondRaw = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n800\r\n";
+  const std::string secondPayload(8192, 'y');
+  std::string secondRaw = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2000\r\n";
   secondRaw.append(secondPayload);
   secondRaw.append("\r\n0\r\n\r\n");
   const char* secondAllocation = bodyBuf.data();
@@ -1189,6 +1227,66 @@ TEST(ResponseParserTest, ChunkedBodyTransfersAllocationAndPreservesScratchCapaci
   EXPECT_EQ(second.bodyInMemory(), secondPayload);
   EXPECT_EQ(second.bodyInMemory().data(), secondAllocation);
   EXPECT_EQ(first.bodyInMemory(), payload);
+}
+
+// A body up to 4 KiB is copied next to the head of its response, even if it fills its buffer, which stays in place.
+TEST(ResponseParserTest, SmallChunkedBodyIsCopied) {
+  for (const std::size_t bodySize : {1UL, 4096UL, 4097UL}) {
+    const std::string payload(bodySize, 'x');
+    char hex[16];
+    std::snprintf(hex, sizeof(hex), "%zx\r\n", bodySize);
+    const std::string raw =
+        std::string("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n") + hex + payload + "\r\n0\r\n\r\n";
+    RawChars bodyBuf(bodySize);
+    const char* const pScratch = bodyBuf.data();
+    Http1ResponseParser parser(bodyBuf);
+    parser.reset(false);
+    HttpResponse resp;
+    ASSERT_EQ(ParseCopy(parser, raw, false, resp, kMax), Http1ResponseParser::Status::Complete);
+    const bool copied = bodySize <= 4096U;
+    EXPECT_EQ(resp.hasBodyCaptured(), !copied) << bodySize;
+    EXPECT_EQ(bodyBuf.data() == pScratch, copied) << bodySize;
+    EXPECT_EQ(bodyBuf.capacity(), bodySize);
+    EXPECT_TRUE(bodyBuf.empty());
+    EXPECT_EQ(resp.bodyInMemory(), payload) << bodySize;
+  }
+}
+
+// The parsed chunks of a buffered body leave the receive buffer, which keeps the head and the unparsed bytes.
+TEST(ResponseParserTest, ParsedChunksLeaveTheReceiveBuffer) {
+  static constexpr std::string_view kHead =
+      "HTTP/1.1 200 OK\r\ncontent-type: text/csv\r\ntransfer-encoding: chunked\r\n\r\n";
+  std::string raw(kHead);
+  std::string payload;
+  for (int chunkPos = 0; chunkPos < 100; ++chunkPos) {
+    const std::string chunk(100, static_cast<char>('a' + (chunkPos % 26)));
+    raw.append("64\r\n").append(chunk).append("\r\n");
+    payload.append(chunk);
+  }
+  raw.append("0\r\nx-trailer: 1\r\n\r\n");
+
+  static constexpr std::size_t kMaxLeft = std::string_view("x-trailer: 1\r\n").size();
+  for (const std::size_t readSize : {1UL, 7UL, 106UL, 1000UL, 4096UL}) {
+    RawChars bodyBuf;
+    RawChars received;
+    Http1ResponseParser parser(bodyBuf);
+    parser.reset(false);
+    HttpResponse resp;
+    auto status = Http1ResponseParser::Status::NeedMore;
+    for (std::string_view left = raw; !left.empty(); left.remove_prefix(std::min(readSize, left.size()))) {
+      ASSERT_EQ(status, Http1ResponseParser::Status::NeedMore);
+      received.append(left.substr(0, readSize));
+      status = parser.parse(received, /*eof=*/false, resp, kMax);
+      if (status == Http1ResponseParser::Status::NeedMore) {
+        ASSERT_LE(received.size(), kHead.size() + kMaxLeft) << readSize;
+      }
+    }
+    ASSERT_EQ(status, Http1ResponseParser::Status::Complete) << readSize;
+    EXPECT_EQ(parser.consumed(), received.size());
+    EXPECT_TRUE(parser.keepAlive());
+    EXPECT_EQ(resp.bodyInMemory(), payload) << readSize;
+    EXPECT_EQ(resp.headerValueOrEmpty(http::ContentType), "text/csv");
+  }
 }
 
 TEST(ResponseParserTest, ChunkDataDelimiterIsValidated) {
@@ -1560,7 +1658,7 @@ TEST(ResponseParserDecompress, IdentityEncodingPassesThroughAndDropsHeader) {
   parser.reset(false);
   parser.setDecodeContext(decode.ctx());
   HttpResponse resp;
-  const std::string payload(256, 'i');
+  const std::string payload(5000, 'i');
   const std::string raw = LengthFramed("identity", payload);
   const std::size_t bodyOffset = raw.size() - payload.size();
   RawChars receiveBuffer(raw);
@@ -1573,30 +1671,32 @@ TEST(ResponseParserDecompress, IdentityEncodingPassesThroughAndDropsHeader) {
   EXPECT_TRUE(receiveBuffer.empty());
   EXPECT_TRUE(resp.headerValueOrEmpty("content-encoding").empty());
   EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodingHeaderName), http::identity);
-  EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodedLengthHeaderName), "256");
+  EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodedLengthHeaderName), "5000");
 }
 
 TEST(ResponseParserDecompress, IdentityChunkedTransfersReassemblyAllocation) {
+  const std::string payload(5000, 'i');  // 0x1388
   Decode decode;
-  decode.bodyBuf = RawChars(8);
+  decode.bodyBuf = RawChars(8000);
   const char* bodyAllocation = decode.bodyBuf.data();
   Http1ResponseParser parser(decode.bodyBuf);
   parser.reset(false);
   parser.setDecodeContext(decode.ctx());
   HttpResponse resp;
-  const auto st = ParseCopy(
-      parser,
-      "HTTP/1.1 200 OK\r\ncontent-encoding: identity\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
-      false, resp, kMaxResponseBytes);
+  const auto st =
+      ParseCopy(parser,
+                "HTTP/1.1 200 OK\r\ncontent-encoding: identity\r\ntransfer-encoding: chunked\r\n\r\n1388\r\n" +
+                    payload + "\r\n0\r\n\r\n",
+                false, resp, kMaxResponseBytes);
   EXPECT_EQ(st, Http1ResponseParser::Status::Complete);
   EXPECT_TRUE(resp.hasBodyCaptured());
-  EXPECT_EQ(resp.bodyInMemory(), "hello");
+  EXPECT_EQ(resp.bodyInMemory(), payload);
   EXPECT_EQ(resp.bodyInMemory().data(), bodyAllocation);
-  EXPECT_EQ(decode.bodyBuf.capacity(), 8);
+  EXPECT_EQ(decode.bodyBuf.capacity(), 8000);
   EXPECT_NE(decode.bodyBuf.data(), bodyAllocation);
   EXPECT_TRUE(resp.headerValueOrEmpty("content-encoding").empty());
   EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodingHeaderName), http::identity);
-  EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodedLengthHeaderName), "5");
+  EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodedLengthHeaderName), "5000");
 }
 
 TEST(ResponseParserDecompress, UnsupportedEncodingIsError) {

@@ -1175,9 +1175,7 @@ TEST(WebSocketClientScripted, EventLoopFailures) {
   const ReleaseAtExit releaseAtExit(hold);
   WebSocketClient client(PlainConfig());
   Events events;
-  // The handshake registers the socket in the event loop of the HttpClient, then the connection in the one of the
-  // WebSocketClient: the second registration fails.
-  test::PushEpollCtlAddAction({0, 0});
+  // The opened connection cannot be registered in the event loop.
   test::PushEpollCtlAddAction({-1, ENOMEM});
   WebSocketConnectResult failed = client.connect(RawUrl(server), kRecording, &events);
   test::ResetEpollHooks();

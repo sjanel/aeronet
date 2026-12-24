@@ -12,6 +12,7 @@
 #include <string_view>
 
 #include "aeronet/base-fd.hpp"
+#include "aeronet/event.hpp"
 #include "aeronet/native-handle.hpp"
 
 namespace aeronet {
@@ -92,6 +93,11 @@ int GetSocketError(NativeHandle fd) noexcept;
 // Tell whether the peer of a connected socket closed it (orderly close or reset), without consuming any data
 // (MSG_PEEK, non-blocking). Pending bytes are not a close: they hide an orderly close behind them.
 [[nodiscard]] bool IsPeerClosed(NativeHandle fd) noexcept;
+
+// Wait at most `timeoutMs` milliseconds until the socket `fd` signals one of the `interest` events (EventIn, EventOut),
+// an error or a hang-up, without any registration in an event loop. Returns the signaled events, 0 on timeout, or -1 on
+// error, a signal interrupting the wait included (errno is set).
+[[nodiscard]] int64_t PollSocket(NativeHandle fd, EventBmp interest, int timeoutMs) noexcept;
 
 // Fill `addr` with the local address bound to `fd`.
 // Returns true on success.

@@ -97,9 +97,9 @@ std::string MakeLargeBody() {
   return body;
 }
 
-constexpr std::string_view kIdentityCodedBody = "identity-coded body";
-constexpr std::string_view kSameSizeCodedBody = "other body, decoded";
-static_assert(kIdentityCodedBody.size() == kSameSizeCodedBody.size());
+// Bodies of the same size, too large to be copied into their response.
+const std::string kIdentityCodedBody(5000, 'i');
+const std::string kSameSizeCodedBody(5000, 's');
 
 std::atomic<bool> lastSeenHttp2{false};
 

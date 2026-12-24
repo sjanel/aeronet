@@ -219,6 +219,7 @@ class Http1ResponseParser {
   std::size_t _contentTypeOff{0};  // Content-Type value position within the accumulated buffer ...
   std::size_t _contentTypeLen{0};  // ... and its length (0 => header absent). Avoids copying the value.
   std::size_t _bodyRemaining{0};   // bytes remaining for Length framing / current chunk
+  std::size_t _discardedBytes{0};  // bytes of the parsed chunks of a buffered body erased from the receive buffer
   DecodeContext _decode{};
   http::StatusCode _statusCode{0};
   Framing _framing{Framing::None};

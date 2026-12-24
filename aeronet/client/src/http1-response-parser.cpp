@@ -4,6 +4,7 @@
 #include <cassert>
 #include <charconv>
 #include <cstddef>
+#include <cstring>
 #include <limits>
 #include <span>
 #include <string_view>
@@ -65,6 +66,7 @@ void Http1ResponseParser::reset(bool headRequest, bool streamHead, bool upgradeR
   _contentTypeOff = 0;
   _contentTypeLen = 0;
   _bodyRemaining = 0;
+  _discardedBytes = 0;
   _receiveBuf = nullptr;
   _statusCode = 0;
   _framing = Framing::None;
@@ -122,6 +124,16 @@ Http1ResponseParser::Status Http1ResponseParser::parse(RawChars& buffer, bool eo
   _receiveBuf = &buffer;
   const Status status = parse(std::span<char>(buffer.data(), buffer.size()), eof, resp, maxResponseBytes);
   _receiveBuf = nullptr;
+  if (status == Status::NeedMore && _framing == Framing::Chunked && !_streaming && _pos != _bodyStart) {
+    // The data of the parsed chunks are in the reassembly buffer: only the head (see contentType()) and the unparsed
+    // tail stay in the receive buffer, which does not grow with the body.
+    const std::size_t parsedBytes = _pos - _bodyStart;
+    const std::size_t tailBytes = buffer.size() - _pos;
+    std::memmove(buffer.data() + _bodyStart, buffer.data() + _pos, tailBytes);
+    buffer.setSize(_bodyStart + tailBytes);
+    _pos = _bodyStart;
+    _discardedBytes += parsedBytes;
+  }
   return status;
 }
 
@@ -204,8 +216,8 @@ Http1ResponseParser::Status Http1ResponseParser::parseBody(std::string_view buff
         return bodyPiece(take);
       }
       // The body stays in place in the receive buffer; only the cursor advances (zero-copy until install).
-      if ((_pos - _bodyStart) + take > maxResponseBytes) {
-        return Status::TooLarge;
+      if ((_pos - _bodyStart) + _bodyRemaining > maxResponseBytes) {
+        return Status::TooLarge;  // from its Content-Length, before the body is received
       }
       _pos += take;
       _bodyRemaining -= take;
@@ -266,7 +278,7 @@ Http1ResponseParser::Status Http1ResponseParser::parseChunkedBody(std::string_vi
     static constexpr std::size_t kNoLimit = std::numeric_limits<std::size_t>::max();
     static constexpr std::size_t kPerDataByte = http::kMaxChunkFramingBytesPerDataByte;
     const auto dataBytes = static_cast<std::size_t>(_bodyBuf.size());
-    const std::size_t framingBytes = _pos - _bodyStart - dataBytes;
+    const std::size_t framingBytes = _discardedBytes + _pos - _bodyStart - dataBytes;
     const std::size_t framingLimit = dataBytes > (kNoLimit - maxResponseBytes) / kPerDataByte
                                          ? kNoLimit
                                          : maxResponseBytes + (kPerDataByte * dataBytes);
@@ -335,7 +347,7 @@ Http1ResponseParser::Status Http1ResponseParser::parseChunkedBody(std::string_vi
         return Status::TooLarge;
       }
       internal::GrowForAppend(_bodyBuf, take, maxResponseBytes - bodySize - take);
-      _bodyBuf.append(buffer.data() + _pos, take);
+      _bodyBuf.unchecked_append(buffer.data() + _pos, take);
       _pos += take;
       _bodyRemaining -= take;
       if (_bodyRemaining != 0) {

@@ -43,6 +43,9 @@ class HttpClientTest {
     });
   }
 
+  // Capacity of the buffer that receives the HTTP/1.1 responses.
+  static std::size_t ResponseBufferCapacity(const HttpClient& client) { return client._responseBuffer.capacity(); }
+
   // Summed capacity of the reusable request / response / decompression scratch buffers.
   static std::size_t ScratchCapacity(const HttpClient& client) {
     std::size_t capacity = client._cacheKeyScratch.capacity() + client._reqBodyScratch.capacity() +

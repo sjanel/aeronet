@@ -40,7 +40,7 @@ namespace internal {
 // alongside each pooled connection.
 //
 // A handler borrows the resources it needs straight from the owning HttpClient passed to exchange(): the
-// event loop (HttpClient::waitIo), the lazily-created (de)compression codec and the two reusable scratch
+// socket waits (HttpClient::waitExchangeIo), the lazily-created (de)compression codec and the two reusable scratch
 // buffers. The HttpClient owns all of these once and reuses them across every connection/request; the
 // client is single-threaded and runs one exchange at a time, so sharing the scratch buffers is safe. The
 // HttpClient is passed in rather than stored, so a handler holds no back-reference and the HttpClient stays
@@ -78,7 +78,7 @@ class ClientConnection {
 
   // Perform a single request/response exchange over `transport`, returning the HttpResponse or an
   // HttpClientErrc on transport failure (never throws). Redirect rewrites are already applied to `req`.
-  // The owning `client` is borrowed for its event loop / scratch buffers / codec, not stored. `requestSent`
+  // The owning `client` is borrowed for its socket waits / scratch buffers / codec, not stored. `requestSent`
   // is set to true (even when the call later returns an error) as soon as any request byte reaches the
   // transport, so the caller can tell a pre-send failure (safe to retry) from a post-send one (never retried,
   // to avoid re-submitting a non-idempotent request).
