@@ -1596,6 +1596,7 @@ TEST(TlsTransportTest, FailedWriteAfterCloseNotifyIsAnError) {
   const TransportResult readRes = transport.read(buf, sizeof(buf));
   EXPECT_EQ(readRes.want, TransportHint::None);
   EXPECT_EQ(readRes.bytesProcessed, 0U);
+  ASSERT_NE(::SSL_get_shutdown(rawSsl) & SSL_RECEIVED_SHUTDOWN, 0);
 
   ControlledBioState readState{};
   ControlledBioState writeState{};
@@ -1604,11 +1605,9 @@ TEST(TlsTransportTest, FailedWriteAfterCloseNotifyIsAnError) {
   writeState.errnoValue = EPIPE;
   AttachControlledBios(rawSsl, readState, writeState);
   const TransportResult writeRes = transport.write("ping");
-  // The transport drained the error queue: only the close_notify of the peer is left to report.
-  EXPECT_EQ(::ERR_peek_error(), 0UL);
-  EXPECT_EQ(::SSL_get_error(rawSsl, 0), SSL_ERROR_ZERO_RETURN);
   EXPECT_EQ(writeRes.want, TransportHint::Error);
   EXPECT_EQ(writeRes.bytesProcessed, 0U);
+  EXPECT_EQ(::ERR_peek_error(), 0UL) << "fatal write error must not leak onto the shared error queue";
 }
 
 TEST(TlsTransportTest, SuccessfulReadReturnsData) {
