@@ -1,3 +1,4 @@
+#include <fcntl.h>
 #include <gtest/gtest.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -21,6 +22,7 @@
 #define AERONET_WANT_READ_WRITE_OVERRIDES
 #define AERONET_WANT_SENDFILE_PREAD_OVERRIDES
 
+#include "aeronet/base-fd.hpp"
 #include "aeronet/char-hexadecimal-converter.hpp"
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/file.hpp"
@@ -34,11 +36,13 @@
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/http-version.hpp"
+#include "aeronet/log-capture.hpp"
 #include "aeronet/multi-http-server.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/request-metrics.hpp"
 #include "aeronet/simple-charconv.hpp"
 #include "aeronet/single-http-server.hpp"
+#include "aeronet/socket-ops.hpp"
 #include "aeronet/sys-test-support.hpp"
 #include "aeronet/system-error.hpp"
 #include "aeronet/tcp-no-delay-mode.hpp"
@@ -1597,6 +1601,41 @@ TEST(ConnectionManagerErrors, SweepRetryAfterASlowHandlerKeepsTheConnection) {
   test::sendAll(slow.fd(), SimpleGetRequest("/fast", http::keepalive));
   EXPECT_TRUE(test::recvWithTimeout(slow.fd(), 2s).ends_with("fast"));
 }
+
+#ifdef AERONET_LINUX
+// The socket of a closed connection stays registered in epoll as long as a child process forked meanwhile (here, a
+// duplicate of its descriptor) holds it: its events are ignored.
+TEST(ConnectionManager, EventsOfAClosedConnectionStillHeldAreIgnored) {
+  test::TestServer localTs(HttpServerConfig{});
+  localTs.router().setPath(http::Method::GET, "/hold", [](const HttpRequestView&) { return HttpResponse("held"); });
+  localTs.router().setPath(http::Method::GET, "/next", [](const HttpRequestView&) { return HttpResponse("next"); });
+
+  test::LogCapture logs;
+  std::string captured;
+  BaseFd heldFd;
+  {
+    test::ClientConnection client(localTs.port());
+    test::sendAll(client.fd(), SimpleGetRequest("/hold", http::keepalive));
+    ASSERT_TRUE(test::recvWithTimeout(client.fd(), 2s).ends_with("held"));
+    const int serverFd = test::g_last_accepted_fd.load(std::memory_order_acquire);
+    heldFd = BaseFd(::fcntl(serverFd, F_DUPFD_CLOEXEC, 0));
+    ASSERT_TRUE(heldFd);
+    // The server closes the connection once it read the end of its input.
+    ASSERT_TRUE(ShutdownWrite(client.fd()));
+    for (int attempt = 0; attempt < 2000 && ::fcntl(serverFd, F_GETFD) != -1; ++attempt) {
+      std::this_thread::sleep_for(1ms);
+    }
+    ASSERT_EQ(::fcntl(serverFd, F_GETFD), -1);
+    ASSERT_TRUE(SetAbortiveClose(client.fd()));
+  }
+  for (int attempt = 0; attempt < 2000 && !captured.contains("stale epoll event"); ++attempt) {
+    std::this_thread::sleep_for(1ms);
+    captured += logs.take();
+  }
+  EXPECT_TRUE(captured.contains("stale epoll event")) << captured;
+  EXPECT_TRUE(test::simpleGet(localTs.port(), "/next").ends_with("next"));
+}
+#endif
 
 // Test the sweepIdleConnections() file payload retry path (ConnectionMaintenance::sweepIdleConnections())
 // This exercises the case where a file send is pending and waitingWritable; the sweep timer

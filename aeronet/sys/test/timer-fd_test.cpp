@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 #include <sys/timerfd.h>
+#include <unistd.h>
 
 #include <cerrno>
 #include <cstdint>
@@ -336,10 +337,10 @@ TEST(TimerFdTest, DrainReturnsOnEagain) {
   timer.drain();
 }
 
-TEST(TimerFdTest, DrainDrainsMultipleThenStopsOnEagain) {
+TEST(TimerFdTest, DrainReadsOnce) {
   TimerfdOverrideGuard guard;
 
-  const int fakeFd = test::CreateMemfd("aeronet-timerfd-drain-multi");
+  const int fakeFd = test::CreateMemfd("aeronet-timerfd-drain-once");
   ASSERT_GE(fakeFd, 0);
 
   gTimerfd.pushCreateAction(CreateReturnFd(fakeFd));
@@ -347,33 +348,12 @@ TEST(TimerFdTest, DrainDrainsMultipleThenStopsOnEagain) {
 
   TimerFd timer;
 
-  test::SetReadActions(fakeFd, {
-                                   {static_cast<int64_t>(sizeof(std::uint64_t)), 0},
-                                   {static_cast<int64_t>(sizeof(std::uint64_t)), 0},
-                                   {-1, error::kWouldBlock},
-                               });
-
+  test::SetReadActions(fakeFd, {{static_cast<int64_t>(sizeof(std::uint64_t)), 0}, {-1, EBADF}});
   timer.drain();
-}
 
-TEST(TimerFdTest, DrainReturnsOnShortRead) {
-  TimerfdOverrideGuard guard;
-
-  const int fakeFd = test::CreateMemfd("aeronet-timerfd-drain-short");
-  ASSERT_GE(fakeFd, 0);
-
-  gTimerfd.pushCreateAction(CreateReturnFd(fakeFd));
-  gTimerfd.setSettimeActions(fakeFd, {SettimeSuccess()});
-
-  TimerFd timer;
-
-  test::SetReadActions(fakeFd, {
-                                   {1, 0},  // short read
-                                   // If drain loops incorrectly, the next action forces a failure.
-                                   {-1, EBADF},
-                               });
-
-  timer.drain();
+  // The second action is left: without any, reading the empty memfd returns 0.
+  std::uint64_t expirations;
+  EXPECT_EQ(::read(fakeFd, &expirations, sizeof(expirations)), -1);
 }
 
 TEST(TimerFdTest, DrainHandlesNonEagainError) {

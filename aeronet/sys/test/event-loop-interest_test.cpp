@@ -123,6 +123,17 @@ TEST_F(EventLoopInterestTest, PollWithoutDescriptorWaitsTheTimeout) {
   }
 }
 
+// A closed descriptor is no longer reported, although its input was still unread.
+TEST_F(EventLoopInterestTest, DelBeforeCloseDropsTheDescriptor) {
+  ASSERT_TRUE(_loop.add(EventLoop::EventFd{clientFd(), EventIn}));
+  sendByteToClient();
+  EXPECT_EQ(PollUntilEvent(_loop, clientFd()), EventIn);
+
+  _loop.delBeforeClose(clientFd());
+  _client.cnx.close();
+  EXPECT_TRUE(_loop.poll().empty());
+}
+
 #ifndef AERONET_WINDOWS  // WSAPoll has no edge-triggered mode
 // The server waits for a full socket send buffer to drain by adding an edge-triggered write interest, and drops it
 // once flushed: each new write interest must report a writable socket once, even after it was dropped.

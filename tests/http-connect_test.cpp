@@ -858,6 +858,26 @@ TEST_F(HttpConnectDefaultConfig, TargetReadableBeforeItsConnectionCompletesIsNot
   EXPECT_EQ(test::recvWithTimeout(fd, 2000ms, reply.size()), reply);
 }
 
+// A connection in progress may get the writable event of a closed socket that had its descriptor, still held by a child
+// process. SO_ERROR tells no error then: its CONNECT request is only answered once it is established.
+TEST_F(HttpConnectDefaultConfig, WritableEventOfAClosedSocketDoesNotCompleteTheConnection) {
+  test::EventLoopHookGuard hookGuard;
+  test::StalledListener target;
+  AllowConnectHost(ts, "127.0.0.1");
+  const int upstreamFd = SendConnectToStalledTarget(fd, target);
+  ASSERT_NE(upstreamFd, -1);
+
+  test::PushEpollWaitAction(test::WaitReturn(1, {test::MakeEvent(upstreamFd, EPOLLOUT)}));
+  EXPECT_EQ(test::recvWithTimeout(fd, 300ms), "");
+
+  const NativeHandle upstream = target.release(5s);
+  const std::string head = RecvConnectResponseHead(fd, 5000ms);
+  ASSERT_TRUE(head.starts_with("HTTP/1.1 200")) << head;
+  constexpr std::string_view reply = "sent-by-the-target";
+  test::sendAll(upstream, reply);
+  EXPECT_EQ(test::recvWithTimeout(fd, 2000ms, reply.size()), reply);
+}
+
 // The connection of a pending tunnel is not watched for its input. A failure to change its interests closes it (once
 // its output is written, none here): its input would not be reported. Its connection to the target is closed with it.
 TEST_F(HttpConnectDefaultConfig, FailureToStopWatchingThePendingClientClosesIt) {

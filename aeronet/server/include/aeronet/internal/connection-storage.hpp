@@ -147,30 +147,24 @@ class ConnectionStorage {
 #endif
   }
 
+  // Returns an iterator to be checked with IsValid() if the connection may be closed. The poller can report a closed
+  // fd: kqueue delivers late events, and epoll keeps a socket registered as long as a child process forked meanwhile
+  // holds it (see EventLoop::delBeforeClose()).
   ConnectionIt iterator(NativeHandle fd) {
 #ifdef AERONET_WINDOWS
     return ConnectionIt(_activeConnections.find(fd));
-#elifdef AERONET_MACOS
-    // macOS only. `fd` comes straight from the poller here, and macOS kqueue has been observed to
-    // deliver a late event for an already-closed fd. That fd's slot may already have been nulled and
-    // trimmed by shrink_to_fit(), leaving the vector shorter than the fd, so indexing begin() +
-    // (fd - 1) would read past it (the raw-pointer iterator is not bounds-checked) - an out-of-bounds
-    // read surfacing as an operator[] assertion in connectionState(). Map any out-of-range fd to
-    // end() (invalid / negative fds wrap to a huge index and land here too) so IsValid() reports it
-    // as gone, exactly how the event loop already handles a stale fd. Linux epoll needs none of this:
-    // epoll_ctl(DEL) + close() reliably purge pending events, so the poller never returns a closed fd.
+#else
+    // The slot of a closed fd may have been trimmed by shrink_to_fit(). The invalid fds wrap to a huge index.
     const auto idx = static_cast<ConnectionIdx>(fd - 1);
     if (idx >= _activeConnections.size()) [[unlikely]] {
       return _activeConnections.end();
     }
     return _activeConnections.begin() + idx;
-#else
-    return _activeConnections.begin() + (fd - 1);
 #endif
   }
 
   // Returns the iterator of the active connection with a descriptor kept aside, or end() if it was closed since (its fd
-  // possibly reused by another connection): iterator() needs a descriptor just polled.
+  // possibly reused by another connection): iterator() may return its empty slot.
   ConnectionIt findConnection(NativeHandle fd) {
 #ifdef AERONET_WINDOWS
     return iterator(fd);
@@ -285,15 +279,11 @@ class ConnectionStorage {
 
 // Check whether an iterator references a live connection. Hides the platform-specific
 // validity test (HashMap end-check on Windows, implicit bool on POSIX).
-[[nodiscard]] inline bool IsValid([[maybe_unused]] ConnectionStorage& storage, ConnectionStorage::ConnectionIt cnxIt) {
+[[nodiscard]] inline bool IsValid(ConnectionStorage& storage, ConnectionStorage::ConnectionIt cnxIt) {
 #ifdef AERONET_WINDOWS
   return cnxIt != storage.end();
-#elifdef AERONET_MACOS
-  // macOS only: iterator(fd) returns end() for a stale / out-of-range fd (see there); guard it
-  // before dereferencing the raw-pointer iterator.
-  return cnxIt != storage.end() && static_cast<bool>(*cnxIt);
 #else
-  return static_cast<bool>(*cnxIt);
+  return cnxIt != storage.end() && static_cast<bool>(*cnxIt);
 #endif
 }
 

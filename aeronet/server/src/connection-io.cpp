@@ -864,7 +864,7 @@ void ConnectionIo::closeConnectionNow(ConnectionIt cnxIt) {
 void ConnectionIo::releaseConnection(ConnectionIt cnxIt) {
   ServerContext& ctx = *_pCtx;
   const auto fd = cnxIt->fd();
-  ctx.eventLoop.del(fd);
+  ctx.eventLoop.delBeforeClose(fd);
   ConnectionState& state = ctx.connections.connectionState(cnxIt);
 #ifdef AERONET_ENABLE_WEBSOCKET
   // Not the other protocol handlers: the tunnels of an HTTP/2 connection are closed by TunnelManager::closeTunnelsOf().

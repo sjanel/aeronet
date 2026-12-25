@@ -122,7 +122,7 @@ class TunnelManager {
                          std::string_view reason);
   // The non-blocking connection of the upstream 'cnxIt' completed (its writable event): answers the CONNECT request
   // waiting for it, 200 if it succeeded (its HTTP/2 stream then taking the bytes its client sent meanwhile, written by
-  // the caller), 502 otherwise. Returns Close if it failed.
+  // the caller), 502 otherwise. Returns Close if it failed. Does nothing if it is still in progress (connectPending).
   CloseStatus completeConnection(ConnectionIt cnxIt);
 
   // Connect to a numeric host: getaddrinfo answers without any query (host names are resolved by resolveTarget()).
