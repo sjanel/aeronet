@@ -1,13 +1,21 @@
 #include "aeronet/internal/server-context.hpp"
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string_view>
 #include <utility>
 
 #include "aeronet/adaptive-poll-timeout.hpp"
+#include "aeronet/file-load-progress.hpp"
+#include "aeronet/file-loader.hpp"
+#include "aeronet/file-payload.hpp"
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/http-status-code.hpp"
+#include "aeronet/native-handle.hpp"
 #include "aeronet/request-metrics.hpp"
 #include "aeronet/router.hpp"
 #include "aeronet/string-trim.hpp"
@@ -17,7 +25,6 @@
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 #include <atomic>
 #include <coroutine>
-#include <memory>
 
 #include "aeronet/async-resume-poster.hpp"
 #include "aeronet/thread-pool.hpp"
@@ -183,6 +190,51 @@ void ServerContext::emitRequestMetrics(const HttpRequestView& request, http::Sta
   if (callbacks.metrics) {
     callbacks.metrics(metrics);
   }
+}
+
+std::size_t ServerContext::loadedFileBytes(const FilePayload& filePayload, FileLoadProgress& progress,
+                                           std::size_t maxBytes, NativeHandle connectionFd, uint32_t streamId) {
+  const auto& [file, offset, length] = filePayload;
+  maxBytes = std::min({maxBytes, length, FileLoadProgress::kRegionSize});
+  if (config.maxFileLoadThreads == 0) {
+    return maxBytes;
+  }
+  const std::size_t end = offset + length;
+  const auto isLoaded = [&](std::size_t regionOffset, std::size_t regionLength) {
+    return (!fileLoader || !fileLoader->isLoading(file, regionOffset, regionLength)) &&
+           file.isLoaded(regionOffset, regionLength);
+  };
+  const auto startLoad = [&] {
+    if (!fileLoader) {
+      fileLoader = std::make_unique<FileLoader>(lifecycle.wakeupFd, config.maxFileLoadThreads);
+    }
+    if (!fileLoader->load(file, end - progress.loadedEnd, {connectionFd, streamId, progress.loadedEnd})) {
+      return false;
+    }
+    progress.loading = 1;
+    return true;
+  };
+  if (offset >= progress.loadedEnd) {
+    if (progress.loading != 0) {
+      return 0;
+    }
+    if (isLoaded(offset, maxBytes)) {
+      return maxBytes;
+    }
+    progress.loadedEnd = offset;
+    return startLoad() ? 0 : maxBytes;
+  }
+  // The file is read from the disk: its next region is loaded while this one is sent, not earlier (the client may read
+  // slowly).
+  if (progress.loading == 0 && progress.loadedEnd < end &&
+      progress.loadedEnd - offset <= FileLoadProgress::kRegionSize) {
+    if (isLoaded(progress.loadedEnd, std::min(end - progress.loadedEnd, FileLoadProgress::kRegionSize))) {
+      progress.loadedEnd += FileLoadProgress::kRegionSize;
+    } else {
+      (void)startLoad();
+    }
+  }
+  return std::min(maxBytes, progress.loadedEnd - offset);
 }
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS

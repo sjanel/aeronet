@@ -446,6 +446,11 @@ HttpServerConfig& HttpServerConfig::withInlineFileThresholdBytes(std::size_t byt
   return *this;
 }
 
+HttpServerConfig& HttpServerConfig::withMaxFileLoadThreads(std::uint16_t maxThreads) {
+  maxFileLoadThreads = maxThreads;
+  return *this;
+}
+
 HttpServerConfig& HttpServerConfig::addGlobalHeader(const http::HeaderView& header) {
   globalHeaders.appendAsHttp1Header(header.name, header.value);
   return *this;

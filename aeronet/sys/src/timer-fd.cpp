@@ -59,22 +59,13 @@ void TimerFd::armPeriodic(SysDuration interval) const {
 }
 
 void TimerFd::drain() const {
-  while (true) {
-    std::uint64_t expirations = 0;
-    const auto ret = ::read(fd(), &expirations, sizeof(expirations));
-    if (static_cast<std::size_t>(ret) == sizeof(expirations)) {
-      // Keep draining in case multiple expirations accumulated.
-      continue;
+  // One read takes all the expirations accumulated and resets the counter.
+  std::uint64_t expirations;
+  if (::read(fd(), &expirations, sizeof(expirations)) == -1) {
+    const auto err = LastSystemError();
+    if (err != error::kWouldBlock) {
+      log::error("TimerFd drain failed err={}: {}", err, SystemErrorMessage(err));
     }
-    if (ret == -1) {
-      const auto err = LastSystemError();
-      if (err != error::kWouldBlock) {
-        log::error("TimerFd drain failed err={}: {}", err, SystemErrorMessage(err));
-      }
-    }
-
-    // Short read should not happen; treat as drained.
-    return;
   }
 }
 

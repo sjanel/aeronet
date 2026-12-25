@@ -5,15 +5,13 @@
 namespace aeronet {
 
 enum class TcpNoDelayMode : std::uint8_t {
-  // Enabled with TLS and for HTTP/2, disabled otherwise (cleartext HTTP/1.1). OpenSSL writes each TLS record on its
-  // own: with Nagle's algorithm, the last partial segment of a record waits for the acknowledgment of the previous one
-  // (up to 40 ms with delayed acknowledgments), for the first response of each connection and for each response of
-  // several records. So does an HTTP/2 response after the WINDOW_UPDATE frames sent while its request body was
-  // received. A cleartext HTTP/1.1 response usually takes a single write (head and body gathered, a small file read
-  // with its head, see HttpServerConfig::inlineFileThresholdBytes).
+  // Lets aeronet choose: enabled. With Nagle's algorithm, the end of an output of several writes (a streamed response,
+  // a
+  // large file, several TLS records) waits for the client to acknowledge its previous partial segment, up to 40 ms with
+  // delayed acknowledgments.
   Auto,
 
-  // Always disable TCP_NODELAY (enable Nagle).
+  // Always disable TCP_NODELAY (enable Nagle): fewer packets for streams of small writes, which may each wait 40 ms.
   Disabled,
 
   // Always enable TCP_NODELAY (disable Nagle).

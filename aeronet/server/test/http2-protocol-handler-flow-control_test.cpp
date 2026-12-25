@@ -37,6 +37,16 @@
 #include "aeronet/vector.hpp"
 #include "http2-protocol-loopback.hpp"
 
+#ifdef AERONET_LINUX
+#include <thread>
+
+#include "aeronet/file-loader.hpp"
+#include "aeronet/system-error.hpp"
+
+#define AERONET_WANT_SENDFILE_PREAD_OVERRIDES
+#include "aeronet/sys-test-support.hpp"
+#endif
+
 namespace aeronet::http2 {
 namespace {
 
@@ -1155,6 +1165,110 @@ TEST(Http2ProtocolHandler, FilePayloadShortReadDuringFirstSendResetsStream) {
     EXPECT_TRUE(loop.handler.connection().goAwayCompleted());
   }
 }
+
+#ifdef AERONET_LINUX
+// The streams waiting for the same file share its load, and do not take the output over its limit once it is loaded:
+// they resume once the output of the previous ones is written.
+TEST(Http2ProtocolHandler, FilesLoadedTogetherKeepTheOutputBounded) {
+  static constexpr uint32_t kNbStreams = 32;
+  static constexpr uint32_t kMaxOutboundBufferBytes = 1U << 20U;
+  test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> guard(test::g_preadv2_path_actions);
+  test::ScopedTempDir tmpDir;
+  const std::string content = MakePatternedContent(1UL << 20U, 'A');
+  const test::ScopedTempFile tmpFile(tmpDir, content);
+  const std::string filePath = tmpFile.filePath().string();
+  Router router;
+  SetFileRoute(router, "/file", filePath);
+  Http2ProtocolLoopback loop(router, kMaxOutboundBufferBytes, kMaxOutboundBufferBytes, 1U << 20U);
+  loop.connect();
+  loop.client.sendWindowUpdate(0, 1U << 30U);
+  EXPECT_FALSE(loop.handler.isLoadingFile());
+
+  test::g_preadv2_path_actions.push(filePath, {-1, error::kWouldBlock});
+  for (uint32_t streamPos = 0; streamPos < kNbStreams; ++streamPos) {
+    loop.sendHeaders((2U * streamPos) + 1U, MakeGetHeaders("/file"));
+  }
+  loop.roundTrip();
+  EXPECT_EQ(test::g_preadv2_path_actions.size(filePath), 0U);
+  EXPECT_EQ(loop.clientHeaders.size(), kNbStreams);
+  EXPECT_TRUE(loop.clientData.empty());
+  EXPECT_TRUE(loop.handler.isLoadingFile());
+
+  vector<internal::FileLoader::Requester> requesters;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+  while (requesters.size() < kNbStreams && std::chrono::steady_clock::now() < deadline) {
+    loop.ctx.fileLoader->takeLoaded(requesters);
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+  }
+  ASSERT_EQ(requesters.size(), kNbStreams);
+  for (const auto [connectionFd, streamId, offset] : requesters) {
+    EXPECT_FALSE(loop.handler.onFileLoaded(streamId, offset + 1));  // not the region being loaded
+    EXPECT_FALSE(loop.handler.onFileLoaded(streamId + 1000U, offset));
+    EXPECT_TRUE(loop.handler.onFileLoaded(streamId, offset));
+    EXPECT_LE(loop.handler.pendingOutputSize(), kMaxOutboundBufferBytes);
+  }
+  EXPECT_FALSE(loop.handler.isLoadingFile());
+
+  loop.pumpServerToClient(4096);
+  for (uint32_t streamPos = 0; streamPos < kNbStreams; ++streamPos) {
+    EXPECT_TRUE(loop.receivedData((2U * streamPos) + 1U) == content) << streamPos;
+  }
+}
+
+// The download of a file whose loads from the disk last until the test ends them with onFileLoaded().
+class Http2ProtocolHandlerFileLoad : public ::testing::Test {
+ protected:
+  Http2ProtocolHandlerFileLoad() {
+    loop.connect();
+    test::g_preadv2_path_actions.setActions(filePath, {{-1, error::kWouldBlock}, {-1, error::kWouldBlock}});
+    loop.request(1, MakeGetHeaders("/file"));
+  }
+
+  static Router MakeFileRouter(const std::string& filePath) {
+    Router router;
+    SetFileRoute(router, "/file", filePath);
+    return router;
+  }
+
+  test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> guard{test::g_preadv2_path_actions};
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmpFile{tmpDir, std::string(2UL << 20U, 'f')};
+  std::string filePath{tmpFile.filePath().string()};
+  Router router{MakeFileRouter(filePath)};
+  Http2ProtocolLoopback loop{router};
+};
+
+// Once a write failed, the connection closes without waiting for its files, whose loads are ignored.
+TEST_F(Http2ProtocolHandlerFileLoad, IgnoredOnceTheOutputIsDiscarded) {
+  ASSERT_TRUE(loop.handler.isLoadingFile());
+  loop.handler.discardPendingOutput();
+  EXPECT_FALSE(loop.handler.isLoadingFile());
+  EXPECT_FALSE(loop.handler.onFileLoaded(1, 0));
+  EXPECT_FALSE(loop.handler.hasPendingOutput());
+  EXPECT_EQ(test::g_preadv2_path_actions.size(filePath), 1U);  // no other load
+}
+
+// The time that a stream waits for the disk does not count in its idle timeout. The load of the region following the
+// one that it waits to send, for lack of credit, does.
+TEST_F(Http2ProtocolHandlerFileLoad, OnlyTheRegionToSendDelaysTheIdleTimeout) {
+  const auto expireIdleTimeout = [this] {
+    loop.advanceTime(loop.serverConfig.http2.streamIdleTimeout + std::chrono::seconds{1});
+    EXPECT_TRUE(loop.handler.onSweep(loop.ctx.connections.now, false));
+    loop.pumpServerToClient();
+    loop.pumpClientToServer();  // the acknowledgement of the PING of the sweep
+  };
+  expireIdleTimeout();
+  EXPECT_TRUE(loop.streamResets.empty());
+
+  EXPECT_TRUE(loop.handler.onFileLoaded(1, 0));
+  loop.pumpServerToClient();
+  EXPECT_EQ(loop.receivedData(1).size(), kDefaultInitialWindowSize);
+  ASSERT_TRUE(loop.handler.isLoadingFile());
+
+  expireIdleTimeout();
+  EXPECT_EQ(loop.streamResets, (StreamResets{{1U, ErrorCode::Cancel}}));
+}
+#endif
 
 TEST(Http2ProtocolHandler, MiddlewareShortCircuitFileSendFailureLogsAndReleasesStream) {
   test::ScopedTempDir tmpDir;

@@ -26,6 +26,8 @@ class File {
   struct Identity {
     uint64_t device{};
     uint64_t inode{};
+
+    bool operator==(const Identity&) const noexcept = default;
   };
 
  public:
@@ -87,10 +89,23 @@ class File {
   // device and inode (volume and file index on Windows). False when the path cannot be queried.
   [[nodiscard]] bool isAtPath(const char* path) const noexcept;
 
+  // Tell whether both opened files are the same one: same device and inode (volume and file index on Windows).
+  [[nodiscard]] bool isSameFile(const File& other) const noexcept { return _identity == other._identity; }
+
   // Read up to dst.size() bytes starting at the given absolute offset.
   // Uses pread() so it does not modify the file's current offset.
   // Returns the number of bytes read (0 on EOF). Returns kError on error.
   [[nodiscard]] std::size_t readAt(std::span<std::byte> dst, std::size_t offset) const;
+
+  // Tell whether a region (not empty, within the file) most likely is in the page cache, from its first byte, and its
+  // last one if it is large: the page cache reads and drops the pages of a file by groups. True where it cannot tell.
+  // A missing byte is read by the kernel meanwhile: once false, only load() tells when the whole region is loaded.
+  [[nodiscard]] bool isLoaded(std::size_t offset, std::size_t length) const noexcept;
+
+  // Load a region in the page cache, waiting for the disk, and start loading the next three ones, of the same length: a
+  // file loaded region by region is then read from the disk as fast as at once. Stops at the first error, that readAt()
+  // reports. Does nothing on Windows.
+  void load(std::size_t offset, std::size_t length) const noexcept;
 
   // Returns the probable content type based on the file extension.
   // If not found, return 'application/octet-stream'.

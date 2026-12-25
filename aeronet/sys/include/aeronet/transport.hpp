@@ -46,8 +46,9 @@ class SocketTransportState {
   /// Scatter write using writev - single syscall for two buffers.
   TransportResult socketWrite(std::string_view firstBuf, std::string_view secondBuf);
 
-  /// Gather write using writev / WSASend.
-  [[nodiscard]] TransportResult socketWrite(std::span<const std::string_view> buffers) const;
+  /// Gather write using writev / WSASend. With 'moreFollows', another write follows at once (see
+  /// PlainTransport::writeBeforeMore()).
+  [[nodiscard]] TransportResult socketWrite(std::span<const std::string_view> buffers, bool moreFollows = false) const;
 
   NativeHandle _fd{kInvalidHandle};
 };
@@ -71,6 +72,10 @@ class PlainTransport final : public SocketTransportState {
 
   /// Gather write using writev / WSASend.
   TransportResult write(std::span<const std::string_view> buffers) { return socketWrite(buffers); }
+
+  /// Gather write of output that another write (or sendFile()) follows at once: on Linux, its last partial segment is
+  /// held to be completed by the next write (MSG_MORE). It does what TCP_CORK would, without its two system calls.
+  TransportResult writeBeforeMore(std::span<const std::string_view> buffers) { return socketWrite(buffers, true); }
 
   /// Zero-copy sendfile(2) of a file region straight to the socket (no user-space copy).
   TransportResult sendFile(const File& file, std::size_t& offset, std::size_t count);

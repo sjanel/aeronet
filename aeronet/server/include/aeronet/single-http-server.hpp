@@ -441,7 +441,10 @@ class SingleHttpServer {
   AERONET_ALWAYS_INLINE void handleConnectionEvent(EventLoop::EventFd event, std::chrono::steady_clock::time_point now);
 
   // Serves the input of the connections deferred by ConnectionIo::deferInput().
-  void resumeDeferredInputs();
+  void resumeDeferredConnections();
+
+  // Resumes the file sends whose next bytes were loaded from the disk (see internal::FileLoader).
+  void resumeFileSends();
 
   // Periodic maintenance: timeouts sweep, access log flush, end of a stop or a drain.
   void runMaintenance(std::chrono::steady_clock::time_point now);
@@ -500,7 +503,7 @@ class SingleHttpServer {
   bool finalizeTlsHandshakeIfReady(NativeHandle fd, ConnectionState& state);
 
   // Resumes the input of a connection deferred by ConnectionIo::deferInput(): serves its buffered input, then reads.
-  CloseStatus resumeDeferredInput(ConnectionIt cnxIt);
+  CloseStatus resumeDeferredConnection(ConnectionIt cnxIt);
 
   // Restarts the keep-alive idle windows of the connections of a processed batch of events, read at batchStart: a
   // single clock read when the whole batch was served in a small part of keepAliveTimeout, the common case.

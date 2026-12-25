@@ -2,12 +2,11 @@
 // iteration writes a request, then receives its response.
 //
 // A file of at most inlineFileThresholdBytes is read into the buffer of its response head and written with it at once.
-// Sent after its head with sendfile() (the threshold set to 0), the file is a second write: without TCP_NODELAY (the
-// default configuration on plaintext connections), Nagle's algorithm holds it until the client acknowledges the head
-// when it fits in a TCP segment (64 KiB on loopback). This client acknowledges it at once, so the time does not show
-// the 40 ms of a client delaying its acknowledgments (curl and wrk do), only the round trip that the end of a file
-// larger than a segment waits for. With TCP_NODELAY, the head and the file are corked: the time is then the cost of
-// each path, the read and copy of the file against the sendfile() and setsockopt() calls.
+// Sent after its head with sendfile() (the threshold set to 0), the file completes the last segment of the head on
+// Linux (MSG_MORE). The time is the cost of each path: the read and copy of the file, or the additional system calls.
+// Without TCP_NODELAY, Nagle's algorithm may hold the end of the file until the client acknowledges its previous
+// partial segment. This client acknowledges it at once, so the time does not show the 40 ms of a client delaying its
+// acknowledgments (curl and wrk do).
 #include <benchmark/benchmark.h>
 
 #include <atomic>
@@ -45,8 +44,8 @@ constexpr std::string_view kGet = "GET /file HTTP/1.1\r\nHost: localhost\r\nUser
 
 class FileResponseFixture : public benchmark::Fixture {
  public:
-  // Argument 0: the size of the file in KiB. Argument 1: whether the file is read into the buffer of its head (default
-  // inlineFileThresholdBytes) or sent with sendfile() (0). Argument 2: whether TCP_NODELAY is set.
+  // Argument 0: the size of the file in KiB. Argument 1: whether the file is read into the buffer of its head, or sent
+  // with sendfile() (inlineFileThresholdBytes set to 0). Argument 2: whether TCP_NODELAY is set.
   void SetUp(const benchmark::State& state) override {
     stopFlag.store(false, std::memory_order_relaxed);
     file = std::make_unique<test::ScopedTempFile>(tmpDir,
@@ -54,12 +53,8 @@ class FileResponseFixture : public benchmark::Fixture {
     // The single connection serves all the iterations.
     HttpServerConfig config =
         HttpServerConfig{}.withPort(0).withMaxRequestsPerConnection(std::numeric_limits<uint32_t>::max());
-    if (state.range(1) == 0) {
-      config.withInlineFileThresholdBytes(0);
-    }
-    if (state.range(2) != 0) {
-      config.withTcpNoDelay();
-    }
+    config.withInlineFileThresholdBytes(state.range(1) == 0 ? 0 : std::numeric_limits<std::size_t>::max());
+    config.withTcpNoDelay(state.range(2) != 0);
     server = std::make_unique<SingleHttpServer>(std::move(config));
     server->router().setDefault(
         [path = file->filePath().string()](const HttpRequestView&) { return HttpResponse(200).file(File(path)); });

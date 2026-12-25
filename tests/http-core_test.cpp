@@ -7,6 +7,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <charconv>
@@ -6387,6 +6388,62 @@ TEST(HttpSmallFile, IsWrittenWithItsHead) {
     EXPECT_EQ(after.totalBytesWrittenImmediate - before.totalBytesWrittenImmediate,
               resp.size() - (isSmall ? 0U : largeContent.size()));
   }
+}
+
+namespace {
+// Median duration of a GET request on 'target', the requests being sent one after the other on a connection.
+std::chrono::microseconds MedianExchangeDuration(uint16_t serverPort, std::string_view target,
+                                                 std::string_view bodyEnd) {
+  static constexpr std::size_t kNbRequests = 9;
+  test::ClientConnection cnx(serverPort);
+  const std::string request = Format("GET {} HTTP/1.1\r\nhost: x\r\n\r\n", target);
+  std::array<std::chrono::steady_clock::duration, kNbRequests> durations;
+  for (auto& duration : durations) {
+    const auto start = std::chrono::steady_clock::now();
+    test::sendAll(cnx.fd(), request);
+    std::string resp;
+    while (!resp.ends_with(bodyEnd)) {
+      const std::string received = test::recvWithTimeout(cnx.fd(), 2s, 1);
+      if (received.empty()) {
+        ADD_FAILURE() << "incomplete response of " << resp.size() << " bytes";
+        return std::chrono::hours{1};
+      }
+      resp += received;
+    }
+    duration = std::chrono::steady_clock::now() - start;
+  }
+  std::ranges::nth_element(durations, durations.begin() + (kNbRequests / 2));
+  return std::chrono::duration_cast<std::chrono::microseconds>(durations[kNbRequests / 2]);
+}
+}  // namespace
+
+// With Nagle's algorithm, the second chunk of a streamed response waits for the delayed acknowledgment of the first one
+// (40 ms on Linux), once the connection left its initial quick acknowledgments.
+TEST(HttpTcpNoDelay, StreamedChunksDoNotWaitForAcknowledgments) {
+  test::TestServer localTs(HttpServerConfig{});
+  localTs.router().setDefault([](const HttpRequestView&, HttpResponseWriter& writer) {
+    for (int chunkPos = 0; chunkPos < 4; ++chunkPos) {
+      writer.writeBody("chunk");
+    }
+    writer.end();
+  });
+  EXPECT_LT(MedianExchangeDuration(localTs.port(), "/", "\r\n0\r\n\r\n"), 20ms);
+}
+
+// The head of a response is only held for its file when the latter has bytes to send: a head held (MSG_MORE) with
+// nothing behind it leaves after 200 ms. An empty file stays a file when its head exceeds maxOutboundBufferBytes.
+TEST(HttpSmallFile, HeadOfAnEmptyFileIsNotHeld) {
+  static constexpr std::size_t kMaxOutboundBufferBytes = 2048;
+  test::TestServer localTs(HttpServerConfig{}.withMaxOutboundBufferBytes(kMaxOutboundBufferBytes));
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile file(tmpDir, "");
+  localTs.router().setDefault([path = file.filePath().string()](const HttpRequestView&) {
+    HttpResponse resp(200);
+    resp.header("x-large", std::string(kMaxOutboundBufferBytes, 'h'));
+    resp.file(File(path));
+    return resp;
+  });
+  EXPECT_LT(MedianExchangeDuration(localTs.port(), "/", "\r\n\r\n"), 100ms);
 }
 
 // The responses with a small file to pipelined requests received together are written together, as the in-memory ones:

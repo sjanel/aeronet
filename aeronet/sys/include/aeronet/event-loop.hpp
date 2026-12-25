@@ -100,6 +100,14 @@ class EventLoop {
   // Log on error.
   void del(NativeHandle fd);
 
+  // Same as del() for a fd closed before the next poll: epoll and kqueue drop it by themselves, without a system call.
+  // epoll may still report it as long as a duplicate lives (in a child process forked meanwhile): to be ignored.
+  void delBeforeClose([[maybe_unused]] NativeHandle fd) {
+#ifdef AERONET_WINDOWS
+    del(fd);
+#endif
+  }
+
   // Polls for ready events up to the poll timeout, or without waiting if wait is false: for a caller with work pending,
   // that only collects the events already ready. An empty poll without waiting does not count as an idle poll for the
   // adaptive timeout.

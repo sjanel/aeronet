@@ -200,8 +200,8 @@ void TunnelManager::refuseHttp1Tunnel(NativeHandle clientFd, std::size_t consume
   // ConnectionMaintenance::closeExpiredKeepAliveConnections()). A client that never reads would keep the connection
   // forever otherwise.
   _ctx.maintenance.refreshKeepAliveDeadline(cnxIt);
-  // Closed once its response is written (see SingleHttpServer::resumeDeferredInput()), not right away: the event or the
-  // resolution refusing the tunnel would not expect it.
+  // Closed once its response is written (see SingleHttpServer::resumeDeferredConnection()), not right away: the event
+  // or the resolution refusing the tunnel would not expect it.
   _ctx.io.deferInput(clientFd, state);
 }
 
@@ -402,8 +402,13 @@ CloseStatus TunnelManager::handleWritable(ConnectionIt cnxIt) {
   const auto fd = cnxIt->fd();
 
   const bool connected = state.connectPending;
-  if (connected && completeConnection(cnxIt) == CloseStatus::Close) {
-    return CloseStatus::Close;
+  if (connected) {
+    if (completeConnection(cnxIt) == CloseStatus::Close) {
+      return CloseStatus::Close;
+    }
+    if (state.connectPending) {
+      return CloseStatus::Keep;
+    }
   }
 
   // Write the tunneled bytes buffered for this endpoint, then its half-close if it waits for them. The relays that
@@ -442,12 +447,16 @@ CloseStatus TunnelManager::completeConnection(ConnectionIt cnxIt) {
   const auto fd = cnxIt->fd();
   const auto connectingIt = std::ranges::find(_connectingTunnels, fd, &ConnectingTunnel::upstreamFd);
   assert(connectingIt != _connectingTunnels.end());  // the close of the client connection, or of its stream, forgets it
+  // SO_ERROR tells whether the connection succeeded. It is 0 as well for a connection still in progress, whose event is
+  // the one of a closed socket that had the same descriptor (see EventLoop::delBeforeClose()).
+  const int err = GetSocketError(fd);
+  if (sockaddr_storage peerAddr; err == 0 && !GetPeerAddress(fd, peerAddr)) [[unlikely]] {
+    return CloseStatus::Keep;
+  }
   const ConnectingTunnel connecting = *connectingIt;
   _connectingTunnels.erase(connectingIt);
   const auto clientIt = _ctx.connections.iterator(connecting.clientFd);
 
-  // SO_ERROR tells whether the connection succeeded.
-  const int err = GetSocketError(fd);
   if (err != 0) {
     log::debug("CONNECT upstream fd # {} failed to connect: err={}", fd, err);
     state.connectPending = false;

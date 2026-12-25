@@ -127,8 +127,11 @@ std::chrono::steady_clock::time_point ConnectionMaintenance::nextIdleCheck(
       if (releaseAt > _pCtx->connections.now) {
         return releaseAt;  // active since: checked again once idle for releaseDelay
       }
-      // Idle for releaseDelay. Kept if they hold data (or the handshake is not done): checked again at the keep-alive
-      // expiry.
+      // Idle for releaseDelay. The buffer of the last file sent is not one of OpenSSL.
+      if (state.tunnelOrFileBuffer.empty()) {
+        state.tunnelOrFileBuffer = {};
+      }
+      // Kept if they hold data (or the handshake is not done): checked again at the keep-alive expiry.
       state.tlsBuffersReleased = state.transport.get<TlsTransport>()->releaseBuffers();
       if (state.tlsBuffersReleased) {
         ++_pCtx->tls.metrics().idleBufferReleases;
@@ -226,8 +229,9 @@ bool ConnectionMaintenance::closeExpiredKeepAliveConnections() {
     if (state.hasPendingOutputOrFile()) {
       // The writes retried by the sweeps may not have refreshed the last activity in time: a sweep runs this check
       // before its own retry (a tick period of keepAliveTimeout would always find it expired), and a sweep retries at
-      // most kMaxFlushRetriesPerSweep connections. Retry once more: a client still reading is kept.
-      if (ctx.io.flushOutbound(cnxIt)) {
+      // most kMaxFlushRetriesPerSweep connections. Retry once more: a client still reading is kept, and so is one whose
+      // file waits for the disk (possibly since this retry).
+      if (ctx.io.flushOutbound(cnxIt) || state.isFileSendWaitingForDisk()) {
         _deadlines.upsert(state, expired.fd, now + config.keepAliveTimeout);
         continue;
       }

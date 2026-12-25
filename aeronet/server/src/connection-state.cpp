@@ -123,7 +123,7 @@ bool ConnectionState::tunnelTransportWrite(NativeHandle fd) {
   return true;
 }
 
-ConnectionState::FileResult ConnectionState::transportFile(NativeHandle clientFd, bool tlsFlow) {
+ConnectionState::FileResult ConnectionState::transportFile(NativeHandle clientFd, bool tlsFlow, std::size_t maxBytes) {
   // Kernel sendfile(2): use a large chunk to minimize syscalls.  The kernel transfers
   // directly from page-cache to socket buffer, so a large value just means fewer
   // transitions to/from kernel mode. A too small value would cause excessive syscalls and reduce throughput, especially
@@ -140,7 +140,7 @@ ConnectionState::FileResult ConnectionState::transportFile(NativeHandle clientFd
   const std::size_t chunkLimit = tlsFlow ? kTlsReadChunk : kSendfileChunk;
   // Only called with bytes left to send (see ConnectionIo::flushFilePayload()).
   assert(fileSend.filePayload.length != 0);
-  const std::size_t maxBytes = std::min(fileSend.filePayload.length, chunkLimit);
+  maxBytes = std::min({maxBytes, fileSend.filePayload.length, chunkLimit});
 
   if (tlsFlow) {
     tunnelOrFileBuffer.ensureAvailableCapacityExponential(maxBytes);
@@ -313,6 +313,7 @@ void ConnectionState::reset() {
   waitingForBody = false;
   readPaused = false;
   inputDeferred = false;
+  outputDeferred = false;
   inputBlockedByOutput = false;
   relayPausedByBacklog = false;
 #ifdef AERONET_ENABLE_HTTP2
@@ -390,7 +391,7 @@ bool ConnectionState::flushNeedsCork() const noexcept {
 
 bool ConnectionState::attachFilePayload(FilePayload filePayload) {
   assert(!fileSendActive && "Cannot attach file payload while a previous file send is still active");
-  fileSend.filePayload = std::move(filePayload);
+  fileSend = {.filePayload = std::move(filePayload), .loadProgress = {}};
   fileSendActive = fileSend.filePayload.length > 0;
   // Don't enable writable interest here - let flushFilePayload do it when it actually blocks.
   // Enabling it prematurely (when the socket is already writable) causes us to miss the edge

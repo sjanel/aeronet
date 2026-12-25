@@ -1,3 +1,4 @@
+#include <fcntl.h>
 #include <gtest/gtest.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -11,7 +12,6 @@
 #include <initializer_list>
 #include <mutex>
 #include <random>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -22,12 +22,12 @@
 #define AERONET_WANT_READ_WRITE_OVERRIDES
 #define AERONET_WANT_SENDFILE_PREAD_OVERRIDES
 
+#include "aeronet/base-fd.hpp"
 #include "aeronet/char-hexadecimal-converter.hpp"
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/file.hpp"
 #include "aeronet/format-lite.hpp"
 #include "aeronet/http-constants.hpp"
-#include "aeronet/http-header-view.hpp"
 #include "aeronet/http-helpers.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request-view.hpp"
@@ -36,12 +36,13 @@
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/http-version.hpp"
+#include "aeronet/log-capture.hpp"
 #include "aeronet/multi-http-server.hpp"
 #include "aeronet/native-handle.hpp"
-#include "aeronet/raw-bytes.hpp"
 #include "aeronet/request-metrics.hpp"
 #include "aeronet/simple-charconv.hpp"
 #include "aeronet/single-http-server.hpp"
+#include "aeronet/socket-ops.hpp"
 #include "aeronet/sys-test-support.hpp"
 #include "aeronet/system-error.hpp"
 #include "aeronet/tcp-no-delay-mode.hpp"
@@ -50,12 +51,6 @@
 #include "aeronet/test_util.hpp"
 #include "aeronet/vector.hpp"
 #include "aeronet/zerocopy-mode.hpp"
-
-#ifdef AERONET_ENABLE_HTTP2
-#include "aeronet/http2-frame-types.hpp"
-#include "aeronet/http2-frame.hpp"
-#include "aeronet/http2-test-helpers.hpp"
-#endif
 
 #ifdef AERONET_ENABLE_WEBSOCKET
 #include "aeronet/router.hpp"
@@ -415,11 +410,11 @@ void PostTcpNoDelayMode(test::TestServer& server, TcpNoDelayMode mode) {
 // The accepted sockets inherit TCP_NODELAY from the listener (no setsockopt per connection): it follows the
 // configuration updates for the connections accepted after them.
 TEST(ConnectionManager, AcceptedSocketsGetTcpNoDelayFromTheListener) {
-  test::TestServer localTs(HttpServerConfig{}.withTcpNoDelay());
+  test::TestServer localTs(HttpServerConfig{});  // Auto
   localTs.router().setDefault([](const HttpRequestView& req) { return req.makeResponse(http::StatusCodeOK); });
   EXPECT_TRUE(AcceptedSocketHasTcpNoDelay(localTs.port()));
 
-  PostTcpNoDelayMode(localTs, TcpNoDelayMode::Auto);
+  PostTcpNoDelayMode(localTs, TcpNoDelayMode::Disabled);
   EXPECT_FALSE(AcceptedSocketHasTcpNoDelay(localTs.port()));
 
   PostTcpNoDelayMode(localTs, TcpNoDelayMode::Enabled);
@@ -427,11 +422,6 @@ TEST(ConnectionManager, AcceptedSocketsGetTcpNoDelayFromTheListener) {
 }
 
 #ifdef AERONET_ENABLE_OPENSSL
-// Under the default Auto mode, the TLS connections get TCP_NODELAY from the listener: OpenSSL writes each record on its
-// own, and with Nagle's algorithm the last partial segment of a record waits for the delayed acknowledgment of the
-// previous one (40 ms for the first response of each connection, and for each response of several records). The
-// cleartext HTTP/1.1 connections keep Nagle's algorithm under Auto, also once TLS is disabled by a configuration
-// update.
 TEST(ConnectionManager, TlsConnectionsGetTcpNoDelayUnderAuto) {
   test::TlsTestServer tlsTs({"http/1.1"});
   tlsTs.setDefault([](const HttpRequestView& req) { return req.makeResponse(http::StatusCodeOK); });
@@ -439,101 +429,14 @@ TEST(ConnectionManager, TlsConnectionsGetTcpNoDelayUnderAuto) {
 
   PostTcpNoDelayMode(tlsTs.server, TcpNoDelayMode::Disabled);
   EXPECT_FALSE(AcceptedTlsSocketHasTcpNoDelay(tlsTs.port()));
-
-  PostTcpNoDelayMode(tlsTs.server, TcpNoDelayMode::Auto);
-  EXPECT_TRUE(AcceptedTlsSocketHasTcpNoDelay(tlsTs.port()));
-
-  tlsTs.server.postConfigUpdate([](HttpServerConfig& cfg) { cfg.withoutTls(); });
-  tlsTs.server.postConfigUpdate([](HttpServerConfig&) {});
-  EXPECT_FALSE(AcceptedSocketHasTcpNoDelay(tlsTs.port()));
 }
-
-#ifdef AERONET_ENABLE_HTTP2
-// Also for HTTP/2 over TLS (ALPN "h2"), here with TLS enabled by a configuration update of a cleartext server.
-TEST(ConnectionManager, Http2TlsConnectionsGetTcpNoDelayUnderAuto) {
-  test::TlsHttp2TestServer h2Ts;
-  h2Ts.server.postConfigUpdate([](HttpServerConfig&) {});  // the listener was updated after the batch enabling TLS
-  test::TlsHttp2Client client(h2Ts.port());
-  ASSERT_TRUE(client.isConnected());
-  EXPECT_EQ(client.negotiatedAlpn(), "h2");
-  EXPECT_TRUE(LastAcceptedSocketHasTcpNoDelay());
-}
-#endif
-#endif
-
-#ifdef AERONET_ENABLE_HTTP2
-namespace {
-
-// Serves a request on a new h2c connection to 'serverPort' (prior knowledge), and returns whether the server side of
-// this connection has TCP_NODELAY.
-bool AcceptedH2cSocketHasTcpNoDelay(uint16_t serverPort) {
-  RawBytes request(std::as_bytes(std::span<const char>(http2::kConnectionPreface)));
-  http2::WriteSettingsFrame(request, std::span<const http2::SettingsEntry>{});
-  RawBytes block;
-  for (const http::HeaderView& field : std::initializer_list<http::HeaderView>{
-           {":method", "GET"},
-           {":scheme", "http"},
-           {":path", "/"},
-           {":authority", "localhost"},
-       }) {
-    http2::AppendLiteralField(block, field.name, field.value);
-  }
-  http2::WriteFrame(request, http2::FrameType::Headers, http2::ComputeHeaderFrameFlags(/*endStream=*/true, true), 1,
-                    static_cast<uint32_t>(block.size()));
-  request.append(block);
-
-  test::ClientConnection client(serverPort);
-  test::sendAll(client.fd(), std::string_view(reinterpret_cast<const char*>(request.data()), request.size()));
-  std::string resp;
-  while (!resp.contains("h2c body")) {
-    const std::string received = test::recvWithTimeout(client.fd(), 2000ms, 1);
-    if (received.empty()) {
-      ADD_FAILURE() << "no response over h2c";
-      break;
-    }
-    resp += received;
-  }
-  return LastAcceptedSocketHasTcpNoDelay();
-}
-
-}  // namespace
-
-// Under Auto, a cleartext connection gets TCP_NODELAY once it switches to HTTP/2: with Nagle's algorithm, a response
-// waits for the delayed acknowledgment of the WINDOW_UPDATE frames sent while the request body was received.
-TEST(ConnectionManager, H2cConnectionsGetTcpNoDelayUnderAuto) {
-  test::TestServer localTs(HttpServerConfig{});
-  localTs.router().setDefault([](const HttpRequestView& req) { return req.makeResponse("h2c body"); });
-  EXPECT_TRUE(AcceptedH2cSocketHasTcpNoDelay(localTs.port()));
-  EXPECT_FALSE(AcceptedSocketHasTcpNoDelay(localTs.port()));  // HTTP/1.1
-
-  PostTcpNoDelayMode(localTs, TcpNoDelayMode::Disabled);
-  EXPECT_FALSE(AcceptedH2cSocketHasTcpNoDelay(localTs.port()));
-
-  PostTcpNoDelayMode(localTs, TcpNoDelayMode::Enabled);
-  EXPECT_TRUE(AcceptedH2cSocketHasTcpNoDelay(localTs.port()));
-}
-
-#ifdef AERONET_LINUX
-// An h2c connection whose TCP_NODELAY cannot be set is served with Nagle's algorithm.
-TEST(ConnectionManagerErrors, H2cTcpNoDelayFailure) {
-  test::TestServer localTs(HttpServerConfig{});
-  localTs.router().setDefault([](const HttpRequestView& req) { return req.makeResponse("h2c body"); });
-  test::QueueResetGuard<decltype(test::g_setsockopt_actions)> guard(test::g_setsockopt_actions);
-  // On Linux, the client creates and connects its socket without setsockopt, before the preface that makes the server
-  // set the option. sendAll() sets a send timeout first.
-  test::PushSetsockoptAction({0, 0});
-  test::PushSetsockoptAction({-1, EPERM});
-  EXPECT_FALSE(AcceptedH2cSocketHasTcpNoDelay(localTs.port()));
-  EXPECT_TRUE(test::g_setsockopt_actions.empty());
-}
-#endif
 #endif
 
 // A stopped one-thread MultiHttpServer applies the configuration updates posted meanwhile before its worker creates its
 // listener again: the new listener gets TCP_NODELAY, without a setsockopt() on the closed one.
 TEST(ConnectionManager, TcpNoDelayUpdatedWhileStoppedAppliesToTheNewListener) {
   test::QueueResetGuard<decltype(test::g_setsockopt_fd_actions)> guard(test::g_setsockopt_fd_actions);
-  MultiHttpServer server(HttpServerConfig{}.withNbThreads(1));
+  MultiHttpServer server(HttpServerConfig{}.withNbThreads(1).withTcpNoDelay(false));
   server.router().setDefault([](const HttpRequestView& req) { return req.makeResponse(http::StatusCodeOK); });
   server.start();
   server.stop();
@@ -549,6 +452,7 @@ TEST(ConnectionManager, TcpNoDelayUpdatedWhileStoppedAppliesToTheNewListener) {
 // A listener whose TCP_NODELAY cannot be set still serves its connections, with Nagle's algorithm. The next
 // configuration update tries again.
 TEST(ConnectionManagerErrors, TcpNoDelayFailure) {
+  PostTcpNoDelayMode(ts, TcpNoDelayMode::Disabled);
   test::QueueResetGuard<decltype(test::g_setsockopt_actions)> guard(test::g_setsockopt_actions);
   ts.router().setDefault([](const HttpRequestView& req) { return req.makeResponse(http::StatusCodeOK); });
 
@@ -1044,6 +948,209 @@ TEST(HttpResponseDispatchErrors, SendfileInterruptedIsRetried) {
 }
 
 // =============================================================================
+// Files sent in several steps
+// =============================================================================
+
+// A file sent as fast as its client reads it leaves the event loop to the other connections every 1 MiB.
+TEST(HttpFileSend, LargeFileIsSentInSeveralFlushes) {
+  static constexpr std::size_t kFlushSize = 1UL << 20U;
+  static constexpr std::size_t kNbFlushes = 4;
+  test::ScopedTempDir tmpDir;
+  const std::string payload(kNbFlushes * kFlushSize, 'f');
+  test::ScopedTempFile tmp(tmpDir, payload);
+  ts.router().setDefault(
+      [path = tmp.filePath().string()](const HttpRequestView&) { return HttpResponse(200).file(File(path)); });
+
+  for (const std::string_view connection : {"", "connection: close\r\n"}) {
+    const auto before = ts.server.stats();
+    test::ClientConnection client(ts.port());
+    test::sendAll(client.fd(), Format("GET /a HTTP/1.1\r\nhost: x\r\n{}\r\n", connection));
+    const std::string resp = RecvUntilEndsWith(client.fd(), payload);
+    EXPECT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp.substr(0, 128);
+    EXPECT_TRUE(resp.ends_with(payload)) << resp.size();
+    EXPECT_EQ(test::WaitForPeerClose(client.fd(), connection.empty() ? 50ms : 2000ms), !connection.empty());
+    EXPECT_GE(ts.server.stats().flushCycles - before.flushCycles, kNbFlushes - 1);
+  }
+}
+
+#ifdef AERONET_LINUX
+namespace {
+constexpr IoAction kNotInPageCache{-1, error::kWouldBlock};
+}
+
+// The regions of a file that are not in the page cache are loaded in the background, the response then being sent
+// whole, followed by those of the requests pipelined behind it.
+TEST(HttpFileLoad, MissingRegionsAreLoadedThenSent) {
+  test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> guard(test::g_preadv2_path_actions);
+  test::ScopedTempDir tmpDir;
+  std::string payload(2UL << 20U, '\0');
+  for (std::size_t pos = 0; pos < payload.size(); ++pos) {
+    payload[pos] = static_cast<char>('a' + ((pos >> 12U) % 26U));
+  }
+  test::ScopedTempFile tmp(tmpDir, payload);
+  const std::string path = tmp.filePath().string();
+  test::TestServer localTs(HttpServerConfig{});
+  localTs.router().setPath(http::Method::GET, "/file",
+                           [path](const HttpRequestView&) { return HttpResponse(200).file(File(path)); });
+  localTs.router().setPath(http::Method::GET, "/next",
+                           [](const HttpRequestView& req) { return req.makeResponse("next"); });
+
+  // The first byte of the first region, then the last one of the second region.
+  test::g_preadv2_path_actions.setActions(path, {kNotInPageCache, {1, 0}, kNotInPageCache});
+  test::ClientConnection client(localTs.port());
+  test::sendAll(client.fd(), "GET /file HTTP/1.1\r\nhost: x\r\n\r\nGET /next HTTP/1.1\r\nhost: x\r\n\r\n");
+  const std::string resp = RecvUntilEndsWith(client.fd(), "\r\n\r\nnext");
+  const std::size_t bodyPos = resp.find("\r\n\r\n") + 4U;
+  EXPECT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp.substr(0, 128);
+  EXPECT_TRUE(resp.substr(bodyPos, payload.size()) == payload);
+  EXPECT_TRUE(resp.ends_with("\r\n\r\nnext")) << resp.size();
+  EXPECT_EQ(test::g_preadv2_path_actions.size(path), 0U);
+}
+
+// 0 thread: the event loop reads the file, without asking whether it is in the page cache.
+TEST(HttpFileLoad, NoThreadReadsOnTheEventLoop) {
+  test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> guard(test::g_preadv2_path_actions);
+  test::TestServer localTs(HttpServerConfig{}.withMaxFileLoadThreads(0));
+  test::ScopedTempDir tmpDir;
+  const std::string payload(100000, 'f');
+  test::ScopedTempFile tmp(tmpDir, payload);
+  const std::string path = tmp.filePath().string();
+  localTs.router().setDefault([path](const HttpRequestView&) { return HttpResponse(200).file(File(path)); });
+
+  test::g_preadv2_path_actions.setActions(path, {kNotInPageCache});
+  EXPECT_TRUE(test::simpleGet(localTs.port(), "/file").ends_with(payload));
+  EXPECT_EQ(test::g_preadv2_path_actions.size(path), 1U);
+}
+
+namespace {
+// Waits until the server asked for all the 'path' actions of the page cache: the file is being loaded.
+void WaitForFileLoad(const std::string& path) {
+  for (int attempt = 0; attempt < 5000 && test::g_preadv2_path_actions.size(path) != 0; ++attempt) {
+    std::this_thread::sleep_for(1ms);
+  }
+  EXPECT_EQ(test::g_preadv2_path_actions.size(path), 0U);
+}
+}  // namespace
+
+// The client closes its connection while its file is loaded: the server goes on, also with another number of threads.
+TEST(HttpFileLoad, ClosedWhileLoading) {
+  test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> guard(test::g_preadv2_path_actions);
+  test::ScopedTempDir tmpDir;
+  const std::string payload(3UL << 20U, 'f');
+  test::ScopedTempFile tmp(tmpDir, payload);
+  const std::string path = tmp.filePath().string();
+  test::TestServer localTs(HttpServerConfig{});
+  localTs.router().setDefault([path](const HttpRequestView&) { return HttpResponse(200).file(File(path)); });
+  {
+    const test::HeldPreads heldPreads;
+    test::g_preadv2_path_actions.setActions(path, {kNotInPageCache});
+    test::ClientConnection client(localTs.port());
+    test::sendAll(client.fd(), "GET /file HTTP/1.1\r\nhost: x\r\n\r\n");
+    WaitForFileLoad(path);
+  }
+  localTs.postConfigUpdate([](HttpServerConfig& cfg) { cfg.withMaxFileLoadThreads(1); });
+  test::g_preadv2_path_actions.setActions(path, {kNotInPageCache});
+  EXPECT_TRUE(test::simpleGet(localTs.port(), "/file").ends_with(payload));
+  EXPECT_EQ(test::g_preadv2_path_actions.size(path), 0U);
+}
+
+// The event loop reads the files that cannot be loaded in the background (here, no descriptor is left).
+TEST(HttpFileLoad, ReadOnTheEventLoopWhenItCannotBeLoaded) {
+  test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> guard(test::g_preadv2_path_actions);
+  test::QueueResetGuard<decltype(test::g_dup_path_errnos)> dupGuard(test::g_dup_path_errnos);
+  test::ScopedTempDir tmpDir;
+  const std::string payload(100000, 'f');
+  test::ScopedTempFile tmp(tmpDir, payload);
+  const std::string path = tmp.filePath().string();
+  test::TestServer localTs(HttpServerConfig{});
+  localTs.router().setDefault([path](const HttpRequestView&) { return HttpResponse(200).file(File(path)); });
+
+  test::g_preadv2_path_actions.setActions(path, {kNotInPageCache});
+  test::g_dup_path_errnos.setActions(path, {EMFILE});
+  EXPECT_TRUE(test::simpleGet(localTs.port(), "/file").ends_with(payload));
+  EXPECT_EQ(test::g_preadv2_path_actions.size(path), 0U);
+  EXPECT_EQ(test::g_dup_path_errnos.size(path), 0U);
+}
+
+// The clients asking for a file being loaded for another one wait for the same load: the page cache may hold the bytes
+// that isLoaded() tries, read by the kernel since, without the others.
+TEST(HttpFileLoad, ClientsOfTheSameFileShareItsLoad) {
+  test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> guard(test::g_preadv2_path_actions);
+  test::QueueResetGuard<decltype(test::g_dup_path_errnos)> dupGuard(test::g_dup_path_errnos);
+  test::ScopedTempDir tmpDir;
+  const std::string payload(100000, 'f');
+  test::ScopedTempFile tmp(tmpDir, payload);
+  const std::string path = tmp.filePath().string();
+  test::TestServer localTs(HttpServerConfig{});
+  localTs.router().setPath(http::Method::GET, "/file",
+                           [path](const HttpRequestView&) { return HttpResponse(200).file(File(path)); });
+  localTs.router().setPath(http::Method::GET, "/ping", [](const HttpRequestView&) { return HttpResponse("pong"); });
+
+  const test::HeldPreads heldPreads;
+  test::g_preadv2_path_actions.setActions(path, {kNotInPageCache});
+  test::ClientConnection first(localTs.port());
+  test::sendAll(first.fd(), "GET /file HTTP/1.1\r\nhost: x\r\n\r\n");
+  WaitForFileLoad(path);
+
+  test::g_preadv2_path_actions.setActions(path, {{1, 0}});
+  test::g_dup_path_errnos.setActions(path, {EMFILE});
+  test::ClientConnection second(localTs.port());
+  test::sendAll(second.fd(), "GET /file HTTP/1.1\r\nhost: x\r\n\r\n");
+  // Served before the next connection, without reading the file, which would block the event loop.
+  EXPECT_TRUE(test::simpleGet(localTs.port(), "/ping").ends_with("pong"));
+  EXPECT_EQ(test::g_preadv2_path_actions.size(path), 1U);
+
+  test::HeldPreads::release();
+  EXPECT_TRUE(RecvUntilEndsWith(first.fd(), payload).ends_with(payload));
+  EXPECT_TRUE(RecvUntilEndsWith(second.fd(), payload).ends_with(payload));
+  EXPECT_EQ(test::g_dup_path_errnos.size(path), 1U);  // no other load
+}
+
+// The keep-alive timeout, which also closes the connections whose client does not read, does not count the time that
+// the disk takes.
+TEST(HttpFileLoad, SlowDiskDoesNotTimeOut) {
+  test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> guard(test::g_preadv2_path_actions);
+  test::ScopedTempDir tmpDir;
+  const std::string payload(100000, 'f');
+  test::ScopedTempFile tmp(tmpDir, payload);
+  const std::string path = tmp.filePath().string();
+  test::TestServer localTs(HttpServerConfig{}.withKeepAliveTimeout(50ms));
+  localTs.router().setDefault([path](const HttpRequestView&) { return HttpResponse(200).file(File(path)); });
+
+  const test::HeldPreads heldPreads;
+  test::g_preadv2_path_actions.setActions(path, {kNotInPageCache});
+  test::ClientConnection client(localTs.port());
+  test::sendAll(client.fd(), "GET /file HTTP/1.1\r\nhost: x\r\n\r\n");
+  WaitForFileLoad(path);
+  std::this_thread::sleep_for(300ms);
+  test::HeldPreads::release();
+  EXPECT_TRUE(RecvUntilEndsWith(client.fd(), payload).ends_with(payload));
+}
+
+#if defined(AERONET_ENABLE_HTTP2) && defined(AERONET_ENABLE_OPENSSL)
+// Over HTTP/2, the streams whose files are loaded together all get them.
+TEST(HttpFileLoad, Http2StreamsWaitForTheirFiles) {
+  test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> guard(test::g_preadv2_path_actions);
+  test::ScopedTempDir tmpDir;
+  const std::string payload(2UL << 20U, 'h');
+  test::ScopedTempFile tmp(tmpDir, payload);
+  const std::string path = tmp.filePath().string();
+  test::TlsHttp2TestServer h2Ts;
+  h2Ts.setDefault([path](const HttpRequestView&) { return HttpResponse(200).file(File(path)); });
+
+  // The first byte of the first region, then the last one of the second region.
+  test::g_preadv2_path_actions.setActions(path, {kNotInPageCache, {1, 0}, kNotInPageCache});
+  test::TlsHttp2Client client(h2Ts.port());
+  ASSERT_TRUE(client.isConnected());
+  const auto response = client.get("/file");
+  EXPECT_EQ(response.statusCode, http::StatusCodeOK);
+  EXPECT_TRUE(response.body == payload) << response.body.size();
+  EXPECT_EQ(test::g_preadv2_path_actions.size(path), 0U);
+}
+#endif
+#endif
+
+// =============================================================================
 // TLS-specific error paths
 // =============================================================================
 
@@ -1085,6 +1192,59 @@ TEST(HttpResponseDispatchErrors, UserSpaceTlsBufferError) {
 
   // Connection may be closed due to error
 }
+
+#ifdef AERONET_LINUX
+TEST(HttpFileLoad, UserSpaceTlsWaitsForTheFile) {
+  test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> guard(test::g_preadv2_path_actions);
+  test::ScopedTempDir tmpDir;
+  const std::string payload(2UL << 20U, 't');
+  test::ScopedTempFile tmp(tmpDir, payload);
+  const std::string path = tmp.filePath().string();
+  tlsTs.setDefault([path](const HttpRequestView&) { return HttpResponse(200).file(File(path)); });
+
+  test::g_preadv2_path_actions.setActions(path, {kNotInPageCache, {1, 0}, kNotInPageCache});
+  test::TlsClient client(tlsTs.port());
+  ASSERT_TRUE(client.handshakeOk());
+  client.writeAll("GET /file HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  EXPECT_TRUE(client.readAll().ends_with(payload));
+  EXPECT_EQ(test::g_preadv2_path_actions.size(path), 0U);
+}
+#endif
+
+#ifdef AERONET_LINUX
+// Encrypted in user space, a file is read anyway: at most 64 KiB, it is read with its head even under a lower
+// threshold, unless it is 0. Only the larger ones ask whether they are in the page cache.
+TEST(HttpFileLoad, UserSpaceTlsReadsTheSmallFilesWithTheirHead) {
+  static constexpr std::size_t k64KiB = 64UL << 10U;
+  test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> guard(test::g_preadv2_path_actions);
+  test::ScopedTempDir tmpDir;
+  struct Case {
+    std::size_t threshold;
+    std::size_t fileSize;
+    bool readWithHead;
+  };
+  for (const auto& [threshold, fileSize, readWithHead] :
+       {Case{HttpServerConfig{}.inlineFileThresholdBytes, k64KiB, true},
+        Case{HttpServerConfig{}.inlineFileThresholdBytes, k64KiB + 1U, false}, Case{0, 1000, false},
+        Case{2U * k64KiB, 2U * k64KiB, true}}) {
+    SCOPED_TRACE(Format("threshold {}, file of {} bytes", threshold, fileSize));
+    const std::string payload(fileSize, 't');
+    test::ScopedTempFile tmp(tmpDir, payload);
+    const std::string path = tmp.filePath().string();
+    test::TlsTestServer localTs({"http/1.1"}, [threshold](HttpServerConfig& cfg) {
+      cfg.withTlsKtlsMode(TLSConfig::KtlsMode::Disabled).withInlineFileThresholdBytes(threshold);
+    });
+    localTs.setDefault([path](const HttpRequestView&) { return HttpResponse(200).file(File(path)); });
+
+    test::g_preadv2_path_actions.setActions(path, {{1, 0}});
+    test::TlsClient client(localTs.port());
+    ASSERT_TRUE(client.handshakeOk());
+    client.writeAll("GET /file HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    EXPECT_TRUE(client.readAll().ends_with(payload));
+    EXPECT_EQ(test::g_preadv2_path_actions.size(path), readWithHead ? 1U : 0U);
+  }
+}
+#endif
 
 // Test TLS handshake WriteReady epoll mod path
 // NOTE: This path requires the TLS handshake to return WriteReady hint while not yet established.
@@ -1441,6 +1601,41 @@ TEST(ConnectionManagerErrors, SweepRetryAfterASlowHandlerKeepsTheConnection) {
   test::sendAll(slow.fd(), SimpleGetRequest("/fast", http::keepalive));
   EXPECT_TRUE(test::recvWithTimeout(slow.fd(), 2s).ends_with("fast"));
 }
+
+#ifdef AERONET_LINUX
+// The socket of a closed connection stays registered in epoll as long as a child process forked meanwhile (here, a
+// duplicate of its descriptor) holds it: its events are ignored.
+TEST(ConnectionManager, EventsOfAClosedConnectionStillHeldAreIgnored) {
+  test::TestServer localTs(HttpServerConfig{});
+  localTs.router().setPath(http::Method::GET, "/hold", [](const HttpRequestView&) { return HttpResponse("held"); });
+  localTs.router().setPath(http::Method::GET, "/next", [](const HttpRequestView&) { return HttpResponse("next"); });
+
+  test::LogCapture logs;
+  std::string captured;
+  BaseFd heldFd;
+  {
+    test::ClientConnection client(localTs.port());
+    test::sendAll(client.fd(), SimpleGetRequest("/hold", http::keepalive));
+    ASSERT_TRUE(test::recvWithTimeout(client.fd(), 2s).ends_with("held"));
+    const int serverFd = test::g_last_accepted_fd.load(std::memory_order_acquire);
+    heldFd = BaseFd(::fcntl(serverFd, F_DUPFD_CLOEXEC, 0));
+    ASSERT_TRUE(heldFd);
+    // The server closes the connection once it read the end of its input.
+    ASSERT_TRUE(ShutdownWrite(client.fd()));
+    for (int attempt = 0; attempt < 2000 && ::fcntl(serverFd, F_GETFD) != -1; ++attempt) {
+      std::this_thread::sleep_for(1ms);
+    }
+    ASSERT_EQ(::fcntl(serverFd, F_GETFD), -1);
+    ASSERT_TRUE(SetAbortiveClose(client.fd()));
+  }
+  for (int attempt = 0; attempt < 2000 && !captured.contains("stale epoll event"); ++attempt) {
+    std::this_thread::sleep_for(1ms);
+    captured += logs.take();
+  }
+  EXPECT_TRUE(captured.contains("stale epoll event")) << captured;
+  EXPECT_TRUE(test::simpleGet(localTs.port(), "/next").ends_with("next"));
+}
+#endif
 
 // Test the sweepIdleConnections() file payload retry path (ConnectionMaintenance::sweepIdleConnections())
 // This exercises the case where a file send is pending and waitingWritable; the sweep timer

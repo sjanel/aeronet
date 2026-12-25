@@ -543,6 +543,9 @@ TEST(HttpServerConfigTest, SocketSendBufferBytesShouldFitInAnInt) {
   EXPECT_EQ(config.socketSendBufferBytes, 0U);  // system default
   config.withSocketSendBufferBytes(64U << 10U);
   EXPECT_EQ(config.socketSendBufferBytes, 64U << 10U);
+  EXPECT_EQ(config.maxFileLoadThreads, 4U);
+  config.withMaxFileLoadThreads(0);
+  EXPECT_EQ(config.maxFileLoadThreads, 0U);
   EXPECT_NO_THROW(config.validate());
   config.withSocketSendBufferBytes(static_cast<std::uint32_t>(std::numeric_limits<int>::max()));
   EXPECT_NO_THROW(config.validate());

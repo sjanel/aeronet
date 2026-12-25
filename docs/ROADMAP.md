@@ -90,15 +90,11 @@ Sorted by category, then by priority.
 
 None of these gains is proven: measure before changing code.
 
-### Medium priority
-
-- **Cold file reads** block the whole event loop for 80 µs to 0.8 ms per page-cache miss: [design notes](#asynchronous-reads-of-cold-files).
-- **TCP cork policy**: count packets and syscalls with and without `TcpCorkGuard`. Without `TCP_NODELAY` nothing is corked, so files above `inlineFileThresholdBytes` can wait 40 ms for an ACK. Corking them removed the waits up to 140 KB, but gave 64 KiB files a p99 of 36 ms (1.1 ms without): understand that first.
-
 ### Low priority
 
 #### CPU and memory
 
+- **Files still read from the disk by the event loop** (see [Files read from the disk](operations/performance.md#files-read-from-the-disk)): those read with the head of their response, up to 128 KiB in the static file handler (83 to 176 µs each on NVMe), `open()` and `stat()`, and all of them on macOS, Windows and the file systems without `RWF_NOWAIT`. Measure on cloud and network storage first.
 - **`Connection: close` and HTTP/1.0 response finalization**: `HttpRequestView::makeResponse(body)` allocates exact head + body capacity without room for `connection: close` / `connection: keep-alive`. `HttpMessage::finalizeForHttp1()` then triggers a `realloc` and `std::memmove`s the entire inline body (up to 64 KiB for inline static files). Reserve or emit the `Connection` header up front when non-persistence is already known from the request and server config.
 - **Static file handler syscalls and path allocations**: every regular file hit in `StaticFileHandler::operator()` allocates `std::filesystem::path` segments in `resolveTarget()` and runs `stat()` (`std::filesystem::status()`), then `File` runs `open(O_RDONLY | O_CLOEXEC | O_NONBLOCK)` + `fstat()` + `DetermineMIMETypeIdx()` (even on a `_headerCache` hit) + `pread()` + `close()`. Build paths in a stack / scratch buffer, open directly (or Linux `openat2(RESOLVE_BENEATH)` on a root dirfd, skipping `canonical()` on misses) so the single `fstat()` classifies regular files vs directories, skip redundant MIME detection on cache hits, and evaluate an opt-in bounded in-memory content cache for hot small files (`<= inlineFileThresholdBytes`).
 - **Inline disabled fast path on `TelemetryContext`**: `createSpan()`, `counterAdd()`, and `flush()` are out-of-line calls even when `_impl == nullptr` (default disabled config), yet run on every event batch, `accept()`, `recv()`, request head (`initTrySetHead()`), middleware hook, and `HttpClient` request (`FlushTelemetryOnExit`). Guard `_impl == nullptr` inline in `tracing/tracer.hpp` and forward only enabled calls out of line.
@@ -125,7 +121,7 @@ None of these gains is proven: measure before changing code.
 
 #### Network and platform
 
-- **HTTP/1.1 accept path and connection churn**: `SingleHttpServer::acceptNewConnections()` runs a speculative `handleReadableClient()` + `completeOutOfBatchRead()` after every `accept4()`. Without data already queued, this pays a `recv()` -> `EAGAIN` syscall and an unconditional `steady_clock::now()` + `refreshKeepAliveDeadline()` in `restartKeepAliveIdleWindow()` even when 0 bytes were read. Skip the post-accept idle-window clock read when nothing was read; evaluate opt-in Linux `TCP_DEFER_ACCEPT` (weighing interaction with `headerReadTimeout` for silent clients) and deferring `epoll_ctl(ADD)` until after the initial read so single-request `Connection: close` connections skip `epoll_ctl(ADD)` + `epoll_ctl(DEL)`.
+- **HTTP/1.1 accept path and connection churn**: `SingleHttpServer::acceptNewConnections()` runs a speculative `handleReadableClient()` + `completeOutOfBatchRead()` after every `accept4()`. Without data already queued, this pays a `recv()` -> `EAGAIN` syscall and an unconditional `steady_clock::now()` + `refreshKeepAliveDeadline()` in `restartKeepAliveIdleWindow()` even when 0 bytes were read. Skip the post-accept idle-window clock read when nothing was read; evaluate opt-in Linux `TCP_DEFER_ACCEPT` (weighing interaction with `headerReadTimeout` for silent clients) and deferring `epoll_ctl(ADD)` until after the initial read so single-request `Connection: close` connections skip `epoll_ctl(ADD)` (they already skip `epoll_ctl(DEL)`).
 - **HTTP/2 `sendfile()` and `MSG_ZEROCOPY` for h2c / kTLS**: `Http2ProtocolHandler::sendPendingFileBody()` always uses `pread()` + `sendmsg()` (2 copies), and `ConnectionIo::flushOutbound()` never uses `MSG_ZEROCOPY` for HTTP/2 `OutputBlock`s even on plain sockets (`h2c`). Benchmark `send()` frame header + `sendfile()` on h2c / kTLS (especially when `peerSettings.maxFrameSize` >= 64 KiB, where syscall overhead is amortized) and retaining completed `OutputBlock::_owner` buffers in `zerocopyBuffers` for large h2c bodies.
 - **HTTP/2 handler recycling on connection churn**: `ConnectionState::reset()` destroys `protocolHandler` (`Http2ProtocolHandler`, `Http2Connection`, HPACK tables, stream maps, `_outputBuffer`), so each new HTTP/2 connection reallocates them from scratch. Measure under high HTTP/2 connection churn before adding a bounded freelist.
 - **HTTP/1.1 client idle-reuse vetting syscall (`IsConnectionStale`)**: `acquireConnection()` calls `IsConnectionStale(fd)` (`::recv(MSG_PEEK | MSG_DONTWAIT)`) on every pooled HTTP/1.1 request - even microseconds after the previous exchange - although `performExchange()` already retries transparently on `closedUnanswered && http::IsIdempotent(req.method())`. Benchmark gating the pre-send `MSG_PEEK` on idle age for idempotent requests (cutting 1 of the 4 syscalls on a keep-alive HTTP/1.1 GET).
@@ -134,8 +130,7 @@ None of these gains is proven: measure before changing code.
 - **HTTPS client: Linux `SigpipeBlocker` syscalls**: on Linux, `performExchange()` constructs `SigpipeBlocker(req.isTlsRequest() || req.hasBodyFile())` on every HTTPS exchange and file upload (`pthread_sigmask(SIG_BLOCK)` + `sigtimedwait()` + `pthread_sigmask(SIG_UNBLOCK)` = 3 extra syscalls per request even on success): benchmark a thin Linux OpenSSL socket `BIO` using `send(..., MSG_NOSIGNAL)` for HTTPS (0 syscalls) and gating `sigtimedwait()` on write errors for `sendfile()`.
 - **HTTP/2 client connection churn (`no-reuse`): skip closing flush and recycle `Http2ClientEngine`**: at the end of an exchange, `Http2Exchange::finalizeStream()` calls `engine.flushOutput()` even when `!config.keepAlive`, `!engine.reusable()`, or `streamRefused` - paying an extra `send()` / `SSL_write_ex()` syscall and TLS record to emit a `SETTINGS ACK` or trailing `WINDOW_UPDATE` right before `dropConnection()` closes the socket. Every fresh HTTP/2 connection also allocates a new `std::unique_ptr<Http2ClientEngine>` (`Http2Connection`, 16+ KiB `_inBuf`, `_outputBuffer`, `_streams`, `_closedStreamsFifo`, HPACK tables, and 512 B `DecodedHeaders::storage`) and frees all of them on close. Skip the trailing housekeeping flush when the connection will not be kept alive, and benchmark keeping one recycled `Http2ClientEngine` on `HttpClient` (resetting protocol state while preserving buffer and map capacities).
 - **HTTP/2 client idle-reuse vetting syscalls (`prepareForReuse`)**: `Http2ClientEngine::prepareForReuse()` runs `IsConnectionStale(fd)` (`recv(MSG_PEEK | MSG_DONTWAIT)`) on every pooled HTTP/2 request - even microseconds after the previous exchange - and after draining idle control frames (such as the server's `SETTINGS ACK` arriving after Request 1) runs a second trailing `IsConnectionStale(fd)` after `ReadAppend()` returned `ReadReady` (`EAGAIN`). Skip the trailing `MSG_PEEK` on `PlainTransport` (where `ReadReady` already proves `EAGAIN`, unlike `TlsTransport`'s unclean-EOF mapping), and benchmark gating the pre-send `MSG_PEEK` on idle age for idempotent requests (which `performExchange()` already retries transparently on an unanswered close).
-- **Linux `io_uring` backend**: small measured ceiling, measure on CI hardware first ([design notes](#linux-io_uring-backend-design-study)).
-- **epoll quick wins**: no `epoll_ctl(DEL)` before `close()` (+0.6 to +1.1% on connection churn), and one read per timer tick in `TimerFd::drain()`.
+- **Linux `io_uring` backend**: stopped after its measurements, no gain on keep-alive on cloud CPUs ([design notes](#linux-io_uring-backend-design-study)).
 - **kTLS for file responses only**: kTLS is [off by default](protocols/tls.md#kernel-tls-ktls) (slower for in-memory bodies, much faster for files), but OpenSSL decides it at the handshake and does not expose what enabling it later needs.
 - **Client reconnection latency**: a bounded DNS cache and TLS session reuse, once resolver, TCP and handshake times are measured apart.
 - **PGO / BOLT**: evaluate against Release + IPO, as an opt-in build recipe.
@@ -271,9 +266,23 @@ Summaries of the studies of 2026-11. The full text (measurements, probes, owners
 
 ### Linux `io_uring` backend - design study
 
-Not implemented. **Do it in stages, and expect to stop after the first one.**
+Not implemented. **Stopped after stage 0** (2026-12-24): the gate fails on 9 GitHub-hosted runners out of 10.
 
-**Measured ceiling** (probe on a Zen 5 laptop, not aeronet): +3.2 to +3.6% on HTTP/1.1 keep-alive, +7% on connection churn, about -3% at 8 connections, about nothing for multiplexed h2c and TLS. Ring sends lose (-3 to -4%). The estimated cost is 1,500 to 2,000 lines and a second input path to keep correct.
+**Measured ceiling** (probe on a Zen 5 laptop, not aeronet): +3.2 to +3.6% on HTTP/1.1 keep-alive, +7% on connection churn, about -3% at 8 connections, about nothing for multiplexed h2c and TLS. Ring sends lose (-3 to -4%). Measured again on 2026-12-24 against epoll without `epoll_ctl(DEL)`, in requests per second of server CPU: +2.7% on keep-alive, +11% on churn (with multishot accept), and +4.7% and +5.9% with 500 ns of work per request. The estimated cost is 1,500 to 2,000 lines and a second input path to keep correct.
+
+**On GitHub-hosted runners** (kernel 7.0, wrk on other physical cores), requests per second of server CPU against epoll, median of the jobs:
+
+| CPU | Jobs | Keep-alive, 100 connections | Churn, 100 connections | Keep-alive, 8 connections |
+| --- | ---: | ---: | ---: | ---: |
+| AMD EPYC 7763 | 5 | -3.2% | +11.9% | -4.0% |
+| AMD EPYC 9V74 | 1 | +0.6% | +12.2% | -0.8% |
+| Intel Xeon 6975P-C | 2 | -1.1% | +6.5% | -0.7% |
+| Arm Neoverse-N2 | 1 | -1.3% | +8.5% | -5.7% |
+| Arm Neoverse-V3 | 1 | +1.3% | +10.4% | -4.7% |
+
+- Half of the churn gain or more comes from multishot accept (stage 2): with `accept4()`, as in stage 1, it is +3 to +6%. Stage 1 could not reach its own +5% on both scenarios.
+- Multishot `recv` does better on keep-alive (+1 to +10%), but loses 4 to 10% on churn on Arm. It is the variant to measure first if the study is reopened.
+- `io_uring` is available on the runners, but not in a container: the default seccomp profile of Docker refuses it (`EPERM`).
 
 **Design, if pursued** (hybrid):
 
@@ -285,29 +294,9 @@ Not implemented. **Do it in stages, and expect to stop after the first one.**
 
 **Stages**:
 
-0. Measure only: the epoll quick wins first, then the probe on GitHub-hosted runners. **Go** only at +8% requests/s on plain keep-alive (100 connections) or +12% connections/s on churn, with 8 connections not below -2%.
+0. Measure only (done, with the epoll quick wins: no `epoll_ctl(DEL)` before `close()`, one read per timer tick). **Go** only at +8% requests per second of server CPU on plain keep-alive (100 connections) or +12% on churn, with 8 connections not below -2%. wrk must not share the physical core of the server: the ring then gains 15% on keep-alive, only because wrk sleeps less.
 1. Ring wait and input. Merged only with at least +5% on both scenarios, no other scripted scenario more than 1% below epoll and no p99 more than 5% above.
 2. Multishot accept (+5% more on churn).
 3. Each gated by its own measurement: registered files, `SEND_ZC`, TLS memory BIO (measure it on epoll first).
 
-**Open questions**: ceiling and io_uring availability on CI hardware, buffer pool size at 10k connections, delayed socket release on close, visibility of ring operations to security tools, and whether to decide IOCP first.
-
-### Asynchronous reads of cold files
-
-Not implemented. `pread()` and `sendfile()` run on the loop thread, in the static file handler, `flushFilePayload()` and `sendPendingFileBody()`. Measured cold on a laptop NVMe: 83 µs for 16 KiB, 778 µs for 2 MiB (warm: 1 to 54 µs).
-
-**Design**: an `internal::FileReader` backed first by a thread pool (portable, no kernel feature), and by io_uring only if it later wins on CPU.
-
-- Detect misses without blocking: `preadv2(RWF_NOWAIT)` for reads, `cachestat()` (Linux 6.5) before `sendfile()`.
-- An in-flight read owns its buffer and `File`; a connection close only orphans it (generation check).
-- A missed inline file becomes a file payload. HTTP/1 pauses the connection output; HTTP/2 pauses that stream only.
-- Bounded: one read per file send, 256 KiB chunks, a byte limit per loop beyond which reads stay synchronous.
-
-**Stages**:
-
-- F0: measure the p99.9 of hot requests with cold file requests alongside. Stop if it stays within twice the hot-only run at 10 cold requests per second.
-- F1 (HTTP/1), then F2 (HTTP/2): merged only if hot p99.9 is at least halved at 10 and 100 cold requests per second, with warm files within 1% and no loss of cold throughput.
-- F3: io_uring reader, only with 20% less CPU per miss than the pool.
-- F4: cold `open` / `stat`, only if F0 shows they matter.
-
-**Open questions**: latencies of cloud and network storage, small compressed files, sharing the `deferWork()` pool or not, macOS and Windows.
+**Open questions**: buffer pool size at 10k connections, delayed socket release on close, visibility of ring operations to security tools, and whether to decide IOCP first.

@@ -477,6 +477,7 @@ Measured on loopback with 10,000 idle HTTP/1.1 connections, the heap of each one
 
 - The delay is checked at the maintenance ticks (`pollInterval`, 500 ms by default), with the keep-alive deadlines: an idle connection costs no periodic work, an active one a deadline update per delay.
 - A delay not shorter than `keepAliveTimeout`, `std::chrono::milliseconds::max()` for instance, keeps the buffers: the connection is closed first.
+- The buffer that holds the files while they are encrypted, without kTLS (up to 128 KiB), is released with those of OpenSSL.
 - Buffers holding data are kept: a record partially received or written, or decrypted data not served yet. This includes a record whose header was read without its body, which OpenSSL versions before 3.0.14, 3.1.6, 3.2.2 and 3.3.1 would free anyway (CVE-2024-4741).
 - HTTP/2 connections with streams in progress, WebSocket connections and tunnels keep them.
 - `ServerStats::tlsIdleBufferReleases` counts the releases.
