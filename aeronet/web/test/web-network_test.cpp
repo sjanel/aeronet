@@ -671,10 +671,8 @@ TEST(WebNetworkTest, EndlessRequestsStopAtTheDeadline) {
 }
 
 // Each step of the requests of a script fails in turn as the memory limit grows: no value leaks (QuickJS asserts that
-// no object is left when a runtime is freed), and the script completes once the limit is enough. The setup of a page
-// takes most of the memory: the limit grows fast until a page sets up, then by small steps.
+// no object is left when a runtime is freed), and the script completes once the limit is enough.
 TEST(WebNetworkTest, MemoryLimitDuringRequests) {
-  static constexpr std::size_t kStep = 1024;
   const std::string padding = "//" + std::string(internal::ScriptCache::kMinScriptSize, 'p') + "\n";
   const std::string script = padding + R"(Promise.all([
       fetch('/api?body=' + 'x'.repeat(100), { headers: { 'X-A': '1' } }).then(r => r.text()),
@@ -702,18 +700,7 @@ TEST(WebNetworkTest, MemoryLimitDuringRequests) {
       return -1;
     }
   };
-  std::size_t limit = std::size_t{128} << 10U;
-  for (std::size_t next = limit; completes(next) < 0; next += next / 16) {
-    ASSERT_LT(next, std::size_t{64} << 20U);
-    limit = next;
-  }
-  const std::size_t setupLimit = limit;
-  int failures = 0;
-  for (; completes(limit) <= 0; limit += kStep) {
-    ASSERT_LT(limit, setupLimit + (std::size_t{1} << 20U)) << "the script never completes";
-    ++failures;
-  }
-  EXPECT_GT(failures, 10);
+  EXPECT_GT(test::SweepScriptMemory(1024, completes), std::size_t{10} << 10U);
 }
 
 // The native memory that the requests not sent yet hold is bounded too: their bodies fill the budget of the page.

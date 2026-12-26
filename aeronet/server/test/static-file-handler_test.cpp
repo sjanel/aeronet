@@ -2486,7 +2486,12 @@ TEST_F(StaticFileHandlerTest, ModificationTimeBeyondClockRangeIsClamped) {
 // directory, without sorting each new entry into the kept ones (which cost the number of entries times the limit, on
 // the event loop thread): listing a quarter of the entries does not cost more than listing all of them.
 TEST_F(StaticFileHandlerTest, TruncatedListingKeepsTheFirstEntriesAtLinearCost) {
+#ifdef AERONET_WINDOWS
+  // Creating and removing a file takes about 5 ms there: enough of them to check the listing, not its cost.
+  static constexpr std::size_t kNbFiles = 400;
+#else
   static constexpr std::size_t kNbFiles = 6000;
+#endif
   static constexpr std::size_t kLimit = kNbFiles / 4;
   const auto dir = tmpDir.dirPath() / "big";
   std::filesystem::create_directory(dir);

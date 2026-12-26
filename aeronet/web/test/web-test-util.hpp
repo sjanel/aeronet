@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <cstdlib>
 #include <string>
 #include <string_view>
@@ -93,6 +94,54 @@ inline std::string Log(WebPage& page) { return Eval(page, "log"); }
 inline std::string ErrorName(WebPage& page, std::string_view script) {
   return Eval(page,
               "(() => { try { " + std::string(script) + "; return 'no error'; } catch (e) { return e.name; } })()");
+}
+
+// Factor of the steps of the memory limits swept by the tests, which load a page for each of them: a page takes several
+// times longer to load on Windows, and the failures do not depend on the platform.
+#ifdef AERONET_WINDOWS
+inline constexpr std::size_t kMemoryStepFactor = 4;
+#else
+inline constexpr std::size_t kMemoryStepFactor = 1;
+#endif
+
+// Returns the lowest limit of the script memory under which a page sets up, to within 'precision' bytes, or 0 if it
+// never does (a test failure). 'loadPage(limit)' returns a negative value when the setup of the page fails.
+template <class LoadPage>
+std::size_t SetupMemoryLimit(std::size_t precision, LoadPage& loadPage) {
+  static constexpr std::size_t kMaxSetup = std::size_t{64} << 20U;
+  std::size_t tooLow = 0;
+  std::size_t limit = std::size_t{64} << 10U;
+  for (; loadPage(limit) < 0; limit *= 2) {
+    if (limit > kMaxSetup) {
+      ADD_FAILURE() << "the page never sets up";
+      return 0;
+    }
+    tooLow = limit;
+  }
+  while (limit - tooLow > precision) {
+    const std::size_t middle = tooLow + ((limit - tooLow) / 2);
+    (loadPage(middle) < 0 ? tooLow : limit) = middle;
+  }
+  return limit;
+}
+
+// Loads a page under growing limits of its script memory, so that each allocation of its scripts fails in turn: by
+// steps of 'step' bytes, times kMemoryStepFactor, from the limit under which the page sets up to the one under which
+// its scripts complete. 'loadPage(limit)' returns a negative value when the setup of the page fails, 0 when its scripts
+// do not complete, a positive value otherwise. Returns the size in bytes of the range swept.
+template <class LoadPage>
+std::size_t SweepScriptMemory(std::size_t step, LoadPage loadPage) {
+  static constexpr std::size_t kMaxSweep = std::size_t{1} << 20U;
+  step *= kMemoryStepFactor;
+  const std::size_t setup = SetupMemoryLimit(step, loadPage);
+  std::size_t swept = 0;
+  for (; loadPage(setup + swept) <= 0; swept += step) {
+    if (swept > kMaxSweep) {
+      ADD_FAILURE() << "the scripts never complete";
+      return 0;
+    }
+  }
+  return swept;
 }
 
 // A test of a page of 'url', loaded before each test.

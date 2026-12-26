@@ -248,6 +248,29 @@ TEST(WebRuntimeTest, MemoryLimitTooLowForThePageSetup) {
   EXPECT_GT(failures, 10);
 }
 
+// Same by small steps in the part of the setup that creates the bindings of the DOM and of the window, after the
+// runtime and before the prelude, which takes the rest of the memory: each of their allocations fails in turn.
+TEST(WebRuntimeTest, MemoryLimitDuringTheSetupOfTheBindings) {
+  static constexpr std::size_t kStep = 128 * test::kMemoryStepFactor;
+  const std::string url = test::PageUrl(gServer, "<p>x</p>");
+  const auto loadPage = [&url](std::size_t limit) {
+    WebClient client(WebClientConfig{.maxScriptMemory = limit});
+    try {
+      return client.navigate(url) ? 1 : 0;
+    } catch (const std::bad_alloc&) {
+      return -1;
+    } catch (const std::runtime_error&) {
+      return -1;
+    }
+  };
+  const std::size_t setup = test::SetupMemoryLimit(kStep, loadPage);
+  int failures = 0;
+  for (std::size_t limit = setup / 3; limit < setup * 5 / 8; limit += kStep) {
+    failures += loadPage(limit) < 0 ? 1 : 0;
+  }
+  EXPECT_GT(failures, 50);
+}
+
 // At the end of the stack, the first use of a lazy part of the prelude fails with the RangeError of a stack overflow,
 // and works at a smaller depth: a failed setup leaves nothing behind.
 TEST(WebRuntimeTest, LazyPartsAtTheEndOfTheStack) {

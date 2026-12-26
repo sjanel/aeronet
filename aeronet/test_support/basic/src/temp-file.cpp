@@ -7,6 +7,9 @@
 #include <fcntl.h>
 #include <io.h>
 #include <sys/stat.h>
+#include <winsock2.h>
+// After winsock2.h, which includes windows.h
+#include <winioctl.h>
 #define AERONET_WRITE _write
 #define AERONET_UNLINK _unlink
 #else
@@ -188,6 +191,26 @@ void WriteFile(const std::filesystem::path& path, std::string_view content) {
   if (!file || !file.write(content.data(), static_cast<std::streamsize>(content.size())) || !file.flush()) {
     throw std::runtime_error("WriteFile: failed to write " + path.string());
   }
+}
+
+void CreateSparseFile(const std::filesystem::path& path, std::uintmax_t size) {
+  WriteFile(path, {});
+#ifdef AERONET_WINDOWS
+  {
+    // Not sparse by default: writing at an offset would first write zeros from the beginning of the file to it.
+    const HANDLE handle = ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+      throw std::runtime_error("CreateSparseFile: failed to open " + path.string());
+    }
+    const BaseFd raii(reinterpret_cast<NativeHandle>(handle), BaseFd::HandleKind::Win32Handle);
+    DWORD nbBytesReturned = 0;
+    if (::DeviceIoControl(handle, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &nbBytesReturned, nullptr) == 0) {
+      throw std::runtime_error("CreateSparseFile: failed to make sparse " + path.string());
+    }
+  }
+#endif
+  std::filesystem::resize_file(path, size);
 }
 
 void ReplaceFileAtomically(const std::filesystem::path& path, std::string_view content) {
