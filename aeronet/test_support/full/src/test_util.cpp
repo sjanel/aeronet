@@ -410,6 +410,9 @@ Socket ConnectLoop(auto port, std::chrono::milliseconds timeout, int receiveBuff
     if (receiveBufferSize > 0) {
       SetReceiveBufferSize(fd, receiveBufferSize);
     }
+    if (!SetTcpNoDelay(fd)) {
+      ThrowSystemError("setsockopt(TCP_NODELAY) failed");
+    }
 
     if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
       return sock;

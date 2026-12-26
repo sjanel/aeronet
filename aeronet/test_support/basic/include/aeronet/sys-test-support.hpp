@@ -1014,12 +1014,18 @@ struct GetAddrInfoDelayGuard {
 };
 
 #ifdef AERONET_WANT_SOCKET_OVERRIDES
-// While set, each getaddrinfo call waits until it is cleared. Counts the calls held since the GetAddrInfoHold started.
+// While set, each getaddrinfo call waits until it is cleared. Counts the calls waiting.
 inline std::atomic<bool> g_getaddrinfo_held{false};
 inline std::atomic<uint32_t> g_getaddrinfo_nb_held{0};
 
-// Let the getaddrinfo calls held by a GetAddrInfoHold, and the next ones, proceed.
-inline void ReleaseGetAddrInfoCalls() noexcept { g_getaddrinfo_held.store(false, std::memory_order_release); }
+// Let the getaddrinfo calls held by a GetAddrInfoHold, and the next ones, proceed. Returns once none is held anymore: a
+// next GetAddrInfoHold only holds its own calls.
+inline void ReleaseGetAddrInfoCalls() noexcept {
+  g_getaddrinfo_held.store(false, std::memory_order_release);
+  while (g_getaddrinfo_nb_held.load(std::memory_order_acquire) != 0) {
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+  }
+}
 
 // Wait until 'nbCalls' getaddrinfo calls are held by the GetAddrInfoHold in scope, for at most 'timeout'. Tell whether
 // they are.
@@ -1039,10 +1045,7 @@ inline void ReleaseGetAddrInfoCalls() noexcept { g_getaddrinfo_held.store(false,
 // when the test decides. WaitForHeldGetAddrInfoCalls() then tells when resolutions are in progress, taken by a resolver
 // thread (out of the reach of a cancellation): a sleep can only guess it, a loaded machine may start the thread late.
 struct GetAddrInfoHold {
-  GetAddrInfoHold() noexcept {
-    g_getaddrinfo_nb_held.store(0, std::memory_order_relaxed);
-    g_getaddrinfo_held.store(true, std::memory_order_release);
-  }
+  GetAddrInfoHold() noexcept { g_getaddrinfo_held.store(true, std::memory_order_release); }
 
   GetAddrInfoHold(const GetAddrInfoHold&) = delete;
   GetAddrInfoHold(GetAddrInfoHold&&) noexcept = delete;
@@ -1497,6 +1500,7 @@ extern "C" __attribute__((no_sanitize("address"))) int getaddrinfo(const char* n
     while (aeronet::test::g_getaddrinfo_held.load(std::memory_order_acquire)) {
       std::this_thread::sleep_for(std::chrono::milliseconds{1});
     }
+    aeronet::test::g_getaddrinfo_nb_held.fetch_sub(1U, std::memory_order_release);
   }
   // RFC 6761 section 6.4: resolution libraries should answer "invalid" names negatively right away. The system ones
   // may still query the DNS, which can stall for tens of seconds on CI runners.

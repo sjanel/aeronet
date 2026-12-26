@@ -875,6 +875,7 @@ TEST(HttpTlsMoveAlpn, MoveConstructBeforeRunMaintainsAlpnHandshake) {
   cfg.withTlsCertKeyMemory(pair.first, pair.second);
   cfg.withTlsAlpnProtocols({"h2", "http/1.1"});  // offer both; client will request http/1.1 only
   cfg.withTlsRequireClientCert(false);           // no client cert for this test
+  cfg.withPollInterval(5ms);                     // the stop predicate is checked once per poll
 
   SingleHttpServer original(cfg);
   original.router().setDefault([](const HttpRequestView& req) {

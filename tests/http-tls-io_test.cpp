@@ -476,10 +476,8 @@ TEST(HttpTlsFairness, PipelinedRequestsYieldToOtherConnectionsOnceResponsesReach
   ASSERT_TRUE(blocker.handshakeOk() && pipelining.handshakeOk() && other.handshakeOk());
 
   // Warm up the connections that will send while the event loop is blocked, with a first keep-alive exchange outside
-  // the order checked below. Their TLS handshakes are then fully acknowledged by the server: otherwise (Nagle's
-  // algorithm, the test client not setting TCP_NODELAY) the kernel may hold back the small request of a connection
-  // whose last handshake packet is still unacknowledged, and the server then serves the pipelined connection for
-  // several rounds before the request of the other one reaches it (seen on macOS CI).
+  // the order checked below: the server is then done with their TLS handshakes, and only their requests make them
+  // readable.
   localTs.router().setPath(http::Method::GET, "/warmup", [](const HttpRequestView&) { return HttpResponse("warm"); });
   for (test::TlsClient* client : {&pipelining, &other}) {
     ASSERT_TRUE(client->writeAll("GET /warmup HTTP/1.1\r\nHost: x\r\n\r\n"));

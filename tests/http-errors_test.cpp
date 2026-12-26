@@ -502,8 +502,9 @@ TEST(ConnectionManagerErrors, SendBufferSizeFailure) {
   ts.router().setDefault([](const HttpRequestView& req) { return req.makeResponse(http::StatusCodeOK); });
 
   test::QueueResetGuard<decltype(test::g_setsockopt_actions)> guard(test::g_setsockopt_actions);
-  // On Linux, the client creates and connects its socket without setsockopt: the first one is the server setting the
-  // send buffer of the connection it accepts. The client waits for it before sending (sendAll sets a send timeout).
+  // On Linux, the client sets TCP_NODELAY before it connects, then the server sets the send buffer of the connection it
+  // accepts. The client waits for it before sending (sendAll sets a send timeout).
+  test::PushSetsockoptAction({0, 0});
   test::PushSetsockoptAction({-1, ENOBUFS});
   test::ClientConnection sock(ts.port());
   for (int attempt = 0; attempt < 500 && !test::g_setsockopt_actions.empty(); ++attempt) {
