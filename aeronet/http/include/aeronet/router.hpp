@@ -354,6 +354,7 @@ class Router {
 
  private:
   friend class RouteGroup;
+  friend class RouterUpdateProxy;
 
   // Part of a segment pattern (either literal text or a parameter placeholder)
   struct SegmentPart {
@@ -409,6 +410,9 @@ class Router {
 
     // The static child whose path starts remainingPath (not empty), null if none
     [[nodiscard]] const RadixNode* findStaticChild(std::string_view remainingPath) const noexcept;
+
+    // The Param child holding the first segment of the pattern, null if none
+    [[nodiscard]] RadixNode* findParamChild(std::string_view pattern) const noexcept;
 
     // The path fragment stored at this node (common prefix or param name)
     std::string_view path;
@@ -466,6 +470,12 @@ class Router {
   // Registers the handler with the options of pGroup, if any. If it throws, none of the methods is registered.
   PathHandlerEntry& setPathInternal(http::MethodBmp methods, std::string_view path, HandlerVariant handlerVariant,
                                     const RouteGroup* pGroup = nullptr);
+
+  // The entry of the route registered with this path pattern. Throws std::invalid_argument if there is none.
+  PathHandlerEntry& registeredEntry(std::string_view path);
+
+  // The node ending the path pattern (without its catch-all suffix), null if none
+  [[nodiscard]] RadixNode* findPatternNode(std::string_view path) const noexcept;
 
   // Compile a route pattern and extract param names, wildcard flag, etc.
   // Returns information needed to build the radix tree.

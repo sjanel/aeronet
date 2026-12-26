@@ -7,6 +7,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <memory>
 #include <stdexcept>
@@ -722,6 +723,70 @@ TEST(HttpRouterUpdate, RuntimeChangeObserved) {
   }
 
   EXPECT_TRUE(sawV2) << "Did not observe runtime router update within timeout";
+}
+
+// An update posted after the last iteration of the event loop: router() must not wait for the next start.
+TEST(HttpRouterUpdate, StopWhileUpdateIsPending) {
+  HttpServerConfig cfg;
+  cfg.withPollInterval(1ms);
+  SingleHttpServer server(cfg);
+  std::jthread updater;
+  // Called by the event loop, between its iterations (except the first time).
+  server.runUntil([&server, &updater, nbCalls = 0]() mutable {
+    if (++nbCalls == 1) {
+      return false;
+    }
+    updater = std::jthread([&server] {
+      server.router().setPath(http::Method::GET, "/late", [](const HttpRequestView&) { return HttpResponse("late"); });
+    });
+    std::this_thread::sleep_for(20ms);  // lets it queue its update (applied at once if it comes after the stop)
+    return true;
+  });
+  updater.join();
+
+  server.start();
+  EXPECT_TRUE(test::simpleGet(server.port(), "/late").contains("late"));
+}
+
+// The updates still queued when the event loop exits do not override the ones made on the stopped server.
+TEST(HttpRouterUpdate, UpdatesQueuedAtStopAreAppliedInOrder) {
+  HttpServerConfig cfg;
+  cfg.withPollInterval(1ms);
+  SingleHttpServer server(cfg);
+  const auto setRoute = [&server](std::string_view path, std::string_view body) {
+    server.router().setPath(http::Method::GET, path,
+                            [body = std::string(body)](const HttpRequestView&) { return HttpResponse(body); });
+  };
+  server.runUntil([&setRoute, nbCalls = 0]() mutable {
+    if (++nbCalls == 1) {
+      return false;
+    }
+    setRoute("/kept", "from-event-loop");
+    setRoute("/overridden", "from-event-loop");
+    return true;
+  });
+  setRoute("/overridden", "when-stopped");
+
+  server.start();
+  EXPECT_TRUE(test::simpleGet(server.port(), "/kept").contains("from-event-loop"));
+  EXPECT_TRUE(test::simpleGet(server.port(), "/overridden").contains("when-stopped"));
+}
+
+TEST(HttpRouterUpdate, UpdaterPostingItselfDoesNotPreventStop) {
+  std::atomic<int> nbCalls{0};
+  std::function<void(Router&)> updater;
+  SingleHttpServer server(HttpServerConfig{});
+  updater = [&server, &updater, &nbCalls](Router&) {
+    ++nbCalls;
+    server.postRouterUpdate(updater);
+  };
+  server.start();
+  server.postRouterUpdate(updater);
+  while (nbCalls.load() < 3) {
+    std::this_thread::yield();
+  }
+  server.stop();
+  EXPECT_FALSE(server.isRunning());
 }
 
 TEST(HttpProbes, ReadinessProbleShouldReturn503WhenDrainingIfSomeConnectionsAlive) {

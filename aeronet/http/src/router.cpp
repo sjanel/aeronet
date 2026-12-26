@@ -508,37 +508,30 @@ void Router::splitRadixEdge(RadixNode& node, std::size_t commonPrefixLen) {
   node.paramParts.clear();
 }
 
-Router::RadixNode* Router::TryReuseOrValidateParam(RadixNode& node, std::string_view path) {
+Router::RadixNode* Router::RadixNode::findParamChild(std::string_view pattern) const noexcept {
   // Wildcard children are at the end of children array (after static children)
-  const std::size_t staticCount = node.indices.size();
-  const std::size_t totalChildren = node.children.size();
+  const auto it = std::find_if(children.begin() + static_cast<ptrdiff_t>(indices.size()), children.end(),
+                               [pattern](const RadixNode* pChild) {
+                                 // Param node paths are whole-segment patterns: any remaining text starts at the next
+                                 // segment boundary. Otherwise, this is a different param shape.
+                                 const std::string_view childPath = pChild->path;
+                                 return pChild->nodeType == NodeType::Param && pattern.starts_with(childPath) &&
+                                        (childPath.size() == pattern.size() || pattern[childPath.size()] == '/');
+                               });
+  return it == children.end() ? nullptr : *it;
+}
 
-  for (std::size_t wildIdx = staticCount; wildIdx < totalChildren; ++wildIdx) {
-    RadixNode* pWildcardChild = node.children[static_cast<uint32_t>(wildIdx)];
-    assert(pWildcardChild->nodeType != NodeType::Static);
-
-    if (pWildcardChild->nodeType == NodeType::CatchAll) {
-      continue;
-    }
-
-    const std::string_view nodePath = pWildcardChild->path;
-    if (!path.starts_with(nodePath)) {
-      continue;
-    }
-    // Wildcard node paths are whole-segment patterns. If there is remaining text,
-    // it must start at the next segment boundary. Otherwise this is a different
-    // wildcard shape that should fall through to conflict handling below.
-    if (nodePath.size() < path.size() && path[nodePath.size()] != '/') {
-      continue;
-    }
-
-    ++pWildcardChild->priority;
-    return pWildcardChild;
+Router::RadixNode* Router::TryReuseOrValidateParam(RadixNode& node, std::string_view path) {
+  if (RadixNode* pReused = node.findParamChild(path); pReused != nullptr) {
+    ++pReused->priority;
+    return pReused;
   }
 
   // No existing parameter child matches by path prefix.
   // Check if this is a true conflict (same constraint, different param names) vs
   // a legitimate alternative (different constraint).
+  const std::size_t staticCount = node.indices.size();
+  const std::size_t totalChildren = node.children.size();
   const std::string_view newConstraintPattern = ExtractConstraintPattern(path);
   for (std::size_t wildIdx = staticCount; wildIdx < totalChildren; ++wildIdx) {
     const RadixNode* pWildcardChild = node.children[static_cast<uint32_t>(wildIdx)];
@@ -644,6 +637,57 @@ Router::RadixNode* Router::insertPath(std::string_view path, std::span<const Rou
     pNode->incrementChildPrio(pNode->indices.size() - 1);
     return insertChild(*pChild, path, constraints);
   }
+}
+
+Router::RadixNode* Router::findPatternNode(std::string_view path) const noexcept {
+  RadixNode* pNode = _pRootNode;
+  while (pNode != nullptr) {
+    std::size_t matchedPatternLen = pNode->path.size();
+    if (pNode->nodeType == NodeType::Static) {
+      const auto [patternLen, textLen] = EscapedCommonPrefix(path, pNode->path);
+      if (textLen < pNode->path.size()) {
+        return nullptr;
+      }
+      matchedPatternLen = patternLen;
+    }
+    path.remove_prefix(matchedPatternLen);
+    if (path.empty()) {
+      break;
+    }
+
+    if (StartsWithParam(path)) {
+      pNode = pNode->findParamChild(path);
+    } else {
+      const auto childPos = std::string_view(pNode->indices.data(), pNode->indices.size()).find(path[0]);
+      pNode = childPos == std::string_view::npos ? nullptr : pNode->children[static_cast<uint32_t>(childPos)];
+    }
+  }
+  return pNode;
+}
+
+PathHandlerEntry& Router::registeredEntry(std::string_view path) {
+  MayNormalizeHasTrailingSlash(_config.trailingSlashPolicy, path);
+
+  if (path.ends_with(kCatchAllSuffix)) {
+    const RadixNode* pPrefixNode = findPatternNode(path.substr(0, path.size() - kCatchAllSuffix.size()));
+    if (pPrefixNode != nullptr && pPrefixNode->hasWildChild &&
+        pPrefixNode->children.back()->nodeType == NodeType::CatchAll) {
+      return pPrefixNode->children.back()->handlers;
+    }
+  } else if (FindParam(path) != std::string_view::npos) {
+    if (RadixNode* pNode = findPatternNode(path); pNode != nullptr && pNode->pRoute != nullptr) {
+      return pNode->handlers;
+    }
+  } else {
+    const std::string_view literalKey = unescapeAndAllocate(path);
+    const auto it = _literalOnlyRoutes.find(literalKey);
+    // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage)
+    _charStorage.shrinkLastAllocated(literalKey.data(), 0);
+    if (it != _literalOnlyRoutes.end()) {
+      return _literalRouteEntries[it->second].handlers;
+    }
+  }
+  throw std::invalid_argument("No route registered with this path");
 }
 
 PathHandlerEntry& Router::setPathInternal(http::MethodBmp methods, std::string_view path, HandlerVariant handlerVariant,

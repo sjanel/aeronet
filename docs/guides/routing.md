@@ -173,7 +173,29 @@ server.postRouterUpdate([](Router& router) {
 });
 ```
 
-An update is applied by the event loop at its next iteration (immediately when the server is not running). Requests that already started keep their handler: an async handler suspended during an update completes with the handler it started with.
+An update is applied by the event loop at its next iteration (immediately when the server is not running). `SingleHttpServer::router()` waits for it, and rethrows its exception if it fails. `postRouterUpdate()` never waits, and an update that fails is logged. Requests that already started keep their handler: an async handler suspended during an update completes with the handler it started with. The updates still queued when the server stops are applied before it is stopped.
+
+With a `MultiHttpServer`, each event loop applies its own copy of the update (handlers and middleware included) to its own router. `router()` does not wait for them: for a short time, some of them may still serve the previous routes. An update that fails is logged.
+
+### From a handler or a middleware
+
+A handler or a middleware can change the routes of its own server, and even remove itself. `router()` does not wait there, since the event loop that applies the update is the thread running the handler: the update is queued, and applied after the current iteration of the event loop. It is not applied right away because it could destroy the running handler, or the middleware and the CORS policy of its request. As a consequence:
+
+- The previous routes may still serve the requests already received, and the next request of a client that sends it as soon as it gets the response.
+- An update that fails is logged, `router()` does not throw.
+
+To answer once the new routes are in place, or to handle the failure of an update, call `SingleHttpServer::router()` in the [deferred work](async-handlers.md) of an async handler. It waits there, as in any thread other than the event loop:
+
+```cpp
+SingleHttpServer server(HttpServerConfig{});
+server.router().setPath(http::Method::POST, "/enable", [&server](HttpRequestView& req) -> RequestTask<HttpResponse> {
+  co_await req.deferWork([&server] {
+    server.router().setPath(http::Method::GET, "/feature", [](const HttpRequestView&) { return HttpResponse(200); });
+  });
+  co_return HttpResponse(200);  // the client can now use /feature
+});
+server.run();
+```
 
 ## Tests
 
@@ -182,4 +204,5 @@ An update is applied by the event loop at its next iteration (immediately when t
 - Route groups, and registrations that throw: [route-group_test.cpp](../../aeronet/http/test/route-group_test.cpp).
 - Per-route timeouts, not pushed back by the body and ending with a streamed response: `HttpContentLength.PerRouteTimeout*` in [tests/http-additional_test.cpp](../../tests/http-additional_test.cpp), and the `HttpRouteTimeout` tests in [tests/http-core_test.cpp](../../tests/http-core_test.cpp).
 - Per-route limits capped by the server limits, and following their changes: `ClampConfigs*` in [router_test.cpp](../../aeronet/http/test/router_test.cpp), `GlobalLimitsUpdateAppliesToRoutes` and `RouteLimitAboveGlobalLimitIsCapped` in [tests/http-routing_test.cpp](../../tests/http-routing_test.cpp).
+- Updates at runtime: `RouterUpdateProxy.*` in [tests/http-routing_test.cpp](../../tests/http-routing_test.cpp) (`RouterUpdateProxy.From*` from handlers, middleware and deferred work), during a stop `HttpRouterUpdate.*` in [tests/http-server-lifecycle_test.cpp](../../tests/http-server-lifecycle_test.cpp), and with several event loops `MultiHttpServerRouterUpdate.*` in [tests/multi-http-server_test.cpp](../../tests/multi-http-server_test.cpp).
 - End-to-end routing, `404` / `405`, and trailing slash redirects, their `Location` included (`HttpTrailingSlash.RedirectLocation*`): [tests/http-routing_test.cpp](../../tests/http-routing_test.cpp), and over HTTP/1.1 and HTTP/2: [tests/http-protocol-parity_test.cpp](../../tests/http-protocol-parity_test.cpp).

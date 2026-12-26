@@ -158,7 +158,8 @@ class MultiHttpServer {
 
   ~MultiHttpServer();
 
-  // Obtain a proxy enabling fluent router updates across all underlying servers.
+  // Obtain a proxy enabling fluent router updates across all underlying servers. Same semantics as postRouterUpdate():
+  // while running, it does not wait for the event loops to apply the updates.
   RouterUpdateProxy router();
 
   // setParserErrorCallback:
@@ -234,7 +235,7 @@ class MultiHttpServer {
   //   - Exceptions during individual SingleHttpServer::run() are captured and can be rethrown via stop() cleanup.
   // Post-conditions:
   //   - Returns immediately (non-blocking); servers run in background threads.
-  //   - Handler registration becomes immutable after this call.
+  //   - Routes can still be changed, with router() or postRouterUpdate().
   void start();
 
   // startDetached():
@@ -247,7 +248,7 @@ class MultiHttpServer {
   //   handle.rethrowIfError().
   // Post-conditions:
   //   - Returns immediately with an AsyncHandle; servers run in background threads.
-  //   - Handler registration becomes immutable after this call.
+  //   - Routes can still be changed, with router() or postRouterUpdate().
   [[nodiscard]] AsyncHandle startDetached();
 
   // startDetachedAndStopWhen():
@@ -332,6 +333,7 @@ class MultiHttpServer {
   void postConfigUpdate(const std::function<void(HttpServerConfig&)>& updater);
 
   // Schedule a router update applied to every underlying SingleHttpServer on the event loop threads.
+  // Each server applies its own copy of the updater. An exception thrown by the updater is logged.
   void postRouterUpdate(std::function<void(Router&)> updater);
 
  private:

@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <functional>
 #include <future>
+#include <latch>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -31,10 +32,12 @@
 #include "aeronet/access-log-config.hpp"
 #include "aeronet/builtin-probes-config.hpp"
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/cors-policy.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-helpers.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request-view.hpp"
+#include "aeronet/http-response-writer.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/http-status-code.hpp"
@@ -48,6 +51,10 @@
 #include "aeronet/temp-file.hpp"
 #include "aeronet/test_server_fixture.hpp"
 #include "aeronet/test_util.hpp"
+
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+#include "aeronet/request-task.hpp"
+#endif
 
 #ifdef AERONET_ENABLE_OPENSSL
 #include <openssl/ssl.h>
@@ -1038,6 +1045,170 @@ TEST(MultiHttpServer, RunStopAndRestart) {
   multi.beginDrain(100ms);
   handle.stop();
   handle.rethrowIfError();
+}
+
+namespace {
+
+// Changes the routes while several event loops run.
+class MultiHttpServerRouterUpdate : public testing::Test {
+ protected:
+  static constexpr int kNbRequests = 32;
+
+  // Runs 'check' on the router of each server, once it applied the updates posted before.
+  void checkRouters(const std::function<void(Router&)>& check) {
+    std::latch remaining(static_cast<std::ptrdiff_t>(multi.nbThreads()));
+    multi.postRouterUpdate([&check, &remaining](Router& router) {
+      check(router);
+      remaining.count_down();
+    });
+    remaining.wait();
+  }
+
+  // Each request has its own connection, for the kernel to spread them over the event loops.
+  void expectResponses(std::string_view target, std::string_view status, std::string_view content = {}) {
+    checkRouters([](Router&) {});
+    test::RequestOptions opts;
+    opts.target = target;
+    opts.headers.emplace_back(http::Origin, "https://example.com");
+    for (int reqPos = 0; reqPos < kNbRequests; ++reqPos) {
+      const std::string resp = test::requestOrThrow(multi.port(), opts);
+      ASSERT_TRUE(resp.starts_with(status)) << resp;
+      ASSERT_TRUE(resp.contains(content)) << resp;
+    }
+  }
+
+  MultiHttpServer multi{MakeConfig(4U)};
+  MultiHttpServer::AsyncHandle handle = multi.startDetached();
+};
+
+}  // namespace
+
+TEST_F(MultiHttpServerRouterUpdate, SetPath) {
+  multi.router().setPath(http::Method::GET, "/normal", [](const HttpRequestView&) { return HttpResponse("normal"); });
+  multi.router().setPath(http::Method::GET | http::Method::POST, "/streaming/{id}",
+                         [](const HttpRequestView&, HttpResponseWriter& writer) {
+                           writer.writeBody("streaming");
+                           writer.end();
+                         });
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  multi.router().setPath(http::Method::GET, "/async",
+                         [](HttpRequestView&) -> RequestTask<HttpResponse> { co_return HttpResponse("async"); });
+#endif
+
+  expectResponses("/normal", "HTTP/1.1 200", "normal");
+  expectResponses("/streaming/1", "HTTP/1.1 200", "streaming");
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  expectResponses("/async", "HTTP/1.1 200", "async");
+#endif
+}
+
+TEST_F(MultiHttpServerRouterUpdate, FromHandler) {
+  multi.router().setPath(http::Method::GET, "/add", [this](const HttpRequestView&) {
+    multi.router().setPath(http::Method::GET, "/new", [](const HttpRequestView&) { return HttpResponse("new"); });
+    return HttpResponse("added");
+  });
+  checkRouters([](Router&) {});
+  EXPECT_TRUE(test::simpleGet(multi.port(), "/add").contains("added"));
+  expectResponses("/new", "HTTP/1.1 200", "new");
+}
+
+TEST_F(MultiHttpServerRouterUpdate, SetDefault) {
+  multi.router().setDefault([](const HttpRequestView&) { return HttpResponse("normal"); });
+  expectResponses("/any", "HTTP/1.1 200", "normal");
+
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  multi.router().setDefault([](HttpRequestView&) -> RequestTask<HttpResponse> { co_return HttpResponse("async"); });
+  expectResponses("/any", "HTTP/1.1 200", "async");
+#endif
+
+  multi.router().setDefault([](const HttpRequestView&, HttpResponseWriter& writer) {
+    writer.writeBody("streaming");
+    writer.end();
+  });
+  expectResponses("/any", "HTTP/1.1 200", "streaming");
+}
+
+TEST_F(MultiHttpServerRouterUpdate, GlobalMiddleware) {
+  std::atomic<int> nbPreCalls{0};
+  multi.router()
+      .setDefault([](const HttpRequestView&) { return HttpResponse("body"); })
+      .addRequestMiddleware([&nbPreCalls](HttpRequestView&) {
+        ++nbPreCalls;
+        return MiddlewareResult::Continue();
+      })
+      .addResponseMiddleware([](const HttpRequestView&, HttpResponse& resp) { resp.header("x-global-post", "yes"); });
+
+  expectResponses("/any", "HTTP/1.1 200", MakeHttp1HeaderLine("x-global-post", "yes"));
+  EXPECT_EQ(nbPreCalls.load(), kNbRequests);
+}
+
+TEST_F(MultiHttpServerRouterUpdate, RouterReplacementAndClear) {
+  Router router;
+  router.setPath(http::Method::GET, "/replaced", [](const HttpRequestView&) { return HttpResponse("replaced"); });
+  multi.router() = std::move(router);
+  expectResponses("/replaced", "HTTP/1.1 200", "replaced");
+
+  multi.router().clear();
+  expectResponses("/replaced", "HTTP/1.1 404");
+}
+
+TEST_F(MultiHttpServerRouterUpdate, PathMiddlewareAndCors) {
+  std::atomic<int> nbPreCalls{0};
+  multi.router()
+      .setPath(http::Method::GET, "/configured", [](const HttpRequestView&) { return HttpResponse("body"); })
+      .before([&nbPreCalls](HttpRequestView&) {
+        ++nbPreCalls;
+        return MiddlewareResult::Continue();
+      })
+      .after([](const HttpRequestView&, HttpResponse& resp) { resp.header("x-path-post", "yes"); })
+      .cors(CorsPolicy(CorsPolicy::Active::On).allowOrigin("https://example.com"));
+
+  expectResponses("/configured", "HTTP/1.1 200", MakeHttp1HeaderLine("x-path-post", "yes"));
+  EXPECT_EQ(nbPreCalls.load(), kNbRequests);
+  expectResponses("/configured", "HTTP/1.1 200",
+                  MakeHttp1HeaderLine(http::AccessControlAllowOrigin, "https://example.com"));
+}
+
+// The entry of each server is configured exactly once, also when other routes were registered in the meantime.
+TEST_F(MultiHttpServerRouterUpdate, PathConfiguredOnceInEachServer) {
+  const auto handler = [](const HttpRequestView&) { return HttpResponse("body"); };
+  auto route = multi.router().setPath(http::Method::GET, "/route", handler);
+  for (int routePos = 0; routePos < 64; ++routePos) {
+    multi.router().setPath(http::Method::GET, "/other-" + std::to_string(routePos), handler);
+  }
+  route.before([](HttpRequestView&) { return MiddlewareResult::Continue(); })
+      .after([](const HttpRequestView&, HttpResponse&) {})
+      .cors(CorsPolicy(CorsPolicy::Active::On).allowAnyOrigin())
+      .maxBodyBytes(42)
+      .maxHeaderBytes(4242)
+      .timeout(30s);
+
+  checkRouters([](Router& router) {
+    const auto result = router.match(http::Method::GET, "/route");
+    ASSERT_NE(result.requestHandler(), nullptr);
+    EXPECT_TRUE(*result.requestHandler());
+    ASSERT_EQ(result.preMiddlewareRange().size(), 1U);
+    EXPECT_TRUE(result.preMiddlewareRange().front());
+    ASSERT_EQ(result.postMiddlewareRange().size(), 1U);
+    EXPECT_TRUE(result.postMiddlewareRange().front());
+    EXPECT_NE(result.corsPolicy(), nullptr);
+    EXPECT_EQ(result.pathConfig().maxBodyBytes, 42U);
+    EXPECT_EQ(result.pathConfig().maxHeaderBytes, 4242U);
+    EXPECT_EQ(result.pathConfig().requestTimeout, 30s);
+    EXPECT_TRUE(router.match(http::Method::GET, "/other-0").preMiddlewareRange().empty());
+  });
+}
+
+// The state of a posted updater is not shared between the event loops.
+TEST_F(MultiHttpServerRouterUpdate, PostedUpdaterIsCopiedForEachServer) {
+  std::atomic<int> nbFirstCalls{0};
+  multi.postRouterUpdate([&nbFirstCalls, called = false](Router&) mutable {
+    if (!std::exchange(called, true)) {
+      ++nbFirstCalls;
+    }
+  });
+  checkRouters([](Router&) {});
+  EXPECT_EQ(nbFirstCalls.load(), 4);
 }
 
 TEST(MultiHttpServer, RunUntilStopsWhenPredicateFires) {
