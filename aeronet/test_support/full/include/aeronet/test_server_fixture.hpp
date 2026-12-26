@@ -52,6 +52,7 @@ class TestServer {
 
   // Waits until the event loop has read and processed the bytes that its connections had received before the call: what
   // is sent next is then received by another read. Much shorter than a sleep, which Windows rounds up to 15 ms.
+  // Among the connections still to accept, only covers the first HttpServerConfig::maxAcceptBatchSize ones.
   void waitForReceivedInput();
 
   RouterUpdateProxy router() { return server.router(); }
