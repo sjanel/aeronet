@@ -19,6 +19,7 @@
 #include <string_view>
 #include <thread>
 
+#include "aeronet/base-fd.hpp"
 #include "aeronet/dogstatsd.hpp"
 #include "aeronet/memory-utils-sv.hpp"
 #include "aeronet/metric-label.hpp"
@@ -35,20 +36,22 @@ class DrainedSink {
  public:
   DrainedSink() : _path("/tmp/aeronet-telemetry-bench-" + std::to_string(::getpid()) + ".sock") {
     ::unlink(_path.c_str());
-    _fd = ::socket(AF_UNIX, SOCK_DGRAM, 0);
+    _fd = BaseFd(::socket(AF_UNIX, SOCK_DGRAM, 0));
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     *Append(_path, addr.sun_path) = '\0';
-    if (_fd == -1 || ::bind(_fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+    if (!_fd || ::bind(_fd.fd(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
       throw std::runtime_error("unable to bind the DogStatsD sink socket");
     }
     timeval recvTimeout{0, 10000};
     // NOLINTNEXTLINE(misc-include-cleaner)
-    ::setsockopt(_fd, SOL_SOCKET, SO_RCVTIMEO, &recvTimeout, sizeof(recvTimeout));
+    if (::setsockopt(_fd.fd(), SOL_SOCKET, SO_RCVTIMEO, &recvTimeout, sizeof(recvTimeout)) < 0) {
+      throw std::runtime_error("unable to setsockopt");
+    }
     _drainer = std::thread([this] {
       char buf[1U << 16U];
       while (!_stop.load(std::memory_order_relaxed)) {
-        benchmark::DoNotOptimize(::recv(_fd, buf, sizeof(buf), 0));
+        benchmark::DoNotOptimize(::recv(_fd.fd(), buf, sizeof(buf), 0));
       }
     });
   }
@@ -61,7 +64,6 @@ class DrainedSink {
   ~DrainedSink() {
     _stop.store(true, std::memory_order_relaxed);
     _drainer.join();
-    ::close(_fd);
     ::unlink(_path.c_str());
   }
 
@@ -69,7 +71,7 @@ class DrainedSink {
 
  private:
   std::string _path;
-  int _fd{-1};
+  BaseFd _fd{-1};
   std::atomic<bool> _stop{false};
   std::thread _drainer;
 };

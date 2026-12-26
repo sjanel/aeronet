@@ -2,8 +2,10 @@
 
 #include <gtest/gtest.h>
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <future>
 #include <memory>
 #include <string_view>
@@ -14,12 +16,18 @@
 #include "aeronet/event-fd.hpp"
 #include "aeronet/event-loop.hpp"
 #include "aeronet/event.hpp"
+#include "aeronet/no-new-thread-scope.hpp"
 #include "aeronet/vector.hpp"
 
 #ifdef AERONET_POSIX
 // Its getaddrinfo override delays the resolutions.
 #define AERONET_WANT_SOCKET_OVERRIDES
 #include "aeronet/sys-test-support.hpp"
+#endif
+
+#if AERONET_WANT_MALLOC_OVERRIDES
+#include <poll.h>
+#include <sys/eventfd.h>
 #endif
 
 namespace aeronet::internal {
@@ -50,7 +58,7 @@ vector<std::shared_ptr<HostResolution>> WaitForResolved(HostResolver& resolver, 
   const auto deadline = std::chrono::steady_clock::now() + timeout;
   while (all.size() < expected && std::chrono::steady_clock::now() < deadline) {
     if (resolver.hasResolved()) {
-      resolver.takeResolved(all);  // appended to the previous batches
+      all.push_back(resolver.takeResolved());
     } else {
       std::this_thread::sleep_for(1ms);
     }
@@ -64,6 +72,21 @@ bool IsSignaled(const EventFd& wakeupFd) {
   loop.addOrThrow(EventLoop::EventFd{wakeupFd.fd(), EventIn});
   return !loop.poll(false).empty();
 }
+
+#if AERONET_WANT_MALLOC_OVERRIDES
+// Waits until 'expected' resolutions signaled 'wakeupFd', without allocating. Tells whether they did.
+bool WaitForSignals(const EventFd& wakeupFd, eventfd_t expected) {
+  eventfd_t nbSignals = 0;
+  pollfd pollFd{.fd = wakeupFd.fd(), .events = POLLIN, .revents = 0};
+  while (nbSignals < expected && ::poll(&pollFd, 1, 10000) == 1) {
+    eventfd_t nbNewSignals = 0;
+    if (::eventfd_read(wakeupFd.fd(), &nbNewSignals) == 0) {
+      nbSignals += nbNewSignals;
+    }
+  }
+  return nbSignals == expected;
+}
+#endif
 
 }  // namespace
 
@@ -99,22 +122,22 @@ TEST(HostResolverTest, ResolvesHostNamesAndNotifies) {
   }
 }
 
-TEST(HostResolverTest, TakeResolvedKeepsTheResolutionsNotServedYet) {
+TEST(HostResolverTest, TakeResolvedKeepsTheNextResolutions) {
   EventFd wakeupFd;
   HostResolver resolver(wakeupFd);
-  // Left from a previous batch (a requester stopped while serving it).
-  vector<std::shared_ptr<HostResolution>> resolved;
-  resolved.push_back(MakeResolution("localhost", 1));
-  resolver.resolve(MakeResolution("localhost", 2));
-  const auto deadline = std::chrono::steady_clock::now() + 10s;
-  while (!resolver.hasResolved() && std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(1ms);
+  EXPECT_EQ(resolver.takeResolved(), nullptr);
+  for (const uint32_t tag : {1U, 2U}) {
+    resolver.resolve(MakeResolution("localhost", tag));
   }
-  resolver.takeResolved(resolved);
-  ASSERT_EQ(resolved.size(), 2U);
-  EXPECT_EQ(TagOf(resolved[0]), 1U);
-  EXPECT_EQ(TagOf(resolved[1]), 2U);
+  uint32_t tags = 0;
+  for (uint32_t nbLeft = 2; nbLeft != 0; --nbLeft) {
+    const auto resolved = WaitForResolved(resolver, 1);
+    ASSERT_EQ(resolved.size(), 1U);
+    tags += TagOf(resolved.front());
+  }
+  EXPECT_EQ(tags, 3U);
   EXPECT_FALSE(resolver.hasResolved());
+  EXPECT_EQ(resolver.takeResolved(), nullptr);
 }
 
 #ifdef AERONET_POSIX
@@ -144,6 +167,57 @@ TEST(HostResolverTest, MoreResolutionsThanThreads) {
   const auto resolved = WaitForResolved(resolver, kNbResolutions);
   EXPECT_EQ(resolved.size(), kNbResolutions);
 }
+
+// An idle thread takes a single resolution of a burst: the others do not wait for it.
+TEST(HostResolverTest, BurstWithAnIdleThreadRunsConcurrently) {
+  EventFd wakeupFd;
+  HostResolver resolver(wakeupFd);
+  resolver.resolve(MakeResolution("localhost", 0));
+  // Its thread is idle once the resolution is taken: it publishes it under the lock, released by its next wait.
+  ASSERT_EQ(WaitForResolved(resolver, 1).size(), 1U);
+
+  const test::GetAddrInfoHold hold;
+  for (uint32_t idx = 0; idx < HostResolver::kMaxThreads; ++idx) {
+    resolver.resolve(MakeResolution("localhost", idx));
+  }
+  EXPECT_TRUE(test::WaitForHeldGetAddrInfoCalls(HostResolver::kMaxThreads));
+  test::ReleaseGetAddrInfoCalls();
+  EXPECT_EQ(WaitForResolved(resolver, HostResolver::kMaxThreads).size(),
+            static_cast<std::size_t>(HostResolver::kMaxThreads));
+}
+
+#ifdef AERONET_LINUX
+TEST(HostResolverTest, ResolutionsWhenNoThreadCanBeStarted) {
+  EventFd wakeupFd;
+  HostResolver withThread(wakeupFd);
+  HostResolver withoutThread(wakeupFd);
+  // Started before the limit, then idle.
+  withThread.resolve(MakeResolution("localhost", 0));
+  ASSERT_EQ(WaitForResolved(withThread, 1).size(), 1U);
+  {
+    const test::NoNewThreadScope noNewThread;
+    ASSERT_TRUE(noNewThread.active()) << std::strerror(errno);
+    if (test::CanStartThread()) {
+      GTEST_SKIP() << "privileged user: RLIMIT_NPROC does not apply";
+    }
+    // Failed right away, no thread can run it.
+    withoutThread.resolve(MakeResolution("localhost", 0));
+    const std::shared_ptr<HostResolution> failed = withoutThread.takeResolved();
+    ASSERT_NE(failed, nullptr);
+    EXPECT_EQ(failed->addresses, nullptr);
+
+    for (uint32_t idx = 0; idx < HostResolver::kMaxThreads; ++idx) {
+      withThread.resolve(MakeResolution("localhost", idx));
+    }
+  }
+  // The single thread runs them all.
+  const auto resolved = WaitForResolved(withThread, HostResolver::kMaxThreads);
+  EXPECT_EQ(resolved.size(), static_cast<std::size_t>(HostResolver::kMaxThreads));
+  for (const auto& resolution : resolved) {
+    EXPECT_NE(resolution->addresses, nullptr);
+  }
+}
+#endif
 
 TEST(HostResolverTest, CancelDropsQueuedResolutions) {
   EventFd wakeupFd;
@@ -201,6 +275,44 @@ TEST(HostResolverTest, DestructionDoesNotWaitForResolutionsInProgress) {
   EXPECT_EQ(queued.use_count(), 1);
   EXPECT_FALSE(IsSignaled(wakeupFd));
 }
+
+#if AERONET_WANT_MALLOC_OVERRIDES
+// The resolver threads do not allocate to publish the resolutions, however many were not taken yet.
+TEST(HostResolverTest, ResolutionsArePublishedWithoutMemory) {
+  EventFd wakeupFd;
+  HostResolver resolver(wakeupFd);
+  uint32_t nbResolutions = 0;
+  // Failed by the getaddrinfo override, without allocation.
+  const auto resolve = [&](uint32_t count) {
+    for (; count != 0; --count) {
+      resolver.resolve(MakeResolution("no-such-host.invalid", nbResolutions++));
+    }
+  };
+  {
+    const test::GetAddrInfoHold hold;
+    resolve(HostResolver::kMaxThreads);
+    ASSERT_TRUE(test::WaitForHeldGetAddrInfoCalls(HostResolver::kMaxThreads));
+  }
+  ASSERT_TRUE(WaitForSignals(wakeupFd, HostResolver::kMaxThreads));
+
+  // Next to these ones, not taken: as many in progress, and others queued.
+  const test::GetAddrInfoHold hold;
+  resolve(HostResolver::kMaxThreads);
+  ASSERT_TRUE(test::WaitForHeldGetAddrInfoCalls(HostResolver::kMaxThreads));
+  resolve(2U * HostResolver::kMaxThreads);
+  bool published;
+  {
+    const test::FailAllAllocationsGuard failAllAllocations;
+    test::ReleaseGetAddrInfoCalls();
+    published = WaitForSignals(wakeupFd, 3U * HostResolver::kMaxThreads);
+  }
+  EXPECT_TRUE(published);
+  for (; nbResolutions != 0; --nbResolutions) {
+    EXPECT_NE(resolver.takeResolved(), nullptr);
+  }
+  EXPECT_FALSE(resolver.hasResolved());
+}
+#endif
 #endif
 
 }  // namespace aeronet::internal

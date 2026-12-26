@@ -22,7 +22,7 @@
 #include <thread>
 #include <utility>
 
-#include "aeronet/http-client-config.hpp"
+#include "aeronet/base-fd.hpp"
 #include "aeronet/http-client.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-method.hpp"
@@ -65,14 +65,17 @@ std::string ChunkedResponse(std::size_t bodySize, std::size_t chunkSize) {
 class CountingServer {
  public:
   explicit CountingServer(std::size_t bodySize, std::string response = LengthResponse(2), bool singleConnection = true)
-      : _response(std::move(response)), _bodySize(bodySize), _singleConnection(singleConnection) {
-    _listenFd = ::socket(AF_INET, SOCK_STREAM, 0);
+      : _response(std::move(response)),
+        _bodySize(bodySize),
+        _singleConnection(singleConnection),
+        _listenFd(::socket(AF_INET, SOCK_STREAM, 0)) {
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     socklen_t len = sizeof(addr);
-    if (_listenFd < 0 || ::bind(_listenFd, reinterpret_cast<sockaddr*>(&addr), len) != 0 ||
-        ::listen(_listenFd, 1) != 0 || ::getsockname(_listenFd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+    if (!_listenFd || ::bind(_listenFd.fd(), reinterpret_cast<sockaddr*>(&addr), len) != 0 ||
+        ::listen(_listenFd.fd(), 1) != 0 ||
+        ::getsockname(_listenFd.fd(), reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
       throw std::runtime_error("unable to listen");
     }
     _port = ntohs(addr.sin_port);
@@ -89,10 +92,9 @@ class CountingServer {
 
   ~CountingServer() {
     if (!_singleConnection) {
-      ::shutdown(_listenFd, SHUT_RDWR);
+      ::shutdown(_listenFd.fd(), SHUT_RDWR);
     }
     _thread.join();
-    ::close(_listenFd);
   }
 
   [[nodiscard]] std::string url() const { return "http://127.0.0.1:" + std::to_string(_port) + "/resource"; }
@@ -100,17 +102,19 @@ class CountingServer {
  private:
   // Serves the next connection. Returns false when there is none.
   [[nodiscard]] bool serve() const {
-    const int fd = ::accept(_listenFd, nullptr, nullptr);
-    if (fd < 0) {
+    const aeronet::BaseFd acceptFd(::accept(_listenFd.fd(), nullptr, nullptr));
+    if (!acceptFd) {
       return false;
     }
     // The reset sent when the client closes first leaves no connection in TIME_WAIT, which would use up its ports.
     static constexpr linger kAbortiveClose{.l_onoff = 1, .l_linger = 0};
-    ::setsockopt(fd, SOL_SOCKET, SO_LINGER, &kAbortiveClose, sizeof(kAbortiveClose));
+    if (::setsockopt(acceptFd.fd(), SOL_SOCKET, SO_LINGER, &kAbortiveClose, sizeof(kAbortiveClose)) < 0) {
+      throw std::runtime_error("unable to ::setsockopt");
+    }
     aeronet::RawChars received(1UL << 18U);
     std::size_t requestSize = 0;  // known once the head of the first request is received: they are all the same
     for (std::size_t nbReceived = 0;;) {
-      const auto nbRead = ::recv(fd, received.data() + (requestSize == 0 ? nbReceived : 0),
+      const auto nbRead = ::recv(acceptFd.fd(), received.data() + (requestSize == 0 ? nbReceived : 0),
                                  received.capacity() - (requestSize == 0 ? nbReceived : 0), 0);
       if (nbRead <= 0) {
         break;
@@ -126,12 +130,11 @@ class CountingServer {
       if (nbReceived == requestSize) {
         nbReceived = 0;
         // Blocking: sent whole, unless the connection fails.
-        if (::send(fd, _response.data(), _response.size(), MSG_NOSIGNAL) <= 0) {
+        if (::send(acceptFd.fd(), _response.data(), _response.size(), MSG_NOSIGNAL) <= 0) {
           break;
         }
       }
     }
-    ::close(fd);
     return true;
   }
 
@@ -139,7 +142,7 @@ class CountingServer {
   std::size_t _bodySize;
   bool _singleConnection;
   std::thread _thread;
-  int _listenFd{-1};
+  aeronet::BaseFd _listenFd{-1};
   uint16_t _port{0};
 };
 

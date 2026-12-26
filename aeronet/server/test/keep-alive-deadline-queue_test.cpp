@@ -2,9 +2,13 @@
 
 #include <gtest/gtest.h>
 
+#include <iterator>
+#include <new>
+
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/connection-state.hpp"
 #include "aeronet/native-handle.hpp"
+#include "aeronet/sys-test-support.hpp"
 
 namespace aeronet::internal {
 
@@ -141,5 +145,33 @@ TEST(KeepAliveDeadlineQueue, ClearUnschedulesAllStates) {
   EXPECT_EQ(stateA.keepAliveDeadlineIndex, kNoIndex);
   EXPECT_EQ(stateB.keepAliveDeadlineIndex, kNoIndex);
 }
+
+#if AERONET_WANT_MALLOC_OVERRIDES
+TEST(KeepAliveDeadlineQueue, FailedInsertionLeavesTheStateUnscheduled) {
+  KeepAliveDeadlineQueue queue;
+  ConnectionState state;
+  const auto deadline = std::chrono::steady_clock::now();
+  {
+    const test::FailAllAllocationsGuard guard;
+    EXPECT_THROW(queue.upsert(state, NativeHandle{50}, deadline), std::bad_alloc);
+  }
+  EXPECT_FALSE(KeepAliveDeadlineQueue::contains(state));
+  queue.remove(state);  // as the close of its connection does
+  queue.upsert(state, NativeHandle{50}, deadline);
+  EXPECT_EQ(queue.pop().fd, NativeHandle{50});
+}
+
+TEST(KeepAliveDeadlineQueue, ReservedInsertionsDoNotAllocate) {
+  KeepAliveDeadlineQueue queue;
+  ConnectionState states[20];
+  const auto deadline = std::chrono::steady_clock::now();
+  queue.reserve(std::size(states));
+  const test::FailAllAllocationsGuard guard;
+  NativeHandle fd = 50;
+  for (ConnectionState& state : states) {
+    EXPECT_NO_THROW(queue.upsert(state, fd++, deadline));
+  }
+}
+#endif
 
 }  // namespace aeronet::internal

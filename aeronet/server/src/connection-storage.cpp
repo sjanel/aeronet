@@ -157,7 +157,6 @@ void ConnectionStorage::shrink_to_fit() {
   if (_activeConnections.size() > 128UL && _activeConnections.capacity() > _activeConnections.size() * 4UL) {
     _activeConnections.shrink_to_fit();
     _activeConnectionStates.shrink_to_fit();
-    _cachedConnectionStates.shrink_to_fit();
   }
 #endif
 }

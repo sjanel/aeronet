@@ -56,6 +56,9 @@ class ConnectionLoopback {
   // Whether the server closed the connection.
   [[nodiscard]] bool closed() const noexcept { return ctx.connections.empty(); }
 
+  // The number of exceptions that the server threw while serving the connection, which closes it.
+  [[nodiscard]] int nbExceptions() const noexcept { return _nbExceptions; }
+
   // The server end of the connection, until it is closed.
   [[nodiscard]] NativeHandle fd() const noexcept { return _fd; }
 
@@ -63,8 +66,12 @@ class ConnectionLoopback {
   [[nodiscard]] ConnectionState& state() { return ctx.connections.connectionState(_fd); }
 
  private:
-  // Closes the connection if 'closeStatus' says so, as the event loop after an event of the connection.
-  void complete(internal::CloseStatus closeStatus);
+  // Serves the connection with 'serve', then closes it if it says so or throws, as the event loop for an event of the
+  // connection.
+  void serveEvent(internal::CloseStatus (ConnectionLoopback::*serve)());
+
+  // The input fed, or the rest of the input discarded by a lingering close.
+  [[nodiscard]] internal::CloseStatus serveInput();
 
   // Serves a readable event of the connection, as SingleHttpServer::handleReadableClient() for a plaintext connection.
   [[nodiscard]] internal::CloseStatus readAndServe();
@@ -80,6 +87,7 @@ class ConnectionLoopback {
   TestPipe _pipe;
   BaseFd _clientFd;
   NativeHandle _fd{kInvalidHandle};  // the server end, owned by the connection
+  int _nbExceptions{0};
 };
 
 }  // namespace aeronet::test

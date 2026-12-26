@@ -52,10 +52,6 @@ class ProtocolDispatch {
   // Returns true if the connection should stop reading (or close).
   bool processSpecialProtocolHandler(ConnectionIt cnxIt);
 
-  // The protocol handler of the connection whose socket is 'fd' threw while processing its input (logged): the
-  // connection closes once the handler said why (WebSocket: Close frame with InternalError). Returns true.
-  bool closeAfterInputProcessingException(NativeHandle fd);
-
   ServerContext* _pCtx;
 };
 

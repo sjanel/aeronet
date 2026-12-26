@@ -110,6 +110,7 @@ std::string Serve(std::string_view input, const std::vector<uint16_t>& readSizes
   }
   loop.closeClient();
   EXPECT_TRUE(loop.closed()) << "the connection is not closed after its client";
+  EXPECT_EQ(loop.nbExceptions(), 0);
   return loop.takeOutput();
 }
 

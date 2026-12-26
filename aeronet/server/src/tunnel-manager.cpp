@@ -99,8 +99,8 @@ TunnelManager::LoopAction TunnelManager::startHttp1Tunnel(ConnectionIt& cnxIt, s
     }
     // Resolving a host name can block for seconds: it runs in the background. Until it completes, the connection reads
     // nothing and keeps the request in its input buffer (see completeHttp1Tunnel()).
-    resolveTarget(clientFd, 0, consumedBytes, target.host, target.port);
     setHttp1TunnelPending(cnxIt, true);
+    resolveTarget(clientFd, 0, consumedBytes, target.host, target.port);
     return LoopAction::SwitchProtocol;
   }
 
@@ -176,8 +176,10 @@ bool TunnelManager::waitForUpstreamConnect(ConnectionIt cnxIt, NativeHandle upst
 
 void TunnelManager::acceptHttp1Tunnel(ConnectionIt cnxIt, NativeHandle upstreamFd, std::size_t consumedBytes) {
   ConnectionState& state = _ctx.connections.connectionState(cnxIt);
-  setHttp1TunnelPending(cnxIt, false);
+  // Pending until it is answered: if that throws, the output before the 200 response is still written (see
+  // ConnectionIo::closeFailedConnection()).
   establishHttp1Tunnel(cnxIt, upstreamFd);
+  setHttp1TunnelPending(cnxIt, false);
   // The request was kept in the input buffer, where the request views point to, until answered.
   state.inBuffer.erase_front(consumedBytes);
   // Not relayed right away: the relay may close both connections, which the event or the resolution completing the
@@ -283,16 +285,19 @@ NativeHandle TunnelManager::registerUpstream(NativeHandle clientFd, ConnectResul
   assert(!cres.failed());
   const auto upstreamFd = cres.cnx.fd();
 
-  // Register upstream in event loop for edge-triggered reads and writes so we can detect
-  // completion of non-blocking connect (EPOLLOUT) as well as incoming data.
-  if (!_ctx.eventLoop.add(EventLoop::EventFd{upstreamFd, EventIn | EventOut | EventRdHup | EventEt})) [[unlikely]] {
-    return kInvalidHandle;
-  }
-
   // Insert upstream connection state. Insertion may invalidate connection iterators by growing the POSIX fd-indexed
   // vector or rehashing the Windows map, so callers must not hold them across this call. A duplicate fd for a newly
   // connected socket indicates a library bug (the kernel assigns unique fds for each socket()).
+  // Before its registration: if it throws, the closed socket is not left in the event loop (Windows).
   const auto upIt = _ctx.connections.emplace(std::move(cres.cnx));
+
+  // Register upstream in event loop for edge-triggered reads and writes so we can detect
+  // completion of non-blocking connect (EPOLLOUT) as well as incoming data.
+  if (!_ctx.eventLoop.add(EventLoop::EventFd{upstreamFd, EventIn | EventOut | EventRdHup | EventEt})) [[unlikely]] {
+    _ctx.io.releaseConnection(upIt);
+    return kInvalidHandle;
+  }
+
   ConnectionState& state = _ctx.connections.connectionState(upIt);
 
   // Set upstream transport to plain (no TLS). Tunneled bytes are relayed from reused buffers, with copying writes only
@@ -313,46 +318,39 @@ void TunnelManager::resolveTarget(NativeHandle clientFd, uint32_t streamId, std:
 }
 
 void TunnelManager::expirePendingTunnels(std::chrono::steady_clock::time_point now) {
-  if (_pendingTunnels.empty()) {
-    return;
-  }
-  vector<std::shared_ptr<PendingTunnel>> expired;
-  const auto [first, last] =
-      std::ranges::remove_if(_pendingTunnels, [now, &expired](const std::shared_ptr<PendingTunnel>& pending) {
-        if (pending->deadline > now) {
-          return false;
-        }
-        expired.push_back(pending);
-        return true;
-      });
-  _pendingTunnels.erase(first, last);
-
-  for (const auto& pending : expired) {
+  const auto isExpired = [now](const std::shared_ptr<PendingTunnel>& pending) { return pending->deadline <= now; };
+  // Looked for again each time: a client connection closing on a failure forgets its other pending tunnels.
+  for (auto it = std::ranges::find_if(_pendingTunnels, isExpired); it != _pendingTunnels.end();
+       it = std::ranges::find_if(_pendingTunnels, isExpired)) {
+    const std::shared_ptr<PendingTunnel> pending = std::move(*it);
+    _pendingTunnels.erase(it);
     // Its resolution, if in progress, cannot be interrupted: its result will be ignored.
     pending->cancelled = true;
     _resolver.cancel(*pending);
     log::warn("CONNECT target {}:{} not resolved within the keep-alive timeout", pending->host(), pending->port);
-#ifdef AERONET_ENABLE_HTTP2
-    if (pending->streamId != 0) {
-      const auto cnxIt = _ctx.connections.iterator(pending->clientFd);
-      assert(IsValid(_ctx.connections, cnxIt));  // its close forgets its pending tunnels
-      auto* h2Handler =
-          static_cast<http2::Http2ProtocolHandler*>(_ctx.connections.connectionState(cnxIt).protocolHandler.get());
-      if (h2Handler->isTunnelPending(pending->streamId)) {  // not reset meanwhile
-        h2Handler->failPendingTunnel(pending->streamId, http::StatusCodeGatewayTimeout, kResolutionTimedOut);
-        _ctx.io.flushOutbound(cnxIt);
-      }
-      continue;
-    }
-#endif
-    refuseHttp1Tunnel(pending->clientFd, pending->consumedBytes, http::StatusCodeGatewayTimeout, kResolutionTimedOut);
+    _ctx.io.serveOrClose(pending->clientFd, [this, &pending] { expirePendingTunnel(*pending); });
   }
 }
 
+void TunnelManager::expirePendingTunnel(const PendingTunnel& pending) {
+#ifdef AERONET_ENABLE_HTTP2
+  if (pending.streamId != 0) {
+    const auto cnxIt = _ctx.connections.iterator(pending.clientFd);
+    assert(IsValid(_ctx.connections, cnxIt));  // its close forgets its pending tunnels
+    auto* h2Handler =
+        static_cast<http2::Http2ProtocolHandler*>(_ctx.connections.connectionState(cnxIt).protocolHandler.get());
+    if (h2Handler->isTunnelPending(pending.streamId)) {  // not reset meanwhile
+      h2Handler->failPendingTunnel(pending.streamId, http::StatusCodeGatewayTimeout, kResolutionTimedOut);
+      _ctx.io.flushOutbound(cnxIt);
+    }
+    return;
+  }
+#endif
+  refuseHttp1Tunnel(pending.clientFd, pending.consumedBytes, http::StatusCodeGatewayTimeout, kResolutionTimedOut);
+}
+
 void TunnelManager::completeResolvedTunnels() {
-  vector<std::shared_ptr<HostResolution>> resolved;
-  _resolver.takeResolved(resolved);
-  for (const auto& resolution : resolved) {
+  while (const std::shared_ptr<HostResolution> resolution = _resolver.takeResolved()) {
     // The resolver only resolves the targets of pending tunnels.
     const auto& pending = static_cast<const PendingTunnel&>(*resolution);
     if (pending.cancelled) {
@@ -362,13 +360,15 @@ void TunnelManager::completeResolvedTunnels() {
         _pendingTunnels, [&pending](const std::shared_ptr<PendingTunnel>& tunnel) { return tunnel.get() == &pending; });
     assert(pendingIt != _pendingTunnels.end());
     _pendingTunnels.erase(pendingIt);
+    _ctx.io.serveOrClose(pending.clientFd, [this, &pending] {
 #ifdef AERONET_ENABLE_HTTP2
-    if (pending.streamId != 0) {
-      completeH2Tunnel(pending);
-      continue;
-    }
+      if (pending.streamId != 0) {
+        completeH2Tunnel(pending);
+        return;
+      }
 #endif
-    completeHttp1Tunnel(pending);
+      completeHttp1Tunnel(pending);
+    });
   }
 }
 
@@ -463,18 +463,22 @@ CloseStatus TunnelManager::completeConnection(ConnectionIt cnxIt) {
     // Unlinked first: this upstream closes now, the client connection once its response is written. The read of the
     // same event, if any, only finds the end of its input (its connection failed).
     state.peerFd = kInvalidHandle;
+    ConnectionState& clientState = _ctx.connections.connectionState(clientIt);
 #ifdef AERONET_ENABLE_HTTP2
-    if (connecting.streamId != 0) {
-      state.peerStreamId = 0;
-      ConnectionState& clientState = _ctx.connections.connectionState(clientIt);
-      static_cast<http2::Http2ProtocolHandler*>(clientState.protocolHandler.get())
-          ->onTunnelResolved(connecting.streamId, kInvalidHandle);
-      _ctx.io.flushOutbound(clientIt);
-      return CloseStatus::Close;
-    }
+    state.peerStreamId = 0;
 #endif
-    _ctx.connections.connectionState(clientIt).peerFd = kInvalidHandle;
-    refuseHttp1Tunnel(connecting.clientFd, connecting.consumedBytes, http::StatusCodeBadGateway, kUnableToConnect);
+    _ctx.io.serveOrClose(connecting.clientFd, [&] {
+#ifdef AERONET_ENABLE_HTTP2
+      if (connecting.streamId != 0) {
+        static_cast<http2::Http2ProtocolHandler*>(clientState.protocolHandler.get())
+            ->onTunnelResolved(connecting.streamId, kInvalidHandle);
+        _ctx.io.flushOutbound(clientIt);
+        return;
+      }
+#endif
+      clientState.peerFd = kInvalidHandle;
+      refuseHttp1Tunnel(connecting.clientFd, connecting.consumedBytes, http::StatusCodeBadGateway, kUnableToConnect);
+    });
     return CloseStatus::Close;
   }
 
@@ -563,7 +567,7 @@ void TunnelManager::closeTunnelsOf(ConnectionIt cnxIt) {
           }
 #ifdef AERONET_ENABLE_HTTP2
           if (connecting.streamId != 0) {
-            releaseH2Upstream(connecting.upstreamFd);
+            releaseUpstream(connecting.upstreamFd);
           }
 #endif
           return true;
@@ -603,10 +607,46 @@ void TunnelManager::closeTunnelsOf(ConnectionIt cnxIt) {
   if (state.protocolHandler && state.protocolHandler->type() == ProtocolType::Http2) {
     auto* h2Handler = static_cast<http2::Http2ProtocolHandler*>(state.protocolHandler.get());
     for (const auto& [upFd, streamId] : h2Handler->drainTunnelUpstreamFds()) {
-      releaseH2Upstream(upFd);
+      releaseUpstream(upFd);
     }
   }
 #endif
+}
+
+void TunnelManager::cancelHttp1Tunnel(ConnectionIt cnxIt) {
+  const NativeHandle clientFd = cnxIt->fd();
+  closeTunnelsOf(cnxIt);
+  _ctx.connections.connectionState(clientFd).peerFd = kInvalidHandle;
+  // Its input is watched again: a lingering close discards it.
+  setHttp1TunnelPending(_ctx.connections.iterator(clientFd), false);
+}
+
+void TunnelManager::releaseUpstream(NativeHandle upstreamFd) {
+  auto upIt = _ctx.connections.iterator(upstreamFd);
+  if (IsValid(_ctx.connections, upIt)) {
+    if (!SetAbortiveClose(upstreamFd)) [[unlikely]] {
+      log::error("setsockopt(SO_LINGER) failed for CONNECT upstream fd # {} err={}", upstreamFd, LastSystemError());
+    }
+    ConnectionState& upState = _ctx.connections.connectionState(upIt);
+    upState.peerFd = kInvalidHandle;
+#ifdef AERONET_ENABLE_HTTP2
+    upState.peerStreamId = 0;
+#endif
+    _ctx.maintenance.forgetConnectionMaintenance(upState);
+    _ctx.io.releaseConnection(upIt);
+  }
+}
+
+void TunnelManager::releaseUpstreamsOf(NativeHandle clientFd) {
+  ConnectionStorage& connections = _ctx.connections;
+  for (auto cnxIt = connections.begin(); cnxIt != connections.end();) {
+    if (IsValid(connections, cnxIt) && connections.connectionState(cnxIt).peerFd == clientFd) {
+      releaseUpstream(cnxIt->fd());
+      cnxIt = connections.begin();  // the iterators may be invalid (Windows)
+    } else {
+      ++cnxIt;
+    }
+  }
 }
 
 bool TunnelManager::forward(ConnectionIt targetIt, std::string_view data) {
@@ -843,20 +883,6 @@ void TunnelManager::abandonH2Tunnel(NativeHandle clientFd, uint32_t streamId) {
     _connectingTunnels.erase(connectingIt);
     [[maybe_unused]] const bool closed = closeUpstream(upstreamFd, /*streamFailed=*/true);
     assert(closed);
-  }
-}
-
-void TunnelManager::releaseH2Upstream(NativeHandle upstreamFd) {
-  auto upIt = _ctx.connections.iterator(upstreamFd);
-  if (IsValid(_ctx.connections, upIt)) {
-    if (!SetAbortiveClose(upstreamFd)) [[unlikely]] {
-      log::error("setsockopt(SO_LINGER) failed for CONNECT upstream fd # {} err={}", upstreamFd, LastSystemError());
-    }
-    ConnectionState& upState = _ctx.connections.connectionState(upIt);
-    upState.peerFd = kInvalidHandle;
-    upState.peerStreamId = 0;
-    _ctx.maintenance.forgetConnectionMaintenance(upState);
-    _ctx.io.releaseConnection(upIt);
   }
 }
 

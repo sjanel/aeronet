@@ -221,7 +221,7 @@ std::size_t ServerContext::loadedFileBytes(const FilePayload& filePayload, FileL
     if (isLoaded(offset, maxBytes)) {
       return maxBytes;
     }
-    progress.loadedEnd = offset;
+    progress.moveTo(offset);
     return startLoad() ? 0 : maxBytes;
   }
   // The file is read from the disk: its next region is loaded while this one is sent, not earlier (the client may read

@@ -14,6 +14,7 @@
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/compiler-config.hpp"
 #include "aeronet/connection-state.hpp"
+#include "aeronet/connection.hpp"
 #include "aeronet/event-loop.hpp"
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/internal/connection-io.hpp"
@@ -490,6 +491,9 @@ class SingleHttpServer {
 
   void acceptNewConnections();
 
+  // Registers a connection just accepted, then serves the input that came with it. Returns false if it failed.
+  bool serveNewConnection(Connection&& cnx, const sockaddr_storage& peerAddress);
+
   CloseStatus handleWritableClient(ConnectionIt cnxIt);
 
   // Reads and processes available input of a connection: the only read loop of the HTTP connections (tunnels excepted),
@@ -524,7 +528,7 @@ class SingleHttpServer {
   // Processes the async callbacks posted by background threads: resumes their coroutines, or releases the ones kept for
   // closed connections.
   void processAsyncCallbacks();
-  void processAsyncCallback(const internal::PendingUpdates::AsyncCallback& callback);
+  void processAsyncCallback(ConnectionIt cnxIt, const internal::PendingUpdates::AsyncCallback& callback);
 
   // Resume the coroutine of a completed deferred work, on its open connection.
   void resumeHttp1AsyncHandler(ConnectionIt cnxIt, const internal::PendingUpdates::AsyncCallback& callback);

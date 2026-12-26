@@ -21,6 +21,7 @@
 #include <utility>
 
 #include "aeronet/adaptive-poll-timeout.hpp"
+#include "aeronet/base-fd.hpp"
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/client-connection.hpp"
 #include "aeronet/event-loop.hpp"
@@ -462,18 +463,18 @@ TEST(UpgradeHandshake, TlsFailures) {
 #ifdef AERONET_LINUX
 TEST(UpgradeHandshake, ConnectNotCompletingFailsAtTheConnectTimeout) {
   // A listening socket whose accept queue is full: the SYN of the next connections is dropped.
-  const NativeHandle listenFd = ::socket(AF_INET, SOCK_STREAM, 0);
-  ASSERT_NE(listenFd, kInvalidHandle);
+  const BaseFd listenFd(::socket(AF_INET, SOCK_STREAM, 0));
+  ASSERT_NE(listenFd.fd(), kInvalidHandle);
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  ASSERT_EQ(::bind(listenFd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+  ASSERT_EQ(::bind(listenFd.fd(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
   socklen_t len = sizeof(addr);
-  ASSERT_EQ(::getsockname(listenFd, reinterpret_cast<sockaddr*>(&addr), &len), 0);
-  ASSERT_EQ(::listen(listenFd, 0), 0);
-  const NativeHandle filler = ::socket(AF_INET, SOCK_STREAM, 0);
-  ASSERT_GE(filler, 0);
-  ASSERT_EQ(::connect(filler, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+  ASSERT_EQ(::getsockname(listenFd.fd(), reinterpret_cast<sockaddr*>(&addr), &len), 0);
+  ASSERT_EQ(::listen(listenFd.fd(), 0), 0);
+  const BaseFd filler(::socket(AF_INET, SOCK_STREAM, 0));
+  ASSERT_GE(filler.fd(), 0);
+  ASSERT_EQ(::connect(filler.fd(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
 
   HttpClient client(ShortTimeouts());
   const auto start = std::chrono::steady_clock::now();
@@ -481,8 +482,6 @@ TEST(UpgradeHandshake, ConnectNotCompletingFailsAtTheConnectTimeout) {
   ASSERT_FALSE(result);
   EXPECT_EQ(result.error(), HttpClientErrc::connectFailed);  // as a regular request
   EXPECT_LT(std::chrono::steady_clock::now() - start, 5s);
-  ::close(filler);
-  ::close(listenFd);
 }
 
 TEST(UpgradeHandshake, BlockedAndFailedRequestWrites) {

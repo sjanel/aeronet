@@ -3,12 +3,12 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <span>
 #include <string_view>
 #include <type_traits>
 #include <utility>
 
-#include "aeronet/amc-type-traits.hpp"
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/connection-state.hpp"
 #include "aeronet/http-message-data.hpp"
@@ -17,6 +17,7 @@
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/transport-result.hpp"
 #include "aeronet/vector.hpp"
+#include "aeronet/zerocopy-buffers.hpp"
 #include "aeronet/zerocopy.hpp"
 
 namespace aeronet::internal {
@@ -141,6 +142,19 @@ class ConnectionIo {
   // Frees the input buffer of the event loop (between two events, it is not lent), to avoid unbounded memory growth.
   void shrinkLentInBuffer() noexcept { _lentInBuffer.shrink_to_fit(); }
 
+  // Runs 'serve', which serves the connection 'fd' (its input, its output or its timers). An exception (std::bad_alloc
+  // mostly) closes this connection only, the event loop going on.
+  template <class Serve>
+  void serveOrClose(NativeHandle fd, const Serve& serve) {
+    try {
+      serve();
+    } catch (const std::exception& ex) {
+      closeAfterException(fd, ex.what());
+    } catch (...) {
+      closeAfterException(fd, "unknown exception");
+    }
+  }
+
   // Closes the connection, unless it starts a lingering close (see startLingeringClose()).
   void closeConnection(ConnectionIt cnxIt);
 
@@ -175,6 +189,15 @@ class ConnectionIo {
 #endif
 
  private:
+  // Logs the exception 'error' thrown while the connection 'fd' was served, then closes it (see
+  // closeFailedConnection()).
+  void closeAfterException(NativeHandle fd, std::string_view error) noexcept;
+
+  // Closes the connection 'fd' (possibly closed already) once its complete output is written: the responses to its
+  // previous HTTP/1.1 requests, or what its protocol handler still sends (see
+  // IProtocolHandler::onInputProcessingException()).
+  void closeFailedConnection(NativeHandle fd);
+
   // Writes the unsent bytes of 'data' to the connection, with MSG_ZEROCOPY when eligible (Linux): sets 'zerocopySent'
   // in that case, the kernel then reading the buffers of 'data' until the completion of the send (see
   // ConnectionState::retainZerocopyBuffer()). 'sendfileFollows' tells that a plain connection sends the file of the
@@ -234,16 +257,16 @@ class ConnectionIo {
   static constexpr std::chrono::seconds kZerocopyResetGracePeriod{1};
 
   struct ZerocopyRuntime {
-    // A buffer of the zerocopy sends of a reset connection, released once releaseTime elapsed.
-    struct ResetBuffer {
-      using trivially_relocatable = amc::is_trivially_relocatable<HttpMessageData>::type;
+    // The buffers of the zerocopy sends of a reset connection, released once releaseTime elapsed.
+    struct ResetBuffers {
+      using trivially_relocatable = std::true_type;
 
-      HttpMessageData data;
+      ZerocopyBuffers buffers;
       std::chrono::steady_clock::time_point releaseTime;
     };
 
-    // In release time order.
-    vector<ResetBuffer> resetBuffers;
+    // In release time order. Each zerocopy write makes room for the ones of all the connections: a reset never fails.
+    vector<ResetBuffers> resetBuffers;
     // No zerocopy send before this time (after ENOBUFS).
     std::chrono::steady_clock::time_point retryTime;
     // Whether the listening socket has SO_ZEROCOPY, inherited by the accepted sockets.

@@ -2,7 +2,6 @@
 
 #include <cassert>
 #include <cstddef>
-#include <exception>
 #include <span>
 
 #include "aeronet/connection-state.hpp"
@@ -133,18 +132,8 @@ bool ProtocolDispatch::processSpecialProtocolHandler(ConnectionIt cnxIt) {
     std::span<const std::byte> inputData(reinterpret_cast<const std::byte*>(pState->inBuffer.data()),
                                          pState->inBuffer.size());
 
-    // Process input through the protocol handler. An exception (of a WebSocket callback, say) fails the connection
-    // instead of stopping the event loop.
-    ProtocolProcessResult result;
-    try {
-      result = handler.processInput(inputData);
-    } catch (const std::exception& ex) {
-      log::error("Exception while processing the input of fd # {}: {}", clientFd, ex.what());
-      return closeAfterInputProcessingException(clientFd);
-    } catch (...) {
-      log::error("Unknown exception while processing the input of fd # {}", clientFd);
-      return closeAfterInputProcessingException(clientFd);
-    }
+    // Process input through the protocol handler
+    const ProtocolProcessResult result = handler.processInput(inputData);
 
     // processInput may insert new elements in connections.
     cnxIt = connections.iterator(clientFd);
@@ -220,21 +209,6 @@ bool ProtocolDispatch::processSpecialProtocolHandler(ConnectionIt cnxIt) {
   }
 
   return pState->stopReadingIfOutputBlocked();
-}
-
-bool ProtocolDispatch::closeAfterInputProcessingException(NativeHandle fd) {
-  ServerContext& ctx = *_pCtx;
-  // processInput() may have inserted connections (HTTP/2 CONNECT).
-  const ConnectionIt cnxIt = ctx.connections.iterator(fd);
-  ConnectionState& state = ctx.connections.connectionState(cnxIt);
-  state.protocolHandler->onInputProcessingException();
-  // What was processed of the input is unknown: none of it is processed again. The output may refer to it (a WebSocket
-  // echo): the handler copies that part first.
-  state.protocolHandler->releaseInput();
-  state.inBuffer.clear();
-  ctx.io.flushOutbound(cnxIt);
-  state.requestDrainAndClose();
-  return true;
 }
 
 #ifdef AERONET_ENABLE_HTTP2

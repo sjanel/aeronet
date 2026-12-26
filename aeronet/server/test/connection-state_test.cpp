@@ -750,17 +750,26 @@ TEST(ZerocopyBuffersTest, RetainedBuffersCountForAtLeastTheMinimumSize) {
   EXPECT_FALSE(buffers.canRetain(1, 1001, kMinBytes, 4500));
 }
 
-TEST(ZerocopyBuffersTest, ExtractMovesOutAllBuffers) {
+#if AERONET_WANT_MALLOC_OVERRIDES
+// The kernel may read them already: they must not be lost.
+TEST(ZerocopyBuffersTest, RetainingInTheRoomMadeDoesNotAllocate) {
+  static constexpr std::size_t kNbBuffers = 9;
   ZerocopyBuffers buffers;
   buffers.retain(test::MakeMessageData(10, 'a'), 1);
-  buffers.retain(test::MakeMessageData(20, 'b'), 2);
-
-  std::string extracted;
-  buffers.extract([&extracted](HttpMessageData data) { extracted.append(data.firstBuffer()); });
-  EXPECT_EQ(extracted, std::string(10, 'a') + std::string(20, 'b'));
-  EXPECT_TRUE(buffers.empty());
-  EXPECT_EQ(buffers.bytes(), 0U);
+  HttpMessageData data[kNbBuffers];
+  for (HttpMessageData& message : data) {
+    message = test::MakeMessageData(10, 'b');
+  }
+  buffers.ensureRoomFor(kNbBuffers);
+  {
+    const test::FailAllAllocationsGuard guard;
+    for (HttpMessageData& message : data) {
+      EXPECT_NO_THROW(buffers.retain(std::move(message), 2));
+    }
+  }
+  EXPECT_EQ(buffers.size(), kNbBuffers + 1U);
 }
+#endif
 
 #ifdef AERONET_LINUX
 namespace {
@@ -1020,6 +1029,21 @@ TEST(ConnectionStateZerocopyTest, ClearedOutputWithoutZerocopySendIsReleased) {
   EXPECT_TRUE(state.outQueue.empty());
   EXPECT_TRUE(state.zerocopyBuffers.empty());
 }
+
+#if AERONET_WANT_MALLOC_OVERRIDES
+// Closing a connection must not fail.
+TEST(ConnectionStateZerocopyTest, ResetWithPendingOutputDoesNotAllocate) {
+  ConnectionState state;
+  for (int idx = 0; idx < 5; ++idx) {
+    state.queueOutput(test::MakeMessageData(OutputQueue::kMaxMergedSize, 'o'));
+  }
+  {
+    const test::FailAllAllocationsGuard guard;
+    EXPECT_NO_THROW(state.reset());
+  }
+  EXPECT_TRUE(state.outQueue.empty());
+}
+#endif
 
 TEST(ConnectionStateZerocopyTest, ResetForgetsTheZerocopyState) {
   ZerocopyConnection cnx;

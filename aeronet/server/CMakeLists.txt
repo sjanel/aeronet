@@ -98,6 +98,7 @@ AeronetAddUnitTest(
     test/connection-storage_test.cpp
     LIBRARIES
     aeronet_http
+    aeronet_basic_test_support
 )
 
 AeronetAddUnitTest(
@@ -128,7 +129,7 @@ if(AERONET_BUILD_TESTS)
     target_include_directories(aeronet_protocol_loopback PUBLIC test)
     target_link_libraries(aeronet_protocol_loopback PUBLIC aeronet_server aeronet_test_support GTest::gtest)
 
-    foreach(_test http1-pipeline_test connection-loopback_test)
+    foreach(_test http1-pipeline_test connection-io_test connection-loopback_test)
         AeronetAddUnitTest(${_test} test/${_test}.cpp LIBRARIES aeronet_protocol_loopback)
     endforeach()
 endif()
@@ -177,6 +178,7 @@ AeronetAddUnitTest(
     test/keep-alive-deadline-queue_test.cpp
     LIBRARIES
     aeronet_http
+    aeronet_basic_test_support
 )
 
 AeronetAddUnitTest(

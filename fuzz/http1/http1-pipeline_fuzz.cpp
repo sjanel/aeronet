@@ -187,6 +187,7 @@ ServedConnection Serve(std::string_view input, const std::vector<uint16_t>& read
   }
   loop.closeClient();
   EXPECT_TRUE(loop.closed()) << "the connection is not closed after its client";
+  EXPECT_EQ(loop.nbExceptions(), 0);
   served.responses = ParseOutput(loop.takeOutput(), served.events);
   return served;
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 
 #include "aeronet/chrono-lite.hpp"
@@ -20,6 +21,9 @@ class KeepAliveDeadlineQueue {
     ConnectionState* pState{nullptr};
     NativeHandle fd{kInvalidHandle};
   };
+
+  /// Makes room for the deadlines of nbConnections connections: upsert() then inserts them without allocating.
+  void reserve(std::size_t nbConnections);
 
   /// Inserts a new deadline entry for state, or updates the existing one if already present.
   void upsert(ConnectionState& state, NativeHandle fd, std::chrono::steady_clock::time_point expiresAt);

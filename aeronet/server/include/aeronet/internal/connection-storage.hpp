@@ -8,6 +8,7 @@
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/connection-state.hpp"
 #include "aeronet/connection.hpp"
+#include "aeronet/internal/reserve-exponential.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/object-pool.hpp"
 #include "aeronet/vector.hpp"
@@ -104,13 +105,18 @@ class ConnectionStorage {
     assert(fd != 0);
     const auto connectionIdx = static_cast<ConnectionIdx>(fd - 1);
 
-    while (_activeConnections.size() < connectionIdx + 1U) {
-      _activeConnections.emplace_back();
+    while (_activeConnectionStates.size() < connectionIdx + 1U) {
+      // One slot ahead of the states if their growth failed.
+      if (_activeConnections.size() == _activeConnectionStates.size()) {
+        _activeConnections.emplace_back();
+      }
       _activeConnectionStates.emplace_back();
     }
 
+    // Before the connection, which must not be stored without its state.
+    ConnectionState* pState = getNewConnectionState();
     _activeConnections[connectionIdx] = std::move(cnx);
-    _activeConnectionStates[connectionIdx] = getNewConnectionState();
+    _activeConnectionStates[connectionIdx] = pState;
     ++_nbActiveConnections;
 
     return _activeConnections.begin() + connectionIdx;
@@ -239,6 +245,12 @@ class ConnectionStorage {
   ConnectionState* getNewConnectionState() {
     ConnectionState* statePtr;
     if (_cachedConnectionStates.empty()) {
+      // Room for all the states where a closed connection moves its own: closing it never fails.
+      const std::size_t nbStates = _connectionStatePool.size() + 1U;
+      ReserveExponential(_cachedConnectionStates, nbStates);
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+      ReserveExponential(_orphanedConnectionStates, nbStates);
+#endif
       statePtr = _connectionStatePool.allocateAndConstruct();
       statePtr->request._pConnectionInfo = statePtr;
     } else {

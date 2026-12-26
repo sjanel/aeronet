@@ -124,7 +124,7 @@ void SingleHttpServer::eventLoop() {
         _maintenanceTimer.drain();
         maintenanceTick = true;
       } else {
-        handleConnectionEvent(event, now);
+        _ctx.io.serveOrClose(fd, [&] { handleConnectionEvent(event, now); });
       }
     }
     // Request handlers run from the read path and may have blocked.
@@ -229,11 +229,13 @@ void SingleHttpServer::resumeFileSends() {
     // Possibly a newer connection with the same descriptor. If it is loading a region at the same offset, it is taken
     // for loaded: at worst, the event loop reads it.
     ConnectionState& state = _ctx.connections.connectionState(cnxIt);
-    if (streamId == 0 ? state.isSendingFile() && state.fileSend.loadProgress.complete(offset) &&
-                            state.fileSend.filePayload.offset >= offset
-                      : state.protocolHandler != nullptr && state.protocolHandler->onFileLoaded(streamId, offset)) {
-      _ctx.io.deferOutput(fd, state);
-    }
+    _ctx.io.serveOrClose(fd, [&] {
+      if (streamId == 0 ? state.isSendingFile() && state.fileSend.loadProgress.complete(offset) &&
+                              state.fileSend.filePayload.offset >= offset
+                        : state.protocolHandler != nullptr && state.protocolHandler->onFileLoaded(streamId, offset)) {
+        _ctx.io.deferOutput(fd, state);
+      }
+    });
   }
 }
 
@@ -250,7 +252,7 @@ void SingleHttpServer::resumeDeferredConnections() {
     if (pendingIt == _ctx.connections.end()) {
       continue;
     }
-    completeOutOfBatchRead(pendingFd, resumeDeferredConnection(pendingIt));
+    _ctx.io.serveOrClose(pendingFd, [&] { completeOutOfBatchRead(pendingFd, resumeDeferredConnection(pendingIt)); });
   }
 }
 
@@ -451,91 +453,102 @@ ServerStats SingleHttpServer::stats() const {
 // ============================================================================
 
 void SingleHttpServer::acceptNewConnections() {
-  internal::ConnectionStorage& connections = _ctx.connections;
-  const HttpServerConfig& config = _ctx.config;
   // Cap the number of connections accepted per event-loop iteration to avoid starving existing connections when a burst
   // of new connections arrives (e.g. wrk opening 1000b connections simultaneously).  Remaining connections stay in the
   // kernel backlog and will be accepted on the next EPOLLIN on the listen socket.
-  const auto maxAcceptBatch = config.maxAcceptBatchSize;
+  const auto maxAcceptBatch = _ctx.config.maxAcceptBatchSize;
   assert(maxAcceptBatch > 0);
-  for (decltype(config.maxAcceptBatchSize) accepted = 0; accepted < maxAcceptBatch;) {
+  for (decltype(_ctx.config.maxAcceptBatchSize) accepted = 0; accepted < maxAcceptBatch;) {
     sockaddr_storage peerAddress;
     Connection cnx(_listenSocket, peerAddress);
     if (!cnx) {
       // no more waiting connections
       break;
     }
-    const auto cnxFd = cnx.fd();
-    // Not inherited from the listener like TCP_NODELAY: a socket whose SO_SNDBUF is set no longer returns to the
-    // automatic tuning (Linux), which a configuration update back to 0 needs for the connections accepted after it.
-    if (config.socketSendBufferBytes != 0 && !SetSendBufferSize(cnxFd, static_cast<int>(config.socketSendBufferBytes)))
-        [[unlikely]] {
-      const auto err = LastSystemError();
-      log::error("setsockopt(SO_SNDBUF, {}) failed for fd # {} err={}", config.socketSendBufferBytes, cnxFd, err);
-      _ctx.telemetry.counterAdd("aeronet.connections.errors.send_buffer_failed", 1UL);
-    }
-    if (!_ctx.eventLoop.add(EventLoop::EventFd{cnxFd, EventIn | EventRdHup | EventEt})) [[unlikely]] {
-      _ctx.telemetry.counterAdd("aeronet.connections.errors.add_event_failed", 1UL);
-      continue;
-    }
+    _ctx.io.serveOrClose(cnx.fd(), [&] {
+      if (serveNewConnection(std::move(cnx), peerAddress)) {
+        ++accepted;
+      }
+    });
+  }
+}
 
-    const ConnectionIt cnxIt = connections.emplace(std::move(cnx));
+bool SingleHttpServer::serveNewConnection(Connection&& cnx, const sockaddr_storage& peerAddress) {
+  internal::ConnectionStorage& connections = _ctx.connections;
+  const HttpServerConfig& config = _ctx.config;
+  const auto cnxFd = cnx.fd();
+  // Not inherited from the listener like TCP_NODELAY: a socket whose SO_SNDBUF is set no longer returns to the
+  // automatic tuning (Linux), which a configuration update back to 0 needs for the connections accepted after it.
+  if (config.socketSendBufferBytes != 0 && !SetSendBufferSize(cnxFd, static_cast<int>(config.socketSendBufferBytes)))
+      [[unlikely]] {
+    const auto err = LastSystemError();
+    log::error("setsockopt(SO_SNDBUF, {}) failed for fd # {} err={}", config.socketSendBufferBytes, cnxFd, err);
+    _ctx.telemetry.counterAdd("aeronet.connections.errors.send_buffer_failed", 1UL);
+  }
 
-    _ctx.telemetry.counterAdd("aeronet.connections.accepted", 1UL);
+  // Before its registration: if one of them throws, the closed socket is not left in the event loop (Windows).
+  _ctx.maintenance.reserveDeadline();
+  const ConnectionIt cnxIt = connections.emplace(std::move(cnx));
 
-    ConnectionState& state = connections.connectionState(cnxIt);
+  if (!_ctx.eventLoop.add(EventLoop::EventFd{cnxFd, EventIn | EventRdHup | EventEt})) [[unlikely]] {
+    _ctx.telemetry.counterAdd("aeronet.connections.errors.add_event_failed", 1UL);
+    _ctx.io.closeConnectionNow(cnxIt);
+    return false;
+  }
 
-    state.initializeStateNewConnection(config, peerAddress, _ctx.compressionState, _ctx.sharedBuffers.response);
+  _ctx.telemetry.counterAdd("aeronet.connections.accepted", 1UL);
+
+  ConnectionState& state = connections.connectionState(cnxIt);
+
+  state.initializeStateNewConnection(config, peerAddress, _ctx.compressionState, _ctx.sharedBuffers.response);
 
 #ifdef AERONET_LINUX
-    // Inherited from the listener (see syncListenerTcpNoDelay()): no setsockopt() per connection.
-    state.corkable = _listenerTcpNoDelay;
+  // Inherited from the listener (see syncListenerTcpNoDelay()): no setsockopt() per connection.
+  state.corkable = _listenerTcpNoDelay;
 #else
-    if (TcpNoDelayActive(config)) {
-      state.corkable = SetTcpNoDelay(cnxFd);
-      if (!state.corkable) [[unlikely]] {
-        const auto err = LastSystemError();
-        log::error("setsockopt(TCP_NODELAY) failed for fd # {} err={}", cnxFd, err);
-        _ctx.telemetry.counterAdd("aeronet.connections.errors.tcp_nodelay_failed", 1UL);
-      }
+  if (TcpNoDelayActive(config)) {
+    state.corkable = SetTcpNoDelay(cnxFd);
+    if (!state.corkable) [[unlikely]] {
+      const auto err = LastSystemError();
+      log::error("setsockopt(TCP_NODELAY) failed for fd # {} err={}", cnxFd, err);
+      _ctx.telemetry.counterAdd("aeronet.connections.errors.tcp_nodelay_failed", 1UL);
     }
+  }
 #endif
 
 #ifdef AERONET_ENABLE_OPENSSL
-    if (_ctx.tls.hasContext()) {
-      if (!_ctx.tls.startHandshake(state, cnxFd)) {
-        _ctx.io.closeConnection(cnxIt);
-        continue;
-      }
-    } else {
-      state.transport = Transport(cnxFd);
+  if (_ctx.tls.hasContext()) {
+    if (!_ctx.tls.startHandshake(state, cnxFd)) {
+      _ctx.io.closeConnection(cnxIt);
+      return false;
     }
-#else
+  } else {
     state.transport = Transport(cnxFd);
+  }
+#else
+  state.transport = Transport(cnxFd);
 #endif
 
 #ifdef AERONET_ENABLE_TEST_HOOKS
-    // Test hook: allow tests to wrap/decorate the transport for fault injection.
-    state.transport = test::ApplyTransportDecorator(std::move(state.transport));
+  // Test hook: allow tests to wrap/decorate the transport for fault injection.
+  state.transport = test::ApplyTransportDecorator(std::move(state.transport));
 #endif
 
 #ifdef AERONET_LINUX
-    // MSG_ZEROCOPY needs a plain socket: accepted ones inherit SO_ZEROCOPY from the listener (see initListener()).
-    state.zerocopyEnabled = state.zerocopyEnabled && _ctx.io.zerocopySupported() && state.transport.isPlain();
+  // MSG_ZEROCOPY needs a plain socket: accepted ones inherit SO_ZEROCOPY from the listener (see initListener()).
+  state.zerocopyEnabled = state.zerocopyEnabled && _ctx.io.zerocopySupported() && state.transport.isPlain();
 #endif
 
-    _ctx.maintenance.refreshKeepAliveDeadline(cnxIt);
+  _ctx.maintenance.refreshKeepAliveDeadline(cnxIt);
 
-    // The header read timer of its first request starts now: a client that does not send it is answered 408 once
-    // headerReadTimeout elapsed. The timers of the next ones start with their first bytes (see handleReadableClient()).
-    _ctx.maintenance.startHeaderReadTimer(state);
+  // The header read timer of its first request starts now: a client that does not send it is answered 408 once
+  // headerReadTimeout elapsed. The timers of the next ones start with their first bytes (see handleReadableClient()).
+  _ctx.maintenance.startHeaderReadTimer(state);
 
-    // Serve the input that came with the connection setup (TLS ClientHello, request, h2c preface...) without waiting
-    // for its first readable event.
-    completeOutOfBatchRead(cnxFd, handleReadableClient(cnxIt, true));
-
-    ++accepted;
-  }
+  // Serve the input that came with the connection setup (TLS ClientHello, request, h2c preface...) without waiting
+  // for its first readable event.
+  completeOutOfBatchRead(cnxFd, handleReadableClient(cnxIt, true));
+  return true;
 }
 
 bool SingleHttpServer::finalizeTlsHandshakeIfReady([[maybe_unused]] NativeHandle fd, ConnectionState& state) {

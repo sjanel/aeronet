@@ -94,12 +94,12 @@ void ConnectionLoopback::feed(std::string_view data) {
     return;
   }
   _pipe.pushToServer(data);
-  complete(state().isLingering() ? ctx.io.discardLingeringInput(ctx.connections.iterator(_fd)) : readAndServe());
+  serveEvent(&ConnectionLoopback::serveInput);
   // As SingleHttpServer::resumeDeferredConnections() at the end of an iteration of the event loop: the input deferred
   // once the responses or the reads of the event reached the fairness budget (HttpServerConfig::maxPerEventReadBytes).
   while (!closed() && ctx.io.hasDeferredConnections()) {
     (void)ctx.io.takeDeferredConnections();
-    complete(resumeDeferredConnection());
+    serveEvent(&ConnectionLoopback::resumeDeferredConnection);
   }
 }
 
@@ -116,10 +116,19 @@ void ConnectionLoopback::startHttp2() {
 }
 #endif
 
-void ConnectionLoopback::complete(internal::CloseStatus closeStatus) {
-  if (closeStatus == internal::CloseStatus::Close) {
-    ctx.io.closeConnection(ctx.connections.iterator(_fd));
-  }
+void ConnectionLoopback::serveEvent(internal::CloseStatus (ConnectionLoopback::*serve)()) {
+  bool served = false;
+  ctx.io.serveOrClose(_fd, [this, serve, &served] {
+    if ((this->*serve)() == internal::CloseStatus::Close) {
+      ctx.io.closeConnection(ctx.connections.iterator(_fd));
+    }
+    served = true;
+  });
+  _nbExceptions += served ? 0 : 1;
+}
+
+internal::CloseStatus ConnectionLoopback::serveInput() {
+  return state().isLingering() ? ctx.io.discardLingeringInput(ctx.connections.iterator(_fd)) : readAndServe();
 }
 
 internal::CloseStatus ConnectionLoopback::resumeDeferredConnection() {

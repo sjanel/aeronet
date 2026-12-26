@@ -1,11 +1,13 @@
 #include "aeronet/internal/keep-alive-deadline-queue.hpp"
 
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <utility>
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/connection-state.hpp"
+#include "aeronet/internal/reserve-exponential.hpp"
 #include "aeronet/native-handle.hpp"
 
 namespace aeronet::internal {
@@ -73,12 +75,14 @@ void KeepAliveDeadlineQueue::restoreHeapAt(std::uint32_t idx) noexcept {
   }
 }
 
+void KeepAliveDeadlineQueue::reserve(std::size_t nbConnections) { ReserveExponential(_heap, nbConnections); }
+
 void KeepAliveDeadlineQueue::upsert(ConnectionState& state, NativeHandle fd,
                                     std::chrono::steady_clock::time_point expiresAt) {
   if (state.keepAliveDeadlineIndex == ConnectionState::kNoKeepAliveDeadlineIndex) {
     const auto idx = static_cast<std::uint32_t>(_heap.size());
-    state.keepAliveDeadlineIndex = idx;
     _heap.emplace_back(expiresAt, &state, fd);
+    state.keepAliveDeadlineIndex = idx;
     siftUp(idx);
   } else {
     const auto idx = state.keepAliveDeadlineIndex;
