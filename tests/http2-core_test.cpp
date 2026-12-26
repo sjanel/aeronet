@@ -47,6 +47,7 @@
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/request-task.hpp"
+#include "aeronet/reset-before-each-test.hpp"
 #include "aeronet/router-config.hpp"
 #include "aeronet/single-http-server.hpp"
 #include "aeronet/socket-ops.hpp"
@@ -358,6 +359,7 @@ class Http2Loopback {
 
 // NOLINTNEXTLINE(bugprone-throwing-static-initialization)
 test::TestServer h2ts(HttpServerConfig{}.withHttp2(Http2Config{}.withEnableH2c(true)));
+const test::ResetBeforeEachTest resetH2ts(h2ts);
 
 }  // namespace
 
@@ -3300,7 +3302,8 @@ TEST(Http2Core, ManyTinyFramesDontBreakStateMachine) {
 
 namespace {
 test::TlsHttp2TestServer ts;
-}
+const test::ResetBeforeEachTest resetTs(ts.server);
+}  // namespace
 
 // Test deferWork(): basic async work execution returning a value in HTTP/2
 TEST(Http2Async, DeferWorkBasicReturnValue) {

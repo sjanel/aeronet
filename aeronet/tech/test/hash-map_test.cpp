@@ -759,6 +759,7 @@ TEST(HashMap, emplace_default_and_insert_or_assign_hint) {
 
 // Negative tests: simulate allocation failures and throwing constructors.
 TEST(HashMap, rehash_handles_realloc_failure) {
+  const test::AllocationFailuresResetGuard guard;
   using test::FailNextRealloc;
   Map map1;
   for (int i = 0; i < 100; ++i) {
@@ -781,6 +782,7 @@ TEST(HashMap, rehash_handles_realloc_failure) {
 }
 
 TEST(HashMap, insert_range_handles_malloc_failure) {
+  const test::AllocationFailuresResetGuard guard;
   using test::FailNextMalloc;
   Map map1;
   vector<std::pair<std::string, int>> batch;
@@ -832,6 +834,7 @@ struct MaybeThrow {
 std::mt19937 MaybeThrow::rng(1337);
 
 TEST(HashMap, insert_object_that_can_throw_and_malloc_failure_mix) {
+  const test::AllocationFailuresResetGuard guard;
   using test::FailNextMalloc;
   HashMap<int, MaybeThrow> map;
 
@@ -904,6 +907,7 @@ TEST(HashMap, copy_ctor_with_alloc_handles_insertion_exception) {
 #if AERONET_WANT_MALLOC_OVERRIDES
 
 TEST(HashMap, copy_ctor_with_alloc_handles_alloc_failure) {
+  const test::AllocationFailuresResetGuard guard;
   using test::FailNextMalloc;
   HashMap<std::string, int> src;
   for (int i = 0; i < 100; ++i) {

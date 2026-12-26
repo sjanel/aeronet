@@ -107,6 +107,14 @@ TEST(LifecycleTest, SelfMoveAssignmentIsNoop) {
   EXPECT_TRUE(lifecycle.ready());
 }
 
+TEST(LifecycleTest, LoopIsHealthyUntilItsHeartbeatIsStale) {
+  Lifecycle lifecycle;
+  EXPECT_TRUE(lifecycle.loopHealthy(1000, 10)) << "no heartbeat yet";
+  lifecycle.lastLoopNs.store(1000);
+  EXPECT_TRUE(lifecycle.loopHealthy(1010, 10));
+  EXPECT_FALSE(lifecycle.loopHealthy(1011, 10));
+}
+
 TEST(LifecycleTest, ShrinkDeadlineSetsDeadline) {
   Lifecycle lifecycle;
   EXPECT_FALSE(lifecycle.hasDeadline());

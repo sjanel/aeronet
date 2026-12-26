@@ -473,6 +473,18 @@ struct FailAllAllocationsGuard {
   }
 };
 
+// Restores malloc and realloc on destruction: an injected failure that no allocation met does not leak into the next
+// test.
+struct AllocationFailuresResetGuard {
+  AllocationFailuresResetGuard() noexcept = default;
+  AllocationFailuresResetGuard(const AllocationFailuresResetGuard&) = delete;
+  AllocationFailuresResetGuard& operator=(const AllocationFailuresResetGuard&) = delete;
+  ~AllocationFailuresResetGuard() {
+    ResetToSysMalloc();
+    ResetToSysRealloc();
+  }
+};
+
 #if AERONET_WANT_SYS_OVERRIDES
 inline int CreateMemfd(std::string_view name) {
   const std::string nameStr(name);

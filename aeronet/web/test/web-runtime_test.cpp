@@ -16,6 +16,7 @@
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/http-status-code.hpp"
+#include "aeronet/reset-before-each-test.hpp"
 #include "aeronet/sys-test-support.hpp"
 #include "aeronet/test_server_fixture.hpp"
 #include "aeronet/web-client-config.hpp"
@@ -37,6 +38,7 @@ namespace {
 
 // NOLINTNEXTLINE(bugprone-throwing-static-initialization)
 test::TestServer gServer = test::MakePageServer();
+const test::ResetBeforeEachTest resetServer(gServer);
 
 WebPage Load(WebClient& client, std::string_view html, const NavigateOptions& options = {}) {
   return test::Navigate(client, test::PageUrl(gServer, html), options);

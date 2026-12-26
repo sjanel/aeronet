@@ -26,6 +26,7 @@
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/internal/web-session.hpp"
 #include "aeronet/lower-ascii-key.hpp"
+#include "aeronet/reset-before-each-test.hpp"
 #include "aeronet/sys-test-support.hpp"
 #include "aeronet/test_server_fixture.hpp"
 #ifdef AERONET_ENABLE_OPENSSL
@@ -181,9 +182,11 @@ test::TestServer MakeServer() {
 
 // NOLINTNEXTLINE(bugprone-throwing-static-initialization)
 test::TestServer gServer = MakeServer();
+const test::ResetBeforeEachTest resetServer(gServer);
 // Another origin of the same site (127.0.0.1, another port), and of another site through localhost.
 // NOLINTNEXTLINE(bugprone-throwing-static-initialization)
 test::TestServer gOther = MakeServer();
+const test::ResetBeforeEachTest resetOther(gOther);
 
 // The configuration of the clients of these tests. A JavaScript call takes much more native stack with the sanitizers
 // (about 70 KiB, see WebRuntimeTest.StackLimit), and the requests of an async function nest about 15 of them (fetch(),

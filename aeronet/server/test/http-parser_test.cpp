@@ -15,6 +15,7 @@
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/native-handle.hpp"
+#include "aeronet/reset-before-each-test.hpp"
 #include "aeronet/socket-ops.hpp"
 #include "aeronet/test_server_fixture.hpp"
 #include "aeronet/test_util.hpp"
@@ -27,6 +28,7 @@ namespace {
 
 // Shared server used by most tests. A short poll interval keeps NeedMore round-trips fast.
 test::TestServer ts;
+const test::ResetBeforeEachTest resetTs(ts);
 const auto port = ts.port();
 
 // Echo the request body back in the response.

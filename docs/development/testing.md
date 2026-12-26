@@ -12,6 +12,27 @@ With GCC and Clang, the test executables reuse one precompiled `<gtest/gtest.h>`
 
 CI also runs the tests under AddressSanitizer and ThreadSanitizer, most jobs with `AERONET_ENABLE_ADDITIONAL_MEMORY_CHECKS`: buffers then grow to exactly the requested capacity, so that AddressSanitizer reports any access past it, and a loop growing a buffer by small steps copies the whole buffer at each step. Such a loop must ask for room in proportion to what it already wrote, as `HttpMessage::finalizeInlineBody()` does for the end of a compressed body. A CPU-bound single-threaded test, which has no data race for ThreadSanitizer to find, skips itself under it with `GTEST_SKIP() << test::kSkippedUnderThreadSanitizer` when `test::kThreadSanitizer` is set (`aeronet/sanitizer-test-support.hpp`): the other builds run it.
 
+## Isolation
+
+A test passes whatever the tests run before it: `--gtest_shuffle` and `--gtest_repeat` are supported by all the executables.
+
+- Tests sharing a server declare a `test::ResetBeforeEachTest` (`aeronet/reset-before-each-test.hpp`) after it. Before each test, the server gets back the configuration and the routes it had at this declaration, without callback, and is restarted if a test stopped it. A test only sets what it needs, and restores nothing.
+- The statistics of the server are kept: compare them with those read at the beginning of the test.
+- The files go to a `test::ScopedTempDir`: two runs of an executable can overlap.
+- An injected failure that may not be consumed is dropped by a guard: `test::QueueResetGuard` for system calls, `test::AllocationFailuresResetGuard` for allocations.
+- The hooks of `epoll_wait` are shared by all the event loops of the process: to inject an event into another server than the shared one, set `test::g_epoll_wait_thread` to the thread of its event loop.
+
+## Duration
+
+The slowest executables are split in GoogleTest shards, run in parallel by `ctest`: `aeronet_http_test(http-core SHARDS 4)` in [tests/CMakeLists.txt](../../tests/CMakeLists.txt) registers `http-core_test_shard0` to `http-core_test_shard3`. `ctest -R http-core` still runs them all.
+
+[scripts/check-test-durations.py](../../scripts/check-test-durations.py) warns about the executables that take more than 10 s, their shards added up, with their slowest tests. CI runs it on its ARM Debug job, which has no sanitizer. Locally:
+
+```bash
+ctest --test-dir build --timeout 30 --output-junit junit.xml --test-output-size-passed 1048576
+scripts/check-test-durations.py build/junit.xml
+```
+
 ## Test coverage matrix
 
 Summary of the automated test coverage; the files named are in [tests/](../../tests/) unless a module path is given. Legend: ✅ covered by explicit tests, ⚠ partial or indirect.

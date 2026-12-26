@@ -34,6 +34,18 @@ function(_aeronet_inject_dll_path test_name)
     endif()
   endforeach()
 endfunction()
+
+# Register the GoogleTest shards of a slow test executable as separate tests, ${name}_shard0 to ${name}_shard<N-1>, that
+# ctest runs in parallel. Its tests must pass in any order (aeronet/reset-before-each-test.hpp).
+function(_aeronet_add_sharded_test name nb_shards)
+  math(EXPR _last_shard "${nb_shards} - 1")
+  foreach(_shard RANGE ${_last_shard})
+    add_test(NAME ${name}_shard${_shard} COMMAND ${name})
+    set_tests_properties(${name}_shard${_shard} PROPERTIES
+      ENVIRONMENT "GTEST_TOTAL_SHARDS=${nb_shards};GTEST_SHARD_INDEX=${_shard}")
+    _aeronet_inject_dll_path(${name}_shard${_shard})
+  endforeach()
+endfunction()
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------

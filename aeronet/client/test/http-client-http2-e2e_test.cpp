@@ -56,6 +56,7 @@
 #include "aeronet/native-handle.hpp"
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/reset-before-each-test.hpp"
 #include "aeronet/response-body-sink.hpp"
 #include "aeronet/retry-config.hpp"
 #include "aeronet/router.hpp"
@@ -135,6 +136,7 @@ test::TestServer CreateTestServer() {
     return req.makeResponse(http::StatusCodeOK, "world", "text/plain");
   });
   routerProxy.setPath(http::Method::GET, "/set-cookies", [](const HttpRequestView& req) {
+    Observe(req);
     return req.makeResponse("set")
         .headerAddLine(http::SetCookie, "a=1; Expires=Wed, 09 Jun 2027 10:18:14 GMT")
         .headerAddLine(http::SetCookie, "b=2");
@@ -234,6 +236,7 @@ test::TestServer CreateTestServer() {
 
 // NOLINTNEXTLINE(bugprone-throwing-static-initialization)
 test::TestServer ts = CreateTestServer();
+const test::ResetBeforeEachTest resetTs(ts);
 const auto port = ts.port();
 
 [[nodiscard]] std::string Url(std::string_view path) {
@@ -3439,6 +3442,7 @@ namespace {
 std::atomic<bool> sawHttp2{false};
 
 test::TlsHttp2TestServer tlsTs;
+const test::ResetBeforeEachTest resetTlsTs(tlsTs.server);
 const uint16_t tlsPort = tlsTs.port();
 
 void ConfigureTlsTs(auto& testServer, bool enableHttp2 = true) {

@@ -8,6 +8,7 @@
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/html-document.hpp"
 #include "aeronet/html-element.hpp"
+#include "aeronet/reset-before-each-test.hpp"
 #include "aeronet/sanitizer-test-support.hpp"
 #include "aeronet/test_server_fixture.hpp"
 #include "aeronet/web-page.hpp"
@@ -18,6 +19,7 @@ namespace {
 
 // NOLINTNEXTLINE(bugprone-throwing-static-initialization)
 test::TestServer gServer = test::MakePageServer();
+const test::ResetBeforeEachTest resetServer(gServer);
 
 constexpr std::string_view kPage =
     "<!DOCTYPE html><html><head><title> The \n title </title><base href=\"/static/\"></head><body>"

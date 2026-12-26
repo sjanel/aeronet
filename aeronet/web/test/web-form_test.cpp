@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 
+#include "aeronet/reset-before-each-test.hpp"
 #include "aeronet/test_server_fixture.hpp"
 #include "aeronet/web-client-config.hpp"
 #include "aeronet/web-client.hpp"
@@ -17,6 +18,7 @@ namespace {
 
 // NOLINTNEXTLINE(bugprone-throwing-static-initialization)
 test::TestServer gServer = test::MakePageServer();
+const test::ResetBeforeEachTest resetServer(gServer);
 
 constexpr std::string_view kPage =
     "<!DOCTYPE html><html><body><form id=\"form\">"

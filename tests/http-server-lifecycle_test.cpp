@@ -32,6 +32,7 @@
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/native-handle.hpp"
+#include "aeronet/request-metrics.hpp"
 #include "aeronet/router.hpp"
 #include "aeronet/signal-handler.hpp"
 #include "aeronet/single-http-server.hpp"
@@ -54,10 +55,32 @@ TEST(SingleHttpServer, DefaultConstructor) {
   server.setExpectationHandler({});
 }
 
+// What test::ResetBeforeEachTest relies on.
+TEST(TestServer, RestoreBringsBackAStoppedServerToItsSnapshot) {
+  test::TestServer ts;
+  ts.router().setPath(http::Method::GET, "/kept", [](const HttpRequestView&) { return HttpResponse(200); });
+  const test::TestServer::Snapshot initialState = ts.snapshot();
+
+  std::atomic<int> nbMetrics{0};
+  ts.server.setMetricsCallback([&nbMetrics](const RequestMetrics&) { ++nbMetrics; });
+  ts.postConfigUpdate([](HttpServerConfig& cfg) { cfg.withMaxBodyBytes(1); });
+  ts.router().setPath(http::Method::GET, "/added", [](const HttpRequestView&) { return HttpResponse(200); });
+  EXPECT_TRUE(test::simpleGet(ts.port(), "/added").starts_with("HTTP/1.1 200"));
+  const auto port = ts.port();
+  ts.stop();
+
+  ts.restore(initialState);
+  EXPECT_EQ(ts.port(), port);
+  EXPECT_TRUE(test::simpleGet(ts.port(), "/kept").starts_with("HTTP/1.1 200"));
+  EXPECT_TRUE(test::simpleGet(ts.port(), "/added").starts_with("HTTP/1.1 404"));
+  EXPECT_EQ(ts.snapshot().config.maxBodyBytes, initialState.config.maxBodyBytes);
+  EXPECT_EQ(nbMetrics.load(), 1);
+}
+
 #ifdef AERONET_ENABLE_GLAZE
 TEST(SingleHttpServer, ConfigPathAndRouterConstructorKeepsProvidedRoutes) {
-  const auto tmpDir = std::filesystem::temp_directory_path();
-  const auto filePath = tmpDir / "aeronet_single_with_router_test.yaml";
+  const test::ScopedTempDir tmpDir;
+  const auto filePath = tmpDir.dirPath() / "aeronet_single_with_router_test.yaml";
   {
     std::ofstream ofs(filePath);
     ofs << "server:\n  port: 0\n";

@@ -60,6 +60,7 @@
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/reset-before-each-test.hpp"
 #include "aeronet/response-body-sink.hpp"
 #include "aeronet/retry-config.hpp"
 #include "aeronet/router.hpp"
@@ -324,6 +325,7 @@ test::TestServer CreateTestServer() {
 
 // NOLINTNEXTLINE(bugprone-throwing-static-initialization)
 test::TestServer ts = CreateTestServer();
+const test::ResetBeforeEachTest resetTs(ts);
 auto port = ts.port();
 
 // Spins up a plain-HTTP aeronet server on an ephemeral port with a handful of routes.

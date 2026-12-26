@@ -19,6 +19,7 @@
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/internal/web-session.hpp"
+#include "aeronet/reset-before-each-test.hpp"
 #include "aeronet/test_server_fixture.hpp"
 #include "aeronet/web-client-config.hpp"
 #include "aeronet/web-client.hpp"
@@ -175,9 +176,11 @@ test::TestServer MakeServer() {
 
 // NOLINTNEXTLINE(bugprone-throwing-static-initialization)
 test::TestServer gServer = MakeServer();
+const test::ResetBeforeEachTest resetServer(gServer);
 // Another origin of the same site (127.0.0.1, another port): its cookies are those of gServer.
 // NOLINTNEXTLINE(bugprone-throwing-static-initialization)
 test::TestServer gOther = MakeServer();
+const test::ResetBeforeEachTest resetOther(gOther);
 
 // The configuration of the clients of these tests: a JavaScript call takes much more native stack with the
 // sanitizers (see WebRuntimeTest.StackLimit).

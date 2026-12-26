@@ -184,11 +184,6 @@ The slowest binaries, run alone in Debug, are `http2-core_test`, `http-connect_t
 - **Leave alone** without deterministic hooks: `ZerocopyMode.*`, `HttpBackpressure.*`, `HttpKeepAlive.*`, `WebSocketTimeouts.*`, the tunnel backpressure tests of `Http2ConnectTest` (300 ms without credit or progress), the inactivity and ping timeout tests.
 - **What worked before**: one certificate per process (`test::SharedEphemeralCertKey()`: an RSA key takes 50 to 200 ms to generate), waiting on `/proc/net/tcp` states instead of sleeping (`WaitForConnectionInProgress`, `WaitForPeerToLeaveEstablished`), `GetAddrInfoHold` instead of delays, the `use_count()` of a `shared_ptr` to tell that a component dropped it, a short `pollInterval` for the private servers stopped by a predicate, a half-close ending a check that nothing is answered, `TCP_NODELAY` on test clients (look for tests all at 40-45 ms), faster readers where the pace is not asserted.
 
-#### Test infrastructure
-
-- **Isolation**: tests sharing a server leak config and routes, so `--gtest_shuffle` and `--gtest_repeat` fail spuriously. Use `ScopedConfigUpdate` or a reset in `SetUp`; then shard the largest binaries.
-- **CI duration budget**: warn when a binary exceeds 10 s in Debug (`GTEST_OUTPUT`).
-
 ### Low priority
 
 #### Remaining duplicated tests

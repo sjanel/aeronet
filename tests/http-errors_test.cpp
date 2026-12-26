@@ -40,6 +40,7 @@
 #include "aeronet/multi-http-server.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/request-metrics.hpp"
+#include "aeronet/reset-before-each-test.hpp"
 #include "aeronet/simple-charconv.hpp"
 #include "aeronet/single-http-server.hpp"
 #include "aeronet/socket-ops.hpp"
@@ -95,6 +96,7 @@ struct Capture {
 using test::SimpleGetRequest;
 
 test::TestServer ts;
+const test::ResetBeforeEachTest resetTs(ts);
 auto port = ts.port();
 
 // The files of the sendfile() tests are under inlineFileThresholdBytes: it is lowered to 0 while they run, so that the
@@ -1163,6 +1165,7 @@ namespace {
 test::TlsTestServer tlsTs({"http/1.1"}, [](HttpServerConfig& cfg) {
   cfg.withTlsKtlsMode(TLSConfig::KtlsMode::Disabled).withInlineFileThresholdBytes(0);
 });
+const test::ResetBeforeEachTest resetTlsTs(tlsTs.server);
 }  // namespace
 
 // Test user-space TLS file serving error path (flushUserSpaceTlsBuffer error)

@@ -27,6 +27,7 @@
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/reset-before-each-test.hpp"
 #include "aeronet/retry-config.hpp"
 #include "aeronet/test_server_fixture.hpp"
 #include "aeronet/timedef.hpp"
@@ -161,8 +162,10 @@ test::TestServer MakeQueue() {
 
 // NOLINTNEXTLINE(bugprone-throwing-static-initialization)
 test::TestServer gStore = MakeStore();
+const test::ResetBeforeEachTest resetStore(gStore);
 // NOLINTNEXTLINE(bugprone-throwing-static-initialization)
 test::TestServer gQueue = MakeQueue();
+const test::ResetBeforeEachTest resetQueue(gQueue);
 
 std::string StoreUrl(std::string_view path) {
   return "http://127.0.0.1:" + std::to_string(gStore.port()) + std::string(path);

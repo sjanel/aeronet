@@ -1410,6 +1410,21 @@ TEST_F(RouterTest, SupportedMethodsAreTheMethodsOfAllTheRoutes) {
   EXPECT_EQ(copy.supportedMethods(), kAllRoutesMethods);
 }
 
+// A normal and a streaming default handler replace each other.
+TEST_F(RouterTest, OverwriteDefaultHandlerUsesLatestHandler) {
+  router.setDefault([](const HttpRequestView&, HttpResponseWriter&) {});
+  router.setDefault(AcceptedHandler);
+  auto res = router.match(http::Method::GET, "/any");
+  EXPECT_EQ(res.streamingHandler(), nullptr);
+  ASSERT_NE(res.requestHandler(), nullptr);
+  EXPECT_EQ((*res.requestHandler())(dummyReq()).status(), http::StatusCodeAccepted);
+
+  router.setDefault([](const HttpRequestView&, HttpResponseWriter&) {});
+  res = router.match(http::Method::GET, "/any");
+  EXPECT_EQ(res.requestHandler(), nullptr);
+  EXPECT_NE(res.streamingHandler(), nullptr);
+}
+
 // A default handler answers every method on every path.
 TEST_F(RouterTest, SupportedMethodsWithADefaultHandlerAreAllTheMethods) {
   router.setPath(http::Method::GET, "/literal", OkHandler);

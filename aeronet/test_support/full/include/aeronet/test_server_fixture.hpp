@@ -63,6 +63,18 @@ class TestServer {
 
   void resetRouter(std::function<void(Router&)> initializer = {});
 
+  // Configuration and router (its routes, middleware and own configuration) of the server.
+  struct Snapshot {
+    HttpServerConfig config;
+    Router router;
+  };
+
+  [[nodiscard]] Snapshot snapshot();
+
+  // Brings the server back to 'state', without any callback, restarting it if it was stopped. Its statistics and its
+  // open connections are kept.
+  void restore(const Snapshot& state);
+
   SingleHttpServer server;
 };
 

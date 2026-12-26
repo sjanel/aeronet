@@ -61,6 +61,7 @@
 #include "aeronet/rate-limit.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/request-metrics.hpp"
+#include "aeronet/reset-before-each-test.hpp"
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 #include "aeronet/request-task.hpp"
 #endif
@@ -162,6 +163,7 @@ TEST(CompileTimeTraits, Features) {
 
 namespace {
 test::TestServer ts;
+const test::ResetBeforeEachTest resetTs(ts);
 const auto port = ts.port();
 
 using HeaderReadTimeoutScope = test::ScopedConfigUpdate<std::chrono::milliseconds>;

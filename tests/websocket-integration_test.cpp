@@ -33,6 +33,7 @@
 #include "aeronet/native-handle.hpp"
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/request-metrics.hpp"
+#include "aeronet/reset-before-each-test.hpp"
 #include "aeronet/router.hpp"
 #include "aeronet/test_server_fixture.hpp"
 #include "aeronet/test_util.hpp"
@@ -56,6 +57,7 @@ using namespace aeronet::websocket;
 namespace {
 
 test::TestServer ts;
+const test::ResetBeforeEachTest resetTs(ts);
 
 // Helper to build a valid WebSocket upgrade request. extraHeaders are complete header lines, CRLF included.
 std::string BuildUpgradeRequest(std::string_view path,

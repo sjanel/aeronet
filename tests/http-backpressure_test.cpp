@@ -37,6 +37,7 @@
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/native-handle.hpp"
+#include "aeronet/reset-before-each-test.hpp"
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 #include "aeronet/request-task.hpp"
 #endif
@@ -55,6 +56,7 @@ namespace aeronet {
 
 namespace {
 test::TestServer ts;
+const test::ResetBeforeEachTest resetTs(ts);
 
 // Receive buffer sizes for slow reader tests. The minimal one (raised to the kernel minimum), set before connecting,
 // keeps the advertised window small: a few KiB of response then stay in the server send queue, still referencing the
