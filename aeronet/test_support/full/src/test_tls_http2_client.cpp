@@ -71,9 +71,7 @@ TlsHttp2Client::TlsHttp2Client(uint16_t port, Http2Config config, bool tcpNoDela
     return;
   }
 
-  // As most HTTP/2 clients: the preface, the acknowledgement of the SETTINGS and the requests are small writes, which
-  // Nagle's algorithm would hold until the delayed acknowledgement of the previous one (about 40 ms on Linux).
-  if (tcpNoDelay && !SetTcpNoDelay(_tlsClient.fd())) {
+  if (!tcpNoDelay && !SetTcpNoDelay(_tlsClient.fd(), false)) {  // set by ClientConnection
     log::error("setsockopt(TCP_NODELAY) failed for the HTTP/2 client");
   }
 

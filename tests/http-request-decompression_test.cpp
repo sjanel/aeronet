@@ -39,7 +39,6 @@
 #endif
 #include "aeronet/router.hpp"
 #include "aeronet/simple-charconv.hpp"
-#include "aeronet/socket-ops.hpp"
 #include "aeronet/string-trim.hpp"
 #include "aeronet/supported-accept-encoding.hpp"
 #include "aeronet/test_server_fixture.hpp"
@@ -560,7 +559,6 @@ TEST(HttpRequestDecompression, ChunkedCompressedBodyReceivedInSeveralReads) {
       // Parts of a different size than the chunks: the reads end in the chunk data, the size lines and the trailers.
       test::ClientConnection sock(ts.port());
       NativeHandle fd = sock.fd();
-      ASSERT_TRUE(SetTcpNoDelay(fd));
       static constexpr std::size_t kPartSize = 700;
       for (std::size_t pos = 0; pos < req.size(); pos += kPartSize) {
         test::sendAll(fd, std::string_view(req).substr(pos, kPartSize));

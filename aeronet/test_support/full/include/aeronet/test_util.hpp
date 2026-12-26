@@ -28,7 +28,8 @@ class ClientConnection {
 
   // Connects to 'port' on loopback, retrying until 'timeout'. A positive 'receiveBufferSize' is set before connecting,
   // so that the TCP window advertised to the server stays that small: its writes then quickly fill the socket, as for a
-  // slow reader. Throws on failure.
+  // slow reader. Sets TCP_NODELAY, as most clients do: Nagle's algorithm would hold a small write until the delayed
+  // acknowledgement of the previous one (about 40 ms on Linux). Throws on failure.
   explicit ClientConnection(uint16_t port, std::chrono::milliseconds timeout = std::chrono::milliseconds{500},
                             int receiveBufferSize = 0);
 

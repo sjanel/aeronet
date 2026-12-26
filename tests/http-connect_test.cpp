@@ -23,6 +23,7 @@
 #define AERONET_WANT_READ_WRITE_OVERRIDES
 
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/event.hpp"
 #include "aeronet/format-lite.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-method.hpp"
@@ -589,8 +590,8 @@ TEST_F(HttpConnectDefaultConfig, SlowResolutionDoesNotBlockTheEventLoop) {
   // Another connection is served while the CONNECT target is being resolved.
   const std::string hello = test::simpleGet(ts.port(), "/hello");
   EXPECT_TRUE(hello.starts_with("HTTP/1.1 200 ")) << hello;
-  // The CONNECT request is answered once its target is resolved, not before.
-  EXPECT_EQ(test::recvWithTimeout(fd, 50ms), "");
+  // The CONNECT request, read before, is answered once its target is resolved, not before.
+  EXPECT_EQ(test::PollSocket(fd, EventIn, 0ms), 0);
 
   test::ReleaseGetAddrInfoCalls();
   const std::string head = RecvConnectResponseHead(fd, 5000ms);
@@ -619,30 +620,27 @@ TEST_F(HttpConnectDefaultConfig, TooManyUnresolvedTargetsAreAnswered503) {
   // TunnelManager::kMaxPendingTunnels): the next ones are refused right away.
   static constexpr std::size_t kMaxPendingTunnels = 256;
   AllowConnectHost(ts, "localhost");
+  // A late server has them all to accept, and waitForReceivedInput() only waits for one accept batch.
+  ts.postConfigUpdate([](HttpServerConfig& cfg) { cfg.withMaxAcceptBatchSize(kMaxPendingTunnels); });
   const std::string request = "CONNECT localhost:9 HTTP/1.1\r\nHost: localhost\r\n\r\n";
 
-  test::GetAddrInfoDelayGuard getAddrInfoDelayGuard(2000);
+  const test::GetAddrInfoHold getAddrInfoHold;
   std::vector<test::ClientConnection> waitingClients;
   waitingClients.reserve(kMaxPendingTunnels);
   for (std::size_t idx = 0; idx < kMaxPendingTunnels; ++idx) {
     test::sendAll(waitingClients.emplace_back(ts.port()).fd(), request);
   }
-  std::this_thread::sleep_for(200ms);  // the server reads them all
+  ts.waitForReceivedInput();
 
-  const auto start = std::chrono::steady_clock::now();
   test::sendAll(fd, request);
-  const std::string head = RecvConnectResponseHead(fd, 1500ms);
+  const std::string head = RecvConnectResponseHead(fd, 1500ms);  // well before the keep-alive timeout of the others
   EXPECT_TRUE(head.starts_with("HTTP/1.1 503 ")) << head;
-  EXPECT_LT(std::chrono::steady_clock::now() - start, 1000ms);
 }
 #endif
 
 TEST_F(HttpConnectDefaultConfig, ClientClosingDuringResolutionCancelsTheTunnel) {
   auto echoSrv = test::startLocalhostEchoServer();
   AllowConnectHost(ts, "localhost");
-  ts.router().setPath(http::Method::GET, "/hello",
-                      [](const HttpRequestView& req) { return req.makeResponse(http::StatusCodeOK, "world"); });
-
   std::atomic<int> nbTunnels{0};
   ts.server.setMetricsCallback([&nbTunnels](const RequestMetrics& metrics) {
     if (metrics.method == http::Method::CONNECT) {
@@ -650,39 +648,44 @@ TEST_F(HttpConnectDefaultConfig, ClientClosingDuringResolutionCancelsTheTunnel) 
     }
   });
 
-  test::GetAddrInfoDelayGuard getAddrInfoDelayGuard(300);
+  const std::string request =
+      "CONNECT localhost:" + std::to_string(echoSrv.port) + " HTTP/1.1\r\nHost: localhost\r\n\r\n";
+  const test::GetAddrInfoHold getAddrInfoHold;
   {
     test::ClientConnection leaving(ts.port());
-    test::sendAll(leaving.fd(),
-                  "CONNECT localhost:" + std::to_string(echoSrv.port) + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    std::this_thread::sleep_for(50ms);
+    test::sendAll(leaving.fd(), request);
+    ASSERT_TRUE(test::WaitForHeldGetAddrInfoCalls(1));
   }
-  std::this_thread::sleep_for(500ms);
+  ts.waitForReceivedInput();  // the server noticed the client leaving
 
-  // The server noticed the client leaving: the resolution completed for a closed connection, and was ignored.
-  EXPECT_TRUE(test::simpleGet(ts.port(), "/hello").starts_with("HTTP/1.1 200"));
+  // The resolution completes for a closed connection, and is ignored: only the next client gets a tunnel, its target
+  // resolved after the one of the client that left.
+  test::ReleaseGetAddrInfoCalls();
+  test::sendAll(fd, request);
+  const std::string head = RecvConnectResponseHead(fd, 5000ms);
+  EXPECT_TRUE(head.starts_with("HTTP/1.1 200")) << head;
   ts.server.setMetricsCallback({});
-  EXPECT_EQ(nbTunnels.load(), 0);
+  ts.waitForReceivedInput();  // the callback is not called anymore
+  EXPECT_EQ(nbTunnels.load(), 1);
 }
 
+// A client closing its connection with its request, both read in the same event: its target is not even resolved.
 TEST_F(HttpConnectDefaultConfig, ClientClosingWithItsRequestIsClosedRightAway) {
-  auto echoSrv = test::startLocalhostEchoServer();
   AllowConnectHost(ts, "localhost");
-  std::atomic<int> nbTunnels{0};
-  ts.server.setMetricsCallback([&nbTunnels](const RequestMetrics& metrics) {
-    if (metrics.method == http::Method::CONNECT) {
-      nbTunnels.fetch_add(1);
-    }
+  test::EventLoopBlocker blocker;
+  ts.router().setPath(http::Method::GET, "/block-loop", blocker.handler());
+  const test::GetAddrInfoHold getAddrInfoHold;
+  test::ClientConnection blockerCnx(ts.port());
+  test::sendAll(blockerCnx.fd(), "GET /block-loop HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+  blocker.runWhileBlocked([this] {
+    test::sendAll(fd, "CONNECT localhost:9 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    ASSERT_EQ(::shutdown(fd, SHUT_WR), 0);
   });
-
-  test::GetAddrInfoDelayGuard getAddrInfoDelayGuard(300);
-  // The close (FIN) is likely read in the same event as the request.
-  test::sendAll(fd, "CONNECT localhost:" + std::to_string(echoSrv.port) + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
-  ASSERT_EQ(::shutdown(fd, SHUT_WR), 0);
-  EXPECT_TRUE(test::WaitForPeerClose(fd, 200ms));
-  std::this_thread::sleep_for(400ms);
-  ts.server.setMetricsCallback({});
-  EXPECT_EQ(nbTunnels.load(), 0);
+  EXPECT_TRUE(test::recvUntilClosed(blockerCnx.fd()).ends_with("blocked"));
+  const test::ReceivedUntilEnd received = test::RecvUntilEnd(fd, 2s);
+  EXPECT_EQ(received.end, test::ReceivedUntilEnd::End::Closed);
+  EXPECT_EQ(received.data, "");
+  EXPECT_FALSE(test::WaitForHeldGetAddrInfoCalls(1, 0ms));
 }
 
 // A client half-closing while the event loop is busy, the resolution of its CONNECT target completing meanwhile. The
@@ -696,13 +699,14 @@ TEST_F(HttpConnectDefaultConfig, ClientHalfClosingWhileItsTargetIsResolvedAndRef
   ts.router().setPath(http::Method::GET, "/hello",
                       [](const HttpRequestView& req) { return req.makeResponse(http::StatusCodeOK, "world"); });
 
-  test::GetAddrInfoDelayGuard getAddrInfoDelayGuard(100);
+  const test::GetAddrInfoHold getAddrInfoHold;
   test::sendAll(fd, "CONNECT localhost:" + std::to_string(target.port()) + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
-  std::this_thread::sleep_for(30ms);  // read by the server, its target now being resolved
+  ASSERT_TRUE(test::WaitForHeldGetAddrInfoCalls(1));
   test::ClientConnection blockerCnx(ts.port());
   test::sendAll(blockerCnx.fd(), "GET /block-loop HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
   blocker.runWhileBlocked([this] {
-    std::this_thread::sleep_for(200ms);  // the resolution completes meanwhile
+    test::ReleaseGetAddrInfoCalls();
+    std::this_thread::sleep_for(50ms);  // the resolution completes meanwhile
     ASSERT_EQ(::shutdown(fd, SHUT_WR), 0);
   });
   EXPECT_TRUE(test::recvUntilClosed(blockerCnx.fd()).ends_with("blocked"));
@@ -960,13 +964,13 @@ TEST(HttpConnectStalledReader, TargetBytesFollowTheResponsesBeforeTheTunnel) {
   const NativeHandle upstream = target.accept(5s);
   constexpr std::string_view kGreeting = "sent-by-the-target-first";
   test::sendAll(upstream, kGreeting);
-  std::this_thread::sleep_for(100ms);  // received by the server, its output waiting for the client
+  server.waitForReceivedInput();  // its output waiting for the client
 
   test::SetReceiveBufferSize(cnx.fd(), 65536);
   std::string received;
   for (const auto deadline = std::chrono::steady_clock::now() + 5s;
        !received.ends_with(kGreeting) && std::chrono::steady_clock::now() < deadline;) {
-    received += test::recvWithTimeout(cnx.fd(), 100ms);
+    received += test::recvWithTimeout(cnx.fd(), 100ms, 1);
   }
   EXPECT_TRUE(received.ends_with(kGreeting)) << "received " << received.size() << " bytes";
   EXPECT_EQ(test::countOccurrences(received, kGreeting), 1);
@@ -1113,8 +1117,7 @@ TEST(HttpConnectTunnelCleanup, TunnelPeerCleanupOnClientClose) {
     // client close and cleans up both connection states.
   }
 
-  // Give server time to process the close and cleanup
-  std::this_thread::sleep_for(50ms);
+  ts.waitForReceivedInput();  // the server processed the close
 
   // Server should still be operational after tunnel cleanup
   test::ClientConnection client2(ts.port());
@@ -1125,40 +1128,35 @@ TEST(HttpConnectTunnelCleanup, TunnelPeerCleanupOnClientClose) {
   EXPECT_TRUE(resp2.starts_with("HTTP/1.1")) << resp2;
 }
 
-// Test tunnel data forwarding with write error on the tunnel peer.
-// Exercises the TunnelManager::forward() error path, where the transport write to the peer fails.
+// A fatal error of the write to the target closes both sides of an established tunnel. The connection to the target
+// stays healthy: only the injected error tells the server to close it.
 TEST(HttpConnectTunnelCleanup, TunnelForwardWriteErrorClosesConnection) {
-  test::QueueResetGuard<decltype(test::g_write_actions)> guardWrite(test::g_write_actions);
-  test::QueueResetGuard<decltype(test::g_writev_actions)> guardWritev(test::g_writev_actions);
-
+  test::QueueResetGuard writeActionsGuard(test::g_write_actions);
   test::TestServer ts;
   AllowConnectHost(ts, "127.0.0.1");
-
-  // Start an echo server to act as upstream
-  auto echoSrv = test::startEchoServer();
-
+  test::LoopbackPeer target;
   test::ClientConnection client(ts.port());
-  NativeHandle fd = client.fd();
+  const NativeHandle fd = client.fd();
 
-  // Establish the CONNECT tunnel
-  std::string req = "CONNECT 127.0.0.1:" + std::to_string(echoSrv.port) + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
-  ASSERT_GT(fd, 0);
-  test::sendAll(fd, req, 5000ms);
-  auto resp = RecvConnectResponseHead(fd, 5000ms);
-  EXPECT_TRUE(resp.starts_with("HTTP/1.1 200"));
+  test::sendAll(fd, "CONNECT 127.0.0.1:" + std::to_string(target.port()) + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+  const std::string head = RecvConnectResponseHead(fd, 5000ms);
+  ASSERT_TRUE(head.starts_with("HTTP/1.1 200")) << head;
+  const int upstreamFd = test::g_last_connect_fd.load(std::memory_order_acquire);
+  const NativeHandle targetFd = target.accept();
 
-  // Verify tunnel works first
-  std::string_view testData = "write-error-test";
-  test::sendAll(fd, testData, 2000ms);
-  auto echoed = test::recvWithTimeout(fd, 2000ms, testData.size());
-  EXPECT_TRUE(echoed.contains(testData));
+  constexpr std::string_view kForwarded = "before-the-write-error";
+  test::sendAll(fd, kForwarded);
+  ASSERT_EQ(test::recvWithTimeout(targetFd, 2000ms, kForwarded.size()), kForwarded);
 
-  // Server should still be operational after the tunnel is cleaned up
-  std::this_thread::sleep_for(50ms);
+  test::SetWriteActions(upstreamFd, {{-1, EPIPE}});
+  test::sendAll(fd, "not-forwarded");
+  EXPECT_TRUE(test::WaitForPeerClose(fd, 2s));
+  ASSERT_EQ(test::PollSocket(targetFd, EventIn, 2000ms), EventIn);
+  const test::ReceivedUntilEnd received = test::RecvUntilEnd(targetFd, 2s);
+  EXPECT_EQ(received.end, test::ReceivedUntilEnd::End::Closed);
+  EXPECT_EQ(received.data, "");
 
-  test::ClientConnection client2(ts.port());
-  std::string req2 = "GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n";
-  test::sendAll(client2.fd(), req2, 1000ms);
-  auto resp2 = RecvConnectResponseHead(client2.fd(), 1000ms);
-  EXPECT_TRUE(resp2.starts_with("HTTP/1.1")) << resp2;
+  // The server still serves the other clients.
+  const std::string resp = test::simpleGet(ts.port(), "/");
+  EXPECT_TRUE(resp.starts_with("HTTP/1.1 404")) << resp;
 }

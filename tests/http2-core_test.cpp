@@ -785,34 +785,45 @@ TEST(Http2Core, IdleConnectionClosesWithAGracefulGoAway) {
   server.router().setPath(http::Method::GET, "/hello",
                           [](const HttpRequestView& req) { return req.makeResponse("world"); });
 
-  for (const uint32_t nbRequests : {0U, 1U}) {
-    SCOPED_TRACE(nbRequests);
-    ManualH2cClient h2(server.port());
+  struct IdleClient {
+    explicit IdleClient(uint16_t port) : h2(port) {
+      h2.sink.onHeadersDecodedFn = [this](uint32_t streamId, const SvToSvMap& headers, bool) {
+        if (headers.contains(":status")) {
+          streamsAnswered.push_back(streamId);
+        }
+      };
+      h2.sink.onGoAwayFn = [this](uint32_t lastStreamId, ErrorCode errorCode, std::string_view debugData) {
+        goAwayLastStreamIds.push_back(lastStreamId);
+        goAwayErrorCode = errorCode;
+        goAwayDebugData = debugData;
+      };
+    }
+
+    ManualH2cClient h2;
     vector<uint32_t> streamsAnswered;
-    h2.sink.onHeadersDecodedFn = [&streamsAnswered](uint32_t streamId, const SvToSvMap& headers, bool) {
-      if (headers.contains(":status")) {
-        streamsAnswered.push_back(streamId);
-      }
-    };
     vector<uint32_t> goAwayLastStreamIds;
-    ErrorCode goAwayErrorCode = ErrorCode::InternalError;
+    ErrorCode goAwayErrorCode{ErrorCode::InternalError};
     std::string goAwayDebugData;
-    h2.sink.onGoAwayFn = [&](uint32_t lastStreamId, ErrorCode errorCode, std::string_view debugData) {
-      goAwayLastStreamIds.push_back(lastStreamId);
-      goAwayErrorCode = errorCode;
-      goAwayDebugData = debugData;
-    };
-    h2.receive(std::chrono::milliseconds{1000});
+  };
+
+  // The client at index i sends i requests. Both connections are idle at the same time: a single wait.
+  IdleClient clients[]{IdleClient(server.port()), IdleClient(server.port())};
+  for (uint32_t nbRequests = 0; nbRequests < std::size(clients); ++nbRequests) {
+    clients[nbRequests].h2.receive(std::chrono::milliseconds{1000});
     if (nbRequests != 0) {
-      h2.sendRequest(1, http::Method::GET, "/hello", true);
+      clients[nbRequests].h2.sendRequest(1, http::Method::GET, "/hello", true);
     }
+  }
+  for (uint32_t nbRequests = 0; nbRequests < std::size(clients); ++nbRequests) {
+    SCOPED_TRACE(nbRequests);
+    IdleClient& client = clients[nbRequests];
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
-    while (goAwayLastStreamIds.empty() && std::chrono::steady_clock::now() < deadline) {
-      h2.receive(std::chrono::milliseconds{20});
+    while (client.goAwayLastStreamIds.empty() && std::chrono::steady_clock::now() < deadline) {
+      client.h2.receive(std::chrono::milliseconds{1000});
     }
-    ASSERT_EQ(goAwayLastStreamIds, vector<uint32_t>{nbRequests == 0 ? 0U : 1U});
-    EXPECT_EQ(goAwayErrorCode, ErrorCode::NoError);
-    EXPECT_EQ(goAwayDebugData, "Idle Timeout");
+    ASSERT_EQ(client.goAwayLastStreamIds, vector<uint32_t>{nbRequests == 0 ? 0U : 1U});
+    EXPECT_EQ(client.goAwayErrorCode, ErrorCode::NoError);
+    EXPECT_EQ(client.goAwayDebugData, "Idle Timeout");
 
     // A request crossing the GOAWAY is not processed: the connection closes without answering it, lingering so that it
     // does not reset the connection. Written by hand, the client connection opening no stream after a GOAWAY.
@@ -821,12 +832,13 @@ TEST(Http2Core, IdleConnectionClosesWithAGracefulGoAway) {
     WriteFrame(crossing, FrameType::Headers, ComputeHeaderFrameFlags(true, true), nbRequests == 0 ? 1U : 3U,
                static_cast<uint32_t>(std::size(kGetRoot)));
     crossing.append(kGetRoot);
-    test::sendAll(h2.cnx.fd(), std::string_view(reinterpret_cast<const char*>(crossing.data()), crossing.size()));
-    const test::ReceivedUntilEnd received = test::RecvUntilEnd(h2.cnx.fd(), std::chrono::seconds{2});
+    const NativeHandle fd = client.h2.cnx.fd();
+    test::sendAll(fd, std::string_view(reinterpret_cast<const char*>(crossing.data()), crossing.size()));
+    const test::ReceivedUntilEnd received = test::RecvUntilEnd(fd, std::chrono::seconds{2});
     EXPECT_EQ(received.end, test::ReceivedUntilEnd::End::Closed);
-    h2.inBuf += received.data;
-    h2.processReceived();
-    EXPECT_EQ(streamsAnswered, vector<uint32_t>(nbRequests, 1U));
+    client.h2.inBuf += received.data;
+    client.h2.processReceived();
+    EXPECT_EQ(client.streamsAnswered, vector<uint32_t>(nbRequests, 1U));
   }
 }
 
@@ -2018,27 +2030,45 @@ TEST(Http2Core, PingKeepAliveClosesTheConnectionOfADeadPeer) {
   test::TestServer server(HttpServerConfig{}
                               .withHttp2(Http2Config{}
                                              .withEnableH2c(true)
-                                             .withPingInterval(std::chrono::milliseconds{50})
-                                             // Large enough to survive the stalls of a loaded CI runner.
-                                             .withPingTimeout(std::chrono::milliseconds{500}))
+                                             .withPingInterval(std::chrono::milliseconds{10})
+                                             // Survives the stalls of a loaded CI runner.
+                                             .withPingTimeout(std::chrono::seconds{10}))
                               .withPollInterval(std::chrono::milliseconds{5}));
   server.router().setPath(http::Method::POST, "/upload",
                           [](const HttpRequestView& req) { return req.makeResponse("done"); });
 
-  ManualH2cClient h2(server.port());
-  h2.receive(std::chrono::milliseconds{1000});
-  h2.sendRequest(1, http::Method::POST, "/upload", false);
-
   // The client acknowledges the PING frames: the connection stays open. The server only sends the next PING once the
   // previous one is acknowledged.
+  ManualH2cClient answering(server.port());
+  answering.receive(std::chrono::milliseconds{1000});
+  answering.sendRequest(1, http::Method::POST, "/upload", false);
   const auto answeringEnd = std::chrono::steady_clock::now() + std::chrono::seconds{5};
-  while (h2.nbPings < 2 && std::chrono::steady_clock::now() < answeringEnd) {
-    h2.receive(std::chrono::milliseconds{10});
+  while (answering.nbPings < 2 && std::chrono::steady_clock::now() < answeringEnd) {
+    answering.receive(std::chrono::milliseconds{1000});
   }
-  EXPECT_GE(h2.nbPings, 2);
+  EXPECT_GE(answering.nbPings, 2);
 
-  // It stops answering.
-  EXPECT_TRUE(test::WaitForPeerClose(h2.cnx.fd(), std::chrono::milliseconds{2000}));
+  // Another client never does: a connection keeps the timeout it was accepted with, short for this one only.
+  server.postConfigUpdate([](HttpServerConfig& cfg) { cfg.http2.withPingTimeout(std::chrono::milliseconds{50}); });
+  ManualH2cClient silent(server.port());
+  silent.receive(std::chrono::milliseconds{1000});
+  silent.sendRequest(1, http::Method::POST, "/upload", false);
+  const test::ReceivedUntilEnd received = test::RecvUntilEnd(silent.cnx.fd(), std::chrono::seconds{2});
+  EXPECT_EQ(received.end, test::ReceivedUntilEnd::End::Closed);
+  const auto frames = ParseFrames(std::as_bytes(std::span<const char>(received.data)));
+  EXPECT_EQ(std::ranges::count_if(frames,
+                                  [](const ParsedFrame& frame) {
+                                    return frame.header.type() == FrameType::Ping &&
+                                           !frame.header.hasFlag(FrameFlags::PingAck);
+                                  }),
+            1);
+  ASSERT_FALSE(frames.empty());
+  ASSERT_EQ(frames.back().header.type(), FrameType::GoAway);
+  GoAwayFrame goAway{};
+  ASSERT_EQ(ParseGoAwayFrame(frames.back().payload, goAway), FrameParseResult::Ok);
+  EXPECT_EQ(goAway.errorCode, ErrorCode::NoError);
+  EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(goAway.debugData.data()), goAway.debugData.size()),
+            "PING Timeout");
 }
 
 TEST(Http2Core, DrainSendsAGoAwayAndClosesTheConnectionsOnceTheirStreamsAreAnswered) {

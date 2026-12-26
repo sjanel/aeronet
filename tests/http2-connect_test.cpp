@@ -202,9 +202,12 @@ TEST(Http2ConnectTest, InitialWindowSizeIncreaseResumesTheTunnel) {
   const NativeHandle upstreamFd = upstream.accept();
   constexpr std::string_view kReply = "sent-without-credit";
   test::sendAll(upstreamFd, kReply);
+  ts.server.waitForReceivedInput();
 
+  // The response of a later request, without content (its stream has no credit either), would follow them.
+  EXPECT_EQ(client.request("HEAD", "/").statusCode, 404);
   RawChars received;
-  client.receiveTunnelData(received, streamId, 200ms);
+  client.receiveTunnelData(received, streamId, 0ms);
   EXPECT_TRUE(received.empty());
 
   ASSERT_TRUE(writeInitialWindowSize(http2::kDefaultInitialWindowSize));

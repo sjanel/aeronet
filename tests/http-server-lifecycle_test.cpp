@@ -122,7 +122,7 @@ TEST(SingleHttpServer, ShouldHaveOnlyOneThread) {
 
 TEST(HttpServerMove, MoveConstructAndServe) {
   std::atomic_bool stop{false};
-  SingleHttpServer original;
+  SingleHttpServer original(HttpServerConfig{}.withPollInterval(5ms));  // the stop predicate is checked once per poll
   original.router().setDefault(
       [](const HttpRequestView& req) { return HttpResponse("ORIG:" + std::string(req.path())); });
 

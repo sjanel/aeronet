@@ -506,7 +506,6 @@ TEST(HttpPipeline, IncompleteRequestBehindServedOnesIsCompletedLater) {
   const auto serve = [](std::initializer_list<std::string_view> parts) {
     test::ClientConnection clientConnection(ts.port());
     const NativeHandle fd = clientConnection.fd();
-    EXPECT_TRUE(SetTcpNoDelay(fd));  // a part is not delayed until the previous one is acknowledged
     for (const std::string_view part : parts) {
       test::sendAll(fd, part);
       std::this_thread::sleep_for(5ms);  // lets the server read each part on its own
@@ -687,7 +686,6 @@ TEST(HttpSplitRequest, HeadReceivedInTwoReadsIsParsedOnce) {
       "GET /p%2561th?a=1&b=x+y HTTP/1.1\r\nhost: x\r\nx-dup: v1\r\nuser-agent: t\r\nx-dup: v2\r\n\r\n";
   test::ClientConnection clientConnection(ts.port());
   const NativeHandle fd = clientConnection.fd();
-  ASSERT_TRUE(SetTcpNoDelay(fd));  // the second part is not delayed until the first one is acknowledged
   for (std::size_t cut = 1; cut < kHead.size(); ++cut) {
     SCOPED_TRACE(cut);
     test::sendAll(fd, kHead.substr(0, cut));

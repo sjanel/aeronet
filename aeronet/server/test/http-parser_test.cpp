@@ -15,7 +15,6 @@
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/reset-before-each-test.hpp"
-#include "aeronet/socket-ops.hpp"
 #include "aeronet/test_server_fixture.hpp"
 #include "aeronet/test_util.hpp"
 
@@ -40,7 +39,6 @@ void InstallEchoHandler() {
 std::string SendSplit(std::string_view head, std::string_view firstChunk, std::string_view restChunk) {
   test::ClientConnection conn(port);
   NativeHandle fd = conn.fd();
-  EXPECT_TRUE(SetTcpNoDelay(fd));  // the first part does not wait for the acknowledgement of the head
   test::sendAll(fd, head);
   test::sendAll(fd, firstChunk);
   ts.waitForReceivedInput();
@@ -53,7 +51,6 @@ std::string SendSplit(std::string_view head, std::string_view firstChunk, std::s
 std::string SendInParts(std::string_view head, std::string_view body, std::size_t partSize) {
   test::ClientConnection conn(port);
   NativeHandle fd = conn.fd();
-  EXPECT_TRUE(SetTcpNoDelay(fd));  // the parts are not coalesced while the previous one is not acknowledged
   test::sendAll(fd, head);
   while (!body.empty()) {
     const std::size_t partLen = std::min(partSize, body.size());
@@ -130,7 +127,6 @@ TEST(HttpParserRequestHead, BareLfInTheRestOfAHeadReceivedInSeveralReadsIsReject
   for (const std::string_view rest : {"\nHost: x\n\n", "Host: x\n\n", "\n", "st: x\r\nX: y\n"}) {
     SCOPED_TRACE(rest);
     test::ClientConnection conn(port);
-    ASSERT_TRUE(SetTcpNoDelay(conn.fd()));
     test::sendAll(conn.fd(), "GET / HTTP/1.1\r\nHo");
     ts.waitForReceivedInput();
     test::sendAll(conn.fd(), rest);
@@ -816,7 +812,6 @@ TEST(HttpParserChunkedResume, PipelinedRequestsAfterBodyReceivedInSeveralReads) 
   InstallEchoHandler();
   test::ClientConnection conn(port);
   NativeHandle fd = conn.fd();
-  ASSERT_TRUE(SetTcpNoDelay(fd));
   test::sendAll(fd, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nA1" +
                         std::string("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nB2"));
   ts.waitForReceivedInput();

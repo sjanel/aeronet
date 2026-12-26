@@ -530,7 +530,6 @@ TEST(HttpAsyncHandlers, PipelinedRequestWaitingForItsBody) {
   for (const bool chunked : {false, true}) {
     SCOPED_TRACE(chunked);
     test::ClientConnection client(ts.port());
-    ASSERT_TRUE(SetTcpNoDelay(client.fd()));  // a part is not delayed until the previous one is acknowledged
     const std::string asyncHead =
         chunked ? "POST /async/7?q=v HTTP/1.1\r\nHost: x\r\nX-H: hv\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel"
                 : PostHead("/async/7?q=v", 5, "X-H: hv\r\n") + "hel";
@@ -555,7 +554,6 @@ TEST(HttpAsyncHandlers, ChunkedBodyReceivedInSeveralReadsAfterDispatch) {
   });
 
   test::ClientConnection client(ts.port());
-  ASSERT_TRUE(SetTcpNoDelay(client.fd()));  // a part is not delayed until the previous one is acknowledged
   test::sendAll(client.fd(),
                 "POST /chunked HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
   // The reads end in a size line, a chunk data, the CRLF after it, the last chunk and the trailers.
