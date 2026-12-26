@@ -87,22 +87,23 @@ class EventLoopThreadRAII {
   internal::Lifecycle& _lifecycle;
 };
 
-class LifecycleResetterRAII {
+}  // namespace
+
+// Leaves the server Idle at the end of runUntilStarted(), even if it throws.
+class SingleHttpServer::IdleGuard {
  public:
-  explicit LifecycleResetterRAII(internal::Lifecycle& lifecycle) : _lifecycle(lifecycle) {}
+  explicit IdleGuard(SingleHttpServer& server) : _server(server) {}
 
-  LifecycleResetterRAII(const LifecycleResetterRAII&) = delete;
-  LifecycleResetterRAII(LifecycleResetterRAII&&) noexcept = delete;
-  LifecycleResetterRAII& operator=(const LifecycleResetterRAII&) = delete;
-  LifecycleResetterRAII& operator=(LifecycleResetterRAII&&) noexcept = delete;
+  IdleGuard(const IdleGuard&) = delete;
+  IdleGuard(IdleGuard&&) noexcept = delete;
+  IdleGuard& operator=(const IdleGuard&) = delete;
+  IdleGuard& operator=(IdleGuard&&) noexcept = delete;
 
-  ~LifecycleResetterRAII() { _lifecycle.reset(); }
+  ~IdleGuard() { _server.enterIdle(); }
 
  private:
-  internal::Lifecycle& _lifecycle;
+  SingleHttpServer& _server;
 };
-
-}  // namespace
 
 SingleHttpServer::AsyncHandle::AsyncHandle(std::jthread thread, std::shared_ptr<std::exception_ptr> error)
     : _thread(std::move(thread)), _error(std::move(error)) {}
@@ -437,7 +438,7 @@ void SingleHttpServer::runUntilStarted(const std::function<bool()>& predicate) {
 #endif
 
   EventLoopThreadRAII eventLoopThread(_ctx.lifecycle);
-  LifecycleResetterRAII resetter(_ctx.lifecycle);
+  IdleGuard idleGuard(*this);
 
   prepareRun();
 
@@ -487,7 +488,7 @@ SingleHttpServer::AsyncHandle SingleHttpServer::launchDetached(std::function<boo
       };
 
       // A throwing predicate is treated as a normal stop request instead of letting the exception unwind
-      // across this thread's runUntilStarted() RAII guard (LifecycleResetterRAII):
+      // across this thread's runUntilStarted() RAII guard (IdleGuard):
       // captured here, at the call site, and surfaced later via rethrowIfError().
       auto safePredicate = [&st, &pred, &captureError] -> bool {
         if (st.stop_requested()) {
@@ -521,9 +522,9 @@ SingleHttpServer::AsyncHandle SingleHttpServer::launchDetached(std::function<boo
 
     return {std::move(thread), std::move(errorPtr)};
   } catch (...) {
-    // No thread will ever run prepareRun()/reset() to move us out of Starting - do it here so a concurrent stop()
+    // No thread will ever run prepareRun()/enterIdle() to move us out of Starting - do it here so a concurrent stop()
     // (which now blocks on Starting) doesn't wait forever, then rethrow.
-    _ctx.lifecycle.reset();
+    enterIdle();
     throw;
   }
 }

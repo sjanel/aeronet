@@ -192,7 +192,9 @@ class SingleHttpServer {
   ~SingleHttpServer();
 
   // Obtain a proxy enabling fluent router updates without accessing the router directly while running.
-  // Allows call chaining and implicit conversion to Router& for inspection during setup.
+  // While running, each update waits for the event loop to apply it, and rethrows its exception.
+  // From the event loop (handler, middleware, callback), it does not wait, like postRouterUpdate(): the update is
+  // applied once the event loop is done with its current iteration, and its exception is logged.
   RouterUpdateProxy router();
 
   // Install a callback invoked whenever the request parser encounters a non‑recoverable
@@ -406,6 +408,7 @@ class SingleHttpServer {
 
   // Post a router update to be applied from the event loop thread. The updater executes with exclusive
   // access to the Router immediately before the next loop iteration, ensuring thread-safety for handler updates.
+  // The updates still queued when the server stops are applied before it is stopped.
   void postRouterUpdate(std::function<void(Router&)> updater);
 
  private:
@@ -413,6 +416,8 @@ class SingleHttpServer {
 
   using ConnectionIt = internal::ConnectionStorage::ConnectionIt;
   using CloseStatus = internal::CloseStatus;
+
+  class IdleGuard;
 
   // The context of 'other', after checking that it can be copied from (it does not run).
   static const internal::ServerContext& CopyableContext(const SingleHttpServer& other);
@@ -429,6 +434,10 @@ class SingleHttpServer {
   void beginStartup();
 
   void prepareRun();
+
+  // Leaves the current state for Idle at the end of a run (no-op if already Idle), after applying the queued router
+  // updates: the callers of router() wait for them, and the later updates, applied right away, must not precede them.
+  void enterIdle();
 
   void runUntilStarted(const std::function<bool()>& predicate);
 

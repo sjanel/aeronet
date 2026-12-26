@@ -1,6 +1,5 @@
 #include <algorithm>
 #include <atomic>
-#include <cassert>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -88,9 +87,16 @@ class ImmutableConfigSnapshot {
 
 RouterUpdateProxy SingleHttpServer::router() {
   return {[](void* pServer, std::function<void(Router&)> updater) {
+            SingleHttpServer& server = *static_cast<SingleHttpServer*>(pServer);
+            if (server._ctx.lifecycle.isEventLoopThread()) {
+              // From a handler or a middleware: waiting would block the event loop, which applies the update, and
+              // applying it right away could destroy the running handler or the route of its request.
+              server.postRouterUpdate(std::move(updater));
+              return;
+            }
             auto completion = std::make_shared<std::promise<std::exception_ptr>>();
             auto future = completion->get_future();
-            static_cast<SingleHttpServer*>(pServer)->submitRouterUpdate(std::move(updater), std::move(completion));
+            server.submitRouterUpdate(std::move(updater), std::move(completion));
             if (auto ex = future.get()) {
               std::rethrow_exception(ex);
             }
@@ -224,8 +230,11 @@ void SingleHttpServer::submitRouterUpdate(std::function<void(Router&)> updater,
         log::error("Exception while applying posted router update: {}", ex.what());
       }
     } catch (...) {
-      assert(completionPtr == nullptr);
-      log::error("Unknown exception while applying posted router update");
+      if (completionPtr) {
+        completionPtr->set_value(std::current_exception());
+      } else {
+        log::error("Unknown exception while applying posted router update");
+      }
     }
   };
 
@@ -240,7 +249,11 @@ void SingleHttpServer::submitRouterUpdate(std::function<void(Router&)> updater,
     }
     _ctx.updates.router.emplace_back(std::move(wrappedUpdater));
     _ctx.updates.hasRouter.store(true, std::memory_order_release);
+    if (!_ctx.lifecycle.isEventLoopThread()) {
+      _ctx.updates.routerPostedByOtherThread = true;
+    }
   }
+  // Also needed from the event loop: an async handler resumed by applyPendingUpdates() runs right before the poll.
   _ctx.lifecycle.wakeupFd.send();
 }
 
@@ -393,6 +406,24 @@ void SingleHttpServer::applyPendingUpdates() {
     processAsyncCallbacks();
   }
 #endif
+}
+
+void SingleHttpServer::enterIdle() {
+  if (_ctx.lifecycle.isIdle()) {
+    return;
+  }
+  while (true) {
+    // Without the lock: an updater may post another update. It is then left for the next start, otherwise an updater
+    // posting itself again would prevent the stop.
+    ApplyPendingUpdates(_ctx.updates, _ctx.updates.router, _ctx.updates.hasRouter, _ctx.router, "router");
+
+    std::scoped_lock lock(_ctx.updates.lock);
+    if (!std::exchange(_ctx.updates.routerPostedByOtherThread, false)) {
+      // Under the lock: no update can be queued between this check and the transition.
+      _ctx.lifecycle.reset();
+      return;
+    }
+  }
 }
 
 }  // namespace aeronet

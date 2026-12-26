@@ -489,10 +489,10 @@ void MultiHttpServer::postRouterUpdate(std::function<void(Router&)> updater) {
   if (empty()) {
     throw std::logic_error("Cannot post a router update on an empty HttpServer");
   }
-  auto sharedUpdater = std::make_shared<std::function<void(Router&)>>(std::move(updater));
-  for (auto& server : _servers) {
-    server.postRouterUpdate([sharedUpdater](Router& router) { (*sharedUpdater)(router); });
-  }
+  // One copy per server: the event loops run them concurrently, and an updater may move its captures into the router.
+  std::for_each(_servers.begin(), std::prev(_servers.end()),
+                [&updater](SingleHttpServer& server) { server.postRouterUpdate(updater); });
+  _servers.back().postRouterUpdate(std::move(updater));
 }
 
 void MultiHttpServer::canSetCallbacks() const {

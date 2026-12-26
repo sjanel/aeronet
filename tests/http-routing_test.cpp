@@ -3,6 +3,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <iterator>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -24,6 +26,7 @@
 #include "aeronet/native-handle.hpp"
 #include "aeronet/reset-before-each-test.hpp"
 #include "aeronet/router-config.hpp"
+#include "aeronet/router-update-proxy.hpp"
 #include "aeronet/router.hpp"
 #include "aeronet/single-http-server.hpp"
 #include "aeronet/test_server_fixture.hpp"
@@ -1273,6 +1276,219 @@ TEST(RouterUpdateProxy, RouteLimitAboveGlobalLimitIsCapped) {
 
   EXPECT_TRUE(PostBody("/large-own-limit", 8).starts_with("HTTP/1.1 200"));
   EXPECT_TRUE(PostBody("/large-own-limit", 32).contains("413"));
+}
+
+// The proxy configures the route of its path, wherever the routes registered since then moved it.
+TEST(RouterUpdateProxy, PathEntryProxyFollowsItsRoute) {
+  struct RouteCase {
+    std::string_view pattern;
+    std::string_view target;
+  };
+  static constexpr RouteCase kCases[]{
+      {"/literal", "/literal"},
+      {"/literal/{{x}}", "/literal/%7Bx%7D"},
+      {"/slash/", "/slash/"},
+      {"/users/{id}", "/users/bob"},
+      {"/users/{id:[0-9]{2}}/posts/{post}", "/users/42/posts/1"},
+      {"/{{v}}/{id}", "/%7Bv%7D/1"},
+      {"/files/*", "/files/a/b"},
+      {"/files/{id}/raw/*", "/files/1/raw/x"},
+      {"/*", "/unmatched"},
+  };
+  const auto handler = [](const HttpRequestView&) { return HttpResponse("body"); };
+
+  RouterUpdateProxy router = ts.resetRouterAndGet();
+  vector<RouterUpdateProxy::PathEntryProxy> routes;
+  for (const auto& [pattern, target] : kCases) {
+    routes.push_back(router.setPath(http::Method::GET, pattern, handler));
+  }
+  for (std::string_view pattern : {"/us/{id}", "/users-{id}", "/users/{id}/posts/{post}/x", "/fi/*", "/{{v/{id}"}) {
+    router.setPath(http::Method::GET, pattern, handler);
+  }
+  for (int routePos = 0; routePos < 64; ++routePos) {
+    router.setPath(http::Method::GET, "/other-" + std::to_string(routePos), handler);
+  }
+
+  for (uint32_t casePos = 0; casePos < std::size(kCases); ++casePos) {
+    routes[casePos].after(
+        [casePos](const HttpRequestView&, HttpResponse& resp) { resp.headerAddLine("x-route", casePos); });
+  }
+
+  for (uint32_t casePos = 0; casePos < std::size(kCases); ++casePos) {
+    const std::string response = test::simpleGet(ts.port(), kCases[casePos].target);
+    EXPECT_TRUE(response.starts_with("HTTP/1.1 200")) << kCases[casePos].pattern << '\n' << response;
+    EXPECT_TRUE(response.contains(MakeHttp1HeaderLine("x-route", std::to_string(casePos)))) << response;
+    EXPECT_EQ(response.find("x-route"), response.rfind("x-route")) << response;
+  }
+  EXPECT_FALSE(test::simpleGet(ts.port(), "/other-0").contains("x-route"));
+}
+
+TEST(RouterUpdateProxy, PathEntryProxyOfRemovedRouteThrows) {
+  const auto handler = [](const HttpRequestView&) { return HttpResponse("body"); };
+  for (std::string_view pattern : {
+           "/removed",
+           "/removed/{id}",
+           "/removed/{id:[0-9]+}",
+           "/removed/{id}/x",
+           "/removed/*",
+           "/removed/{id}/*",
+           "/removed/xy/{id}",
+           "/removed-{id}",
+       }) {
+    RouterUpdateProxy router = ts.resetRouterAndGet();
+    auto route = router.setPath(http::Method::GET, pattern, handler);
+    router.clear();
+    EXPECT_THROW(route.maxBodyBytes(1), std::invalid_argument) << pattern;
+    // Routes sharing a part of its path.
+    router.setPath(http::Method::GET, "/removed/{id}/y/z", handler);
+    router.setPath(http::Method::GET, "/removed{id}/x", handler);
+    EXPECT_THROW(route.maxBodyBytes(1), std::invalid_argument) << pattern;
+  }
+}
+
+namespace {
+
+// Updates called by the event loop (handler, middleware) are applied after it: a later one is a barrier for them.
+void WaitForUpdatesOfHandlers() {
+  ts.postRouterUpdate([](Router&) {});
+}
+
+// A handler made by makeHandler(update, body) calls 'update', then answers with 'body': checks that it completes when
+// 'update' removes it from the router.
+template <class MakeHandler>
+void ExpectHandlerCanRemoveItself(MakeHandler makeHandler) {
+  struct Removal {
+    std::function<void()> update;
+    std::string_view nextResponse;
+  };
+  const Removal removals[]{
+      {[&makeHandler] { ts.router().setPath(http::Method::GET, "/self", makeHandler([] {}, "replaced")); }, "replaced"},
+      {[] { ts.router().clear(); }, "HTTP/1.1 404"},
+      {[] { ts.router() = Router{}; }, "HTTP/1.1 404"},
+  };
+  const std::string body(4096, 'b');
+  for (const auto& [update, nextResponse] : removals) {
+    ts.resetRouterAndGet().setPath(http::Method::GET, "/self", makeHandler(update, body));
+    std::string response = test::simpleGet(ts.port(), "/self");
+    EXPECT_TRUE(response.starts_with("HTTP/1.1 200")) << response;
+    EXPECT_TRUE(response.contains(body)) << response;
+    WaitForUpdatesOfHandlers();
+    response = test::simpleGet(ts.port(), "/self");
+    EXPECT_TRUE(response.contains(nextResponse)) << response;
+  }
+}
+
+}  // namespace
+
+TEST(RouterUpdateProxy, FromHandler) {
+  ts.resetRouterAndGet().setPath(http::Method::GET, "/add", [](const HttpRequestView&) {
+    ts.router()
+        .setPath(http::Method::GET, "/new", [](const HttpRequestView&) { return HttpResponse("new"); })
+        .after([](const HttpRequestView&, HttpResponse& resp) { resp.header("x-new", "yes"); });
+    return HttpResponse("added");
+  });
+
+  EXPECT_TRUE(test::simpleGet(ts.port(), "/add").contains("added"));
+  WaitForUpdatesOfHandlers();
+  const std::string response = test::simpleGet(ts.port(), "/new");
+  EXPECT_TRUE(response.starts_with("HTTP/1.1 200")) << response;
+  EXPECT_TRUE(response.contains(MakeHttp1HeaderLine("x-new", "yes"))) << response;
+}
+
+TEST(RouterUpdateProxy, FromHandlerRemovingItself) {
+  ExpectHandlerCanRemoveItself([](std::function<void()> update, std::string body) {
+    return [update = std::move(update), body = std::move(body)](const HttpRequestView&) {
+      update();
+      return HttpResponse(body);
+    };
+  });
+}
+
+TEST(RouterUpdateProxy, FromStreamingHandlerRemovingItself) {
+  ExpectHandlerCanRemoveItself([](std::function<void()> update, std::string body) {
+    return [update = std::move(update), body = std::move(body)](const HttpRequestView&, HttpResponseWriter& writer) {
+      writer.contentLength(body.size());
+      update();
+      writer.writeBody(body);
+      writer.end();
+    };
+  });
+}
+
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+TEST(RouterUpdateProxy, FromAsyncHandlerRemovingItself) {
+  ExpectHandlerCanRemoveItself([](std::function<void()> update, std::string body) {
+    return [update = std::move(update), body = std::move(body)](HttpRequestView& req) -> RequestTask<HttpResponse> {
+      update();
+      // The event loop applies the update while the handler is suspended.
+      co_await req.deferWork([] { WaitForUpdatesOfHandlers(); });
+      update();
+      co_return HttpResponse(body);
+    };
+  });
+}
+
+// Called by the deferred work of a handler, router() waits for the event loop and rethrows as from any other thread:
+// the client can use the new route as soon as it gets the response.
+TEST(RouterUpdateProxy, FromDeferredWork) {
+  ts.resetRouterAndGet().setPath(http::Method::GET, "/add", [](HttpRequestView& req) -> RequestTask<HttpResponse> {
+    co_await req.deferWork([] {
+      const auto handler = [](const HttpRequestView&) { return HttpResponse("new"); };
+      ts.router().setPath(http::Method::GET, "/new", handler);
+      EXPECT_THROW(ts.router().setPath(http::Method::GET, "no-slash", handler), std::invalid_argument);
+    });
+    co_return HttpResponse("added");
+  });
+
+  EXPECT_TRUE(test::simpleGet(ts.port(), "/add").contains("added"));
+  EXPECT_TRUE(test::simpleGet(ts.port(), "/new").contains("new"));
+}
+#endif
+
+TEST(RouterUpdateProxy, FromMiddleware) {
+  RouterUpdateProxy router = ts.resetRouterAndGet();
+  // Captures too large for the inline storage of std::function: they are freed with their middleware.
+  const std::string value(64, 'v');
+  router.addRequestMiddleware([value](HttpRequestView&) {
+    ts.router().clear();
+    EXPECT_EQ(value.size(), 64U);
+    return MiddlewareResult::Continue();
+  });
+  router.addResponseMiddleware([value](const HttpRequestView&, HttpResponse& resp) {
+    ts.router().clear();
+    resp.header("x-global-post", value);
+  });
+  router.setPath(http::Method::GET, "/route", [value](const HttpRequestView&) { return HttpResponse(value); })
+      .before([value](HttpRequestView&) {
+        ts.router().clear();
+        EXPECT_EQ(value.size(), 64U);
+        return MiddlewareResult::Continue();
+      })
+      .after([value](const HttpRequestView&, HttpResponse& resp) {
+        ts.router().clear();
+        resp.header("x-route-post", value);
+      });
+
+  const std::string response = test::simpleGet(ts.port(), "/route");
+  EXPECT_TRUE(response.starts_with("HTTP/1.1 200")) << response;
+  EXPECT_TRUE(response.contains(MakeHttp1HeaderLine("x-global-post", value))) << response;
+  EXPECT_TRUE(response.contains(MakeHttp1HeaderLine("x-route-post", value))) << response;
+  WaitForUpdatesOfHandlers();
+  EXPECT_TRUE(test::simpleGet(ts.port(), "/route").starts_with("HTTP/1.1 404"));
+}
+
+// Nobody waits for the update: its exception is logged, and the next updates are applied.
+TEST(RouterUpdateProxy, FailedUpdateOfHandlerIsLogged) {
+  ts.resetRouterAndGet().setPath(http::Method::GET, "/add", [](const HttpRequestView&) {
+    const auto handler = [](const HttpRequestView&) { return HttpResponse("new"); };
+    EXPECT_NO_THROW(ts.router().setPath(http::Method::GET, "no-slash", handler));
+    ts.router().setPath(http::Method::GET, "/new", handler);
+    return HttpResponse("added");
+  });
+
+  EXPECT_TRUE(test::simpleGet(ts.port(), "/add").contains("added"));
+  WaitForUpdatesOfHandlers();
+  EXPECT_TRUE(test::simpleGet(ts.port(), "/new").contains("new"));
 }
 
 TEST(RouterUpdateProxy, SetDefaultStreamingHandler) {

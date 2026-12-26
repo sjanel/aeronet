@@ -63,6 +63,9 @@ struct PendingUpdates {
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   std::atomic<bool> hasAsyncCallbacks{false};
 #endif
+  // Whether a router update was posted by another thread than the event loop since the last check of
+  // SingleHttpServer::enterIdle(). Protected by lock.
+  bool routerPostedByOtherThread{false};
 };
 
 }  // namespace internal

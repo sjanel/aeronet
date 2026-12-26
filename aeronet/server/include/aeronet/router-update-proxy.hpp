@@ -3,7 +3,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <memory>
 #include <string_view>
 #include <utility>
 
@@ -26,9 +25,12 @@ namespace aeronet {
  * can register handlers or middleware from other threads safely. For full semantics of
  * each operation refer to the corresponding `Router::...` method linked in each member's
  * documentation.
+ * The router of a MultiHttpServer is the one of each of its servers, which all apply their own copy of the updates.
+ * Can be used from the event loop too (handler, middleware), even to remove the running handler: the updates are
+ * applied after it.
  */
 class RouterUpdateProxy {
-  // Posts router updaters to the event loop of the server owning the router.
+  // Posts router updaters to the event loop of each server owning a router.
   struct Dispatcher {
     void operator()(std::function<void(Router&)> updater) const { pDispatch(pServer, std::move(updater)); }
 
@@ -86,89 +88,68 @@ class RouterUpdateProxy {
   }
 
   /**
-   * PathEntryProxy provides a handle to further configure the registered path entry
-   * (per-path middleware, CORS policy). All operations are dispatched to the server thread.
+   * PathEntryProxy provides a handle to further configure the route registered with a path
+   * (per-path middleware, CORS policy). All operations are dispatched to the server thread, which looks the route up
+   * in its router: they fail with std::invalid_argument if it was removed in the meantime.
    */
   class PathEntryProxy {
    public:
-    PathEntryProxy(Dispatcher dispatcher, std::shared_ptr<PathHandlerEntry*> entryPtr) noexcept
-        : _dispatcher(dispatcher), _entryPtr(std::move(entryPtr)) {}
+    PathEntryProxy(Dispatcher dispatcher, RawChars32 path) noexcept : _dispatcher(dispatcher), _path(std::move(path)) {}
 
     /** Install per-path request middleware. See PathHandlerEntry::before */
     PathEntryProxy& before(RequestMiddleware middleware) {
-      _dispatcher([entryPtr = _entryPtr, middleware = std::move(middleware)](Router&) mutable {
-        if (auto* entry = *entryPtr) {
-          entry->before(std::move(middleware));
-        }
+      return configure([middleware = std::move(middleware)](PathHandlerEntry& entry) mutable {
+        entry.before(std::move(middleware));
       });
-      return *this;
     }
 
     /** Install per-path response middleware. See PathHandlerEntry::after */
     PathEntryProxy& after(ResponseMiddleware middleware) {
-      _dispatcher([entryPtr = _entryPtr, middleware = std::move(middleware)](Router&) mutable {
-        if (auto* entry = *entryPtr) {
-          entry->after(std::move(middleware));
-        }
+      return configure([middleware = std::move(middleware)](PathHandlerEntry& entry) mutable {
+        entry.after(std::move(middleware));
       });
-      return *this;
     }
 
     /** Set CORS policy for the registered path. See PathHandlerEntry::cors */
     PathEntryProxy& cors(CorsPolicy policy) {
-      _dispatcher([entryPtr = _entryPtr, policy = std::move(policy)](Router&) mutable {
-        if (auto* entry = *entryPtr) {
-          entry->cors(std::move(policy));
-        }
-      });
-      return *this;
+      return configure(
+          [policy = std::move(policy)](PathHandlerEntry& entry) mutable { entry.cors(std::move(policy)); });
     }
 
 #ifdef AERONET_ENABLE_HTTP2
     /** Set HTTP/2 enable mode for the registered path. See PathHandlerEntry::http2Enable */
     PathEntryProxy& http2Enable(PathEntryConfig::Http2Enable mode) {
-      _dispatcher([entryPtr = _entryPtr, mode](Router&) {
-        if (auto* entry = *entryPtr) {
-          entry->http2Enable(mode);
-        }
-      });
-      return *this;
+      return configure([mode](PathHandlerEntry& entry) { entry.http2Enable(mode); });
     }
 #endif
 
     /** Set per-route maximum header size. See PathHandlerEntry::maxHeaderBytes */
     PathEntryProxy& maxHeaderBytes(uint32_t bytes) {
-      _dispatcher([entryPtr = _entryPtr, bytes](Router&) {
-        if (auto* entry = *entryPtr) {
-          entry->maxHeaderBytes(bytes);
-        }
-      });
-      return *this;
+      return configure([bytes](PathHandlerEntry& entry) { entry.maxHeaderBytes(bytes); });
     }
 
     /** Set per-route maximum body size. See PathHandlerEntry::maxBodyBytes */
     PathEntryProxy& maxBodyBytes(std::size_t bytes) {
-      _dispatcher([entryPtr = _entryPtr, bytes](Router&) {
-        if (auto* entry = *entryPtr) {
-          entry->maxBodyBytes(bytes);
-        }
-      });
-      return *this;
+      return configure([bytes](PathHandlerEntry& entry) { entry.maxBodyBytes(bytes); });
     }
 
     /** Set per-route handler deadline. See PathHandlerEntry::timeout */
     PathEntryProxy& timeout(std::chrono::milliseconds ms) {
-      _dispatcher([entryPtr = _entryPtr, ms](Router&) {
-        if (auto* entry = *entryPtr) {
-          entry->timeout(ms);
-        }
+      return configure([ms](PathHandlerEntry& entry) { entry.timeout(ms); });
+    }
+
+   private:
+    // Posts a call of 'configurer' with the entry of the path.
+    template <class Configurer>
+    PathEntryProxy& configure(Configurer configurer) {
+      _dispatcher([path = _path, configurer = std::move(configurer)](Router& router) mutable {
+        configurer(router.registeredEntry(path));
       });
       return *this;
     }
 
-   private:
     Dispatcher _dispatcher;
-    std::shared_ptr<PathHandlerEntry*> _entryPtr;
+    RawChars32 _path;
   };
 
   /**
@@ -256,20 +237,19 @@ class RouterUpdateProxy {
 
   /**
    * Internal helper that posts a setPath call to the dispatcher and returns
-   * a PathEntryProxy pointing to the registered entry. The method parameter
+   * a PathEntryProxy configuring the registered route. The method parameter
    * is forwarded to Router::setPath.
    */
   template <typename MethodTag, typename Handler>
   PathEntryProxy setPathImpl(MethodTag method, std::string_view path, Handler handler) {
-    auto entryPtr = std::make_shared<PathHandlerEntry*>(nullptr);
     // Make an owning copy of `path` for the posted callback. The dispatcher may
     // execute the lambda asynchronously on the server thread, so a
     // std::string_view would dangle if the caller's storage is destroyed.
-    _dispatcher([entryPtr, method, path = RawChars32(path), handler = std::move(handler)](Router& router) mutable {
-      auto& entry = router.setPath(method, path, std::move(handler));
-      *entryPtr = &entry;
+    RawChars32 ownedPath(path);
+    _dispatcher([method, ownedPath, handler = std::move(handler)](Router& router) mutable {
+      router.setPath(method, ownedPath, std::move(handler));
     });
-    return {_dispatcher, std::move(entryPtr)};
+    return {_dispatcher, std::move(ownedPath)};
   }
 
   Dispatcher _dispatcher;

@@ -200,7 +200,7 @@ TEST(LifecycleTest, StopWaitsForStartingThenReturnsIdleOnFailedStartup) {
   Lifecycle lifecycle;
   lifecycle.enterStarting();
 
-  // Simulates prepareRun() throwing (e.g. bind failure) and LifecycleResetterRAII unwinding to Idle.
+  // Simulates prepareRun() throwing (e.g. bind failure) and SingleHttpServer::enterIdle() unwinding to Idle.
   std::jthread completer([&lifecycle] { lifecycle.reset(); });
 
   EXPECT_EQ(lifecycle.exchangeStopping(), Lifecycle::State::Idle);

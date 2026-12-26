@@ -1936,10 +1936,39 @@ TEST(SingleHttpServer, ImmutableConfigChangeReusePortIgnored) {
   ASSERT_EQ(origReusePort, ts.server.config().reusePort);
 }
 
-// Test synchronous router update exception handling with completion
+namespace {
+
+// Copyable on its creation thread only: elsewhere, its copy throws an exception which is not a std::exception.
+class ThrowingCopyHandler {
+ public:
+  ThrowingCopyHandler() noexcept = default;
+  // NOLINTNEXTLINE(bugprone-exception-escape)
+  ThrowingCopyHandler(const ThrowingCopyHandler& other) : _threadId(other._threadId) {
+    if (std::this_thread::get_id() != _threadId) {
+      throw 42;  // NOLINT(bugprone-std-exception-baseclass)
+    }
+  }
+  ThrowingCopyHandler& operator=(const ThrowingCopyHandler&) = delete;
+  ~ThrowingCopyHandler() = default;
+
+  HttpResponse operator()([[maybe_unused]] const HttpRequestView& req) const { return HttpResponse("OK"); }
+
+ private:
+  std::thread::id _threadId{std::this_thread::get_id()};
+};
+
+}  // namespace
+
+// router() waits for the update, and rethrows its exception to the caller.
 TEST(SingleHttpServer, SynchronousRouterUpdateExceptionRethrown) {
-  // The synchronous update path is tested through setDefault which throws if the handler is empty
+  EXPECT_THROW(
+      ts.router().setPath(http::Method::GET, "no-slash", [](const HttpRequestView&) { return HttpResponse(); }),
+      std::invalid_argument);
+  // The handler is copied for each method, by the event loop.
+  EXPECT_THROW(ts.router().setPath(http::Method::GET | http::Method::POST, "/copied", ThrowingCopyHandler{}), int);
+
   EXPECT_NO_THROW(ts.router().setDefault([](const HttpRequestView&) { return HttpResponse("OK"); }));
+  EXPECT_TRUE(test::simpleGet(ts.port(), "/").starts_with("HTTP/1.1 200"));
 }
 
 // Test request handler exception in normal handler

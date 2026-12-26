@@ -280,7 +280,7 @@ void SingleHttpServer::runMaintenance(std::chrono::steady_clock::time_point now)
   internal::Lifecycle& lifecycle = _ctx.lifecycle;
   if (lifecycle.isStopping() || (lifecycle.isDraining() && nbActiveConnections == 0)) {
     closeListenerAndConnections();
-    lifecycle.reset();
+    enterIdle();
     if (!isInMultiHttpServer()) {
       log::info("Server stopped");
     }
@@ -288,7 +288,7 @@ void SingleHttpServer::runMaintenance(std::chrono::steady_clock::time_point now)
     if (lifecycle.drainDeadlineReached(now)) {
       log::warn("Drain deadline reached with {} active connection(s); forcing close", nbActiveConnections);
       closeListenerAndConnections();
-      lifecycle.reset();
+      enterIdle();
       log::info("Server drained after deadline");
     }
   } else if (SignalHandler::IsStopRequested()) {
