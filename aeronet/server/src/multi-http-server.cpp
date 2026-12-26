@@ -33,6 +33,7 @@
 #include "aeronet/server-lifecycle-tracker.hpp"
 #include "aeronet/server-stats.hpp"
 #include "aeronet/single-http-server.hpp"
+#include "aeronet/socket.hpp"
 #include "aeronet/vector.hpp"
 
 #ifdef AERONET_ENABLE_GLAZE
@@ -220,13 +221,16 @@ MultiHttpServer::MultiHttpServer(HttpServerConfig cfg, Router router) {
   _servers.reserve(static_cast<decltype(_servers)::size_type>(threadCount));
 
   if (threadCount > 1U && !cfg.reusePort) {
-    if (cfg.port != 0 && !Socket{Socket::Type::StreamNonBlock}.tryBind(cfg.reusePort, cfg.port)) {
+    if (cfg.port != 0) {
       // User wants to ensure that the given port will be exclusively used by this MultiHttpServer.
       // We need reusePort to be enabled for multiple threads to bind to the same port, but we can
       // verify that no other process is using the port by attempting to bind once here.
       // If the port is already in use, this will throw.
-      ThrowSystemError("bind failed on this port - already in use");
-      // immediately close the socket again to free the port for the actual servers below.
+      const Socket probe(Socket::Type::StreamNonBlock);
+      if (!probe.tryBind(cfg.reusePort, cfg.port)) {
+        ThrowSystemError("bind failed on port {}", cfg.port);
+      }
+      // the socket is closed here, to free the port for the actual servers below.
     }
 
     cfg.reusePort = true;  // enforce reusePort for multi-threaded servers

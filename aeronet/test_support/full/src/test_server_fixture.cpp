@@ -179,6 +179,12 @@ void TestServer::postRouterUpdate(std::function<void(Router&)> updater) {
   }
 }
 
+void TestServer::waitForReceivedInput() {
+  // The first update may be applied right before the poll that reports the bytes, the second one is applied after it.
+  postRouterUpdate([](Router&) {});
+  postRouterUpdate([](Router&) {});
+}
+
 RouterUpdateProxy TestServer::resetRouterAndGet(std::function<void(Router&)> initializer) {
   resetRouter(std::move(initializer));
   return router();

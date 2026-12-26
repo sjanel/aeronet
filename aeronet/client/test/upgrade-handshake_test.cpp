@@ -245,7 +245,7 @@ TEST(UpgradeHandshake, FailedLastConnectLeavesTheEventLoopClean) {
     test::sendAll(fd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
   });
   HttpClientConfig config = ShortTimeouts();
-  config.connectTimeout = 10s;  // Windows retries a refused connect for about 2 s
+  config.connectTimeout = 10s;  // Windows before 10 version 1709 retries a refused connect for about 2 s
   HttpClient client(config);
   // The connect of the only address fails once the event loop watched it.
   HttpUpgradeResult failed = client.upgrade(client.makeUpgradeRequest(Url(ClosedPort()), "tcp"));

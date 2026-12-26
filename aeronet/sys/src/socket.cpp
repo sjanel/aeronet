@@ -80,7 +80,9 @@ Socket::Socket(Type type, int protocol) : _baseFd(CreateSocket(type, protocol)) 
   addr.sin_addr.s_addr = htonl(INADDR_ANY);
   addr.sin_port = htons(port);
   if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == -1) {
-    log::warn("Socket fd # {} bind to port {} failed: {}", fd, port, SystemErrorMessage(LastSystemError()));
+    const int err = LastSystemError();
+    log::warn("Socket fd # {} bind to port {} failed: {}", fd, port, SystemErrorMessage(err));
+    SetLastSystemError(err);  // logging may have changed it
     return false;
   }
   return true;
