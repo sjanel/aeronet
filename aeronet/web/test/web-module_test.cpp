@@ -19,6 +19,7 @@
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/internal/web-session.hpp"
+#include "aeronet/reset-before-each-test.hpp"
 #include "aeronet/test_server_fixture.hpp"
 #include "aeronet/web-client-config.hpp"
 #include "aeronet/web-client.hpp"
@@ -175,9 +176,11 @@ test::TestServer MakeServer() {
 
 // NOLINTNEXTLINE(bugprone-throwing-static-initialization)
 test::TestServer gServer = MakeServer();
+const test::ResetBeforeEachTest resetServer(gServer);
 // Another origin of the same site (127.0.0.1, another port): its cookies are those of gServer.
 // NOLINTNEXTLINE(bugprone-throwing-static-initialization)
 test::TestServer gOther = MakeServer();
+const test::ResetBeforeEachTest resetOther(gOther);
 
 // The configuration of the clients of these tests: a JavaScript call takes much more native stack with the
 // sanitizers (see WebRuntimeTest.StackLimit).
@@ -740,7 +743,6 @@ TEST_F(WebModuleTest, DeepImportChains) {
 // Each step of a module graph fails in turn as the memory limit grows: no value leaks (QuickJS asserts that no object
 // is left when a runtime is freed), no freed module is reached, and the scripts complete once the limit is enough.
 TEST_F(WebModuleTest, MemoryLimitDuringModuleGraphs) {
-  static constexpr std::size_t kStep = 1024;
   const std::string html =
       "<script type=module>import { a } from '/filler/a.js'; const { default: d } = await import('/filler/d.js');"
       "await import('/m/mem/missing.js?status=404').catch(() => {}); await import('/static/d.js').catch(() => {});"
@@ -759,18 +761,7 @@ TEST_F(WebModuleTest, MemoryLimitDuringModuleGraphs) {
       return -1;
     }
   };
-  // The setup of a page takes most of the memory: the limit grows fast until a page sets up, then by small steps.
-  std::size_t limit = std::size_t{8} << 10U;
-  for (std::size_t next = limit; completes(next) < 0; next += next / 16) {
-    ASSERT_LT(next, std::size_t{64} << 20U);
-    limit = next;
-  }
-  int failures = 0;
-  for (; completes(limit) <= 0; limit += kStep) {
-    ASSERT_LT(limit, std::size_t{64} << 20U);
-    ++failures;
-  }
-  EXPECT_GT(failures, 100);
+  EXPECT_GT(test::SweepScriptMemory(1024, completes), std::size_t{100} << 10U);
 }
 
 // Each allocation of the module loading fails in turn, in a page that loads a cycle, a graph failing through a missing
@@ -797,18 +788,7 @@ TEST_F(WebModuleTest, MemoryLimitDuringModules) {
       return -1;
     }
   };
-  std::size_t limit = std::size_t{128} << 10U;
-  for (std::size_t next = limit; completes(next) < 0; next += next / 16) {
-    ASSERT_LT(next, std::size_t{64} << 20U);
-    limit = next;
-  }
-  const std::size_t setupLimit = limit;
-  int failures = 0;
-  for (; completes(limit) <= 0; limit += 256) {
-    ASSERT_LT(limit, setupLimit + (std::size_t{4} << 20U)) << "the modules never complete";
-    ++failures;
-  }
-  EXPECT_GT(failures, 10);
+  EXPECT_GT(test::SweepScriptMemory(256, completes), 2560U);
 }
 
 // A memory exhaustion inside QuickJS-ng while it resolves the imports of a module (many small modules: what the graph
@@ -844,14 +824,7 @@ TEST_F(WebModuleTest, MemoryExhaustionDuringResolutions) {
       return -1;
     }
   };
-  std::size_t limit = std::size_t{8} << 10U;
-  for (std::size_t next = limit; completes(next) < 0; next += next / 16) {
-    ASSERT_LT(next, std::size_t{64} << 20U);
-    limit = next;
-  }
-  for (; completes(limit) <= 0; limit += 128) {
-    ASSERT_LT(limit, std::size_t{64} << 20U);
-  }
+  test::SweepScriptMemory(128, completes);
   EXPECT_GT(broken, 0);
   EXPECT_GT(failedImports, 0);
 }

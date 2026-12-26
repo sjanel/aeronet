@@ -33,7 +33,7 @@ class Socket {
   explicit operator bool() const noexcept { return static_cast<bool>(_baseFd); }
 
   // Try to bind the socket to the given port with specified options.
-  // Returns true on success, false on failure.
+  // Returns true on success, false on failure, whose error is then LastSystemError().
   // Throws std::system_error on setsockopt failure.
   [[nodiscard]] bool tryBind(bool reusePort, uint16_t port) const;
 

@@ -61,6 +61,7 @@ LLD_ERROR_RE = re.compile(r"^(?:\S*/)?ld\.lld(?:-\d+)?: error: (?P<msg>.+)$")
 DRIVER_ERROR_RE = re.compile(r"^(?:\S*/)?(?:clang\+\+|clang|g\+\+|gcc|c\+\+)(?:-\d+)?: error: (?P<msg>.+)$")
 CTEST_STATUS_RE = re.compile(r"^\s*(?:\d+/\d+\s+)?Test\s+#\d+: (?P<name>\S+) \.*\s*(?P<status>.+?)\s+[\d.]+ sec$")
 CTEST_FINAL_RE = re.compile(r"^\s+\d+ - (?P<name>\S+) \((?P<reason>[^)]+)\)")
+SHARD_RE = re.compile(r"_shard\d+$")  # _aeronet_add_sharded_test() of cmake/AddUnitTest.cmake
 GTEST_RUN_RE = re.compile(r"^\[ RUN      \] (?P<case>\S+)$")
 GTEST_END_RE = re.compile(r"^\[(?:       OK |  FAILED  |  SKIPPED )\] (?P<case>[^\s,]+)(?P<where>, where .+)? \(\d+ ms\)$")
 GTEST_FAILURE_RE = re.compile(r": Failure$")
@@ -241,10 +242,13 @@ def parse_test(lines, errors, leg):
         elif current is not None:
             current.append(line)
 
-    for name, reason in final.items():
-        leg["tests"].append(name)
+    for shard, reason in final.items():
+        # The shards of an executable are reported as one test: a case moves to another shard when tests are added.
+        name = SHARD_RE.sub("", shard)
+        if name not in leg["tests"]:
+            leg["tests"].append(name)
         recognised, running, last = False, None, []
-        for block in blocks.get(name, []):
+        for block in blocks.get(shard, []):
             failures, block_running = gtest_failures(block)
             for case, excerpt in failures:
                 errors.add(f"test|{name}|{case}", f"{name}: {case} failed", excerpt)
@@ -271,9 +275,9 @@ def test_executables(paths, names):
     targets = []
     for test in tests:
         command = test.get("command") or []
-        if test.get("name") in names and command:
+        if SHARD_RE.sub("", test.get("name", "")) in names and command:
             rel = os.path.relpath(command[0], paths.build)
-            if not rel.startswith(".."):
+            if not rel.startswith("..") and rel not in targets:
                 targets.append(rel)
     return targets
 
@@ -446,7 +450,7 @@ def repro_commands(leg, ctx):
             lines.append(" ".join(["ninja", "-C", REPRO_BUILD_DIR, *map(shlex.quote, leg["test_targets"])]))
         else:
             lines.append(f"cmake --build {REPRO_BUILD_DIR}")
-        regex = "^(" + "|".join(re.sub(r"([.^$*+?()\[\]{}|\\])", r"\\\1", t) for t in leg["tests"]) + ")$"
+        regex = "^(" + "|".join(re.sub(r"([.^$*+?()\[\]{}|\\])", r"\\\1", t) for t in leg["tests"]) + ")(_shard[0-9]+)?$"
         env = f"GTEST_FILTER={shlex.quote(':'.join(leg['cases']))} " if leg["cases"] else ""
         lines.append(f"{env}ctest --test-dir {REPRO_BUILD_DIR} -R {shlex.quote(regex)} --output-on-failure --timeout 60")
     elif leg["step"] == "":

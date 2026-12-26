@@ -35,6 +35,7 @@
 #include "aeronet/router.hpp"
 #include "aeronet/single-http-server.hpp"
 #include "aeronet/tcp-no-delay-mode.hpp"
+#include "aeronet/temp-file.hpp"
 #include "aeronet/zerocopy-mode.hpp"
 
 #ifdef AERONET_ENABLE_OPENSSL
@@ -843,7 +844,8 @@ TEST(ConfigLoaderTest, YamlRoundTrip) {
 // File loading
 // ============================================================================
 TEST(ConfigLoaderTest, LoadFromJsonFile) {
-  auto tmpDir = std::filesystem::temp_directory_path();
+  const test::ScopedTempDir scopedDir;
+  const auto& tmpDir = scopedDir.dirPath();
   auto filePath = tmpDir / "aeronet_test_config.json";
   {
     std::ofstream ofs(filePath);
@@ -856,7 +858,8 @@ TEST(ConfigLoaderTest, LoadFromJsonFile) {
 }
 
 TEST(ConfigLoaderTest, LoadFromYamlFile) {
-  auto tmpDir = std::filesystem::temp_directory_path();
+  const test::ScopedTempDir scopedDir;
+  const auto& tmpDir = scopedDir.dirPath();
   auto filePath = tmpDir / "aeronet_test_config.yaml";
   {
     std::ofstream ofs(filePath);
@@ -868,7 +871,8 @@ TEST(ConfigLoaderTest, LoadFromYamlFile) {
 }
 
 TEST(ConfigLoaderTest, LoadFromYmlFile) {
-  auto tmpDir = std::filesystem::temp_directory_path();
+  const test::ScopedTempDir scopedDir;
+  const auto& tmpDir = scopedDir.dirPath();
   auto filePath = tmpDir / "aeronet_test_config.yml";
   {
     std::ofstream ofs(filePath);
@@ -880,7 +884,8 @@ TEST(ConfigLoaderTest, LoadFromYmlFile) {
 }
 
 TEST(ConfigLoaderTest, LoadServerConfig) {
-  auto tmpDir = std::filesystem::temp_directory_path();
+  const test::ScopedTempDir scopedDir;
+  const auto& tmpDir = scopedDir.dirPath();
   auto filePath = tmpDir / "aeronet_test_server.json";
   {
     std::ofstream ofs(filePath);
@@ -903,7 +908,8 @@ TEST(ConfigLoaderTest, MissingFile) {
 }
 
 TEST(ConfigLoaderTest, UnknownExtension) {
-  auto tmpDir = std::filesystem::temp_directory_path();
+  const test::ScopedTempDir scopedDir;
+  const auto& tmpDir = scopedDir.dirPath();
   auto filePath = tmpDir / "aeronet_test_config.xml";
   {
     std::ofstream ofs(filePath);
@@ -1170,7 +1176,8 @@ TEST(ConfigLoaderTest, LoadServerConfigFromYamlString) {
 // Server filepath constructors
 // ============================================================================
 TEST(ServerConfigConstructorTest, SingleHttpServerFromJsonFile) {
-  auto tmpDir = std::filesystem::temp_directory_path();
+  const test::ScopedTempDir scopedDir;
+  const auto& tmpDir = scopedDir.dirPath();
   auto filePath = tmpDir / "aeronet_single_test.json";
   {
     std::ofstream ofs(filePath);
@@ -1182,7 +1189,8 @@ TEST(ServerConfigConstructorTest, SingleHttpServerFromJsonFile) {
 }
 
 TEST(ServerConfigConstructorTest, SingleHttpServerFromYamlFile) {
-  auto tmpDir = std::filesystem::temp_directory_path();
+  const test::ScopedTempDir scopedDir;
+  const auto& tmpDir = scopedDir.dirPath();
   auto filePath = tmpDir / "aeronet_single_test.yaml";
   {
     std::ofstream ofs(filePath);
@@ -1194,7 +1202,8 @@ TEST(ServerConfigConstructorTest, SingleHttpServerFromYamlFile) {
 }
 
 TEST(ServerConfigConstructorTest, MultiHttpServerFromJsonFile) {
-  auto tmpDir = std::filesystem::temp_directory_path();
+  const test::ScopedTempDir scopedDir;
+  const auto& tmpDir = scopedDir.dirPath();
   auto filePath = tmpDir / "aeronet_multi_test.json";
   {
     std::ofstream ofs(filePath);
@@ -1207,7 +1216,8 @@ TEST(ServerConfigConstructorTest, MultiHttpServerFromJsonFile) {
 }
 
 TEST(ServerConfigConstructorTest, MultiHttpServerFromYamlFile) {
-  auto tmpDir = std::filesystem::temp_directory_path();
+  const test::ScopedTempDir scopedDir;
+  const auto& tmpDir = scopedDir.dirPath();
   auto filePath = tmpDir / "aeronet_multi_test.yaml";
   {
     std::ofstream ofs(filePath);
@@ -1231,7 +1241,8 @@ TEST(ServerConfigConstructorTest, MultiHttpServerMissingFile) {
 // dumpConfig / saveConfig
 // ============================================================================
 TEST(ServerConfigDumpTest, SingleHttpServerDumpConfigJson) {
-  auto tmpDir = std::filesystem::temp_directory_path();
+  const test::ScopedTempDir scopedDir;
+  const auto& tmpDir = scopedDir.dirPath();
   auto filePath = tmpDir / "aeronet_dump_single.json";
   {
     std::ofstream ofs(filePath);
@@ -1248,7 +1259,8 @@ TEST(ServerConfigDumpTest, SingleHttpServerDumpConfigJson) {
 }
 
 TEST(ServerConfigDumpTest, SingleHttpServerDumpConfigYaml) {
-  auto tmpDir = std::filesystem::temp_directory_path();
+  const test::ScopedTempDir scopedDir;
+  const auto& tmpDir = scopedDir.dirPath();
   auto filePath = tmpDir / "aeronet_dump_single.yaml";
   {
     std::ofstream ofs(filePath);
@@ -1263,7 +1275,8 @@ TEST(ServerConfigDumpTest, SingleHttpServerDumpConfigYaml) {
 }
 
 TEST(ServerConfigDumpTest, SingleHttpServerSaveConfigJson) {
-  auto tmpDir = std::filesystem::temp_directory_path();
+  const test::ScopedTempDir scopedDir;
+  const auto& tmpDir = scopedDir.dirPath();
 
   auto srcPath = tmpDir / "aeronet_save_src.json";
   {
@@ -1282,7 +1295,8 @@ TEST(ServerConfigDumpTest, SingleHttpServerSaveConfigJson) {
 }
 
 TEST(ServerConfigDumpTest, SingleHttpServerSaveConfigYaml) {
-  auto tmpDir = std::filesystem::temp_directory_path();
+  const test::ScopedTempDir scopedDir;
+  const auto& tmpDir = scopedDir.dirPath();
 
   auto srcPath = tmpDir / "aeronet_save_src.yaml";
   {
@@ -1301,7 +1315,8 @@ TEST(ServerConfigDumpTest, SingleHttpServerSaveConfigYaml) {
 }
 
 TEST(ServerConfigDumpTest, MultiHttpServerDumpConfigJson) {
-  auto tmpDir = std::filesystem::temp_directory_path();
+  const test::ScopedTempDir scopedDir;
+  const auto& tmpDir = scopedDir.dirPath();
   auto filePath = tmpDir / "aeronet_dump_multi.json";
   {
     std::ofstream ofs(filePath);
@@ -1319,7 +1334,8 @@ TEST(ServerConfigDumpTest, MultiHttpServerDumpConfigJson) {
 }
 
 TEST(ServerConfigDumpTest, MultiHttpServerSaveConfigYaml) {
-  auto tmpDir = std::filesystem::temp_directory_path();
+  const test::ScopedTempDir scopedDir;
+  const auto& tmpDir = scopedDir.dirPath();
 
   auto srcPath = tmpDir / "aeronet_save_multi.json";
   {
@@ -1338,7 +1354,8 @@ TEST(ServerConfigDumpTest, MultiHttpServerSaveConfigYaml) {
 }
 
 TEST(ServerConfigDumpTest, MultiHttpServerSaveConfigJson) {
-  auto tmpDir = std::filesystem::temp_directory_path();
+  const test::ScopedTempDir scopedDir;
+  const auto& tmpDir = scopedDir.dirPath();
 
   auto srcPath = tmpDir / "aeronet_save_multi_src.yaml";
   {
@@ -1357,7 +1374,8 @@ TEST(ServerConfigDumpTest, MultiHttpServerSaveConfigJson) {
 }
 
 TEST(ServerConfigDumpTest, MultiHttpServerSaveConfigYml) {
-  auto tmpDir = std::filesystem::temp_directory_path();
+  const test::ScopedTempDir scopedDir;
+  const auto& tmpDir = scopedDir.dirPath();
 
   auto srcPath = tmpDir / "aeronet_save_multi_yml_src.json";
   {
@@ -1376,7 +1394,8 @@ TEST(ServerConfigDumpTest, MultiHttpServerSaveConfigYml) {
 }
 
 TEST(ServerConfigDumpTest, MultiHttpServerSaveConfigUnknownExtension) {
-  auto tmpDir = std::filesystem::temp_directory_path();
+  const test::ScopedTempDir scopedDir;
+  const auto& tmpDir = scopedDir.dirPath();
 
   auto srcPath = tmpDir / "aeronet_save_multi_unkext.json";
   {
@@ -1393,7 +1412,8 @@ TEST(ServerConfigDumpTest, MultiHttpServerSaveConfigUnknownExtension) {
 // Coverage: moved-from MultiHttpServer dumpConfig/saveConfig should throw
 // ============================================================================
 TEST(ServerConfigDumpTest, MultiHttpServerMovedFromDumpConfigThrows) {
-  auto tmpDir = std::filesystem::temp_directory_path();
+  const test::ScopedTempDir scopedDir;
+  const auto& tmpDir = scopedDir.dirPath();
   auto srcPath = tmpDir / "aeronet_moved_dump.json";
   {
     std::ofstream ofs(srcPath);
@@ -1413,7 +1433,8 @@ TEST(ServerConfigDumpTest, MultiHttpServerMovedFromDumpConfigThrows) {
 // Coverage: MultiHttpServer(path, Router) constructor
 // ============================================================================
 TEST(ServerConfigDumpTest, MultiHttpServerConfigPathAndRouterConstructor) {
-  auto tmpDir = std::filesystem::temp_directory_path();
+  const test::ScopedTempDir scopedDir;
+  const auto& tmpDir = scopedDir.dirPath();
   auto filePath = tmpDir / "aeronet_multi_path_router.json";
   {
     std::ofstream ofs(filePath);
@@ -1431,7 +1452,8 @@ TEST(ServerConfigDumpTest, MultiHttpServerConfigPathAndRouterConstructor) {
 }
 
 TEST(ServerConfigDumpTest, SingleHttpServerRoundTrip) {
-  auto tmpDir = std::filesystem::temp_directory_path();
+  const test::ScopedTempDir scopedDir;
+  const auto& tmpDir = scopedDir.dirPath();
 
   auto filePath = tmpDir / "aeronet_roundtrip.json";
   {

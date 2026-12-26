@@ -44,6 +44,7 @@
 #include "aeronet/middleware.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/reset-before-each-test.hpp"
 #include "aeronet/router-config.hpp"
 #include "aeronet/router.hpp"
 #include "aeronet/single-http-server.hpp"
@@ -84,6 +85,7 @@ HttpServerConfig TestServerConfig() {
 }
 
 test::TestServer ts;
+const test::ResetBeforeEachTest resetTs(ts);
 
 #ifdef AERONET_LINUX
 struct Ipv4Endpoint {
@@ -2190,7 +2192,7 @@ TEST(SingleHttpServer, DecompressionConfigurable) {
 
   test::ClientConnection clientConnection(ts.port());
   NativeHandle fd = clientConnection.fd();
-  test::sendAll(fd, "POST / HTTP/1.1\r\nhost: x\r\ncontent-length: 10\r\n\r\n0123456789");
+  test::sendAll(fd, "POST / HTTP/1.1\r\nhost: x\r\nconnection: close\r\ncontent-length: 10\r\n\r\n0123456789");
   std::string resp = test::recvUntilClosed(fd);
   ASSERT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
 }
@@ -2431,12 +2433,11 @@ TEST(SingleHttpServer, EpollCtlModEaccesFailure) {
 }
 
 TEST(SingleHttpServer, EpollPollFailure) {
-  // Stop the shared background server so it cannot race this test for the process-wide epoll hooks.
-  ts.stop();
-
   SingleHttpServer server(TestServerConfig());
 
   test::EventLoopHookGuard guard;
+  // The shared background server must not race this test for the process-wide epoll hooks.
+  test::g_epoll_wait_thread.store(std::this_thread::get_id(), std::memory_order_release);
   test::SetEpollWaitActions({
       test::WaitError(error::kInterrupted),
       test::WaitError(EACCES),
@@ -2493,6 +2494,16 @@ TEST(SingleHttpServer, StopWakeupClosingListenerInSlowBatch) {
   EXPECT_GE(nbHandled->load(), 1);
 }
 
+namespace {
+// The event loop of the shared server would otherwise take the actions injected for 'server'. Reset by
+// EventLoopHookGuard.
+void PlayEpollWaitActionsOnlyOn(test::TestServer& server) {
+  server.postConfigUpdate([](HttpServerConfig&) {
+    test::g_epoll_wait_thread.store(std::this_thread::get_id(), std::memory_order_release);
+  });
+}
+}  // namespace
+
 TEST(SingleHttpServer, EpollRdhupWithoutInTriggersClose) {
   test::EventLoopHookGuard hookGuard;
 
@@ -2510,6 +2521,7 @@ TEST(SingleHttpServer, EpollRdhupWithoutInTriggersClose) {
   ASSERT_TRUE(ShutdownWrite(clientFd));
 
   // Inject EPOLLRDHUP WITHOUT EPOLLIN. The server should still drive the read path and close.
+  PlayEpollWaitActionsOnlyOn(localTs);
   test::PushEpollWaitAction(test::WaitReturn(1, {test::MakeEvent(serverFd, EPOLLRDHUP)}));
 
   ASSERT_TRUE(WaitForPeerClosedNonBlocking(clientFd, 1s));
@@ -2529,6 +2541,7 @@ TEST(SingleHttpServer, EpollHupWithoutInTriggersClose) {
   ASSERT_TRUE(ShutdownWrite(clientFd));
 
   // Inject EPOLLHUP WITHOUT EPOLLIN.
+  PlayEpollWaitActionsOnlyOn(localTs);
   test::PushEpollWaitAction(test::WaitReturn(1, {test::MakeEvent(serverFd, EPOLLHUP)}));
 
   ASSERT_TRUE(WaitForPeerClosedNonBlocking(clientFd, 1s));
@@ -2547,6 +2560,7 @@ TEST(SingleHttpServer, EpollErrWithoutInTriggersCloseOnReadError) {
 
   // Force the next server-side read to fail fatally, then inject EPOLLERR WITHOUT EPOLLIN.
   test::SetReadActions(serverFd, {{-1, error::kConnectionReset}});
+  PlayEpollWaitActionsOnlyOn(localTs);
   test::PushEpollWaitAction(test::WaitReturn(1, {test::MakeEvent(serverFd, EPOLLERR)}));
 
   ASSERT_TRUE(WaitForPeerClosedNonBlocking(clientFd, 1s));

@@ -60,6 +60,7 @@
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/reset-before-each-test.hpp"
 #include "aeronet/response-body-sink.hpp"
 #include "aeronet/retry-config.hpp"
 #include "aeronet/router.hpp"
@@ -324,6 +325,7 @@ test::TestServer CreateTestServer() {
 
 // NOLINTNEXTLINE(bugprone-throwing-static-initialization)
 test::TestServer ts = CreateTestServer();
+const test::ResetBeforeEachTest resetTs(ts);
 auto port = ts.port();
 
 // Spins up a plain-HTTP aeronet server on an ephemeral port with a handful of routes.
@@ -3778,6 +3780,22 @@ TEST(HttpClientRawServerTest, BytesAfterTheResponseEndAreNotTakenForTheNextRespo
       }
     }
   }
+}
+
+// "localhost" may resolve to ::1 first, which refuses the connect: 127.0.0.1 is tried at once, without the 2 s during
+// which Windows retries a refused connect by default.
+TEST(HttpClientRawServerTest, LocalhostReachesAnIpv4ServerAtOnce) {
+  test::RawServer server([](NativeHandle fd, int /*connIndex*/) {
+    test::RecvHead(fd);
+    test::sendAll(fd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+  });
+  HttpClient client;
+  const auto start = std::chrono::steady_clock::now();
+  const HttpClientResult result = client.get("http://localhost:" + std::to_string(server.port()) + "/");
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  ASSERT_TRUE(result) << ErrcToStr(result.error());
+  EXPECT_EQ(result->bodyInMemory(), "ok");
+  EXPECT_LT(elapsed, std::chrono::milliseconds{1500});
 }
 
 // RFC 9112 section 9.6: with keep-alive disabled, every HTTP/1.1 request carries 'Connection: close' (so that the

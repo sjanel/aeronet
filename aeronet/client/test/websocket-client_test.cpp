@@ -30,6 +30,7 @@
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/raw-bytes.hpp"
+#include "aeronet/reset-before-each-test.hpp"
 #include "aeronet/router.hpp"
 #include "aeronet/test_server_fixture.hpp"
 #include "aeronet/test_util.hpp"
@@ -106,6 +107,7 @@ constexpr std::chrono::microseconds kMaxEarlyWakeup{0};
 #endif
 
 test::TestServer ts;
+const test::ResetBeforeEachTest resetTs(ts);
 
 std::string_view AsText(std::span<const std::byte> payload) {
   return {reinterpret_cast<const char*>(payload.data()), payload.size()};

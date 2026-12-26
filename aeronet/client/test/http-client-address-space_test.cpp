@@ -28,6 +28,7 @@
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/http-status-code.hpp"
+#include "aeronet/reset-before-each-test.hpp"
 #include "aeronet/retry-config.hpp"
 #include "aeronet/test_server_fixture.hpp"
 
@@ -56,6 +57,7 @@ test::TestServer MakeServer() {
 
 // NOLINTNEXTLINE(bugprone-throwing-static-initialization)
 test::TestServer gServer = MakeServer();
+const test::ResetBeforeEachTest resetServer(gServer);
 
 // The URL of 'path' on the test server, through 'host'.
 std::string Url(std::string_view host, std::string_view path) {

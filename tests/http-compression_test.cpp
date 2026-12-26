@@ -27,6 +27,7 @@
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/reset-before-each-test.hpp"
 #include "aeronet/static-file-handler.hpp"
 #include "aeronet/temp-file.hpp"
 #include "aeronet/test_server_fixture.hpp"
@@ -52,6 +53,7 @@ constexpr bool LooksLikeZlib(std::string_view body) {
 }
 
 test::TestServer ts;
+const test::ResetBeforeEachTest resetTs(ts);
 
 }  // namespace
 

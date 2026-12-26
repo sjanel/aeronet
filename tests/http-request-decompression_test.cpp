@@ -33,6 +33,7 @@
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/reset-before-each-test.hpp"
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 #include "aeronet/request-task.hpp"
 #endif
@@ -114,6 +115,7 @@ ClientRawResponse RawPost(uint16_t port, std::string_view target,
 }
 
 test::TestServer ts;
+const test::ResetBeforeEachTest resetTs(ts);
 
 }  // namespace
 

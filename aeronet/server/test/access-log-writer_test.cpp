@@ -21,6 +21,7 @@
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-version.hpp"
 #include "aeronet/request-metrics.hpp"
+#include "aeronet/temp-file.hpp"
 
 namespace aeronet {
 namespace {
@@ -42,10 +43,6 @@ RequestMetrics MakeSampleMetrics() {
 
 class AccessLogWriterTest : public ::testing::Test {
  protected:
-  void SetUp() override { _tmpFile = std::filesystem::temp_directory_path() / "access-log-test.log"; }
-
-  void TearDown() override { std::filesystem::remove(_tmpFile); }
-
   std::string readLogFile() {
     std::ifstream ifs(_tmpFile);
     std::stringstream ss;
@@ -53,7 +50,8 @@ class AccessLogWriterTest : public ::testing::Test {
     return ss.str();
   }
 
-  std::filesystem::path _tmpFile;
+  test::ScopedTempDir _tmpDir;
+  std::filesystem::path _tmpFile{_tmpDir.dirPath() / "access-log-test.log"};
 };
 
 TEST_F(AccessLogWriterTest, SinkNoneProducesNoOutput) {

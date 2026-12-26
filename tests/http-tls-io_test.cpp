@@ -47,6 +47,7 @@
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/http-status-code.hpp"
+#include "aeronet/reset-before-each-test.hpp"
 #include "aeronet/static-file-config.hpp"
 #include "aeronet/static-file-handler.hpp"
 #include "aeronet/sys-test-support.hpp"
@@ -71,6 +72,7 @@ namespace {
 
 // NOLINTNEXTLINE(bugprone-throwing-static-initialization)
 test::TlsTestServer ts({"http/1.1"}, [](HttpServerConfig& cfg) { cfg.withTlsKtlsMode(TLSConfig::KtlsMode::Disabled); });
+const test::ResetBeforeEachTest resetTs(ts.server);
 const auto port = ts.port();
 
 }  // namespace
@@ -697,6 +699,7 @@ TEST(HttpTlsBasic, ResponseToDepartedClientDoesNotRaiseSigpipe) {
 namespace {
 
 test::TlsHttp2TestServer tsH2;
+const test::ResetBeforeEachTest resetTsH2(tsH2.server);
 
 const auto portH2 = tsH2.port();
 
@@ -843,6 +846,7 @@ TEST(HttpLargeFile, ServeLargeFileTls) {
 
 #if defined(BIO_CTRL_GET_KTLS_SEND) && !defined(OPENSSL_NO_KTLS)
 TEST(HttpTlsKtlsMode, EnabledModeTracksStats) {
+  const auto oldStats = ts.stats();
   ts.server.postConfigUpdate([](HttpServerConfig& cfg) { cfg.withTlsKtlsMode(TLSConfig::KtlsMode::Enabled); });
   ts.setDefault([](const HttpRequestView& req) { return req.makeResponse("ktls"); });
 
@@ -853,9 +857,10 @@ TEST(HttpTlsKtlsMode, EnabledModeTracksStats) {
   ASSERT_TRUE(raw.starts_with("HTTP/1.1 200"));
 
   const auto stats = ts.stats();
-  ASSERT_GE(stats.totalRequestsServed, 1U);
-  EXPECT_GE(stats.ktlsSendEnabledConnections + stats.ktlsSendEnableFallbacks, 1U);
-  EXPECT_EQ(stats.ktlsSendForcedShutdowns, 0U);
+  ASSERT_GT(stats.totalRequestsServed, oldStats.totalRequestsServed);
+  EXPECT_GT(stats.ktlsSendEnabledConnections + stats.ktlsSendEnableFallbacks,
+            oldStats.ktlsSendEnabledConnections + oldStats.ktlsSendEnableFallbacks);
+  EXPECT_EQ(stats.ktlsSendForcedShutdowns, oldStats.ktlsSendForcedShutdowns);
 }
 
 // Integration-style coverage across kTLS modes using real TLS connections.
@@ -879,6 +884,7 @@ TEST(HttpTlsKtlsMode, DisabledModeDoesNotAttemptKtls) {
 
 // Opportunistic — expect either enabled or fallback, but never forced shutdowns.
 TEST(HttpTlsKtlsMode, OpportunisticModeEnabledOrFallbackNoForcedClose) {
+  const auto oldStats = ts.stats();
   ts.server.postConfigUpdate([](HttpServerConfig& cfg) { cfg.withTlsKtlsMode(TLSConfig::KtlsMode::Opportunistic); });
   ts.setDefault([](const HttpRequestView& req) { return req.makeResponse(); });
 
@@ -891,12 +897,14 @@ TEST(HttpTlsKtlsMode, OpportunisticModeEnabledOrFallbackNoForcedClose) {
   ASSERT_TRUE(raw.starts_with("HTTP/1.1 200"));
 
   const auto stats = ts.stats();
-  EXPECT_GE(stats.ktlsSendEnabledConnections + stats.ktlsSendEnableFallbacks, 1U);
-  EXPECT_EQ(stats.ktlsSendForcedShutdowns, 0U);
+  EXPECT_GT(stats.ktlsSendEnabledConnections + stats.ktlsSendEnableFallbacks,
+            oldStats.ktlsSendEnabledConnections + oldStats.ktlsSendEnableFallbacks);
+  EXPECT_EQ(stats.ktlsSendForcedShutdowns, oldStats.ktlsSendForcedShutdowns);
 }
 
 // Enabled: similar to Opportunistic for warnings on fallback — ensure no forced shutdowns.
 TEST(HttpTlsKtlsMode, EnabledModeEnabledOrFallbackNoForcedClose) {
+  const auto oldStats = ts.stats();
   ts.server.postConfigUpdate([](HttpServerConfig& cfg) { cfg.withTlsKtlsMode(TLSConfig::KtlsMode::Enabled); });
   ts.setDefault([](const HttpRequestView& req) { return req.makeResponse(); });
 
@@ -909,12 +917,14 @@ TEST(HttpTlsKtlsMode, EnabledModeEnabledOrFallbackNoForcedClose) {
   ASSERT_TRUE(raw.starts_with("HTTP/1.1 200"));
 
   const auto stats = ts.stats();
-  EXPECT_GE(stats.ktlsSendEnabledConnections + stats.ktlsSendEnableFallbacks, 1U);
-  EXPECT_EQ(stats.ktlsSendForcedShutdowns, 0U);
+  EXPECT_GT(stats.ktlsSendEnabledConnections + stats.ktlsSendEnableFallbacks,
+            oldStats.ktlsSendEnabledConnections + oldStats.ktlsSendEnableFallbacks);
+  EXPECT_EQ(stats.ktlsSendForcedShutdowns, oldStats.ktlsSendForcedShutdowns);
 }
 
 // Forced: treat failure as fatal — expect either enabled OR forced shutdown recorded.
 TEST(HttpTlsKtlsMode, ForcedModeEnabledOrForcedShutdown) {
+  const auto oldStats = ts.stats();
   ts.server.postConfigUpdate([](HttpServerConfig& cfg) { cfg.withTlsKtlsMode(TLSConfig::KtlsMode::Required); });
   ts.setDefault([](const HttpRequestView& req) { return req.makeResponse(); });
 
@@ -925,7 +935,8 @@ TEST(HttpTlsKtlsMode, ForcedModeEnabledOrForcedShutdown) {
   [[maybe_unused]] auto raw = client.get("/forced", {});
 
   const auto stats = ts.stats();
-  EXPECT_GE(stats.ktlsSendEnabledConnections + stats.ktlsSendForcedShutdowns, 1U);
+  EXPECT_GT(stats.ktlsSendEnabledConnections + stats.ktlsSendForcedShutdowns,
+            oldStats.ktlsSendEnabledConnections + oldStats.ktlsSendForcedShutdowns);
 }
 
 // Test file serving over TLS with kTLS explicitly disabled.

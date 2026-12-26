@@ -24,6 +24,7 @@
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-status-code.hpp"
+#include "aeronet/reset-before-each-test.hpp"
 #include "aeronet/sys-test-support.hpp"
 #include "aeronet/test_server_fixture.hpp"
 #include "aeronet/web-client-config.hpp"
@@ -120,8 +121,10 @@ test::TestServer MakeQueue() {
 
 // NOLINTNEXTLINE(bugprone-throwing-static-initialization)
 test::TestServer gServer = MakeServer();
+const test::ResetBeforeEachTest resetServer(gServer);
 // NOLINTNEXTLINE(bugprone-throwing-static-initialization)
 test::TestServer gQueue = MakeQueue();
+const test::ResetBeforeEachTest resetQueue(gQueue);
 
 std::string StoreUrl(std::string_view path) { return test::ServerUrl(gServer) + std::string(path); }
 

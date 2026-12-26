@@ -107,6 +107,9 @@ All notable changes to aeronet are documented in this file.
 - **A long path segment can no longer crash or block the server through a route constraint**: `std::regex`, used for the groups, alternations and anchors, overflowed the stack (from about 300 characters with the 128 KiB stacks of musl), and several repetitions of the same characters (`[a-z]+[a-z0-9]*[a-z]+`) blocked an event loop for seconds. Constraints with back-references now only match values of at most 128 bytes with libstdc++. See [Path patterns](guides/routing.md#path-patterns).
 - **Route constraints match the same values as `std::regex`**: lazy quantifiers (`\d+?`), escapes (`\t`, `\x41`, `\b`), and `\D`, `\W`, `\S` or `[:alpha:]` in a character class were taken for literal characters, `\s` missed `\f` and `\v`, and an invalid range (`[z-a]`) or quantifier (`a{3,2}`) was accepted instead of throwing `std::regex_error`. See [Path patterns](guides/routing.md#path-patterns).
 - **`Router::allowedMethods()` returns no method for the trailing slash variant that the `Redirect` policy redirects** for a route with parameters too, as for the others: a `TRACE` request to it was answered with the methods of the other variant in its `Allow` header.
+- **`DogStatsD` always throws `std::invalid_argument` for an unusable socket path** (a directory, a permission denied...): it was taken for a missing agent, and retried, when its error was the first message logged by the process.
+- **A server that cannot bind its port always throws the error of `bind()`** (`Address already in use`...): it was replaced by an unrelated one (`Inappropriate ioctl for device`) when it was the first message logged by the process.
+- **On Windows, the HTTP and WebSocket clients no longer take 2 s to connect to `localhost`** when the server only listens on IPv4, nor to fail when nothing listens on a loopback address (Windows 10 version 1709 or later).
 
 Found by the new fuzz tests, and by a review of their fixes.
 

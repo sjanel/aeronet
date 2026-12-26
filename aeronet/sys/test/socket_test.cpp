@@ -20,6 +20,19 @@
 
 namespace aeronet {
 
+// First test of the file: the first message logged by a process initializes the logger, which changes errno.
+TEST(Socket, BindAndListenThrowsTheErrorOfBindWhenItIsTheFirstLoggedMessage) {
+  Socket sock(Socket::Type::Stream);
+  uint16_t port = 0;
+  test::PushBindAction({-1, EADDRINUSE});
+  try {
+    sock.bindAndListen(false, port);
+    FAIL() << "bindAndListen() should have thrown";
+  } catch (const std::system_error& ex) {
+    EXPECT_EQ(ex.code().value(), EADDRINUSE) << ex.what();
+  }
+}
+
 TEST(Socket, NominalExplicitClose) {
   Socket sock(Socket::Type::Stream);
   EXPECT_TRUE(sock);

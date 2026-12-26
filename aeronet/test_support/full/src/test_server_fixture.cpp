@@ -179,6 +179,12 @@ void TestServer::postRouterUpdate(std::function<void(Router&)> updater) {
   }
 }
 
+void TestServer::waitForReceivedInput() {
+  // The first update may be applied right before the poll that reports the bytes, the second one is applied after it.
+  postRouterUpdate([](Router&) {});
+  postRouterUpdate([](Router&) {});
+}
+
 RouterUpdateProxy TestServer::resetRouterAndGet(std::function<void(Router&)> initializer) {
   resetRouter(std::move(initializer));
   return router();
@@ -191,6 +197,32 @@ void TestServer::resetRouter(std::function<void(Router&)> initializer) {
       init(router);
     }
   });
+}
+
+TestServer::Snapshot TestServer::snapshot() {
+  Snapshot state;
+  // Read by the event loop, once it applied the updates posted before.
+  postConfigUpdate([&state](HttpServerConfig& cfg) { state.config = cfg; });
+  postRouterUpdate([&state](Router& router) { state.router = router; });
+  return state;
+}
+
+void TestServer::restore(const Snapshot& state) {
+  if (!server.isRunning()) {
+    restart();
+  }
+  postConfigUpdate([this, config = state.config](HttpServerConfig& cfg) {
+    cfg = config;
+    // From the event loop, which applies them at once: each of these calls would otherwise wait for it.
+    server.setParserErrorCallback({});
+    server.setMetricsCallback({});
+#ifdef AERONET_ENABLE_OPENSSL
+    server.setTlsHandshakeCallback({});
+#endif
+    server.setExpectationHandler({});
+    server.setMiddlewareMetricsCallback({});
+  });
+  postRouterUpdate([saved = state.router](Router& router) { router = saved; });
 }
 
 void LogScopedConfigUpdateDestructorError() {

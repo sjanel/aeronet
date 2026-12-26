@@ -222,7 +222,13 @@ jobs:
 
       - name: Run unit tests
         run: |
-          ctest --test-dir build --repeat until-fail:3 --output-on-failure --timeout 60 -j
+          ctest --test-dir build --repeat until-fail:3 --output-on-failure --timeout 60 -j \
+            --output-junit junit.xml --test-output-size-passed 1048576
+
+      # On this leg only: the durations of the others measure their sanitizer, or the system calls of Windows and macOS.
+      - name: Check test durations
+        if: matrix.build == 'Debug'
+        run: python3 scripts/check-test-durations.py build/junit.xml
 
       - name: Summary
         run: |

@@ -14,6 +14,7 @@
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-server-config.hpp"
+#include "aeronet/reset-before-each-test.hpp"
 #include "aeronet/router.hpp"
 #include "aeronet/single-http-server.hpp"
 #include "aeronet/socket-ops.hpp"
@@ -49,6 +50,7 @@ Transport ApplyTestFaultPolicy(Transport transport) {
 // --- Test fixture ---
 
 test::TestServer ts;
+const test::ResetBeforeEachTest resetTs(ts);
 
 class NetworkFaultTest : public ::testing::Test {
  protected:

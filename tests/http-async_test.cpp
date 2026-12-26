@@ -27,6 +27,7 @@
 #include "aeronet/native-handle.hpp"
 #include "aeronet/request-metrics.hpp"
 #include "aeronet/request-task.hpp"
+#include "aeronet/reset-before-each-test.hpp"
 #include "aeronet/single-http-server.hpp"
 #include "aeronet/socket-ops.hpp"
 #include "aeronet/test_server_fixture.hpp"
@@ -53,6 +54,7 @@ namespace aeronet {
 namespace {
 
 test::TestServer ts;
+const test::ResetBeforeEachTest resetTs(ts);
 
 bool WaitFor(const std::atomic_bool& flag, std::chrono::milliseconds timeout = 5000ms) {
   const auto deadline = std::chrono::steady_clock::now() + timeout;
@@ -1639,6 +1641,7 @@ TEST(HttpAsyncHandlers, CompletedZerocopySendDoesNotExposeDeferredWorkToTheKeepA
 
 namespace {
 test::TlsHttp2TestServer ts2;
+const test::ResetBeforeEachTest resetTs2(ts2.server);
 }  // namespace
 
 // The completion of the deferred work of a reset stream used to resume the coroutine of a later stream allocated at the

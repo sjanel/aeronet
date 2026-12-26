@@ -89,8 +89,7 @@ DogStatsD::DogStatsD(std::string_view socketPath, std::string_view ns) {
   // Some errors indicate a structural/problematic path (treat as fatal),
   // while others (ENOENT) mean the agent isn't present yet and should be
   // retried later.
-  if (connect() == -1) {
-    const int serr = LastSystemError();
+  if (const int serr = connect(); serr != 0) {
     // Treat these as configuration / syntax / structural errors and throw.
     if (serr == ENOTDIR || serr == EISDIR || serr == ELOOP || serr == EINVAL || serr == ENOTSOCK || serr == EACCES ||
         serr == EPERM) {
@@ -252,13 +251,15 @@ int DogStatsD::connect() noexcept {
   const std::string_view socketPath = this->socketPath();
 
   assert(_fd);
-  _retryConnectionCounter = static_cast<uint8_t>(-_fd.connect(socketPath));
-  if (_retryConnectionCounter == 1) {
-    log::error("DogStatsD: unable to connect to socket '{}'. Full error: {}", socketPath,
-               SystemErrorMessage(LastSystemError()));
+  if (_fd.connect(socketPath) == 0) {
+    _retryConnectionCounter = 0;
+    return 0;
   }
-
-  return -_retryConnectionCounter;
+  _retryConnectionCounter = 1;
+  // Read before logging, which may change it.
+  const int serr = LastSystemError();
+  log::error("DogStatsD: unable to connect to socket '{}'. Full error: {}", socketPath, SystemErrorMessage(serr));
+  return serr;
 }
 
 }  // namespace aeronet

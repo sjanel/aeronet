@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -1184,7 +1185,12 @@ TEST(MultiHttpServer, ExplicitPortWithNoReusePortShouldCheckPortAvailability) {
   // Now, attempt to create another MultiHttpServer on the same port without reusePort
   // -> it should throw due to port being in use by firstServer
   cfg.withNbThreads(2U);
-  EXPECT_THROW(MultiHttpServer{cfg}, std::system_error);
+  try {
+    MultiHttpServer secondServer(cfg);
+    FAIL() << "the port is already in use";
+  } catch (const std::system_error& ex) {
+    EXPECT_EQ(ex.code().value(), EADDRINUSE) << ex.what();
+  }
 
   firstServer.stop();
 }

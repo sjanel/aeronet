@@ -22,6 +22,7 @@
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/middleware.hpp"
 #include "aeronet/native-handle.hpp"
+#include "aeronet/reset-before-each-test.hpp"
 #include "aeronet/router-config.hpp"
 #include "aeronet/router.hpp"
 #include "aeronet/single-http-server.hpp"
@@ -48,6 +49,7 @@ using namespace aeronet;
 namespace {
 
 test::TestServer ts;
+const test::ResetBeforeEachTest resetTs(ts);
 
 }  // namespace
 

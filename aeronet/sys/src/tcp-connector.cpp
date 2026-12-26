@@ -2,6 +2,8 @@
 
 #ifdef AERONET_WINDOWS
 #include <ws2tcpip.h>
+// After ws2tcpip.h, which defines the types it uses
+#include <mstcpip.h>
 #else
 #include <netdb.h>
 #include <sys/socket.h>
@@ -30,6 +32,41 @@
 namespace aeronet {
 
 namespace {
+
+#ifdef AERONET_WINDOWS
+// Whether Windows is 10 version 1709 (build 16299) or later. The version helpers of the SDK depend on the manifest of
+// the application, unlike RtlGetVersion().
+bool IsWindows10Version1709OrLater() noexcept {
+  using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+  const HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+  const auto rtlGetVersion =
+      ntdll == nullptr ? nullptr : reinterpret_cast<RtlGetVersionFn>(::GetProcAddress(ntdll, "RtlGetVersion"));
+  OSVERSIONINFOW version{};
+  version.dwOSVersionInfoSize = sizeof(version);
+  return rtlGetVersion != nullptr && rtlGetVersion(&version) == 0 &&
+         (version.dwMajorVersion > 10 || (version.dwMajorVersion == 10 && version.dwBuildNumber >= 16299));
+}
+
+// Makes a refused connect of 'fd' fail at once: by default, Windows retries it for about 2 s, even on a loopback
+// address, before the fallback from the ::1 of "localhost" to 127.0.0.1.
+void DisableConnectRetries(NativeHandle fd) noexcept {
+  // Earlier versions would retry for about 2 minutes instead.
+  static const bool kIsSupported = IsWindows10Version1709OrLater();
+  if (!kIsSupported) {
+    return;
+  }
+  TCP_INITIAL_RTO_PARAMETERS params{};
+  params.Rtt = TCP_INITIAL_RTO_DEFAULT_RTT;
+  params.MaxSynRetransmissions = TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS;
+  DWORD nbBytesReturned = 0;
+  if (::WSAIoctl(fd, SIO_TCP_INITIAL_RTO, &params, sizeof(params), nullptr, 0, &nbBytesReturned, nullptr, nullptr) !=
+      0) {
+    const int err = LastSystemError();
+    log::warn("ConnectTCP: unable to disable the connect retries of socket # {}: err={}, msg={}", fd, err,
+              SystemErrorMessage(err));
+  }
+}
+#endif
 
 // Outcome of waiting for a single non-blocking connect() to resolve.
 enum class ConnectWait : uint8_t { Connected, Failed, TimedOut };
@@ -125,6 +162,9 @@ ConnectResult StartConnectTCP(const addrinfo*& pAddress, AddressSpace minAddress
     }
 
 #ifdef AERONET_WINDOWS
+    if (connectResult.addressSpace == AddressSpace::Loopback) {
+      DisableConnectRetries(connectResult.cnx.fd());
+    }
     if (::connect(connectResult.cnx.fd(), address.ai_addr, static_cast<int>(address.ai_addrlen)) == 0) {
 #else
     if (::connect(connectResult.cnx.fd(), address.ai_addr, address.ai_addrlen) == 0) {

@@ -50,6 +50,10 @@ class TestServer {
 
   void postRouterUpdate(std::function<void(Router&)> updater);
 
+  // Waits until the event loop has read and processed the bytes that its connections had received before the call: what
+  // is sent next is then received by another read. Much shorter than a sleep, which Windows rounds up to 15 ms.
+  void waitForReceivedInput();
+
   RouterUpdateProxy router() { return server.router(); }
 
   RouterUpdateProxy resetRouterAndGet(std::function<void(Router&)> initializer = {});
@@ -62,6 +66,18 @@ class TestServer {
   void restart();
 
   void resetRouter(std::function<void(Router&)> initializer = {});
+
+  // Configuration and router (its routes, middleware and own configuration) of the server.
+  struct Snapshot {
+    HttpServerConfig config;
+    Router router;
+  };
+
+  [[nodiscard]] Snapshot snapshot();
+
+  // Brings the server back to 'state', without any callback, restarting it if it was stopped. Its statistics and its
+  // open connections are kept.
+  void restore(const Snapshot& state);
 
   SingleHttpServer server;
 };

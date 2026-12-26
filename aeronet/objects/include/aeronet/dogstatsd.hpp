@@ -93,6 +93,7 @@ class DogStatsD {
     return enabled() && (_retryConnectionCounter == 0 || tryReconnect());
   }
 
+  // Returns 0, or the system error of the failed attempt.
   [[nodiscard]] int connect() noexcept;
 
   // The socket path, the namespace, then the buffered metrics (newline separated).

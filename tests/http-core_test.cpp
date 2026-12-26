@@ -61,6 +61,7 @@
 #include "aeronet/rate-limit.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/request-metrics.hpp"
+#include "aeronet/reset-before-each-test.hpp"
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 #include "aeronet/request-task.hpp"
 #endif
@@ -162,6 +163,7 @@ TEST(CompileTimeTraits, Features) {
 
 namespace {
 test::TestServer ts;
+const test::ResetBeforeEachTest resetTs(ts);
 const auto port = ts.port();
 
 using HeaderReadTimeoutScope = test::ScopedConfigUpdate<std::chrono::milliseconds>;
@@ -6507,10 +6509,7 @@ TEST(HttpRangeStatic, RangeBeyond4GiBIsSentFromTheRightOffset) {
   static constexpr std::uint64_t kMarkerOffset = (4ULL << 30U) + 10U;
   test::ScopedTempDir tmpDir;
   const auto filePath = tmpDir.dirPath() / "sparse.bin";
-  {
-    std::ofstream ofs(filePath, std::ios::binary);
-  }
-  std::filesystem::resize_file(filePath, kFileSize);
+  test::CreateSparseFile(filePath, kFileSize);
   {
     std::fstream ofs(filePath, std::ios::binary | std::ios::in | std::ios::out);
     ofs.seekp(static_cast<std::streamoff>(kMarkerOffset));

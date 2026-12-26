@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
-#include <thread>
 
 #include "aeronet/char-hexadecimal-converter.hpp"
 #include "aeronet/chrono-lite.hpp"
@@ -15,6 +14,7 @@
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/native-handle.hpp"
+#include "aeronet/reset-before-each-test.hpp"
 #include "aeronet/socket-ops.hpp"
 #include "aeronet/test_server_fixture.hpp"
 #include "aeronet/test_util.hpp"
@@ -27,6 +27,7 @@ namespace {
 
 // Shared server used by most tests. A short poll interval keeps NeedMore round-trips fast.
 test::TestServer ts;
+const test::ResetBeforeEachTest resetTs(ts);
 const auto port = ts.port();
 
 // Echo the request body back in the response.
@@ -34,24 +35,23 @@ void InstallEchoHandler() {
   ts.router().setDefault([](const HttpRequestView& req) { return req.makeResponse(req.body()); });
 }
 
-// Sends an HTTP request with a fixed-length body split into two TCP writes.
+// Sends to the shared server a request whose body is split into two parts, received by different reads.
 // Returns the raw response string.
-std::string SendSplit(uint16_t targetPort, std::string_view head, std::string_view firstChunk,
-                      std::string_view restChunk, std::chrono::milliseconds delayBetween = 15ms) {
-  test::ClientConnection conn(targetPort);
+std::string SendSplit(std::string_view head, std::string_view firstChunk, std::string_view restChunk) {
+  test::ClientConnection conn(port);
   NativeHandle fd = conn.fd();
+  EXPECT_TRUE(SetTcpNoDelay(fd));  // the first part does not wait for the acknowledgement of the head
   test::sendAll(fd, head);
   test::sendAll(fd, firstChunk);
-  std::this_thread::sleep_for(delayBetween);
+  ts.waitForReceivedInput();
   test::sendAll(fd, restChunk);
   return test::recvUntilClosed(fd);
 }
 
-// Sends head, then body in parts of at most partSize bytes, each in its own write, pausing between them so that the
-// server reads them separately. Returns the raw response string.
-std::string SendInParts(uint16_t targetPort, std::string_view head, std::string_view body, std::size_t partSize,
-                        std::chrono::microseconds delayBetween = 2ms) {
-  test::ClientConnection conn(targetPort);
+// Sends head to the shared server, then body in parts of at most partSize bytes, each received by its own read.
+// Returns the raw response string.
+std::string SendInParts(std::string_view head, std::string_view body, std::size_t partSize) {
+  test::ClientConnection conn(port);
   NativeHandle fd = conn.fd();
   EXPECT_TRUE(SetTcpNoDelay(fd));  // the parts are not coalesced while the previous one is not acknowledged
   test::sendAll(fd, head);
@@ -59,7 +59,7 @@ std::string SendInParts(uint16_t targetPort, std::string_view head, std::string_
     const std::size_t partLen = std::min(partSize, body.size());
     test::sendAll(fd, body.substr(0, partLen));
     body.remove_prefix(partLen);
-    std::this_thread::sleep_for(delayBetween);
+    ts.waitForReceivedInput();
   }
   return test::recvUntilClosed(fd);
 }
@@ -132,7 +132,7 @@ TEST(HttpParserRequestHead, BareLfInTheRestOfAHeadReceivedInSeveralReadsIsReject
     test::ClientConnection conn(port);
     ASSERT_TRUE(SetTcpNoDelay(conn.fd()));
     test::sendAll(conn.fd(), "GET / HTTP/1.1\r\nHo");
-    std::this_thread::sleep_for(15ms);
+    ts.waitForReceivedInput();
     test::sendAll(conn.fd(), rest);
     const std::string resp = test::recvUntilClosed(conn.fd(), 2s);
     ASSERT_TRUE(resp.starts_with("HTTP/1.1 400")) << resp;
@@ -152,14 +152,14 @@ TEST(HttpParserRequestHead, CrLfSplitBetweenReadsIsNotABareLf) {
            Split{"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r", "\n"},
        }) {
     SCOPED_TRACE(first);
-    const std::string resp = SendSplit(port, first, "", rest);
+    const std::string resp = SendSplit(first, "", rest);
     ASSERT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
   }
 }
 
 TEST(HttpParserRequestHead, WaitsWhenHeaderCRIsLastBufferedByte) {
   InstallEchoHandler();
-  const std::string resp = SendSplit(port, "GET / HTTP/1.1\r\nHost: x\r", {}, "\nConnection: close\r\n\r\n");
+  const std::string resp = SendSplit("GET / HTTP/1.1\r\nHost: x\r", {}, "\nConnection: close\r\n\r\n");
   ASSERT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
 }
 
@@ -198,7 +198,7 @@ TEST(HttpParserFixedLength, FullBodyInOneShot) {
 TEST(HttpParserFixedLength, NeedMore_PartialBodyThenRest) {
   InstallEchoHandler();
   std::string head = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\nConnection: close\r\n\r\n";
-  std::string resp = SendSplit(port, head, "Hello", "World");
+  std::string resp = SendSplit(head, "Hello", "World");
   ASSERT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
   ASSERT_TRUE(resp.contains("HelloWorld")) << resp;
 }
@@ -207,7 +207,7 @@ TEST(HttpParserFixedLength, NeedMore_PartialBodyThenRest) {
 TEST(HttpParserFixedLength, NeedMore_OneByteAtATime) {
   InstallEchoHandler();
   std::string head = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nConnection: close\r\n\r\n";
-  std::string resp = SendSplit(port, head, "A", "BCD");
+  std::string resp = SendSplit(head, "A", "BCD");
   ASSERT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
   ASSERT_TRUE(resp.contains("ABCD")) << resp;
 }
@@ -314,7 +314,7 @@ TEST(HttpParserChunked, NeedMore_NoChunkSizeCRLF) {
   InstallEchoHandler();
   std::string head = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
   // Send the chunk size "5" without its trailing CRLF.
-  std::string resp = SendSplit(port, head, "5", "\r\nHello\r\n0\r\n\r\n");
+  std::string resp = SendSplit(head, "5", "\r\nHello\r\n0\r\n\r\n");
   ASSERT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
   ASSERT_TRUE(resp.contains("Hello")) << resp;
 }
@@ -369,7 +369,7 @@ TEST(HttpParserChunked, BareLfInChunkedFramingReceivedInSeveralReadsIsRejected) 
            Split{"5\r\nhello\r\n0\r\nX-A: 1\r\nX-B", ": 2\n"},
        }) {
     SCOPED_TRACE(std::string(first).append(" | ").append(rest));
-    const std::string resp = SendSplit(port, std::string(kChunkedHead).append(first), "", rest);
+    const std::string resp = SendSplit(std::string(kChunkedHead).append(first), "", rest);
     ASSERT_TRUE(resp.starts_with("HTTP/1.1 400")) << resp;
   }
 }
@@ -389,7 +389,7 @@ TEST(HttpParserChunked, CrLfSplitBetweenReadsIsNotABareLf) {
            Split{"5\r\nhello\r\n0\r\nX-A: 1\r\n\r", "\n"},  // empty line ending the trailers
        }) {
     SCOPED_TRACE(first);
-    const std::string resp = SendSplit(port, std::string(kChunkedHead).append(first), "", rest);
+    const std::string resp = SendSplit(std::string(kChunkedHead).append(first), "", rest);
     ASSERT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
     EXPECT_TRUE(resp.contains("hello")) << resp;
   }
@@ -402,7 +402,7 @@ TEST(HttpParserChunked, NeedMore_PartialChunkData) {
   std::string head =
       "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
       "5\r\nHel";  // Only 3 of 5 data bytes
-  std::string resp = SendSplit(port, head, "", "lo\r\n0\r\n\r\n");
+  std::string resp = SendSplit(head, "", "lo\r\n0\r\n\r\n");
   ASSERT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
   ASSERT_TRUE(resp.contains("Hello")) << resp;
 }
@@ -414,7 +414,7 @@ TEST(HttpParserChunked, NeedMore_IncompleteTerminator) {
       "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
       "5\r\nHello\r\n"
       "0\r\n";  // Missing the final \r\n
-  std::string resp = SendSplit(port, head, "", "\r\n");
+  std::string resp = SendSplit(head, "", "\r\n");
   ASSERT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
 }
 
@@ -603,7 +603,7 @@ TEST(HttpParserChunkedTrailers, NeedMore_PartialTrailerLine) {
       "3\r\nfoo\r\n"
       "0\r\n"
       "X-Tag: hel";  // incomplete trailer value
-  std::string resp = SendSplit(port, head, "", "lo\r\n\r\n");
+  std::string resp = SendSplit(head, "", "lo\r\n\r\n");
   ASSERT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
   ASSERT_TRUE(resp.contains("hello")) << resp;
 }
@@ -752,7 +752,7 @@ TEST(HttpParserChunkedResume, BodyAndTrailersReceivedByteByByte) {
       "X-Sum: 42\r\n"
       "X-Note: n\r\n"
       "\r\n";
-  const std::string resp = SendInParts(port, kChunkedHead, kBody, 1);
+  const std::string resp = SendInParts(kChunkedHead, kBody, 1);
   ASSERT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
   EXPECT_TRUE(resp.ends_with("foobarbaz0123456789|42|n")) << resp;
 }
@@ -760,7 +760,7 @@ TEST(HttpParserChunkedResume, BodyAndTrailersReceivedByteByByte) {
 TEST(HttpParserChunkedResume, BodyWithoutTrailersReceivedByteByByte) {
   ts.resetConfig();
   InstallEchoHandler();
-  const std::string resp = SendInParts(port, kChunkedHead, "3\r\nfoo\r\n1;a=b\r\nX\r\n0\r\n\r\n", 1);
+  const std::string resp = SendInParts(kChunkedHead, "3\r\nfoo\r\n1;a=b\r\nX\r\n0\r\n\r\n", 1);
   ASSERT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
   EXPECT_TRUE(resp.ends_with("fooX")) << resp;
 }
@@ -789,7 +789,7 @@ TEST(HttpParserChunkedResume, LargeBodyReceivedChunkByChunk) {
   chunkedBody += "0\r\nX-End: done\r\n\r\n";
 
   // One chunk framing (size line, data and CRLF) per write, a little more than one per read.
-  const std::string resp = SendInParts(port, kChunkedHead, chunkedBody, (kChunkSize / 2) + 100, 100us);
+  const std::string resp = SendInParts(kChunkedHead, chunkedBody, (kChunkSize / 2) + 100);
   ASSERT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
   EXPECT_TRUE(resp.ends_with(Format("{}:{:x}:done", expectedBody.size(), Fnv1a(expectedBody)))) << resp;
 }
@@ -805,7 +805,7 @@ TEST(HttpParserChunkedResume, SingleLargeChunkReceivedInManyReads) {
     body[bodyPos] = static_cast<char>('a' + (bodyPos % 26));
   }
   const std::string chunked = Format("{:x}\r\n", body.size()) + body + "\r\n0\r\n\r\n";
-  const std::string resp = SendInParts(port, kChunkedHead, chunked, 8192, 50us);
+  const std::string resp = SendInParts(kChunkedHead, chunked, 8192);
   ASSERT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
   EXPECT_TRUE(resp.ends_with(Format("{}:{:x}", body.size(), Fnv1a(body)))) << resp;
 }
@@ -819,9 +819,9 @@ TEST(HttpParserChunkedResume, PipelinedRequestsAfterBodyReceivedInSeveralReads) 
   ASSERT_TRUE(SetTcpNoDelay(fd));
   test::sendAll(fd, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nA1" +
                         std::string("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nB2"));
-  std::this_thread::sleep_for(20ms);
+  ts.waitForReceivedInput();
   test::sendAll(fd, "B\r\n3\r\nB3");
-  std::this_thread::sleep_for(20ms);
+  ts.waitForReceivedInput();
   test::sendAll(fd, "B\r\n0\r\n\r\nPOST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 2\r\n\r\nC4");
   const std::string resp = test::recvUntilClosed(fd);
   EXPECT_EQ(test::countOccurrences(resp, "HTTP/1.1 200"), 3) << resp;
@@ -838,7 +838,7 @@ TEST(HttpParserChunkedResume, PipelinedRequestsAfterBodyReceivedInSeveralReads) 
 TEST(HttpParserChunkedLimits, UnterminatedChunkSizeLineIsBounded) {
   ts.resetConfig();
   InstallEchoHandler();
-  const std::string resp = SendInParts(port, kChunkedHead, "1;" + std::string(3UL * 3000U, 'a'), 3000);
+  const std::string resp = SendInParts(kChunkedHead, "1;" + std::string(3UL * 3000U, 'a'), 3000);
   ASSERT_TRUE(resp.starts_with("HTTP/1.1 400")) << resp;
   EXPECT_TRUE(resp.contains("Chunk size line too long")) << resp;
 }
@@ -877,7 +877,7 @@ TEST(HttpParserChunkedLimits, ChunkSizeLineBoundary) {
 
     for (const std::size_t partSize : {chunked.size(), std::size_t{50}, std::size_t{1}}) {
       SCOPED_TRACE(partSize);
-      const std::string resp = SendInParts(port, kChunkedHead, chunked, partSize, 1ms);
+      const std::string resp = SendInParts(kChunkedHead, chunked, partSize);
       if (accepted) {
         ASSERT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
         EXPECT_TRUE(resp.ends_with("Hello")) << resp;
@@ -893,7 +893,7 @@ TEST(HttpParserChunkedLimits, ChunkSizeLineBoundary) {
 TEST(HttpParserChunkedLimits, UnterminatedTrailerLineIsBounded) {
   ts.resetConfigAndPostUpdate([](HttpServerConfig& cfg) { cfg.withMaxHeaderBytes(128); });
   InstallEchoHandler();
-  const std::string resp = SendInParts(port, kChunkedHead, "3\r\nfoo\r\n0\r\nX-Big: " + std::string(300, 'V'), 100);
+  const std::string resp = SendInParts(kChunkedHead, "3\r\nfoo\r\n0\r\nX-Big: " + std::string(300, 'V'), 100);
   ASSERT_TRUE(resp.starts_with("HTTP/1.1 431")) << resp;
   ts.resetConfig();
 }
@@ -915,12 +915,11 @@ TEST(HttpParserChunkedLimits, ChunkExceedingTheBodyLimitIsRejectedBeforeItsData)
 TEST(HttpParserChunkedLimits, BodyLimitAppliesToChunksOfSeveralReads) {
   ts.resetConfigAndPostUpdate([](HttpServerConfig& cfg) { cfg.withMaxBodyBytes(10U); });
   InstallEchoHandler();
-  const std::string atLimit = SendInParts(port, kChunkedHead, "5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n", 6, 3ms);
+  const std::string atLimit = SendInParts(kChunkedHead, "5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n", 6);
   ASSERT_TRUE(atLimit.starts_with("HTTP/1.1 200")) << atLimit;
   EXPECT_TRUE(atLimit.ends_with("helloworld")) << atLimit;
 
-  const std::string overLimit =
-      SendInParts(port, kChunkedHead, "5\r\nhello\r\n5\r\nworld\r\n1\r\n!\r\n0\r\n\r\n", 6, 3ms);
+  const std::string overLimit = SendInParts(kChunkedHead, "5\r\nhello\r\n5\r\nworld\r\n1\r\n!\r\n0\r\n\r\n", 6);
   ASSERT_TRUE(overLimit.starts_with("HTTP/1.1 413")) << overLimit;
   ts.resetConfig();
 }
@@ -956,7 +955,7 @@ TEST(HttpParserChunkedLimits, ChunkFramingBoundary) {
     const std::string chunked = Format("{}a\r\n{}b\r\n0\r\n\r\n", firstLine, secondLine);
     for (const std::size_t partSize : {chunked.size(), std::size_t{50}, std::size_t{1}}) {
       SCOPED_TRACE(partSize);
-      const std::string resp = SendInParts(port, kChunkedHead, chunked, partSize, 1ms);
+      const std::string resp = SendInParts(kChunkedHead, chunked, partSize);
       if (secondLineSize <= kMaxSecondLineSize) {
         ASSERT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
         EXPECT_TRUE(resp.ends_with("ab")) << resp;
@@ -985,7 +984,7 @@ TEST(HttpParserChunkedLimits, OneBytePerChunkIsAccepted) {
   chunked += "0\r\n\r\n";
   for (const std::size_t partSize : {chunked.size(), std::size_t{1000}}) {
     SCOPED_TRACE(partSize);
-    const std::string resp = SendInParts(port, kChunkedHead, chunked, partSize, 1ms);
+    const std::string resp = SendInParts(kChunkedHead, chunked, partSize);
     ASSERT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
     EXPECT_TRUE(resp.ends_with(body));
   }
@@ -1073,9 +1072,9 @@ TEST(HttpParserAudit, ChunkedBodyDecodingDoesNotDependOnReads) {
     };
 
     for (std::size_t cut = 1; cut < body.size(); ++cut) {
-      compare(SendSplit(port, kChunkedHead, body.substr(0, cut), body.substr(cut), 3ms), "two parts", cut);
+      compare(SendSplit(kChunkedHead, body.substr(0, cut), body.substr(cut)), "two parts", cut);
     }
-    compare(SendInParts(port, kChunkedHead, body, 1, 1ms), "byte by byte", 0);
+    compare(SendInParts(kChunkedHead, body, 1), "byte by byte", 0);
   }
   EXPECT_EQ(nbMismatches, 0U);
 }
@@ -1094,12 +1093,12 @@ TEST(HttpParserAudit, TrailerSizeLimitDoesNotDependOnReads) {
     ASSERT_EQ(trailers.size(), trailersSize);
     const std::string chunked = "3\r\nfoo\r\n0\r\n" + trailers + "\r\n";
 
-    const int wholeStatus = StatusOf(SendInParts(port, kChunkedHead, chunked, chunked.size()));
+    const int wholeStatus = StatusOf(SendInParts(kChunkedHead, chunked, chunked.size()));
     // Everything but the last LF, then the last LF.
-    const int splitStatus = StatusOf(
-        SendSplit(port, kChunkedHead, chunked.substr(0, chunked.size() - 1), chunked.substr(chunked.size() - 1)));
+    const int splitStatus =
+        StatusOf(SendSplit(kChunkedHead, chunked.substr(0, chunked.size() - 1), chunked.substr(chunked.size() - 1)));
     EXPECT_EQ(splitStatus, wholeStatus);
-    const int byteByByteStatus = StatusOf(SendInParts(port, kChunkedHead, chunked, 1, 1ms));
+    const int byteByByteStatus = StatusOf(SendInParts(kChunkedHead, chunked, 1));
     EXPECT_EQ(byteByByteStatus, wholeStatus);
   }
   ts.resetConfig();
@@ -1133,11 +1132,11 @@ TEST(HttpParserAudit, HeadSizeLimitDoesNotDependOnReads) {
     const std::string head = std::string(kStart) + std::string(headSize - kStart.size() - 4, 'p') + "\r\n\r\n";
     ASSERT_EQ(head.size(), headSize);
 
-    const int wholeStatus = StatusOf(SendInParts(port, head, {}, 1));
+    const int wholeStatus = StatusOf(SendInParts(head, {}, 1));
     for (const std::size_t lastPartSize : {1U, 2U, 3U}) {
       SCOPED_TRACE(lastPartSize);
-      const int splitStatus = StatusOf(
-          SendSplit(port, {}, head.substr(0, head.size() - lastPartSize), head.substr(head.size() - lastPartSize)));
+      const int splitStatus =
+          StatusOf(SendSplit({}, head.substr(0, head.size() - lastPartSize), head.substr(head.size() - lastPartSize)));
       EXPECT_EQ(splitStatus, wholeStatus);
     }
   }

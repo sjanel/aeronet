@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -73,6 +74,10 @@ class ScopedTempFile {
 
 // Writes content to the file at path, creating it or rewriting it in place (same inode). Throws on failure.
 void WriteFile(const std::filesystem::path& path, std::string_view content);
+
+// Creates a file of 'size' zero bytes at path, sparse on every platform: only the ranges written later take disk space
+// and time. Throws on failure.
+void CreateSparseFile(const std::filesystem::path& path, std::uintmax_t size);
 
 // Replaces the file at path atomically, like certificate rotation tools do: writes content to a sibling temporary file
 // then renames it over path (the file at path then has a new inode). Throws on failure.

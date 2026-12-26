@@ -26,6 +26,12 @@
 
 namespace aeronet {
 
+// First test of the file: the first message logged by a process initializes the logger, which changes errno.
+TEST(DogStatsDTest, SocketInvalidThrowsWhenItsErrorIsTheFirstLoggedMessage) {
+  test::PushConnectAction({-1, EISDIR});
+  EXPECT_THROW(DogStatsD("/invalid/path/to/socket.sock", "svc"), std::invalid_argument);
+}
+
 TEST(DogStatsDTest, DefaultConstructorDisabled) {
   DogStatsD client;
   const MetricLabel labels[]{{"protocol", "h2"}};
