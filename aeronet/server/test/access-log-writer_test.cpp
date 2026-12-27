@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <filesystem>
@@ -18,6 +19,7 @@
 
 #include "aeronet/access-log-config.hpp"
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/format-lite.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-version.hpp"
 #include "aeronet/request-metrics.hpp"
@@ -181,6 +183,41 @@ TEST_F(AccessLogWriterTest, EmptyPathAndUserAgent) {
   auto content = readLogFile();
   ASSERT_FALSE(content.empty());
   EXPECT_TRUE(content.contains("GET / HTTP/1.1")) << content;
+}
+
+// A decoded path may hold line breaks and quotes: they can forge neither a line nor a field.
+TEST_F(AccessLogWriterTest, FieldsOfTheClientAreEscaped) {
+  RequestMetrics metrics = MakeSampleMetrics();
+  metrics.path = "/a\" 200 0\r\n10.0.0.1 - - [forged]";
+  metrics.clientIp = "1.2.3.4\"\\";
+  metrics.userAgent = R"(x","ip":"6.6.6.6)";
+
+  for (const auto format : {AccessLogConfig::Format::CLF, AccessLogConfig::Format::JSON}) {
+    SCOPED_TRACE(static_cast<int>(format));
+    AccessLogConfig config;
+    config.sink = AccessLogConfig::Sink::File;
+    config.format = format;
+    config.filePath = _tmpFile.string();
+    {
+      AccessLogWriter writer(config);
+      writer.log(metrics);
+    }
+
+    const std::string content = readLogFile();
+    std::filesystem::remove(_tmpFile);
+    EXPECT_EQ(std::ranges::count(content, '\n'), 1) << content;
+    static constexpr std::string_view kEscapedPath = R"(/a\" 200 0\r\n10.0.0.1 - - [forged])";
+    static constexpr std::string_view kEscapedUserAgent = R"(x\",\"ip\":\"6.6.6.6)";
+    if (format == AccessLogConfig::Format::CLF) {
+      EXPECT_TRUE(content.starts_with(R"(1.2.3.4\"\\ - - [)")) << content;
+      EXPECT_TRUE(content.contains(Format(R"("GET {} HTTP/1.1" 200 4096 "-" "{}")", kEscapedPath, kEscapedUserAgent)))
+          << content;
+    } else {
+      EXPECT_TRUE(content.contains(Format(R"("path":"{}","status":200)", kEscapedPath))) << content;
+      EXPECT_TRUE(content.ends_with(Format("\"ip\":\"1.2.3.4\\\"\\\\\",\"ua\":\"{}\"}}\n", kEscapedUserAgent)))
+          << content;
+    }
+  }
 }
 
 TEST_F(AccessLogWriterTest, FileSinkThrowsWhenOpenFails) {

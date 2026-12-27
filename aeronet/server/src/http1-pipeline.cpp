@@ -30,6 +30,7 @@
 #include "aeronet/https-redirect.hpp"
 #include "aeronet/internal/connection-maintenance.hpp"
 #include "aeronet/internal/server-context.hpp"
+#include "aeronet/log-escape.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/memory-utils-sv.hpp"
 #include "aeronet/native-handle.hpp"
@@ -874,7 +875,7 @@ bool Http1Pipeline::handleCustomExpectationToken(ConnectionIt cnxIt, std::string
         return false;
     }
   } catch (const std::exception& ex) {
-    log::error("Exception in ExpectationHandler: {}", ex.what());
+    log::error("Exception in ExpectationHandler: {}", LogEscaped(ex.what()));
     emitSimpleError(cnxIt, http::StatusCodeInternalServerError, {});
     return true;
   } catch (...) {

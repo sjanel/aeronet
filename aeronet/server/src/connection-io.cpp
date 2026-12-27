@@ -21,6 +21,7 @@
 #include "aeronet/internal/connection-storage.hpp"
 #include "aeronet/internal/reserve-exponential.hpp"
 #include "aeronet/internal/server-context.hpp"
+#include "aeronet/log-escape.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/memory-utils-sv.hpp"
 #include "aeronet/native-handle.hpp"
@@ -66,7 +67,7 @@ void NotifyWebSocketTransportClosing(IProtocolHandler& handler, NativeHandle fd)
   try {
     handler.onTransportClosing();
   } catch (const std::exception& ex) {
-    log::error("Exception in the WebSocket onClose callback of fd # {}: {}", fd, ex.what());
+    log::error("Exception in the WebSocket onClose callback of fd # {}: {}", fd, LogEscaped(ex.what()));
   } catch (...) {
     log::error("Unknown exception in the WebSocket onClose callback of fd # {}", fd);
   }
@@ -747,7 +748,7 @@ void ConnectionIo::deferOutput(NativeHandle fd, ConnectionState& state) {
 // ============================================================================
 
 void ConnectionIo::closeAfterException(NativeHandle fd, std::string_view error) noexcept {
-  log::error("Exception while serving fd # {}, closing its connection: {}", fd, error);
+  log::error("Exception while serving fd # {}, closing its connection: {}", fd, LogEscaped(error));
   _pOutputBatch = nullptr;
   try {
     closeFailedConnection(fd);

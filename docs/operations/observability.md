@@ -21,6 +21,20 @@ With `AERONET_ENABLE_SPDLOG`, the messages are written by the default logger of 
 
 The library logs failures with their context (connection, file, OpenSSL reason) at `error` or `warn`, lifecycle events at `info`, and per-request details at `debug` and below, which are compiled in but filtered by the level. Keep `info` or `warn` in production. Tests: [log_test.cpp](../../aeronet/tech/test/log_test.cpp) and [format-lite_test.cpp](../../aeronet/tech/test/format-lite_test.cpp) (each accepted format specification against `std::format`), benchmarks: [log_bench.cpp](../../benchmarks/internal/log_bench.cpp) and [format-lite_bench.cpp](../../benchmarks/internal/format-lite_bench.cpp).
 
+### Untrusted text
+
+`request.path()`, the path parameters and the query parameters are percent-decoded: with `%0A` in its URL, a client writes a line of its own in a log. Write such a text with `LogEscaped`, which escapes its control characters, `"` and `\` as in a JSON string (`\n`, `\u001b`, `\"`), without allocation, and only if the message is written:
+
+```cpp
+Router router;
+router.setDefault([](const HttpRequestView& request) {
+  log::warn("no handler for {}", LogEscaped(request.path()));
+  return HttpResponse(404);
+});
+```
+
+aeronet does so for what it logs of a request, and for the messages of the exceptions thrown by handlers, middleware and WebSocket callbacks, which may quote it. Bytes above `0x7F` (UTF-8 text) are written as is.
+
 ### Access log
 
 The access log writes one line per request, independently of the logger:
@@ -39,7 +53,7 @@ config.accessLog.format = AccessLogConfig::Format::JSON;
 | `useForwardedFor` | `false` | Log the first address of `X-Forwarded-For` instead of the peer address. |
 | `flushThresholdInBytes` | 8 KiB | Lines are buffered and written once this size is reached, at maintenance ticks, and at shutdown. |
 
-`useForwardedFor` is a trust-boundary setting, not a convenience: enable it only behind a proxy that replaces or sanitizes `X-Forwarded-For`, since clients can send any value. The access log can be changed at runtime with `postConfigUpdate()`; a file that cannot be opened rejects the update. Do not log request bodies, credentials, cookies, or tokens.
+`useForwardedFor` is a trust-boundary setting, not a convenience: enable it only behind a proxy that replaces or sanitizes `X-Forwarded-For`, since clients can send any value. The path (percent-decoded), the address and the user agent are escaped as [untrusted text](#untrusted-text): a request is always a single line. The access log can be changed at runtime with `postConfigUpdate()`; a file that cannot be opened rejects the update. Do not log request bodies, credentials, cookies, or tokens.
 
 ### Request metrics callback
 
@@ -52,7 +66,7 @@ server.setMetricsCallback([](const RequestMetrics& metrics) {
 });
 ```
 
-`reusedConnection` tells whether the connection served another request before this one. The views of the record are valid during the call only. Keep the callback short: it runs for every request. An exception that it throws closes the connection of the request.
+`reusedConnection` tells whether the connection served another request before this one. The views of the record are valid during the call only, and hold [untrusted text](#untrusted-text). Keep the callback short: it runs for every request. An exception that it throws closes the connection of the request.
 
 `status` is the status sent, here as in the access log, the `http.request` span and the HTTP/2 stream metrics: for a streamed response, the one of its head, set by the handler or changed by the response middleware. A response cut by the time its handler returns, the client being told that it is incomplete (see [Streaming responses](../guides/streaming-responses.md#errors)), is recorded as a `500` whatever its head: a handler throwing after the head, a body not matching its declared length, a failing compression, a write error, or an HTTP/2 stream reset over the pending-output limit.
 
@@ -277,6 +291,7 @@ Read [Health probes](health-probes.md), then use the [Kubernetes deployment guid
 - DogStatsD: [dogstatsd_test.cpp](../../aeronet/objects/test/dogstatsd_test.cpp).
 - Counter batching: [counter-accumulator_test.cpp](../../aeronet/objects/test/counter-accumulator_test.cpp), the `DogStatsDCounters*` tests of [opentelemetry-integration_test.cpp](../../aeronet/objects/test/opentelemetry-integration_test.cpp), `HttpServerTelemetry.DogStatsDMetricsSentAtMaintenanceTick` in [tests/http-core_test.cpp](../../tests/http-core_test.cpp) and `HttpClientE2ETest.TelemetryCountersSentAfterEachRequest` in [http-client-core_test.cpp](../../aeronet/client/test/http-client-core_test.cpp).
 - Access log: [access-log-writer_test.cpp](../../aeronet/server/test/access-log-writer_test.cpp).
+- Untrusted text: [log-escape_test.cpp](../../aeronet/tech/test/log-escape_test.cpp), and the logs of the failing handlers over HTTP/1.1 and HTTP/2 (`ProtocolParity.LogsEscapeTheInputOfTheClient`): [tests/http-protocol-parity_test.cpp](../../tests/http-protocol-parity_test.cpp).
 - `reusedConnection` of the request metrics (`HttpKeepAlive.MetricsReportReusedConnection`): [tests/http-core_test.cpp](../../tests/http-core_test.cpp).
 - The request metrics of the errors (`ErrorsAreRecordedInTheRequestMetrics`, `RejectedHeadsAreNotRecordedInTheRequestMetrics` and `BodyReadTimeoutIsRecordedWithItsRequest`): [http1-pipeline_test.cpp](../../aeronet/server/test/http1-pipeline_test.cpp); of a handler over its route timeout (`TimedOutHandlerIsCountedInTheRequestMetrics`): [tests/http-async_test.cpp](../../tests/http-async_test.cpp).
 - The request metrics of an accepted WebSocket upgrade (`WebSocketTest.AcceptedUpgradeIsRecordedInTheRequestMetrics`): [tests/websocket-integration_test.cpp](../../tests/websocket-integration_test.cpp).

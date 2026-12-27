@@ -110,6 +110,7 @@ Each internal micro-benchmark is its own executable named `aeronet-bench-interna
 | `file-response_bench` | HTTP server | HTTP/1.1 file responses on one connection, read with their head or sent with `sendfile()` (`inlineFileThresholdBytes`), with and without `TCP_NODELAY`. |
 | `router_bench` | HTTP server | Route matching. |
 | `rate-limit_bench` | HTTP server | Rate limiting stores. |
+| `access-log_bench` | HTTP server | A line of the access log in both formats, with and without characters to escape. |
 | `date-header-cache_bench` | HTTP server | `Date` header cache. |
 | `keep-alive-deadline-queue_bench` | HTTP server | Keep-alive deadline queue. |
 | `zerocopy_bench` | HTTP server | `MSG_ZEROCOPY` sends, including a response streamed to a slow reader. |

@@ -14,6 +14,7 @@
 #include <string_view>
 #include <type_traits>
 
+#include "aeronet/log-escape.hpp"
 #include "aeronet/raw-chars.hpp"
 
 namespace aeronet {
@@ -263,17 +264,25 @@ void FormatArg::formatTo(Out& out, std::string_view field) const {
         StdFormatTo(out, field, std::string_view(_value.string.pData, _value.string.size));
       }
       break;
-    default:
+    case Type::kLogEscaped: {
+      const std::string_view text(_value.string.pData, _value.string.size);
+      const std::size_t escapedSize = LogEscapedSize(text);
+      AppendWritten(out, escapedSize,
+                    [text, escapedSize](char* pOut) { return WriteLogEscaped(text, escapedSize, pOut); });
+      break;
+    }
+    default: {
       // kNone is never formatted: the check of the format string gives each replacement field an argument.
       assert(_type == Type::kPointer);
-      {
-        // "0x" and the lower case hexadecimal digits of the address, right-aligned by default ('p' or no type).
-        FormatSpec spec = defaultFormat ? FormatSpec{} : ParseFormatSpec(field);
-        spec.presentation = 'x';
-        spec.alternate = true;
-        AppendFormattedInteger(out, spec, std::bit_cast<std::uintptr_t>(_value.pointer), false);
-      }
+
+      // "0x" and the lower case hexadecimal digits of the address, right-aligned by default ('p' or no type).
+      FormatSpec spec = defaultFormat ? FormatSpec{} : ParseFormatSpec(field);
+      spec.presentation = 'x';
+      spec.alternate = true;
+      AppendFormattedInteger(out, spec, std::bit_cast<std::uintptr_t>(_value.pointer), false);
+
       break;
+    }
   }
 }
 

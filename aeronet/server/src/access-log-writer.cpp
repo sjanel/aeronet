@@ -22,6 +22,7 @@
 #include "aeronet/decimal-writer.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-version.hpp"
+#include "aeronet/log-escape.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/memory-utils-sv.hpp"
 #include "aeronet/ndigits.hpp"
@@ -32,6 +33,20 @@
 #include "aeronet/timestring.hpp"
 
 namespace aeronet {
+
+namespace {
+
+// The fields of a line that the client controls: the path is percent-decoded, and may hold any byte.
+struct EscapedField {
+  explicit EscapedField(std::string_view str) noexcept : text(str), size(LogEscapedSize(str)) {}
+
+  [[nodiscard]] char* append(char* out) const noexcept { return WriteLogEscaped(text, size, out); }
+
+  std::string_view text;
+  std::size_t size;
+};
+
+}  // namespace
 
 AccessLogWriter::AccessLogWriter(const AccessLogConfig& config)
     : _flushThresholdInBytes(config.flushThresholdInBytes), _format(config.format), _sink(config.sink) {
@@ -82,17 +97,20 @@ void AccessLogWriter::formatCLF(const RequestMetrics& metrics) {
   static constexpr std::string_view kSep1 = " - - [";
   static constexpr std::string_view kReferer = R"( "-" ")";
 
+  const EscapedField clientIp(metrics.clientIp);
+  const EscapedField path(metrics.path);
+  const EscapedField userAgent(metrics.userAgent);
   const auto methodStr = http::MethodToStr(metrics.method);
   const auto nDigitsMetricsBytesOut = ndigits(metrics.bytesOut);
 
-  _buffer.ensureAvailableCapacityExponential(metrics.clientIp.size() + kSep1.size() + ISO8601UTCWithMsStrLen + 3U +
-                                             methodStr.size() + 1U + metrics.path.size() + 1U + 8U + 2U + 3U + 1U +
-                                             nDigitsMetricsBytesOut + kReferer.size() + metrics.userAgent.size() + 2U);
+  _buffer.ensureAvailableCapacityExponential(clientIp.size + kSep1.size() + ISO8601UTCWithMsStrLen + 3U +
+                                             methodStr.size() + 1U + path.size + 1U + 8U + 2U + 3U + 1U +
+                                             nDigitsMetricsBytesOut + kReferer.size() + userAgent.size + 2U);
 
   char* pData = _buffer.data() + _buffer.size();
 
   // Client IP
-  pData = Append(metrics.clientIp, pData);
+  pData = clientIp.append(pData);
 
   // " - - ["
   pData = AppendFixed<kSep1>(pData);
@@ -109,7 +127,7 @@ void AccessLogWriter::formatCLF(const RequestMetrics& metrics) {
   *pData++ = ' ';
 
   // Path
-  pData = Append(metrics.path, pData);
+  pData = path.append(pData);
   *pData++ = ' ';
 
   // "HTTP/X.Y"
@@ -126,9 +144,7 @@ void AccessLogWriter::formatCLF(const RequestMetrics& metrics) {
   pData = AppendFixed<kReferer>(pData);
 
   // User-Agent
-  if (!metrics.userAgent.empty()) {
-    pData = Append(metrics.userAgent, pData);
-  }
+  pData = userAgent.append(pData);
 
   // "\"\n"
   *pData++ = '"';
@@ -151,14 +167,16 @@ void AccessLogWriter::formatJSON(const RequestMetrics& metrics) {
   static constexpr std::string_view kUaPart = R"(","ua":")";
   static constexpr std::string_view kEndPart = "\"}\n";
 
+  const EscapedField clientIp(metrics.clientIp);
+  const EscapedField path(metrics.path);
+  const EscapedField userAgent(metrics.userAgent);
   const auto nDigitsMetricsBytesOut = ndigits(metrics.bytesOut);
   const auto nDigitsDurationUs = ndigits(durationUs);
 
   _buffer.ensureAvailableCapacityExponential(
-      kTsPart.size() + ISO8601UTCWithMsStrLen + kMethodPart.size() + methodStr.size() + kPathPart.size() +
-      metrics.path.size() + kStatusPart.size() + 3U + kBytesOutPart.size() + nDigitsMetricsBytesOut +
-      kDurationPart.size() + nDigitsDurationUs + kIpPart.size() + metrics.clientIp.size() + kUaPart.size() +
-      metrics.userAgent.size() + kEndPart.size());
+      kTsPart.size() + ISO8601UTCWithMsStrLen + kMethodPart.size() + methodStr.size() + kPathPart.size() + path.size +
+      kStatusPart.size() + 3U + kBytesOutPart.size() + nDigitsMetricsBytesOut + kDurationPart.size() +
+      nDigitsDurationUs + kIpPart.size() + clientIp.size + kUaPart.size() + userAgent.size + kEndPart.size());
 
   // Manual JSON to avoid Glaze linkage issues with local/anonymous types.
   char* out = _buffer.data() + _buffer.size();
@@ -168,7 +186,7 @@ void AccessLogWriter::formatJSON(const RequestMetrics& metrics) {
   out = AppendFixed<kMethodPart>(out);
   out = Append(methodStr, out);
   out = AppendFixed<kPathPart>(out);
-  out = Append(metrics.path, out);
+  out = path.append(out);
   out = AppendFixed<kStatusPart>(out);
   out = writeStatusCode(out, metrics.status);
   out = AppendFixed<kBytesOutPart>(out);
@@ -176,9 +194,9 @@ void AccessLogWriter::formatJSON(const RequestMetrics& metrics) {
   out = AppendFixed<kDurationPart>(out);
   out = WriteInt(out, durationUs, nDigitsDurationUs);
   out = AppendFixed<kIpPart>(out);
-  out = Append(metrics.clientIp, out);
+  out = clientIp.append(out);
   out = AppendFixed<kUaPart>(out);
-  out = Append(metrics.userAgent, out);
+  out = userAgent.append(out);
   out = AppendFixed<kEndPart>(out);
 
   _buffer.setSize(static_cast<decltype(_buffer)::size_type>(out - _buffer.data()));

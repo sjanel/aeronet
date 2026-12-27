@@ -274,6 +274,9 @@ AeronetAddProjectBenchmark(raw-bytes-growth_bench ${AERONET_BENCH_INTERNAL_RAW_B
                            FOLDER "benchmarks/internal")
 
 if(AERONET_ENABLE_HTTP_SERVER)
+  AeronetAddProjectBenchmark(access-log_bench ${AERONET_BENCH_ROOT}/internal/access-log_bench.cpp
+                            LIBRARIES aeronet_server
+                            FOLDER "benchmarks/internal")
   AeronetAddProjectBenchmark(date-header-cache_bench ${AERONET_BENCH_INTERNAL_DATE_HEADER_CACHE}
                             LIBRARIES aeronet_server
                             FOLDER "benchmarks/internal")

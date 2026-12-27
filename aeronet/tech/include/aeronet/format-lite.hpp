@@ -5,11 +5,12 @@
 // parsing per translation unit, plus 100 ms of instantiations of std::vformat_to). The output is the one of
 // std::format.
 //
-// Arguments: bool, char, the integer types, float, double, strings (std::string, std::string_view, C strings) and void
-// pointers. Replacement fields: '{}' and '{:spec}', with the standard format specification of the argument type,
-// except the locale-specific form 'L', the debug form '?', dynamic width and precision ('{:{}}') and argument indexes
-// ('{0}'), and the options that the standard libraries do not all accept ('{:+c}' of an integer, '{:0}' of a pointer).
-// Each argument has its replacement field: more arguments than fields is an error.
+// Arguments: bool, char, the integer types, float, double, strings (std::string, std::string_view, C strings), void
+// pointers, and LogEscaped (a string escaped for a log line, with '{}' only). Replacement fields: '{}' and '{:spec}',
+// with the standard format specification of the argument type, except the locale-specific form 'L', the debug form '?',
+// dynamic width and precision ('{:{}}') and argument indexes ('{0}'), and the options that the standard libraries do
+// not all accept ('{:+c}' of an integer, '{:0}' of a pointer). Each argument has its replacement field: more arguments
+// than fields is an error.
 
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +18,7 @@
 #include <string_view>
 #include <type_traits>
 
+#include "aeronet/log-escape.hpp"
 #include "aeronet/raw-chars.hpp"
 
 namespace aeronet {
@@ -28,7 +30,7 @@ concept FormatOutput = std::is_same_v<Out, std::string> || std::is_same_v<Out, R
 // An argument of a format call: its value, or the view of a string, which must outlive the call.
 class FormatArg {
  public:
-  enum class Type : std::uint8_t { kNone, kBool, kChar, kInt, kUInt, kFloat, kDouble, kString, kPointer };
+  enum class Type : std::uint8_t { kNone, kBool, kChar, kInt, kUInt, kFloat, kDouble, kString, kLogEscaped, kPointer };
 
   /// The type of a format argument of type T, kNone when T cannot be formatted.
   template <class T>
@@ -52,6 +54,8 @@ class FormatArg {
     } else if constexpr (std::is_same_v<U, std::string> || std::is_same_v<U, std::string_view> ||
                          std::is_same_v<std::decay_t<U>, const char*> || std::is_same_v<std::decay_t<U>, char*>) {
       return Type::kString;
+    } else if constexpr (std::is_same_v<U, LogEscaped>) {
+      return Type::kLogEscaped;
     } else if constexpr (std::is_same_v<U, const void*> || std::is_same_v<U, void*> ||
                          std::is_same_v<U, std::nullptr_t>) {
       return Type::kPointer;
@@ -81,6 +85,8 @@ class FormatArg {
     } else if constexpr (TypeOf<T>() == Type::kString) {
       const std::string_view str(value);
       _value.string = {str.data(), str.size()};
+    } else if constexpr (TypeOf<T>() == Type::kLogEscaped) {
+      _value.string = {value.text.data(), value.text.size()};
     } else {
       static_assert(TypeOf<T>() == Type::kPointer, "type not supported by FormatArg");
       _value.pointer = value;
@@ -200,6 +206,9 @@ constexpr void CheckFormatSpec(std::string_view spec, FormatArg::Type type) {
     case FormatArg::Type::kString:
       valid = !hasNumericOption && (presentation == '\0' || presentation == 's');
       break;
+    case FormatArg::Type::kLogEscaped:
+      valid = spec.empty();
+      break;
     case FormatArg::Type::kPointer:
       valid = !hasNumericOption && !hasPrecision && (presentation == '\0' || presentation == 'p');
       break;
@@ -260,8 +269,8 @@ template <class... Args>
 class CheckedFormatString {
  public:
   static_assert(((FormatArg::TypeOf<Args>() != FormatArg::Type::kNone) && ...),
-                "aeronet::FormatString: argument type not supported (bool, char, integers, float, double, strings and "
-                "void pointers are)");
+                "aeronet::FormatString: argument type not supported (bool, char, integers, float, double, strings, "
+                "LogEscaped and void pointers are)");
 
   /// Checks the constant 'str' at compile time. Implicit, as std::format_string: the string of a call converts.
   consteval CheckedFormatString(const char* str)  // NOLINT(*-explicit-constructor)

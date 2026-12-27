@@ -33,6 +33,7 @@
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/http-status-code.hpp"
+#include "aeronet/log-capture.hpp"
 #include "aeronet/middleware.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/router-config.hpp"
@@ -313,6 +314,124 @@ TEST_P(ProtocolParity, MiddlewareMetricsCallbackFires) {
   // The callback runs before the response is sent.
   EXPECT_EQ(nbPre.load(), 2);
   EXPECT_EQ(nbPost.load(), 2);
+}
+
+// A middleware that answers the request is reported as such, and is the last request middleware called.
+TEST_P(ProtocolParity, MiddlewareMetricsMarkShortCircuits) {
+  std::mutex mutex;
+  std::string recorded;  // a line per middleware call
+  ts.server.setMiddlewareMetricsCallback([&mutex, &recorded](const MiddlewareMetrics& metrics) {
+    const std::scoped_lock lock(mutex);
+    recorded.append(Format("{} {} {} {}{}{}\n", metrics.requestPath,
+                           metrics.phase == MiddlewareMetrics::Phase::Pre ? "pre" : "post",
+                           metrics.isGlobal ? "global" : "route", metrics.index, metrics.streaming ? " streaming" : "",
+                           metrics.shortCircuited ? " short-circuit" : ""));
+  });
+  const auto accept = [](HttpRequestView&) { return MiddlewareResult::Continue(); };
+  const auto refuse = [](HttpRequestView&) {
+    return MiddlewareResult::ShortCircuit(HttpResponse(http::StatusCodeForbidden));
+  };
+  ts.router().addRequestMiddleware(accept);
+  ts.router().addRequestMiddleware([refuse](HttpRequestView& req) {
+    return req.hasHeader("x-refuse") ? refuse(req) : MiddlewareResult::Continue();
+  });
+  ts.router().addResponseMiddleware(TagResponse);
+  ts.router()
+      .setPath(http::Method::GET, "/buffered", [](const HttpRequestView&) { return HttpResponse("not called"); })
+      .before(accept)
+      .before(refuse)
+      .before(accept);
+  ts.router()
+      .setPath(http::Method::GET, "/streamed",
+               [](const HttpRequestView&, HttpResponseWriter& writer) { writer.writeBody("not called"); })
+      .before(refuse);
+
+  const auto recordedBy = [&](std::string_view target, bool refusedGlobally) {
+    const auto resp = send(http::Method::GET, target, [refusedGlobally](auto& req) {
+      if (refusedGlobally) {
+        req.headerAddLine("x-refuse", "1");
+      }
+    });
+    EXPECT_EQ(resp.status(), http::StatusCodeForbidden);
+    // The callback runs before the response is sent.
+    const std::scoped_lock lock(mutex);
+    return std::exchange(recorded, {});
+  };
+  EXPECT_EQ(recordedBy("/buffered", false),
+            "/buffered pre global 0\n/buffered pre global 1\n"
+            "/buffered pre route 0\n/buffered pre route 1 short-circuit\n"
+            "/buffered post global 0\n");
+  EXPECT_EQ(recordedBy("/streamed", false),
+            "/streamed pre global 0 streaming\n/streamed pre global 1 streaming\n"
+            "/streamed pre route 0 streaming short-circuit\n"
+            "/streamed post global 0 streaming\n");
+  EXPECT_EQ(recordedBy("/buffered", true),
+            "/buffered pre global 0\n/buffered pre global 1 short-circuit\n/buffered post global 0\n");
+}
+
+// The logs of a request escape the text that its client controls: a percent-encoded line break cannot forge a line.
+TEST_P(ProtocolParity, LogsEscapeTheInputOfTheClient) {
+  if (!test::LogCapture::kCapturesLogs) {
+    GTEST_SKIP() << "the logs are not captured on this platform";
+  }
+  static constexpr std::string_view kEncoded = "a%0D%0Aforged%22";
+  static constexpr std::string_view kEscaped = R"(a\r\nforged\")";
+
+  // An exception quoting the path, as applications do.
+  const auto fail = [](const HttpRequestView& req) { throw std::runtime_error(Format("cannot serve {}", req.path())); };
+  const auto serve = [](const HttpRequestView&) { return HttpResponse("ok"); };
+  ts.router().setPath(http::Method::GET, "/handler/{name}", [fail](const HttpRequestView& req) {
+    fail(req);
+    return HttpResponse("not reached");
+  });
+  ts.router().setPath(http::Method::GET, "/streaming/{name}",
+                      [fail](const HttpRequestView& req, HttpResponseWriter&) { fail(req); });
+  ts.router().setPath(http::Method::GET, "/before/{name}", serve).before([fail](HttpRequestView& req) {
+    fail(req);
+    return MiddlewareResult::Continue();
+  });
+  ts.router()
+      .setPath(http::Method::GET, "/after/{name}", serve)
+      .after([fail](const HttpRequestView& req, HttpResponse&) { fail(req); });
+  ts.router().setPath(http::Method::GET, "/file/{name}", [](const HttpRequestView& req) {
+    const File file(req.path());
+    return HttpResponse(file ? "found" : "missing");
+  });
+  std::vector<std::string_view> routes{"handler", "streaming", "before", "after", "file"};
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  // Handlers failing before they return their task, then in their coroutine.
+  ts.router().setPath(http::Method::GET, "/task/{name}", [fail](HttpRequestView& req) -> RequestTask<HttpResponse> {
+    fail(req);
+    return {};
+  });
+  ts.router().setPath(http::Method::GET, "/task-unknown/{name}", [](HttpRequestView&) -> RequestTask<HttpResponse> {
+    throw 42;  // NOLINT(bugprone-std-exception-baseclass)
+  });
+  ts.router().setPath(http::Method::GET, "/task-invalid/{name}",
+                      [](HttpRequestView&) -> RequestTask<HttpResponse> { return {}; });
+  ts.router().setPath(http::Method::GET, "/coroutine/{name}",
+                      [fail](HttpRequestView& req) -> RequestTask<HttpResponse> {
+                        fail(req);
+                        co_return HttpResponse("not reached");
+                      });
+  ts.router().setPath(http::Method::GET, "/coroutine-unknown/{name}",
+                      [](HttpRequestView&) -> RequestTask<HttpResponse> {
+                        throw 42;  // NOLINT(bugprone-std-exception-baseclass)
+                        co_return HttpResponse("not reached");
+                      });
+  routes.insert(routes.end(), {"task", "task-unknown", "task-invalid", "coroutine", "coroutine-unknown"});
+#endif
+
+  test::LogCapture capture;
+  for (std::string_view route : routes) {
+    SCOPED_TRACE(route);
+    HttpClient client = MakeClient();
+    // The connection of a failed streaming response closes: only the logs are checked.
+    static_cast<void>(client.get(url(Format("/{}/{}", route, kEncoded))));
+    const std::string logs = capture.take();
+    EXPECT_TRUE(logs.contains(Format("/{}/{}", route, kEscaped))) << logs;
+    EXPECT_FALSE(logs.contains("\nforged")) << logs;
+  }
 }
 
 TEST_P(ProtocolParity, CorsDeniedOriginDoesNotRunHandler) {

@@ -303,7 +303,10 @@ class ScriptedHttp2Transport final : public TransportBackend<ScriptedHttp2Transp
     }
     RawBytes fault;
     if (action == Action::GoAway) {
-      http2::WriteGoAwayFrame(fault, 0, http2::ErrorCode::NoError, http2::ErrorMsg::NoError);
+      // The stream 0 as the last one, NO_ERROR, then the debug data: any bytes, chosen by the server.
+      static constexpr std::string_view kPayload("\0\0\0\0\0\0\0\0bye\nforged", 18);
+      http2::WriteFrame(fault, http2::FrameType::GoAway, 0, 0, static_cast<uint32_t>(kPayload.size()));
+      fault.unchecked_append(std::as_bytes(std::span<const char>(kPayload)));
     } else {
       http2::WriteRstStreamFrame(
           fault, 1, action == Action::RstStream ? http2::ErrorCode::Cancel : http2::ErrorCode::RefusedStream);
@@ -1168,6 +1171,31 @@ TEST(HttpClientHttp2TransportTest, PeerResetAndGoAwayAbortCurrentExchange) {
     EXPECT_EQ(connection.closedUnanswered(), action != ScriptedHttp2Transport::Action::RstStream);
     EXPECT_EQ(connection.refused(), action != ScriptedHttp2Transport::Action::RstStream);
   }
+}
+
+// The logs of an exchange escape the text that the server controls: it cannot forge a line.
+TEST(HttpClientHttp2TransportTest, LogsEscapeTheInputOfTheServer) {
+  if (!test::LogCapture::kCapturesLogs) {
+    GTEST_SKIP() << "the logs are not captured on this platform";
+  }
+  HttpClientConfig config;
+  config.withHttpVersion(HttpVersionMode::Http2);
+  HttpClient client(config);
+  const test::ScopedLogLevel level(log::level::debug);
+
+  const auto logsOfExchange = [&](ScriptedHttp2Transport transport) {
+    HttpRequest req = MakeFinalizedHttp2Request(client);
+    internal::ClientConnection connection(config);
+    bool requestSent = false;
+    test::LogCapture capture;
+    EXPECT_FALSE(connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent));
+    return capture.take();
+  };
+  const std::string goAwayLogs = logsOfExchange(ScriptedHttp2Transport(ScriptedHttp2Transport::Action::GoAway));
+  EXPECT_TRUE(goAwayLogs.contains(R"(: bye\nforged))")) << goAwayLogs;
+  const std::string lengthLogs =
+      logsOfExchange(ScriptedHttp2Transport("content-length", "1\x1B[2J", /*inTrailers=*/false));
+  EXPECT_TRUE(lengthLogs.contains(R"(invalid content-length '1\u001b[2J')")) << lengthLogs;
 }
 
 // A server refusing a stream after the head of its response contradicts itself: the request may have been processed.

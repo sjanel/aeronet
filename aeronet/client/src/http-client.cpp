@@ -36,6 +36,7 @@
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/internal/response-streamer.hpp"
 #include "aeronet/internal/url-parsed-result.hpp"
+#include "aeronet/log-escape.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/memory-utils-sv.hpp"
 #include "aeronet/memory-utils.hpp"
@@ -1147,7 +1148,7 @@ HttpClient::RedirectAction HttpClient::applyRedirect(HttpRequest& req, const Htt
       return RedirectAction::InvalidUrl;
     case HttpRequest::RedirectOutcome::Downgrade:
       // Following it would send the request, and receive its response, in clear over the network.
-      log::warn("Not following the redirect of {} to the cleartext URL '{}'", req.originKey(), location);
+      log::warn("Not following the redirect of {} to the cleartext URL '{}'", req.originKey(), LogEscaped(location));
       return RedirectAction::ReturnResponse;
     case HttpRequest::RedirectOutcome::CrossSite:
       cookieChain.crossSite = true;

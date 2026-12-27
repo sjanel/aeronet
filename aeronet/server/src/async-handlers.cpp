@@ -26,6 +26,7 @@
 #include "aeronet/internal/http1-pipeline.hpp"
 #include "aeronet/internal/protocol-dispatch.hpp"
 #include "aeronet/internal/server-context.hpp"
+#include "aeronet/log-escape.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/middleware.hpp"
 #include "aeronet/native-handle.hpp"
@@ -77,10 +78,10 @@ HttpResponse AsyncHandlerTask::takeResponse(const HttpRequestView& request) {
     // Already completed: returns its result, or rethrows its exception.
     response = coroutine.runSynchronously();
   } catch (const std::exception& ex) {
-    log::error("Exception in async path handler for path {}: {}", request.path(), ex.what());
+    log::error("Exception in async path handler for path {}: {}", LogEscaped(request.path()), LogEscaped(ex.what()));
     response = request.makeResponse(http::StatusCodeInternalServerError);
   } catch (...) {
-    log::error("Unknown exception in async path handler for path {}", request.path());
+    log::error("Unknown exception in async path handler for path {}", LogEscaped(request.path()));
     response = request.makeResponse(http::StatusCodeInternalServerError);
   }
   reset();

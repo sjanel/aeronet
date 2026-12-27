@@ -615,29 +615,34 @@ TEST(HttpMiddlewareMetrics, MarksShortCircuit) {
 
   ts.server.setMiddlewareMetricsCallback({});
 
-#ifdef AERONET_ENABLE_ASYNC_HANDLERS
   vector<MiddlewareMetrics> metrics;
   {
     std::scoped_lock lock(metricsMutex);
     metrics = captured;
   }
 
-  ASSERT_EQ(metrics.size(), 3U);
+  ASSERT_EQ(metrics.size(), 4U);
   EXPECT_EQ(metrics[0].phase, MiddlewareMetrics::Phase::Pre);
   EXPECT_TRUE(metrics[0].isGlobal);
   EXPECT_FALSE(metrics[0].shortCircuited);
   EXPECT_FALSE(metrics[0].streaming);
 
-  EXPECT_EQ(metrics[1].phase, MiddlewareMetrics::Phase::Post);
+  EXPECT_EQ(metrics[1].phase, MiddlewareMetrics::Phase::Pre);
   EXPECT_FALSE(metrics[1].isGlobal);
-  EXPECT_FALSE(metrics[1].shortCircuited);
+  EXPECT_TRUE(metrics[1].shortCircuited);
+  EXPECT_FALSE(metrics[1].threw);
   EXPECT_FALSE(metrics[1].streaming);
+  EXPECT_EQ(metrics[1].index, 0U);
 
   EXPECT_EQ(metrics[2].phase, MiddlewareMetrics::Phase::Post);
-  EXPECT_TRUE(metrics[2].isGlobal);
+  EXPECT_FALSE(metrics[2].isGlobal);
   EXPECT_FALSE(metrics[2].shortCircuited);
   EXPECT_FALSE(metrics[2].streaming);
-#endif
+
+  EXPECT_EQ(metrics[3].phase, MiddlewareMetrics::Phase::Post);
+  EXPECT_TRUE(metrics[3].isGlobal);
+  EXPECT_FALSE(metrics[3].shortCircuited);
+  EXPECT_FALSE(metrics[3].streaming);
 }
 
 TEST(HttpMiddlewareMetrics, StreamingFlagPropagates) {
