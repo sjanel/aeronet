@@ -84,7 +84,7 @@ HttpServerConfig config;
 config.withTelemetryConfig(std::move(telemetry));
 ```
 
-The OTLP exporter sends over HTTP. Each `SingleHttpServer` owns an independent telemetry context; aeronet does not install a process global provider. `TelemetryConfig::endpoint()` is used as the trace endpoint, and aeronet derives `/v1/metrics` for the metric exporter. Export intervals, timeouts, trace sampling, exporter HTTP headers, and histogram buckets are all instance-specific.
+The OTLP exporter sends over HTTP. Each `SingleHttpServer` owns an independent telemetry context; aeronet does not install a process global provider. `TelemetryConfig::endpoint()` is used as the trace endpoint, and aeronet derives `/v1/metrics` for the metric exporter. Export intervals, timeouts, trace sampling, exporter HTTP headers, and histogram buckets are all instance-specific. With an `exportInterval` of `std::chrono::milliseconds::max()`, the metrics are not exported periodically, but at the destruction of the context.
 
 `withSampleRate(rate)` records that proportion of the spans, decided at random for each span before it is created: an unsampled request costs nothing, as with tracing disabled. aeronet does not read an incoming trace context (`traceparent`): each span starts a trace of its own, so that this draw samples like the trace id ratio sampler of the SDK.
 
@@ -271,7 +271,7 @@ Read [Health probes](health-probes.md), then use the [Kubernetes deployment guid
 
 ## Tests
 
-- OpenTelemetry export end to end, with one `http.request` span for a head received in several reads and its attributes (`OneSpanPerRequestWhateverTheReadsOfItsHead`), the span of a request left unanswered (`SpanOfAnAbortedRequestEndsWithItsConnection`) and the one of a WebSocket upgrade (`SpanOfAWebSocketUpgradeEndsWithIts101`): [tests/opentelemetry-e2e_test.cpp](../../tests/opentelemetry-e2e_test.cpp). The scheme over TLS: `HttpRequestViewTest.TraceSpanSchemeIsTheOneOfTheConnection` in [http-request-view_test.cpp](../../aeronet/http/test/http-request-view_test.cpp).
+- OpenTelemetry export end to end, with one `http.request` span for a head received in several reads and its attributes (`OneSpanPerRequestWhateverTheReadsOfItsHead`), the span of a request left unanswered (`SpanOfAnAbortedRequestEndsWithItsConnection`) and the one of a WebSocket upgrade (`SpanOfAWebSocketUpgradeEndsWithIts101`), and the longest `exportInterval` and `exportTimeout` (`LongestExportIntervalExportsMetricsAtTheDestruction`): [tests/opentelemetry-e2e_test.cpp](../../tests/opentelemetry-e2e_test.cpp). The scheme over TLS: `HttpRequestViewTest.TraceSpanSchemeIsTheOneOfTheConnection` in [http-request-view_test.cpp](../../aeronet/http/test/http-request-view_test.cpp).
 - Sampling before the span is created: [span-sampler_test.cpp](../../aeronet/objects/test/span-sampler_test.cpp) and `OpenTelemetryIntegration.SpanSampling` in [opentelemetry-integration_test.cpp](../../aeronet/objects/test/opentelemetry-integration_test.cpp).
 - Span encoding and batching: [span-recorder_test.cpp](../../aeronet/objects/test/span-recorder_test.cpp) (see [Spans](#spans)).
 - DogStatsD: [dogstatsd_test.cpp](../../aeronet/objects/test/dogstatsd_test.cpp).

@@ -2,6 +2,7 @@
 #include <opentelemetry/nostd/string_view.h>
 #include <opentelemetry/sdk/resource/resource.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <exception>
@@ -100,6 +101,10 @@ std::string MetricsEndpoint(std::string_view tracesEndpoint) {
   return endpoint;
 }
 
+// Longest export interval given to the SDK: 100 years, never reached. The SDK converts it and the export timeout to
+// nanoseconds, which overflow from 292 years: it would export in a loop, or drop each export as timed out.
+constexpr std::chrono::milliseconds kMaxExportInterval = std::chrono::hours{24 * 365 * 100};
+
 // Exports the metrics over OTLP HTTP every cfg.exportInterval, from a thread of its own.
 std::shared_ptr<opentelemetry::sdk::metrics::MetricReader> MakeOtlpMetricReader(const TelemetryConfig& cfg) {
   opentelemetry::exporter::otlp::OtlpHttpMetricExporterOptions exporterOpts;
@@ -110,8 +115,9 @@ std::shared_ptr<opentelemetry::sdk::metrics::MetricReader> MakeOtlpMetricReader(
   exporterOpts.http_headers = detail::MakeOtlpHeaders(cfg);
 
   opentelemetry::sdk::metrics::PeriodicExportingMetricReaderOptions readerOpts;
-  readerOpts.export_interval_millis = cfg.exportInterval;
-  readerOpts.export_timeout_millis = cfg.exportTimeout;
+  readerOpts.export_interval_millis = std::min(cfg.exportInterval, kMaxExportInterval);
+  // Still less than the interval: the SDK would replace both with its defaults.
+  readerOpts.export_timeout_millis = std::min(cfg.exportTimeout, kMaxExportInterval - std::chrono::milliseconds{1});
 
   return std::make_shared<opentelemetry::sdk::metrics::PeriodicExportingMetricReader>(
       std::make_unique<opentelemetry::exporter::otlp::OtlpHttpMetricExporter>(exporterOpts), readerOpts);
@@ -165,7 +171,16 @@ class TelemetryContextImpl {
   TelemetryContextImpl& operator=(const TelemetryContextImpl&) = delete;
   TelemetryContextImpl& operator=(TelemetryContextImpl&&) = delete;
 
-  ~TelemetryContextImpl() { flush(); }
+  ~TelemetryContextImpl() {
+    flush();
+#ifdef AERONET_HAVE_METRICS_SDK
+    // The SDK may miss the end of its last export, and would then wait for the whole export interval.
+    static constexpr std::chrono::seconds kMaxShutdownWait{10};
+    if (_meterProvider && !_meterProvider->Shutdown(kMaxShutdownWait)) {
+      log::warn("The metrics exporter did not confirm its last export");
+    }
+#endif
+  }
 
   void flush() noexcept {
     _pendingCounters.flush([this](std::string_view name, uint64_t delta, MetricLabels labels) {

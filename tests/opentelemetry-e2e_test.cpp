@@ -467,6 +467,38 @@ TEST(OpenTelemetryEndToEnd, GaugesExportTheirLastValue) {
   EXPECT_EQ(timingValue, 25);
 }
 
+// std::chrono::milliseconds::max() never exports the metrics periodically, and an export timeout as long never drops
+// them: they are exported at the destruction of the context.
+TEST(OpenTelemetryEndToEnd, LongestExportIntervalExportsMetricsAtTheDestruction) {
+  test::OtlpTestCollector collector;
+
+  TelemetryConfig cfg;
+  cfg.otelEnabled = true;
+  cfg.withEndpoint(collector.endpointForTraces());
+  cfg.withServiceName("aeronet-longest-export-interval-e2e");
+  cfg.exportInterval = std::chrono::milliseconds::max();
+
+  for (const std::chrono::milliseconds exportTimeout : {5000ms, std::chrono::milliseconds::max() - 1ms}) {
+    SCOPED_TRACE(exportTimeout.count());
+    cfg.exportTimeout = exportTimeout;
+    cfg.validate();
+
+    {
+      tracing::TelemetryContext telemetry(cfg);
+      telemetry.gauge("aeronet.test.longest_interval", 5);
+      std::this_thread::sleep_for(100ms);
+      // The metric reader exports once as soon as it starts, before or after the update above.
+      EXPECT_LE(collector.drain().size(), 1U);
+    }
+
+    const auto lastExports = collector.drain();
+    ASSERT_FALSE(lastExports.empty());
+    ::opentelemetry::proto::collector::metrics::v1::ExportMetricsServiceRequest proto;
+    ASSERT_TRUE(proto.ParseFromString(lastExports.back().body));
+    EXPECT_EQ(ExportedGaugeValue(proto, "aeronet.test.longest_interval", "", ""), 5);
+  }
+}
+
 // The name of a metric only needs to remain valid until the call returns: here, all the names are written in the same
 // buffer.
 TEST(OpenTelemetryEndToEnd, MetricNamesMayBeTemporary) {
