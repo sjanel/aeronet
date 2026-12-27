@@ -614,6 +614,30 @@ TEST_F(HttpConnectDefaultConfig, UnresolvedTargetIsAnswered504AfterKeepAliveTime
   EXPECT_TRUE(test::WaitForPeerClose(cnxFd, 2s));
 }
 
+// The keep-alive timeout bounds the resolution from the CONNECT request, not from before the handler it waited for.
+TEST_F(HttpConnectDefaultConfig, SlowSynchronousHandlerDoesNotShortenTheResolution) {
+  static constexpr std::chrono::milliseconds kKeepAliveTimeout{200};
+  static constexpr std::chrono::milliseconds kHandlerDuration{250};
+  AllowConnectHost(ts, "localhost");
+  ts.postConfigUpdate([](HttpServerConfig& cfg) { cfg.withKeepAliveTimeout(kKeepAliveTimeout); });
+  ts.router().setDefault([](const HttpRequestView&) {
+    std::this_thread::sleep_for(kHandlerDuration);
+    return HttpResponse(http::StatusCodeNoContent);
+  });
+
+  // The resolution never completes: only the keep-alive timeout can answer the CONNECT request.
+  const test::GetAddrInfoHold getAddrInfoHold;
+  test::ClientConnection cnx(ts.port());
+  const auto sendTp = std::chrono::steady_clock::now();
+  test::sendAll(cnx.fd(),
+                "GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\nCONNECT localhost:9 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  const std::string slowHead = RecvConnectResponseHead(cnx.fd(), 5000ms);
+  ASSERT_TRUE(slowHead.starts_with("HTTP/1.1 204 ")) << slowHead;
+  const std::string head = RecvConnectResponseHead(cnx.fd(), 5000ms);
+  EXPECT_TRUE(head.starts_with("HTTP/1.1 504 ")) << head;
+  EXPECT_GE(std::chrono::steady_clock::now() - sendTp, kHandlerDuration + kKeepAliveTimeout);
+}
+
 #ifdef AERONET_LINUX
 TEST_F(HttpConnectDefaultConfig, TooManyUnresolvedTargetsAreAnswered503) {
   // A server thread lets at most 256 CONNECT requests wait for the resolution of their target (see
