@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/city-hash.hpp"
 #include "aeronet/compression-config.hpp"
 #include "aeronet/compression-test-helpers.hpp"
 #include "aeronet/cors-policy.hpp"
@@ -6012,6 +6013,43 @@ TEST(HttpRateLimit, CustomStrategyUsesExtractorKey) {
 
   EXPECT_TRUE(r1.starts_with("HTTP/1.1 200")) << r1;
   EXPECT_TRUE(r2.starts_with("HTTP/1.1 429")) << r2;
+}
+
+// The least recently seen client is replaced, even if only the active one would be in the same shard among 64.
+TEST(HttpRateLimit, SmallMaxKeysKeepsActiveClientLimited) {
+  auto router = ts.resetRouterAndGet();
+  router.setPath(http::Method::GET, "/small", okHandler());
+
+  RateLimitRequestMiddlewareBuilder options;
+  options.config.requestsPerSecond = 1;
+  options.config.burst = 1;
+  options.config.maxKeys = 2;
+  options.keyStrategy = RateLimitClientKeyStrategy::HeaderValue;
+  options.headerName = "x-api-key";
+  router.addRequestMiddleware(std::move(options).build());
+
+  const std::string activeKey = "active";
+  const auto findKey = [&activeKey](std::string_view prefix, bool sameShard) {
+    for (int keyPos = 0;; ++keyPos) {
+      std::string key = std::string(prefix) + std::to_string(keyPos);
+      if ((CityHash{}(key) % 64U == CityHash{}(activeKey) % 64U) == sameShard) {
+        return key;
+      }
+    }
+  };
+
+  const auto get = [](const std::string& key) {
+    aeronet::test::RequestOptions req;
+    req.method = "GET";
+    req.target = "/small";
+    req.headers.emplace_back("X-Api-Key", key);
+    return aeronet::test::requestOrThrow(ts.port(), req);
+  };
+
+  EXPECT_TRUE(get(findKey("idle-", false)).starts_with("HTTP/1.1 200"));
+  EXPECT_TRUE(get(activeKey).starts_with("HTTP/1.1 200"));
+  EXPECT_TRUE(get(findKey("new-", true)).starts_with("HTTP/1.1 200"));
+  EXPECT_TRUE(get(activeKey).starts_with("HTTP/1.1 429"));
 }
 
 TEST(HttpRateLimit, StoreExceptionsFailOpenWhenConfigured) {
