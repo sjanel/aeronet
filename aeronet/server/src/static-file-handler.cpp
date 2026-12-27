@@ -31,6 +31,7 @@
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/internal/http-response-access.hpp"
+#include "aeronet/log-escape.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/lower-ascii-key.hpp"
 #include "aeronet/memory-utils-sv.hpp"
@@ -304,7 +305,8 @@ ListedEntryType GetListedEntryType(const std::filesystem::directory_entry& entry
     status = entry.status(ec);  // of its target, inside of the root
   }
   if (ec) {
-    log::error("Failed to get status for directory entry '{}': {}", PathString(entry.path()).c_str(), ec.message());
+    log::error("Failed to get status for directory entry '{}': {}", LogEscaped(PathString(entry.path()).view),
+               ec.message());
     return ListedEntryType::Unknown;
   }
   return std::filesystem::is_directory(status) ? ListedEntryType::Directory : ListedEntryType::File;
@@ -328,7 +330,8 @@ void ReadEntryMetadata(const std::filesystem::directory_entry& entry, ListedEntr
   if (type == ListedEntryType::File) {
     const auto fileSize = entry.file_size(ec);
     if (ec) {
-      log::error("Failed to get size for directory entry '{}': {}", PathString(entry.path()).c_str(), ec.message());
+      log::error("Failed to get size for directory entry '{}': {}", LogEscaped(PathString(entry.path()).view),
+                 ec.message());
     } else {
       info.fileSizeKnown = true;
       info.sizeBytes = fileSize;
@@ -336,7 +339,7 @@ void ReadEntryMetadata(const std::filesystem::directory_entry& entry, ListedEntr
   }
   const auto writeTime = entry.last_write_time(ec);
   if (ec) {
-    log::error("Failed to get last write time for directory entry '{}': {}", PathString(entry.path()).c_str(),
+    log::error("Failed to get last write time for directory entry '{}': {}", LogEscaped(PathString(entry.path()).view),
                ec.message());
   } else {
     info.lastModified = ToSysTimePoint(writeTime);
@@ -355,7 +358,7 @@ template <class IsLinkServable>
   std::error_code ec;
   std::filesystem::directory_iterator it(directory, ec);
   if (ec) {
-    log::error("Failed to open directory for listing '{}': {}", PathString(directory).c_str(), ec.message());
+    log::error("Failed to open directory for listing '{}': {}", LogEscaped(PathString(directory).view), ec.message());
     return result;
   }
 
@@ -371,7 +374,8 @@ template <class IsLinkServable>
     std::filesystem::directory_entry current = *it;
     it.increment(ec);
     if (ec) {
-      log::error("Failed to advance directory iterator for '{}': {}", PathString(directory).c_str(), ec.message());
+      log::error("Failed to advance directory iterator for '{}': {}", LogEscaped(PathString(directory).view),
+                 ec.message());
       return result;
     }
 
@@ -1060,7 +1064,7 @@ bool StaticFileHandler::isRealPathServable(const std::filesystem::path& path, co
   const auto canonicalPath = std::filesystem::canonical(path, ec);
   if (ec) {
     if (logRefusal) {
-      log::error("Unable to resolve '{}': {}", PathString(path).c_str(), ec.message());
+      log::error("Unable to resolve '{}': {}", LogEscaped(PathString(path).view), ec.message());
     }
     return false;
   }
@@ -1071,7 +1075,7 @@ bool StaticFileHandler::isRealPathServable(const std::filesystem::path& path, co
   if (!pathStr.starts_with(rootStr) ||
       (pathStr.size() != rootStr.size() && rootStr.back() != kSep && pathStr[rootStr.size()] != kSep)) {
     if (logRefusal) {
-      log::warn("Refusing to serve '{}': it resolves outside of the root directory", PathString(path).c_str());
+      log::warn("Refusing to serve '{}': it resolves outside of the root directory", LogEscaped(PathString(path).view));
     }
     return false;
   }
@@ -1079,14 +1083,14 @@ bool StaticFileHandler::isRealPathServable(const std::filesystem::path& path, co
   // a dotfile, or a Windows short name (GIT~1 for .git). The root directory itself may be hidden.
   if (!_config.showHiddenFiles && HasHiddenSegment(std::basic_string_view(pathStr).substr(rootStr.size()))) {
     if (logRefusal) {
-      log::debug("Refusing to serve '{}': it resolves to a hidden file", PathString(path).c_str());
+      log::debug("Refusing to serve '{}': it resolves to a hidden file", LogEscaped(PathString(path).view));
     }
     return false;
   }
   // The file was opened before its path was resolved here: a link retargeted meanwhile would make this check validate
   // another file than the one served. Listings check links without opening them.
   if (pFile != nullptr && !pFile->isAtPath(PathString(canonicalPath).c_str())) {
-    log::warn("Refusing to serve '{}': it changed while being opened", PathString(path).c_str());
+    log::warn("Refusing to serve '{}': it changed while being opened", LogEscaped(PathString(path).view));
     return false;
   }
   return true;

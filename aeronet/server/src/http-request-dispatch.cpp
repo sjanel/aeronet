@@ -17,6 +17,7 @@
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/https-redirect.hpp"
 #include "aeronet/internal/http-response-access.hpp"
+#include "aeronet/log-escape.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/middleware.hpp"
 #include "aeronet/path-handlers.hpp"
@@ -178,11 +179,10 @@ HttpResponse RequestPipeline::runRequestMiddleware(HttpRequestView& request, con
         shortCircuited = decision.shouldShortCircuit();
         if (shortCircuited) {
           result = std::move(decision).takeResponse();
-          break;
         }
       } catch (const std::exception& ex) {
         threwEx = true;
-        log::error("Exception in {} request middleware: {}", isGlobal ? "global" : "route", ex.what());
+        log::error("Exception in {} request middleware: {}", isGlobal ? "global" : "route", LogEscaped(ex.what()));
         result = request.makeResponse(http::StatusCodeInternalServerError);
       } catch (...) {
         threwEx = true;
@@ -198,7 +198,7 @@ HttpResponse RequestPipeline::runRequestMiddleware(HttpRequestView& request, con
       CallMiddlewareMetricsCallback(request, MiddlewareMetrics::Phase::Pre, isGlobal, hookIdx, shortCircuited, threwEx,
                                     streaming, *_pMiddlewareMetrics);
 
-      if (!result.empty()) {
+      if (shortCircuited || threwEx) {
         break;
       }
     }
@@ -221,7 +221,7 @@ HttpResponse RequestPipeline::CallRequestHandler(HttpRequestView& request, const
   try {
     return (*pHandler)(request);
   } catch (const std::exception& ex) {
-    log::error("Exception in path handler: {}", ex.what());
+    log::error("Exception in path handler: {}", LogEscaped(ex.what()));
   } catch (...) {
     log::error("Unknown exception in path handler");
   }
@@ -264,7 +264,7 @@ bool RequestPipeline::CallStreamingHandler(const HttpRequestView& request, const
     }
     return true;
   } catch (const std::exception& ex) {
-    log::error("Exception in streaming handler: {}", ex.what());
+    log::error("Exception in streaming handler: {}", LogEscaped(ex.what()));
   } catch (...) {
     log::error("Unknown exception in streaming handler");
   }
@@ -279,14 +279,14 @@ RequestTask<HttpResponse> RequestPipeline::CallAsyncHandler(const AsyncRequestHa
   try {
     task = handler(request);
   } catch (const std::exception& ex) {
-    log::error("Exception in async path handler for path {}: {}", request.path(), ex.what());
+    log::error("Exception in async path handler for path {}: {}", LogEscaped(request.path()), LogEscaped(ex.what()));
     return task;
   } catch (...) {
-    log::error("Unknown exception in async path handler for path {}", request.path());
+    log::error("Unknown exception in async path handler for path {}", LogEscaped(request.path()));
     return task;
   }
   if (!task.valid()) {
-    log::error("Async path handler returned an invalid RequestTask for path {}", request.path());
+    log::error("Async path handler returned an invalid RequestTask for path {}", LogEscaped(request.path()));
   }
   return task;
 }
@@ -304,7 +304,7 @@ void RequestPipeline::applyResponseMiddleware(const HttpRequestView& request, Ht
         postMiddleware[hookIdx](request, response);
       } catch (const std::exception& ex) {
         threwEx = true;
-        log::error("Exception in {} response middleware: {}", isGlobal ? "global" : "route", ex.what());
+        log::error("Exception in {} response middleware: {}", isGlobal ? "global" : "route", LogEscaped(ex.what()));
       } catch (...) {
         threwEx = true;
         log::error("Unknown exception in {} response middleware", isGlobal ? "global" : "route");

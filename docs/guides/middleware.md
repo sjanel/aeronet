@@ -94,7 +94,7 @@ By default, the middleware keeps token buckets in memory, sharded and locked: th
 
 ## Middleware metrics
 
-`setMiddlewareMetricsCallback()`, on `SingleHttpServer` and `MultiHttpServer`, installs a callback receiving a `MiddlewareMetrics` record for every middleware call: phase (`Pre` or `Post`), global or route chain, index in the chain, whether it short-circuited or threw, whether the route streams, the method, and the path. Without callback, the server skips the measurement entirely.
+`setMiddlewareMetricsCallback()`, on `SingleHttpServer` and `MultiHttpServer`, installs a callback receiving a `MiddlewareMetrics` record for every middleware call: phase (`Pre` or `Post`), global or route chain, index in the chain, whether it short-circuited or threw, whether the route streams, the method, and the path ([percent-decoded](../operations/observability.md#untrusted-text)). Without callback, the server skips the measurement entirely.
 
 ## Tests
 

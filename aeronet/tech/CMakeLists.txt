@@ -141,6 +141,12 @@ if(AERONET_ENABLE_GLAZE)
 endif()
 
 AeronetAddUnitTest(
+    log-escape_test
+    src/log-escape.cpp
+    test/log-escape_test.cpp
+)
+
+AeronetAddUnitTest(
     log_test
     test/log_test.cpp
     LIBRARIES

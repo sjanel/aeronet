@@ -39,6 +39,7 @@
 #include "aeronet/http2-stream.hpp"
 #include "aeronet/internal/http-response-access.hpp"
 #include "aeronet/internal/response-streamer.hpp"
+#include "aeronet/log-escape.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/nchars.hpp"
@@ -612,7 +613,8 @@ class Http2ClientEngine : private EventSink {
     const char* const pEnd = pBeg + value.size();
     const auto [ptr, err] = std::from_chars(pBeg, pEnd, _contentLength);
     if (err != std::errc{} || ptr != pEnd || _contentLength == ResponseBodyInfo::kUnknownSize) {
-      log::error("HTTP/2 client: response HEADERS on stream {} with an invalid content-length '{}'", streamId, value);
+      log::error("HTTP/2 client: response HEADERS on stream {} with an invalid content-length '{}'", streamId,
+                 LogEscaped(value));
       _contentLength = ResponseBodyInfo::kUnknownSize;
       setFailure(Failure::Malformed);
       return false;
@@ -717,7 +719,7 @@ class Http2ClientEngine : private EventSink {
     _goAwayReceived = true;
     if (_streamId > lastStreamId && !_streamClosed && _resp != nullptr) {
       log::debug("HTTP/2 client: stream {} refused by GOAWAY ({}{}{})", _streamId, ErrorCodeName(errorCode),
-                 debugData.empty() ? "" : ": ", debugData);
+                 debugData.empty() ? "" : ": ", LogEscaped(debugData));
       setFailure(Failure::StreamRefused);
     }
   }

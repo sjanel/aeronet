@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "aeronet/log-escape.hpp"
 #include "aeronet/raw-chars.hpp"
 
 namespace aeronet {
@@ -136,6 +137,14 @@ TEST(FormatLiteTest, DefaultFormatOfEachType) {
   ExpectSameAsStdFormat<"{:} {:}">(42, "empty spec");
 }
 
+TEST(FormatLiteTest, LogEscapedText) {
+  EXPECT_EQ(Format("[{}] [{:}] [{}]", LogEscaped("/a\r\nb"), LogEscaped("plain text"), LogEscaped("")),
+            R"([/a\r\nb] [plain text] [])");
+  RawChars out;
+  FormatTo(out, "{}", LogEscaped("\x1B\""));
+  EXPECT_EQ(std::string_view(out), R"(\u001b\")");
+}
+
 TEST(FormatLiteTest, FormatSpecifications) {
   ExpectSameAsStdFormat<"{:x} {:#010x} {:05} {:08d} {:04x} {:02x} {:+} {: } {:b} {:#B} {:o} {:X} {:c}">(
       255, 255, -42, 42, 10U, 7U, 3, 3L, 5U, 5, 8, 255UL, 65);
@@ -212,6 +221,8 @@ TEST(FormatLiteTest, InvalidFormatStrings) {
   EXPECT_EQ(CheckError("{:?}", {kString}), "format specification not valid for the type of its argument");
   EXPECT_EQ(CheckError("{:dd}", {kInt}), "invalid format specification in format string");
   EXPECT_EQ(CheckError("{:x}", {kString}), "format specification not valid for the type of its argument");
+  EXPECT_EQ(CheckError("{:>10}", {kLogEscaped}), "format specification not valid for the type of its argument");
+  EXPECT_EQ(CheckError("{:s}", {kLogEscaped}), "format specification not valid for the type of its argument");
   EXPECT_EQ(CheckError("{}", {kNone}), "format specification not valid for the type of its argument");
   EXPECT_EQ(CheckError("{:>10} {{}} {:#x}", {kString, kUInt}), "");
 }

@@ -30,6 +30,7 @@
 
 #include "aeronet/base-fd.hpp"
 #include "aeronet/http-constants.hpp"
+#include "aeronet/log-escape.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/mime-mappings.hpp"
 #include "aeronet/system-error-message.hpp"
@@ -57,7 +58,7 @@ inline int Flags(File::OpenMode mode) {
 
 inline void CheckFileFd(std::string_view path, int fd) {
   if (fd == -1) [[unlikely]] {
-    log::error("Unable to open file '{}' (error {}: {})", path, errno, SystemErrorMessage(errno));
+    log::error("Unable to open file '{}' (error {}: {})", LogEscaped(path), errno, SystemErrorMessage(errno));
   }
 }
 

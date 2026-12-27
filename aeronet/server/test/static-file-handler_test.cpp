@@ -57,6 +57,8 @@
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-status-code.hpp"
+#include "aeronet/log-capture.hpp"
+#include "aeronet/log.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/static-file-config.hpp"
 #include "aeronet/sys-test-support.hpp"
@@ -871,6 +873,29 @@ TEST_F(StaticFileHandlerTest, WellKnownDirectoryIsServedAndListed) {
   EXPECT_TRUE(wellKnownListing.bodyInMemory().contains("security.txt"));
   EXPECT_FALSE(wellKnownListing.bodyInMemory().contains(".hidden"));
 }
+
+#ifdef AERONET_POSIX
+// A file name may hold a line break on POSIX: its log stays on one line.
+TEST_F(StaticFileHandlerTest, RefusedPathIsLoggedEscaped) {
+  const auto root = tmpDir.dirPath() / "root";
+  std::filesystem::create_directories(root);
+  std::ofstream(tmpDir.dirPath() / "secret.txt") << "secret";
+  std::filesystem::create_symlink(tmpDir.dirPath() / "secret.txt", root / "a\nforged");
+  StaticFileHandler handler(root);
+
+  buildReq("a%0Aforged");
+  ASSERT_EQ(setHead(), http::StatusCodeOK);
+  const test::ScopedLogLevel level(log::level::warn);
+  std::string logs;
+  {
+    test::LogCapture capture;
+    EXPECT_EQ(handler(req).status(), http::StatusCodeNotFound);
+    logs = capture.take();
+  }
+  EXPECT_TRUE(logs.contains(R"(/a\nforged': it resolves outside of the root directory)")) << logs;
+  EXPECT_FALSE(logs.contains("\nforged")) << logs;
+}
+#endif
 
 TEST_F(StaticFileHandlerTest, SymlinksAreOnlyFollowedInsideRoot) {
   const auto root = tmpDir.dirPath() / "root";

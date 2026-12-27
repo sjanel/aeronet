@@ -581,16 +581,22 @@ TEST(OpenTelemetryEndToEnd, EmitsMiddlewareSpanAttributes) {
   serverCfg.enableKeepAlive = false;
 
   test::TestServer server(serverCfg);
-  server.router().addRequestMiddleware([](HttpRequestView&) { return MiddlewareResult::Continue(); });
+  server.router().addRequestMiddleware([](HttpRequestView& req) {
+    return req.path() == "/refused" ? MiddlewareResult::ShortCircuit(HttpResponse(http::StatusCodeForbidden))
+                                    : MiddlewareResult::Continue();
+  });
   server.router().addResponseMiddleware([](const HttpRequestView&, HttpResponse&) {});
   server.router().setDefault([](const HttpRequestView&) { return HttpResponse("mw-ok"); });
 
   const auto response = test::simpleGet(server.port(), "/mw");
   ASSERT_FALSE(response.empty());
+  ASSERT_TRUE(test::simpleGet(server.port(), "/refused").starts_with("HTTP/1.1 403"));
 
-  bool sawMiddlewareSpan = false;
+  // The spans of the request and response middleware of both requests.
+  int nbMiddlewareSpans = 0;
+  int nbShortCircuits = 0;
   const auto deadline = std::chrono::steady_clock::now() + 3s;
-  while (!sawMiddlewareSpan && std::chrono::steady_clock::now() < deadline) {
+  while (nbMiddlewareSpans < 4 && std::chrono::steady_clock::now() < deadline) {
     try {
       auto req = collector.waitForRequest(500ms);
       if (req.path != "/v1/traces") {
@@ -602,7 +608,12 @@ TEST(OpenTelemetryEndToEnd, EmitsMiddlewareSpanAttributes) {
         for (const auto& ss : rs.scope_spans()) {
           for (const auto& span : ss.spans()) {
             if (span.name() == "aeronet.middleware") {
-              sawMiddlewareSpan = true;
+              ++nbMiddlewareSpans;
+              for (const auto& attribute : span.attributes()) {
+                if (attribute.key() == "aeronet.middleware.short_circuit") {
+                  nbShortCircuits += static_cast<int>(attribute.value().int_value());
+                }
+              }
             }
           }
         }
@@ -611,7 +622,8 @@ TEST(OpenTelemetryEndToEnd, EmitsMiddlewareSpanAttributes) {
       log::error("caught exception in ttest EmitsMiddlewareSpanAttributes");
     }
   }
-  EXPECT_TRUE(sawMiddlewareSpan);
+  EXPECT_EQ(nbMiddlewareSpans, 4);
+  EXPECT_EQ(nbShortCircuits, 1);
 }
 
 // A request whose head is received in several reads has one span, with its attributes. A rejected head has none.

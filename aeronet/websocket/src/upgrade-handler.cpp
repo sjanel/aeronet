@@ -10,6 +10,7 @@
 #include "aeronet/header-write.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-header-value-reverse-tokens-iterator.hpp"
+#include "aeronet/log-escape.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/memory-utils-sv.hpp"
 #include "aeronet/protocol-handler.hpp"
@@ -265,7 +266,7 @@ WebSocketAcceptResult AcceptWebSocketUpgrade(const HttpRequestView& request, con
     try {
       result.handler = endpoint.factory(request, validation.supportedProtocol);
     } catch (const std::exception& ex) {
-      log::error("Exception in WebSocket handler factory: {}", ex.what());
+      log::error("Exception in WebSocket handler factory: {}", LogEscaped(ex.what()));
       result.status = WebSocketAcceptResult::Status::Failed;
       return result;
     } catch (...) {

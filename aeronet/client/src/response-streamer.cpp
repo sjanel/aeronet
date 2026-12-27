@@ -15,6 +15,7 @@
 #include "aeronet/http-header-value-reverse-tokens-iterator.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-status-code.hpp"
+#include "aeronet/log-escape.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/lower-ascii-key.hpp"
 #include "aeronet/raw-chars.hpp"
@@ -121,7 +122,8 @@ HttpClientErrc ResponseStreamer::startResponse(HttpResponse& head, ResponseBodyI
         return HttpClientErrc::noError;
       case Coding::Unsupported:
         // Rejected like a buffered body would be, without receiving it first.
-        log::error("HTTP client: unsupported Content-Encoding '{}' of a streamed response", contentEncoding);
+        log::error("HTTP client: unsupported Content-Encoding '{}' of a streamed response",
+                   LogEscaped(contentEncoding));
         _error = HttpClientErrc::malformedResponse;
         return _error;
       default:
