@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 #include <sys/socket.h>
+#include <sys/types.h>
 
 #include <atomic>
 #include <bit>
@@ -32,6 +33,7 @@
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/log.hpp"
+#include "aeronet/native-handle.hpp"
 #include "aeronet/request-metrics.hpp"
 #include "aeronet/router.hpp"
 #include "aeronet/single-http-server.hpp"
@@ -299,9 +301,15 @@ void SweepAllocationFailures(const Router& router, const Scenario& scenario) {
 constexpr std::size_t kLargeBodySize = std::size_t{2} << 20U;
 constexpr std::size_t kFileSize = std::size_t{30} << 10U;
 
-std::string FileContent() { return std::string(kFileSize, 'f'); }
+std::string FileContent() {
+  std::string content(kFileSize, 'f');
+  return content;
+}
 
-[[maybe_unused]] std::string AsyncBody() { return std::string(4200, 'a'); }
+[[maybe_unused]] std::string AsyncBody() {
+  std::string body(4200, 'a');
+  return body;
+}
 
 Router SweepRouter(const test::ScopedTempFile* pFile = nullptr) {
   Router router;
@@ -695,16 +703,18 @@ TEST(AllocationFailuresTest, Http2ResponseOfDeferredWork) {
 }
 
 TEST(AllocationFailuresTest, Http2DeferredWorkEndingWithoutMemory) {
-  RunExchanges(
-      SweepRouter(),
-      {
-          .newExchange =
-              [](bool) {
-                return std::make_unique<Http2Exchange>(PathsAndBodies{
-                    {"/async-exhausted", AsyncBody()}, {"/plain", "plain"}, {"/async-exhausted", AsyncBody()}});
-              },
-      },
-      0);
+  RunExchanges(SweepRouter(),
+               {
+                   .newExchange =
+                       [](bool) {
+                         return std::make_unique<Http2Exchange>(PathsAndBodies{
+                             {"/async-exhausted", AsyncBody()},
+                             {"/plain", "plain"},
+                             {"/async-exhausted", AsyncBody()},
+                         });
+                       },
+               },
+               0);
 }
 #endif
 #endif
@@ -1077,7 +1087,8 @@ class TlsHandshakeExchange final : public Exchange {
 
   std::size_t check(std::string_view received, bool closed) override {
     static constexpr char kHandshakeRecord = 0x16;
-    return _isTls ? received.starts_with(kHandshakeRecord) : closed;
+    const bool success = _isTls ? received.starts_with(kHandshakeRecord) : closed;
+    return success ? 1U : 0U;
   }
 
  private:

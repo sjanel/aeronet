@@ -102,6 +102,7 @@ TEST_F(SocketOpsTest, CreateNonBlockingSocketSetsItsOptions) {
       EXPECT_TRUE(::fcntl(sock.fd(), F_GETFD, 0) & FD_CLOEXEC);  // NOLINT(bugprone-signed-bitwise)
       int actualType = 0;
       socklen_t len = sizeof(actualType);
+      // NOLINTNEXTLINE(misc-include-cleaner)
       ASSERT_EQ(::getsockopt(sock.fd(), SOL_SOCKET, SO_TYPE, &actualType, &len), 0);
       EXPECT_EQ(actualType, type);
     }

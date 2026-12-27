@@ -13,7 +13,8 @@ namespace aeronet::test {
 class ResetBeforeEachTest {
  public:
   explicit ResetBeforeEachTest(TestServer& server) noexcept {
-    // GoogleTest takes the ownership of the listener.
+    // GoogleTest takes the ownership of the listener. A failed allocation ends the executable, before its tests.
+    // NOLINTNEXTLINE(bugprone-unhandled-exception-at-new)
     ::testing::UnitTest::GetInstance()->listeners().Append(new Listener(server));
   }
 

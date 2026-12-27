@@ -12,7 +12,6 @@
 #include "aeronet/encoding.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-method.hpp"
-#include "aeronet/http-request.hpp"
 #include "aeronet/http2-config.hpp"
 #include "aeronet/retry-config.hpp"
 #include "aeronet/tcp-no-delay-mode.hpp"

@@ -157,13 +157,13 @@ TEST(HtmlTreeWalkTest, SubtreesOfSiblings) {
   lxb_dom_node_t* pDiv = NodeOf(doc, "div");
   lxb_dom_node_t* pFirst = pDiv->first_child;
   lxb_dom_node_t* pComment = pFirst->next;
-  lxb_dom_node_t* pList = pDiv->last_child;
+  lxb_dom_node_t* pUl = pDiv->last_child;
   EXPECT_EQ(VisitedNodes(pFirst, nullptr), "p 1 b 2 3 i ul li 4 li 5 u 6 ");
   EXPECT_EQ(VisitedNodes(pFirst, pComment), "p 1 b 2 ");
-  EXPECT_EQ(VisitedNodes(pFirst, pList), "p 1 b 2 3 i ");
-  EXPECT_EQ(VisitedNodes(pComment, pList), "3 i ");
+  EXPECT_EQ(VisitedNodes(pFirst, pUl), "p 1 b 2 3 i ");
+  EXPECT_EQ(VisitedNodes(pComment, pUl), "3 i ");
   // The nodes after the parent are not visited.
-  EXPECT_EQ(VisitedNodes(pList, nullptr), "ul li 4 li 5 u 6 ");
+  EXPECT_EQ(VisitedNodes(pUl, nullptr), "ul li 4 li 5 u 6 ");
   EXPECT_EQ(VisitedNodes(pDiv, pDiv->next), "div p 1 b 2 3 i ul li 4 li 5 u 6 ");
   EXPECT_EQ(VisitedNodes(pDiv, nullptr), "div p 1 b 2 3 i ul li 4 li 5 u 6 h1 7 ");
 }

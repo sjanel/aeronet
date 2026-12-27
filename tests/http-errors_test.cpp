@@ -1225,10 +1225,12 @@ TEST(HttpFileLoad, UserSpaceTlsReadsTheSmallFilesWithTheirHead) {
     std::size_t fileSize;
     bool readWithHead;
   };
-  for (const auto& [threshold, fileSize, readWithHead] :
-       {Case{HttpServerConfig{}.inlineFileThresholdBytes, k64KiB, true},
-        Case{HttpServerConfig{}.inlineFileThresholdBytes, k64KiB + 1U, false}, Case{0, 1000, false},
-        Case{2U * k64KiB, 2U * k64KiB, true}}) {
+  for (const auto& [threshold, fileSize, readWithHead] : {
+           Case{HttpServerConfig{}.inlineFileThresholdBytes, k64KiB, true},
+           Case{HttpServerConfig{}.inlineFileThresholdBytes, k64KiB + 1U, false},
+           Case{0, 1000, false},
+           Case{2U * k64KiB, 2U * k64KiB, true},
+       }) {
     SCOPED_TRACE(Format("threshold {}, file of {} bytes", threshold, fileSize));
     const std::string payload(fileSize, 't');
     test::ScopedTempFile tmp(tmpDir, payload);

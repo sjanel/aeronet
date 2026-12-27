@@ -36,11 +36,13 @@ thread_local uint64_t tNbReads = 0;
 }  // namespace
 
 // Interpose the ones of the C library, for OpenSSL too.
+// NOLINTNEXTLINE(readability-inconsistent-declaration-parameter-name)
 extern "C" ssize_t read(int fd, void* buf, std::size_t count) {
   ++tNbReads;
   return ::syscall(SYS_read, fd, buf, count);
 }
 
+// NOLINTNEXTLINE(readability-inconsistent-declaration-parameter-name)
 extern "C" ssize_t recv(int fd, void* buf, std::size_t len, int flags) {
   ++tNbReads;
   return ::syscall(SYS_recvfrom, fd, buf, len, flags, nullptr, nullptr);
@@ -134,15 +136,15 @@ void RunDownloads(benchmark::State& state, Protocol protocol, bool streamed) {
       benchmark::Counter(static_cast<double>(tNbReads - firstNbReads), benchmark::Counter::kAvgIterations);
 }
 
-void AllSizes(benchmark::Benchmark* bench) { bench->Arg(1 << 10)->Arg(1 << 16)->Arg(1 << 20); }
+void AllSizes(benchmark::Benchmark* bench) { bench->Arg(1U << 10U)->Arg(1U << 16U)->Arg(1U << 20U); }
 
 BENCHMARK_CAPTURE(RunDownloads, http11, Protocol::Http11, false)->Apply(AllSizes);
 BENCHMARK_CAPTURE(RunDownloads, h2c, Protocol::H2c, false)->Apply(AllSizes);
-BENCHMARK_CAPTURE(RunDownloads, h2c_streamed, Protocol::H2c, true)->Arg(1 << 20);
+BENCHMARK_CAPTURE(RunDownloads, h2c_streamed, Protocol::H2c, true)->Arg(1U << 20U);
 #ifdef AERONET_ENABLE_OPENSSL
 BENCHMARK_CAPTURE(RunDownloads, http11_tls, Protocol::Http11Tls, false)->Apply(AllSizes);
 BENCHMARK_CAPTURE(RunDownloads, h2_tls, Protocol::H2Tls, false)->Apply(AllSizes);
-BENCHMARK_CAPTURE(RunDownloads, h2_tls_streamed, Protocol::H2Tls, true)->Arg(1 << 20);
+BENCHMARK_CAPTURE(RunDownloads, h2_tls_streamed, Protocol::H2Tls, true)->Arg(1U << 20U);
 #endif
 
 }  // namespace

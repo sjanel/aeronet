@@ -3,7 +3,7 @@
 #ifdef AERONET_POSIX
 #include <arpa/inet.h>
 #include <dlfcn.h>
-#include <fcntl.h>
+#include <fcntl.h>  // IWYU pragma: keep (F_DUPFD_CLOEXEC, with AERONET_WANT_SENDFILE_PREAD_OVERRIDES)
 #include <netdb.h>  // IWYU pragma: keep (struct addrinfo)
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -66,10 +66,6 @@
 
 #ifdef AERONET_LINUX
 #include <linux/errqueue.h>  // IWYU pragma: keep (struct sock_extended_err, SO_EE_ORIGIN_ZEROCOPY)
-#endif
-
-#ifdef AERONET_WANT_SOCKET_OVERRIDES
-#include <thread>
 #endif
 
 #ifdef __GLIBC__

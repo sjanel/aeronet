@@ -582,6 +582,88 @@ TEST(Http2ProtocolHandler, ResponseWaitingForCreditIsKeptWhileNewResponsesUseIt)
   EXPECT_FALSE(loop.handler.hasRequestsInProgress());
 }
 
+// The time spent by the handlers does not count in the waits started meanwhile. The ones started before go on.
+TEST(Http2ProtocolHandler, WaitsStartedWhileHandlersRunRestartFromTheirEnd) {
+  using namespace std::chrono_literals;
+  const std::string body = MakePatternedBody(100000);
+  Router router;
+  SetStringRoute(router, body);
+
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+  StartUploadThatStalls(loop);
+  const auto firstWaitStart = loop.ctx.connections.now;
+
+  loop.clockAdvance = 10s;
+  loop.sendHeaders(3, MakeRequestHeaders("POST", "/upload"), false);
+  loop.request(5, MakeGetHeaders("/string"));
+  const auto workStart = loop.ctx.connections.now;
+  const auto workEnd = workStart + 30s;
+  loop.handler.restartStreamIdleTimes(workEnd);
+  loop.state.lastActivity = workEnd;
+
+  EXPECT_TRUE(loop.handler.onSweep(firstWaitStart + kDefaultStreamIdleTimeout + 1ms, false));
+  loop.pumpServerToClient();
+  EXPECT_TRUE(WasAnswered408AndReset(loop, 1));
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), 2U);
+
+  EXPECT_TRUE(loop.handler.onSweep(workEnd + kDefaultStreamIdleTimeout, false));
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), 2U);
+
+  EXPECT_TRUE(loop.handler.onSweep(workEnd + kDefaultStreamIdleTimeout + 1ms, false));
+  loop.pumpServerToClient();
+  EXPECT_TRUE(WasAnswered408AndReset(loop, 3));
+  EXPECT_TRUE(WasCancelled(loop, 5));
+}
+
+// Handlers too fast to matter do not restart the waits.
+TEST(Http2ProtocolHandler, FastHandlersDoNotRestartTheWaits) {
+  using namespace std::chrono_literals;
+  Router router;
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+  StartUploadThatStalls(loop);
+  const auto waitStart = loop.ctx.connections.now;
+  loop.handler.restartStreamIdleTimes(waitStart + (kDefaultStreamIdleTimeout / 100));
+
+  EXPECT_TRUE(loop.handler.onSweep(waitStart + kDefaultStreamIdleTimeout + 1ms, false));
+  loop.pumpServerToClient();
+  EXPECT_TRUE(WasAnswered408AndReset(loop, 1));
+}
+
+// The responses waiting in the output count from the end of the handlers that ran along with its last write, even once
+// the sweep of the same iteration, whose time precedes the handlers, retried a write.
+TEST(Http2ProtocolHandler, OutputWrittenWhileHandlersRunCountsFromTheirEnd) {
+  using namespace std::chrono_literals;
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmpFile(tmpDir, MakePatternedContent(2UL << 20U, 'a'));
+
+  Router router;
+  SetFileRoute(router, "/file", tmpFile.filePath().string());
+
+  for (const bool retriedWrite : {false, true}) {
+    SCOPED_TRACE(retriedWrite);
+    Http2ProtocolLoopback loop(router, kSlowReaderMaxOutboundBufferBytes, Http2ProtocolLoopback::kDefaultBufferBytes,
+                               kLargeStreamWindowSize);
+    StartFileReadAhead(loop);
+
+    loop.advanceTime(10s);
+    loop.writeServerOutputPart(kSlowReaderWriteBytes);
+    const auto workEnd = loop.ctx.connections.now + 100s;
+    loop.handler.restartStreamIdleTimes(workEnd);
+    loop.state.lastActivity = workEnd;
+    if (retriedWrite) {
+      loop.writeServerOutputPart(kSlowReaderWriteBytes);
+    }
+
+    EXPECT_TRUE(loop.handler.onSweep(workEnd + kDefaultStreamIdleTimeout, false));
+    EXPECT_EQ(loop.handler.connection().activeStreamCount(), 1U);
+
+    EXPECT_TRUE(loop.handler.onSweep(workEnd + kDefaultStreamIdleTimeout + 1ms, false));
+    EXPECT_EQ(loop.handler.connection().activeStreamCount(), 0U);
+  }
+}
+
 // std::chrono::milliseconds::max() keeps the streams waiting for the client as long as the connection lives.
 TEST(Http2ProtocolHandler, StreamIdleTimeoutAtTheMaximumValueDisablesIt) {
   const std::string body = MakePatternedBody(100000);
@@ -640,6 +722,28 @@ TEST(Http2ProtocolHandler, StreamIdleTimeoutDoesNotApplyToRunningHandlers) {
   EXPECT_TRUE(loop.handler.hasRequestsInProgress());
 
   // The work must complete before the handler, which owns its coroutine, is destroyed.
+  ReleaseWork();
+  ASSERT_TRUE(resumes.waitForPosts(1));
+}
+
+// The per-route timeout of a request counts the time spent by the other handlers, even when it ends with the idle time
+// of a stream.
+TEST(Http2ProtocolHandler, RequestTimeoutIsNotRestartedByOtherHandlers) {
+  HoldWork();
+  Router router;
+  router.setPath(http::Method::GET, "/async", AnswerHeldWork).timeout(kDefaultStreamIdleTimeout);
+
+  Http2ProtocolLoopback loop(router);
+  AsyncResumeRecorder resumes(loop);
+  loop.connect();
+  loop.request(1, MakeGetHeaders("/async"));
+  const auto requestStart = loop.ctx.connections.now;
+  loop.handler.restartStreamIdleTimes(requestStart + std::chrono::seconds{30});
+
+  EXPECT_TRUE(loop.handler.onSweep(requestStart + kDefaultStreamIdleTimeout + std::chrono::milliseconds{1}, false));
+  loop.pumpServerToClient();
+  EXPECT_EQ(loop.status(1), "408");
+
   ReleaseWork();
   ASSERT_TRUE(resumes.waitForPosts(1));
 }

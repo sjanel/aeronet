@@ -1215,6 +1215,8 @@ TEST(Http2ProtocolHandler, FilesLoadedTogetherKeepTheOutputBounded) {
   }
 }
 
+namespace {
+
 // The download of a file whose loads from the disk last until the test ends them with onFileLoaded().
 class Http2ProtocolHandlerFileLoad : public ::testing::Test {
  protected:
@@ -1237,6 +1239,8 @@ class Http2ProtocolHandlerFileLoad : public ::testing::Test {
   Router router{MakeFileRouter(filePath)};
   Http2ProtocolLoopback loop{router};
 };
+
+}  // namespace
 
 // Once a write failed, the connection closes without waiting for its files, whose loads are ignored.
 TEST_F(Http2ProtocolHandlerFileLoad, IgnoredOnceTheOutputIsDiscarded) {

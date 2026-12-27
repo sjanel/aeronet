@@ -18,23 +18,6 @@ namespace aeronet::http {
 
 namespace {
 
-template <auto& kReservedOrderedLowerCaseHeaders>
-constexpr bool IsReservedHeaderImpl(std::string_view name) noexcept {
-  static_assert(std::ranges::is_sorted(kReservedOrderedLowerCaseHeaders));
-
-  static constexpr auto kMaxLenReserved =
-      std::ranges::max_element(kReservedOrderedLowerCaseHeaders, {}, [](std::string_view sv) {
-        return sv.size();
-      })->size();
-  if (name.size() > kMaxLenReserved) {
-    return false;
-  }
-
-  char lowerCaseName[kMaxLenReserved];
-  tolower_n(name.data(), name.size(), lowerCaseName);
-  return std::ranges::binary_search(kReservedOrderedLowerCaseHeaders, std::string_view{lowerCaseName, name.size()});
-}
-
 constexpr std::string_view kHeaders[]{
     "authorization",
     "cache-control",
@@ -59,6 +42,20 @@ constexpr std::string_view kHeaders[]{
     "vary",
 };
 
+constexpr bool IsReservedHeaderBinary(std::string_view name) noexcept {
+  static_assert(std::ranges::is_sorted(kHeaders));
+
+  static constexpr auto kMaxLenReserved =
+      std::ranges::max_element(kHeaders, {}, [](std::string_view sv) { return sv.size(); })->size();
+  if (name.size() > kMaxLenReserved) {
+    return false;
+  }
+
+  char lowerCaseName[kMaxLenReserved];
+  tolower_n(name.data(), name.size(), lowerCaseName);
+  return std::ranges::binary_search(kHeaders, std::string_view{lowerCaseName, name.size()});
+}
+
 // Candidate for replacing IsReservedOrForbiddenRequestHeader: linear scan
 // using the project's SIMD CaseInsensitiveEqual. CaseInsensitiveEqual
 // rejects on a length mismatch in O(1) before touching any bytes, so most
@@ -68,9 +65,6 @@ constexpr bool IsReservedHeaderLinear(std::string_view name) noexcept {
   return std::ranges::any_of(kHeaders,
                              [name](std::string_view candidate) { return CaseInsensitiveEqual(name, candidate); });
 }
-
-// Same as IsReservedResponseHeader but for request headers.
-constexpr bool IsReservedHeaderBinary(std::string_view name) noexcept { return IsReservedHeaderImpl<kHeaders>(name); }
 
 // ---------------------------------------------------------------------
 // Scenario data. All strings live in runtime containers (not string

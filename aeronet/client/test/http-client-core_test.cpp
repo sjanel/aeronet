@@ -26,11 +26,10 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>  // NOLINT(modernize-deprecated-headers) POSIX API: sigaction, pthread_kill
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
-
-#include <csignal>
 #elifdef AERONET_WINDOWS
 #include <process.h>
 #include <winsock2.h>
@@ -3289,7 +3288,7 @@ TEST_F(HttpClientProxyTlsE2ETest, FailedTlsSetupThroughTheTunnelLeavesTheClientU
   HttpClient client(cfg);
   const std::string tooLongForSni = "https://" + std::string(300, 'a') + ":" + std::to_string(_port) + "/secure";
   for (int idx = 0; idx < 3; ++idx) {
-    EXPECT_ANY_THROW((void)client.get(tooLongForSni));
+    EXPECT_ANY_THROW({ [[maybe_unused]] auto res = client.get(tooLongForSni); });
     const auto result = client.get(secureUrl());
     ASSERT_TRUE(result) << ErrcToStr(result.error());
     EXPECT_EQ(result->bodyInMemory(), "secret");

@@ -324,7 +324,7 @@ TYPED_TEST(DynamicConcatenatedStringsTest, AssignReplacesParts) {
 TYPED_TEST(DynamicConcatenatedStringsTest, AssignFromTemporaries) {
   TypeParam pool;
   pool.assign(std::views::iota(1, 4) |
-              std::views::transform([](int nb) { return std::string(100, 'a') += char('0' + nb); }));
+              std::views::transform([](int nb) { return std::string(100, 'a') += static_cast<char>('0' + nb); }));
 
   const std::string prefix(100, 'a');
   EXPECT_EQ(pool, TypeParam({prefix + '1', prefix + '2', prefix + '3'}));

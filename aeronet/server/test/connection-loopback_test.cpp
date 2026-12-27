@@ -20,6 +20,7 @@
 #include "test-server-context.hpp"
 
 #ifdef AERONET_LINUX
+#include <cstdint>
 #include <thread>
 
 #include "aeronet/chrono-lite.hpp"
@@ -223,6 +224,9 @@ TEST(ConnectionLoopbackTest, IncompleteRequestAtCloseIsNotAnswered) {
 }
 
 #ifdef AERONET_LINUX
+
+namespace {
+
 // A connection sending a file, to a socket that only takes the bytes given to flush(). The loads of the file from the
 // disk last until completeLoad().
 class FileSendLoopbackTest : public ::testing::Test {
@@ -277,6 +281,8 @@ class FileSendLoopbackTest : public ::testing::Test {
   std::string path{file.filePath().string()};
   ConnectionLoopback loop;
 };
+
+}  // namespace
 
 // However many times the output is flushed, a file is not loaded further than the region following the one being sent.
 TEST_F(FileSendLoopbackTest, OnlyTheNextRegionIsLoadedAhead) {

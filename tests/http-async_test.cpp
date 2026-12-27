@@ -1532,7 +1532,7 @@ TEST(HttpAsyncHandlers, ExceptionAfterTheResponseClosesTheConnection) {
   EXPECT_GT(test::recvUntilClosed(reader.fd()).size(), kBodySize);
 
 #ifdef AERONET_LINUX
-  test::ClientConnection stalled(server.port(), 500ms, 256 << 10);
+  test::ClientConnection stalled(server.port(), 500ms, 256 * 1024);
   test::sendAll(stalled.fd(), "GET /large HTTP/1.1\r\nHost: x\r\n\r\n");
   std::this_thread::sleep_for(kKeepAliveTimeout * 4);
   EXPECT_LT(test::recvUntilClosed(stalled.fd()).size(), kBodySize);

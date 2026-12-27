@@ -45,6 +45,7 @@
 #include "aeronet/http2-process-result-error-msg.hpp"
 #include "aeronet/http2-stream.hpp"
 #include "aeronet/https-redirect.hpp"
+#include "aeronet/internal/connection-maintenance.hpp"
 #include "aeronet/internal/http-response-access.hpp"
 #include "aeronet/internal/server-context.hpp"
 #include "aeronet/log.hpp"
@@ -923,7 +924,7 @@ bool Http2ProtocolHandler::outputBlocksInput() const noexcept {
 
 void Http2ProtocolHandler::onOutputWritten(std::size_t bytesWritten) {
   assert(bytesWritten != 0);
-  _lastOutputWrite = _pCtx->connections.now;
+  _lastOutputWrite = cachedNow();
   if (_connection.outputHoldsData()) {
     _lastDataWrite = _lastOutputWrite;
   }
@@ -1811,9 +1812,30 @@ void Http2ProtocolHandler::initiateGoAway(ErrorMsg msg) {
   requestCloseIfGoAwayCompleted();
 }
 
+std::chrono::steady_clock::time_point Http2ProtocolHandler::cachedNow() const noexcept {
+  return std::max(_pCtx->connections.now, _pConnectionState->lastActivity);
+}
+
 std::chrono::steady_clock::time_point Http2ProtocolHandler::streamIdleDeadline() const noexcept {
-  // The time of the event loop iteration: no clock read per DATA frame.
-  return DeadlineAfter(_pCtx->connections.now, _pCtx->config.http2.streamIdleTimeout);
+  return DeadlineAfter(cachedNow(), _pCtx->config.http2.streamIdleTimeout);
+}
+
+void Http2ProtocolHandler::restartStreamIdleTimes(std::chrono::steady_clock::time_point workEnd) noexcept {
+  const std::chrono::milliseconds timeout = _pCtx->config.http2.streamIdleTimeout;
+  const auto workStart = cachedNow();
+  if (workEnd - workStart < timeout / ::aeronet::internal::ConnectionMaintenance::kIdleWindowPrecision) {
+    return;
+  }
+  const auto startedDuringWork = streamIdleDeadline();
+  for (auto& [streamId, state] : _streams) {
+    // Not the per-route request deadline of a running handler.
+    if (state.deadline == startedDuringWork && (state.hasRequest() || state.hasPendingSend())) {
+      state.deadline = DeadlineAfter(workEnd, timeout);
+    }
+  }
+  if (_lastDataWrite == workStart) {
+    _lastDataWrite = workEnd;
+  }
 }
 
 namespace {

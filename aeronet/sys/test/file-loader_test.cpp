@@ -25,6 +25,9 @@ namespace aeronet::internal {
 
 namespace {
 
+// The loads of a stream are requested at the offset streamId * kOffsetPerStream.
+constexpr std::size_t kOffsetPerStream = 1000;
+
 // Takes loads until 'nbLoads' of them are done, or 5 s elapsed. Returns their stream identifiers, sorted.
 vector<uint32_t> TakeStreamIds(FileLoader& loader, std::size_t nbLoads) {
   vector<FileLoader::Requester> requesters;
@@ -39,7 +42,7 @@ vector<uint32_t> TakeStreamIds(FileLoader& loader, std::size_t nbLoads) {
   vector<uint32_t> streamIds;
   for (const FileLoader::Requester& requester : requesters) {
     EXPECT_EQ(requester.connectionFd, 42);
-    EXPECT_EQ(requester.offset, requester.streamId * 1000U);
+    EXPECT_EQ(requester.offset, requester.streamId * kOffsetPerStream);
     streamIds.push_back(requester.streamId);
   }
   std::ranges::sort(streamIds);
@@ -58,7 +61,7 @@ TEST(FileLoader, ReturnsTheRequestersOfTheLoadsDone) {
     // Closed once its loads are queued: they have their own descriptor.
     const File file(tmp.filePath().string());
     for (uint32_t streamId = 0; streamId < 8; ++streamId) {
-      ASSERT_TRUE(loader.load(file, FileLoadProgress::kRegionSize, {42, streamId, streamId * 1000U}));
+      ASSERT_TRUE(loader.load(file, FileLoadProgress::kRegionSize, {42, streamId, streamId * kOffsetPerStream}));
     }
   }
   loader.setMaxThreads(1);
@@ -110,7 +113,7 @@ TEST(FileLoader, QueueIsBounded) {
   const test::HeldPreads heldPreads;
   FileLoader loader(wakeupFd, 1);
   uint32_t nbLoads = 0;
-  while (nbLoads < 1000 && loader.load(file, 7, {42, nbLoads, nbLoads * 1000U})) {
+  while (nbLoads < 1000 && loader.load(file, 7, {42, nbLoads, nbLoads * kOffsetPerStream})) {
     ++nbLoads;
   }
   // The one that the thread may have taken already, and the queued ones.
@@ -142,7 +145,7 @@ TEST(FileLoader, DestroyedWithLoadsNotTaken) {
   const File file(tmp.filePath().string());
   FileLoader loader(wakeupFd, 1);
   for (uint32_t streamId = 0; streamId < 64; ++streamId) {
-    ASSERT_TRUE(loader.load(file, 100000, {42, streamId, streamId * 1000U}));
+    ASSERT_TRUE(loader.load(file, 100000, {42, streamId, streamId * kOffsetPerStream}));
   }
 }
 

@@ -22,6 +22,10 @@
 #include "aeronet/system-error.hpp"
 #include "aeronet/timedef.hpp"
 
+#ifdef AERONET_ENABLE_HTTP2
+#include "aeronet/http2-protocol-handler.hpp"
+#endif
+
 #ifdef AERONET_ENABLE_OPENSSL
 #include "aeronet/tls-handshake-failure-reasons.hpp"
 #include "aeronet/tls-transport.hpp"
@@ -162,6 +166,11 @@ void ConnectionMaintenance::restartKeepAliveIdleWindow(NativeHandle fd, std::chr
   // (see HttpServerConfig::keepAliveTimeout): the time spent by a synchronous handler (a database query) is not idle
   // time, keep-alive enabled or not. Otherwise the client would only have the rest of keepAliveTimeout to send its next
   // request, or not even to read its response once the handler outlived it.
+#ifdef AERONET_ENABLE_HTTP2
+  if (state.protocol == ProtocolType::Http2) {
+    static_cast<http2::Http2ProtocolHandler&>(*state.protocolHandler).restartStreamIdleTimes(workEnd);
+  }
+#endif
   state.lastActivity = workEnd;
   refreshKeepAliveDeadline(cnxIt);
 }

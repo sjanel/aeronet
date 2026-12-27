@@ -15,7 +15,6 @@
 #include <cstddef>
 #include <memory>
 #include <span>
-#include <stdexcept>
 #include <thread>
 
 #include "aeronet/chrono-lite.hpp"

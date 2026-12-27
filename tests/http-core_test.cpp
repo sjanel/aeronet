@@ -1327,6 +1327,36 @@ TEST(HttpLingeringClose, EndsAfterTimeoutWhenTheClientKeepsTheConnectionOpen) {
   EXPECT_TRUE(test::DrainEndsWithin(server.server, 1min));
 }
 
+// lingeringCloseTimeout starts at the close, not before the handler, also once a configuration update re-armed it.
+TEST(HttpLingeringClose, SlowSynchronousHandlerDoesNotShortenIt) {
+  static constexpr std::chrono::milliseconds kLingeringCloseTimeout{100};
+  static constexpr std::chrono::milliseconds kHandlerDuration{150};
+  for (const bool configUpdate : {false, true}) {
+    SCOPED_TRACE(configUpdate);
+    test::TestServer server(
+        HttpServerConfig{}.withKeepAliveTimeout(1h).withLingeringCloseTimeout(kLingeringCloseTimeout));
+    server.router().setDefault([](const HttpRequestView&) {
+      std::this_thread::sleep_for(kHandlerDuration);
+      return HttpResponse("slow");
+    });
+
+    test::ClientConnection cnx(server.port());
+    const auto sendTp = std::chrono::steady_clock::now();
+    test::sendAll(cnx.fd(),
+                  "GET /first HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\nGET /second HTTP/1.1\r\nhost: x\r\n\r\n");
+    const auto received = test::RecvUntilEnd(cnx.fd(), 10s);
+    EXPECT_TRUE(received.data.ends_with("slow")) << received.data;
+    EXPECT_EQ(received.end, test::ReceivedUntilEnd::End::Closed);
+    if (configUpdate) {
+      server.postConfigUpdate([](HttpServerConfig& config) { config.withMaxBodyBytes(1024); });
+    }
+
+    // The client keeps its side open: the drain ends with the lingering close.
+    EXPECT_TRUE(test::DrainEndsWithin(server.server, 1min));
+    EXPECT_GE(std::chrono::steady_clock::now() - sendTp, kHandlerDuration + kLingeringCloseTimeout);
+  }
+}
+
 // A configuration update applies its lingeringCloseTimeout to the connections lingering at that time.
 TEST(HttpLingeringClose, ConfigurationUpdateAppliesToLingeringConnections) {
   HttpServerConfig cfg = MakeEarlyResponseConfig();

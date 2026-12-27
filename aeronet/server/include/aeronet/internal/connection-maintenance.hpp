@@ -22,6 +22,10 @@ class ConnectionMaintenance {
  public:
   using ConnectionIt = ConnectionStorage::ConnectionIt;
 
+  // Work shorter than this fraction of an idle timeout does not restart it (78 ms for the default keepAliveTimeout):
+  // the idle time starts that much early at most.
+  static constexpr int kIdleWindowPrecision = 64;
+
   explicit ConnectionMaintenance(ServerContext& ctx) noexcept : _pCtx(&ctx) {}
 
   // Points to the context of the server owning this component, after a move of that context.
@@ -30,8 +34,8 @@ class ConnectionMaintenance {
   // Registers (or unregisters) the keep-alive deadline of a connection according to its current state.
   void refreshKeepAliveDeadline(ConnectionIt cnxIt);
 
-  // Restarts the keep-alive idle window from workEnd, once the input of the connection is served: the time spent by its
-  // handlers is not idle time.
+  // Restarts the keep-alive idle window from workEnd, once the input of the connection is served, and the idle times of
+  // its HTTP/2 streams started meanwhile: the time spent by its handlers is not idle time.
   void restartKeepAliveIdleWindow(NativeHandle fd, std::chrono::steady_clock::time_point workEnd);
   void restartKeepAliveIdleWindow(NativeHandle fd) { restartKeepAliveIdleWindow(fd, std::chrono::steady_clock::now()); }
 
