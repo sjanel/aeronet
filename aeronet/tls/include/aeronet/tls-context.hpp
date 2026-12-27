@@ -33,6 +33,7 @@ class TlsContext {
 
   // Creates a new TLSContext. Throws if the configuration or one of its files (certificate, private key, OCSP response,
   // CRL) is invalid or cannot be read, leaving the OpenSSL error queue of the calling thread empty.
+  // The session ticket settings of 'cfg' are applied to 'ticketKeyStore' (one of its own if null), unless it throws.
   explicit TlsContext(const TLSConfig& cfg, std::shared_ptr<TlsTicketKeyStore> ticketKeyStore = {});
 
   TlsContext(const TlsContext&) = delete;
@@ -46,7 +47,7 @@ class TlsContext {
 
   [[nodiscard]] void* raw() const noexcept { return static_cast<void*>(_ctx.get()); }
 
-  // The session ticket key store of this context, null when session tickets are disabled.
+  // The session ticket key store of this context, null if it was built without one and session tickets are disabled.
   [[nodiscard]] const std::shared_ptr<TlsTicketKeyStore>& ticketKeyStore() const noexcept { return _ticketKeyStore; }
 
   // Returns the path of a file read to build this context (certificate, private key, OCSP response or CRL file, SNI
@@ -124,8 +125,8 @@ class TlsContext {
                          std::span<const std::byte>* pOcspResponse);
 
   void initAlpn(const TLSConfig& cfg);
-  void initTicketKeyStore(const TLSConfig& cfg);
   void initSniRoutes(const TLSConfig& cfg, const SessionIdContext& sessionIdContext);
+  void configureTicketKeyStore(const TLSConfig& cfg);
 
   static int SelectSniRoute(ssl_st* ssl, int* alert, void* arg);
   static int SelectAlpn(ssl_st* ssl, const unsigned char** out, unsigned char* outlen, const unsigned char* in,

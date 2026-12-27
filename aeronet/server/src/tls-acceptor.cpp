@@ -39,24 +39,13 @@ void TlsAcceptor::initContext() {
   }
 }
 
-std::shared_ptr<TlsContext> TlsAcceptor::makeContext(const TLSConfig& currentContextConfig) const {
-  return std::make_shared<TlsContext>(_pCtx->config.tls, ticketKeyStoreForNewContext(currentContextConfig));
-}
-
-std::shared_ptr<TlsTicketKeyStore> TlsAcceptor::ticketKeyStoreForNewContext(
-    const TLSConfig& currentContextConfig) const {
-  if (_sharedTicketKeyStore) {
-    // MultiHttpServer worker: one store shared by all the workers.
-    return _sharedTicketKeyStore;
+std::shared_ptr<TlsContext> TlsAcceptor::makeContext() const {
+  // The store of the current context, so that the tickets it issued still resume after a certificate rotation.
+  std::shared_ptr<TlsTicketKeyStore> ticketKeyStore = _sharedTicketKeyStore;
+  if (!ticketKeyStore && _ctxHolder) {
+    ticketKeyStore = _ctxHolder->ticketKeyStore();
   }
-  // Keep the keys of the current context while the session ticket settings do not change, so that the tickets it issued
-  // still resume after a certificate rotation or another TLS change.
-  const TLSConfig& tlsConfig = _pCtx->config.tls;
-  if (_ctxHolder && currentContextConfig.sessionTickets == tlsConfig.sessionTickets &&
-      std::ranges::equal(currentContextConfig.sessionTicketKeys(), tlsConfig.sessionTicketKeys())) {
-    return _ctxHolder->ticketKeyStore();
-  }
-  return {};
+  return std::make_shared<TlsContext>(_pCtx->config.tls, std::move(ticketKeyStore));
 }
 
 void TlsAcceptor::reloadChangedFiles() {
@@ -66,7 +55,7 @@ void TlsAcceptor::reloadChangedFiles() {
     return;
   }
   try {
-    auto newTlsContext = makeContext(_pCtx->config.tls);
+    auto newTlsContext = makeContext();
     log::info("TLS context reloaded, '{}' changed on disk", changedFile);
     _ctxHolder = std::move(newTlsContext);
   } catch (const std::exception& ex) {

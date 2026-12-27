@@ -2804,7 +2804,7 @@ TEST(TlsContextTest, ResumesVerifiedClientCertificateSessions) {
 TEST(TlsContextTest, SessionsDoNotResumeUnderOtherClientVerificationSettings) {
   const auto& certificates = CertKeyCache::Get();
   // The same ticket keys for all the contexts: only the session id context can prevent the resumption.
-  auto ticketKeyStore = std::make_shared<TlsTicketKeyStore>(std::chrono::hours{1}, 2);
+  auto ticketKeyStore = std::make_shared<TlsTicketKeyStore>();
 
   TlsContext initial(MakeMtlsTicketsConfig({certificates.client.first}), ticketKeyStore);
   auto first = HandshakeWithSession(initial, nullptr, &certificates.client);
@@ -2827,9 +2827,24 @@ TEST(TlsContextTest, SessionsDoNotResumeUnderOtherClientVerificationSettings) {
   EXPECT_FALSE(HandshakeWithSession(required, first.session.get(), &certificates.client).resumed);
 }
 
+TEST(TlsContextTest, ContextFailingToBuildKeepsTheTicketKeysOfTheOthers) {
+  const auto& certificates = CertKeyCache::Get();
+  auto ticketKeyStore = std::make_shared<TlsTicketKeyStore>();
+  TLSConfig cfg = MakeMtlsTicketsConfig({certificates.client.first});
+  TlsContext context(cfg, ticketKeyStore);
+  auto first = HandshakeWithSession(context, nullptr, &certificates.client);
+  ASSERT_NE(first.session, nullptr);
+
+  // Other ticket settings, and the certificate of an SNI route (loaded last) that does not match its key.
+  cfg.withTlsSessionTicketKey({});
+  cfg.withTlsSniCertificateMemory("sni.example.com", certificates.serverA.first, certificates.client.second);
+  EXPECT_THROW(TlsContext(cfg, ticketKeyStore), std::runtime_error);
+  EXPECT_TRUE(HandshakeWithSession(context, first.session.get(), &certificates.client).resumed);
+}
+
 TEST(TlsContextTest, SessionsDoNotResumeAfterTheCrlFileChanged) {
   const auto& certificates = CertKeyCache::Get();
-  auto ticketKeyStore = std::make_shared<TlsTicketKeyStore>(std::chrono::hours{1}, 2);
+  auto ticketKeyStore = std::make_shared<TlsTicketKeyStore>();
   test::ScopedTempDir tmpDir;
   test::ScopedTempFile crlFile(tmpDir, MakeCrlPem(certificates.client));
 

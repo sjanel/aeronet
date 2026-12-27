@@ -24,6 +24,7 @@
 #include <thread>
 #include <utility>
 
+#include "aeronet/access-log-config.hpp"
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/tls-raii.hpp"
 
@@ -591,24 +592,6 @@ std::string NewConnectionCommonName(uint16_t port) {
   return client.handshakeOk() ? client.peerCommonName() : std::string{};
 }
 
-// Session of a new connection, after a request so that the client processed the TLS 1.3 NewSessionTicket messages.
-// Returns a copy: OpenSSL marks the session of a connection freed without a TLS shutdown as not resumable.
-test::TlsClient::SessionUniquePtr NewSession(uint16_t port) {
-  test::TlsClient client(port);
-  if (!client.handshakeOk() || !client.get("/", {}).starts_with("HTTP/1.1 200")) {
-    return {nullptr, ::SSL_SESSION_free};
-  }
-  return {::SSL_SESSION_dup(client.get1Session().get()), ::SSL_SESSION_free};
-}
-
-// Whether a new connection offering the given session is resumed by the server.
-bool NewConnectionResumes(uint16_t port, SSL_SESSION* session) {
-  test::TlsClient::Options opts;
-  opts.reuseSession = session;
-  test::TlsClient client(port, std::move(opts));
-  return client.handshakeOk() && ::SSL_session_reused(client.sslHandle()) == 1;
-}
-
 // Certificate and key files rotated at the same paths, as certbot or cert-manager do.
 struct RotatedTlsFiles {
   explicit RotatedTlsFiles(const std::pair<std::string, std::string>& certKey) { rewriteInPlace(certKey); }
@@ -737,26 +720,49 @@ TEST(HttpTlsHotReload, SessionTicketsIssuedBeforeAReloadStillResume) {
   ts.router().setDefault([](const HttpRequestView&) { return HttpResponse("OK"); });
 
   // A TLS 1.3 session is resumed at most once: take a new one before each check.
-  auto session = NewSession(ts.port());
+  auto session = test::NewTlsSession(ts.port());
   ASSERT_NE(session.get(), nullptr);
-  EXPECT_TRUE(NewConnectionResumes(ts.port(), session.get()));
+  EXPECT_TRUE(test::NewConnectionResumes(ts.port(), session.get()));
 
   // Certificate rotated in place: the new context keeps the ticket keys of the previous one.
-  session = NewSession(ts.port());
+  session = test::NewTlsSession(ts.port());
   files.rewriteInPlace(CertKeyCache::Get().localhost);
   ts.postConfigUpdate([](HttpServerConfig&) {});
   EXPECT_EQ(NewConnectionCommonName(ts.port()), "localhost");
-  EXPECT_TRUE(NewConnectionResumes(ts.port(), session.get()));
+  EXPECT_TRUE(test::NewConnectionResumes(ts.port(), session.get()));
 
   // Another TLS setting changed: the ticket keys are kept too.
-  session = NewSession(ts.port());
+  session = test::NewTlsSession(ts.port());
   ts.postConfigUpdate([](HttpServerConfig& config) { config.withTlsHandshakeTimeout(5s); });
-  EXPECT_TRUE(NewConnectionResumes(ts.port(), session.get()));
+  EXPECT_TRUE(test::NewConnectionResumes(ts.port(), session.get()));
+
+  // Rejected update (access log): the keys are kept, although it changes the session ticket settings.
+  session = test::NewTlsSession(ts.port());
+  ts.postConfigUpdate([](HttpServerConfig& config) {
+    config.tls.withTlsSessionTicketMaxKeys(3);
+    config.accessLog.sink = AccessLogConfig::Sink::File;
+    config.accessLog.filePath = "/__aeronet_missing_dir__/access.log";
+  });
+  EXPECT_EQ(ts.server.config().tls.sessionTickets.maxKeys, 2U);
+  EXPECT_TRUE(test::NewConnectionResumes(ts.port(), session.get()));
 
   // Session ticket settings changed: new keys, the tickets issued before are no longer accepted.
-  session = NewSession(ts.port());
+  session = test::NewTlsSession(ts.port());
   ts.postConfigUpdate([](HttpServerConfig& config) { config.tls.withTlsSessionTicketMaxKeys(3); });
-  EXPECT_FALSE(NewConnectionResumes(ts.port(), session.get()));
+  EXPECT_FALSE(test::NewConnectionResumes(ts.port(), session.get()));
+}
+
+TEST(HttpTlsHotReload, TlsEnabledByAnUpdate) {
+  test::TestServer ts(HttpServerConfig{});
+  ts.router().setDefault([](const HttpRequestView&) { return HttpResponse("OK"); });
+
+  ts.postConfigUpdate([](HttpServerConfig& cfg) {
+    const auto& [certPem, keyPem] = CertKeyCache::Get().server;
+    cfg.withTlsCertKeyMemory(certPem, keyPem);
+    cfg.tls.withTlsSessionTickets(true);
+  });
+  EXPECT_EQ(NewConnectionCommonName(ts.port()), "server");
+  EXPECT_TRUE(test::NewConnectionResumes(ts.port(), test::NewTlsSession(ts.port()).get()));
 }
 
 TEST(HttpTlsHotReload, InvalidTlsConfigUpdateIsRejected) {

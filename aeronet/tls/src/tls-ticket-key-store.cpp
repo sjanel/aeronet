@@ -47,30 +47,40 @@ void TlsTicketKeyStore::KeyMaterial::scrub() noexcept {
   ::OPENSSL_cleanse(dataSpan.data(), dataSpan.size());
 }
 
-TlsTicketKeyStore::TlsTicketKeyStore(std::chrono::milliseconds lifetime, std::uint32_t maxKeys)
-    : _lifetime(lifetime), _maxKeys(std::max(1U, maxKeys)) {}
-
-void TlsTicketKeyStore::loadStaticKeys(std::span<const TLSConfig::SessionTicketKey> keys) {
-  std::scoped_lock<std::mutex> lock(_mutex);
-  _keys.clear();
-  _autoRotate = keys.empty();
-  if (keys.size() > _maxKeys) {
-    log::warn("Ignoring excess {} TLS session ticket keys beyond configured maxKeys={}", keys.size() - _maxKeys,
-              _maxKeys);
-    keys = keys.first(_maxKeys);
+void TlsTicketKeyStore::configure(std::chrono::milliseconds lifetime, std::uint32_t maxKeys,
+                                  std::span<const TLSConfig::SessionTicketKey> staticKeys) {
+  maxKeys = std::max(1U, maxKeys);
+  if (staticKeys.size() > maxKeys) {
+    log::warn("Ignoring excess {} TLS session ticket keys beyond configured maxKeys={}", staticKeys.size() - maxKeys,
+              maxKeys);
+    staticKeys = staticKeys.first(maxKeys);
   }
 
+  std::scoped_lock<std::mutex> lock(_mutex);
+  const bool autoRotate = staticKeys.empty();
+  if (autoRotate && _autoRotate && lifetime == _lifetime && maxKeys == _maxKeys) {
+    return;
+  }
+  // The only allocation, before any change.
+  _keys.reserve(static_cast<decltype(_keys)::size_type>(staticKeys.size()));
+  _keys.clear();
+  _lifetime = lifetime;
+  _maxKeys = maxKeys;
+  _autoRotate = autoRotate;
+
   const auto now = std::chrono::steady_clock::now();
-  for (const auto& raw : keys) {
+  for (const auto& raw : staticKeys) {
     KeyMaterial& mat = _keys.emplace_back();
     const auto matData = mat.data();
     const auto* ptr = reinterpret_cast<const unsigned char*>(raw.data());
     Copy(ptr, matData.size(), matData.data());
     mat.created = now;
   }
-  if (_autoRotate) {
-    _keys.emplace_back(GenerateRandomKeyUnlocked());
-  }
+}
+
+void TlsTicketKeyStore::clear() noexcept {
+  std::scoped_lock<std::mutex> lock(_mutex);
+  _keys.clear();
 }
 
 namespace {
