@@ -319,19 +319,20 @@ void SingleHttpServer::applyPendingConfigUpdates() {
       updater(_ctx.config);
       _ctx.config.validate();
 
-#ifdef AERONET_ENABLE_OPENSSL
-      // Existing connections keep the context they were created from (ConnectionState::tlsContextKeepAlive).
-      std::shared_ptr<TlsContext> newTlsContext;
-      const bool tlsChanged = _ctx.config.tls != previousConfig.tls;
-      if (tlsChanged && _ctx.config.tls.enabled) {
-        newTlsContext = _ctx.tls.makeContext(previousConfig.tls);
-      }
-#endif
       AccessLogWriter newAccessLog;
       const bool accessLogChanged = _ctx.config.accessLog != previousConfig.accessLog;
       if (accessLogChanged) {
         newAccessLog = AccessLogWriter(_ctx.config.accessLog);
       }
+#ifdef AERONET_ENABLE_OPENSSL
+      // Existing connections keep the context they were created from (ConnectionState::tlsContextKeepAlive).
+      // Built last: it applies the session ticket settings to the key store, which is not rolled back.
+      std::shared_ptr<TlsContext> newTlsContext;
+      const bool tlsChanged = _ctx.config.tls != previousConfig.tls;
+      if (tlsChanged && _ctx.config.tls.enabled) {
+        newTlsContext = _ctx.tls.makeContext();
+      }
+#endif
 
       // Nothing can throw from here.
       rollbackGuard.commit();

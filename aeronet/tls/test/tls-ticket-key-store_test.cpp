@@ -108,12 +108,12 @@ using MacPtr = std::unique_ptr<EVP_MAC, decltype(&::EVP_MAC_free)>;
 
 TEST(TlsTicketKeyStoreTest, ProcessTicketIssuesAndDecrypts) {
   // Create a ticket store with a single static key.
-  TlsTicketKeyStore ticketStore(std::chrono::seconds(60), 2);
+  TlsTicketKeyStore ticketStore;
   TLSConfig::SessionTicketKey staticKeys[1];
   for (std::size_t idx = 0; idx < staticKeys[0].size(); ++idx) {
     staticKeys[0][idx] = static_cast<std::byte>(idx);
   }
-  ticketStore.loadStaticKeys(staticKeys);
+  ticketStore.configure(std::chrono::seconds(60), 2, staticKeys);
 
   // Set up cipher context and MAC context for testing.
   unsigned char keyName[16]{};
@@ -147,10 +147,10 @@ TEST(TlsTicketKeyStoreTest, ProcessTicketIssuesAndDecrypts) {
 TEST(TlsTicketKeyStoreTest, RotateExceedsMaxKeysPopsBack) {
   // Use a short lifetime and maxKeys=1 to force rotation and pop_back behavior.
   static constexpr std::chrono::milliseconds kLifetime{50};
-  TlsTicketKeyStore ticketStore(kLifetime, 1);
+  TlsTicketKeyStore ticketStore;
 
   // Ensure auto-rotate mode (no static keys loaded)
-  ticketStore.loadStaticKeys(std::span<const TLSConfig::SessionTicketKey>{});
+  ticketStore.configure(kLifetime, 1, {});
 
   unsigned char firstKeyName[16]{};
   unsigned char iv[EVP_MAX_IV_LENGTH]{};
@@ -197,9 +197,9 @@ TEST(TlsTicketKeyStoreTest, RotateExceedsMaxKeysPopsBack) {
   EXPECT_EQ(decryptRc, 0);
 }
 
-TEST(TlsTicketKeyStoreTest, LoadStaticKeysMaxKeysLimit) {
+TEST(TlsTicketKeyStoreTest, StaticKeysMaxKeysLimit) {
   // Test that loading more keys than maxKeys truncates at the limit (covers line 31 break)
-  TlsTicketKeyStore ticketStore(std::chrono::seconds(60), 2);
+  TlsTicketKeyStore ticketStore;
 
   // Create 5 keys but store only has maxKeys=2
   TLSConfig::SessionTicketKey staticKeys[5]{};
@@ -209,7 +209,7 @@ TEST(TlsTicketKeyStoreTest, LoadStaticKeysMaxKeysLimit) {
     }
   }
 
-  ticketStore.loadStaticKeys(staticKeys);
+  ticketStore.configure(std::chrono::seconds(60), 2, staticKeys);
 
   // Verify we can issue/decrypt with the first key (which should be loaded)
   unsigned char keyName[16]{};
@@ -235,8 +235,8 @@ TEST(TlsTicketKeyStoreTest, LoadStaticKeysMaxKeysLimit) {
             0);
 }
 
-TEST(TlsTicketKeyStoreTest, LoadStaticKeysExactlyMaxKeysKeepsAll) {
-  TlsTicketKeyStore ticketStore(std::chrono::seconds(60), 2);
+TEST(TlsTicketKeyStoreTest, StaticKeysExactlyMaxKeysKeepsAll) {
+  TlsTicketKeyStore ticketStore;
 
   TLSConfig::SessionTicketKey staticKeys[2]{};
   for (std::size_t keyIdx = 0; keyIdx < std::size(staticKeys); ++keyIdx) {
@@ -244,7 +244,7 @@ TEST(TlsTicketKeyStoreTest, LoadStaticKeysExactlyMaxKeysKeepsAll) {
       staticKeys[keyIdx][byteIdx] = static_cast<std::byte>((keyIdx * 100) + byteIdx);
     }
   }
-  ticketStore.loadStaticKeys(staticKeys);
+  ticketStore.configure(std::chrono::seconds(60), 2, staticKeys);
 
   unsigned char iv[EVP_MAX_IV_LENGTH]{};
   CipherPtr cipherCtx{::EVP_CIPHER_CTX_new(), &::EVP_CIPHER_CTX_free};
@@ -266,13 +266,13 @@ TEST(TlsTicketKeyStoreTest, LoadStaticKeysExactlyMaxKeysKeepsAll) {
 
 TEST(TlsTicketKeyStoreTest, ProcessTicketUnknownKeyReturns0) {
   // Test decryption with an unknown key name returns 0 (covers line 55)
-  TlsTicketKeyStore ticketStore(std::chrono::seconds(60), 2);
+  TlsTicketKeyStore ticketStore;
 
   TLSConfig::SessionTicketKey staticKeys[1]{};
   for (std::size_t idx = 0; idx < staticKeys[0].size(); ++idx) {
     staticKeys[0][idx] = static_cast<std::byte>(idx);
   }
-  ticketStore.loadStaticKeys(staticKeys);
+  ticketStore.configure(std::chrono::seconds(60), 2, staticKeys);
 
   // Use a completely different key name that won't match any stored key
   unsigned char unknownKeyName[16]{};
@@ -294,7 +294,8 @@ TEST(TlsTicketKeyStoreTest, ProcessTicketUnknownKeyReturns0) {
 }
 
 TEST(TlsTicketKeyStoreTest, ProcessTicketShouldGenerateRandomKeyIfNoKeys) {
-  TlsTicketKeyStore ticketStore({}, 0);
+  TlsTicketKeyStore ticketStore;
+  ticketStore.configure({}, 0, {});
 
   unsigned char unknownKeyName[16];
   std::ranges::fill(unknownKeyName, 0xFF);
@@ -314,34 +315,11 @@ TEST(TlsTicketKeyStoreTest, ProcessTicketShouldGenerateRandomKeyIfNoKeys) {
   EXPECT_EQ(decryptRc, 1);
 }
 
-TEST(TlsTicketKeyStoreTest, LoadStaticKeysEmptyGeneratesKey) {
-  // Covers tls-ticket-key-store.cpp lines 43-44: auto-rotate generates key when loadStaticKeys with empty
-  TlsTicketKeyStore ticketStore(std::chrono::seconds(60), 2);
-
-  // Load empty keys - should trigger auto-rotate to generate a key
-  std::span<const TLSConfig::SessionTicketKey> emptyKeys;
-  ticketStore.loadStaticKeys(emptyKeys);
-
-  // Now try to process a ticket - should work because a key was auto-generated
-  unsigned char keyName[16]{};
-  unsigned char iv[EVP_MAX_IV_LENGTH]{};
-
-  CipherPtr cipherCtx{::EVP_CIPHER_CTX_new(), &::EVP_CIPHER_CTX_free};
-  ASSERT_NE(cipherCtx.get(), nullptr);
-
-  MacPtr mac(::EVP_MAC_fetch(nullptr, "HMAC", nullptr), &::EVP_MAC_free);
-  ASSERT_NE(mac.get(), nullptr);
-  MacCtxPtr macCtx{::EVP_MAC_CTX_new(mac.get()), &::EVP_MAC_CTX_free};
-  ASSERT_NE(macCtx.get(), nullptr);
-
-  int rc = ticketStore.processTicket(keyName, iv, static_cast<int>(std::size(iv)), cipherCtx.get(), macCtx.get(), 1);
-  EXPECT_EQ(rc, 1);
-}
-
 TEST(TlsTicketKeyStoreTest, AutoRotateGeneratesKeyWhenEmpty) {
   // Covers line 43-44: auto-rotate generates a key when processTicket called with empty store
   // The store auto-rotates when _autoRotate is true (default) and keys are empty
-  TlsTicketKeyStore ticketStore(std::chrono::seconds(60), 2);
+  TlsTicketKeyStore ticketStore;
+  ticketStore.configure(std::chrono::seconds(60), 2, {});
 
   // Don't load any keys - the store should auto-generate on first processTicket
 
@@ -364,13 +342,13 @@ TEST(TlsTicketKeyStoreTest, AutoRotateGeneratesKeyWhenEmpty) {
 
 TEST(TlsTicketKeyStoreTest, RotateAfterLifetimeExpires) {
   // Covers the rotation path when key lifetime expires
-  TlsTicketKeyStore ticketStore(std::chrono::seconds(0), 2);  // 0 lifetime = immediate rotation
+  TlsTicketKeyStore ticketStore;
 
   TLSConfig::SessionTicketKey staticKeys[1]{};
   for (std::size_t idx = 0; idx < staticKeys[0].size(); ++idx) {
     staticKeys[0][idx] = static_cast<std::byte>(idx);
   }
-  ticketStore.loadStaticKeys(staticKeys);
+  ticketStore.configure(std::chrono::seconds(0), 2, staticKeys);  // 0 lifetime = immediate rotation
 
   unsigned char keyName[16]{};
   unsigned char iv[EVP_MAX_IV_LENGTH]{};
@@ -392,7 +370,8 @@ TEST(TlsTicketKeyStoreTest, RotateAfterLifetimeExpires) {
 TEST(TlsTicketKeyStoreTest, LifetimeBeyondTheRangeOfTheClockNeverRotates) {
   for (const std::chrono::milliseconds lifetime :
        {std::chrono::milliseconds{std::chrono::years{300}}, std::chrono::milliseconds::max()}) {
-    TlsTicketKeyStore ticketStore(lifetime, 1);
+    TlsTicketKeyStore ticketStore;
+    ticketStore.configure(lifetime, 1, {});
 
     unsigned char firstKeyName[16]{};
     unsigned char secondKeyName[16]{};
@@ -411,6 +390,37 @@ TEST(TlsTicketKeyStoreTest, LifetimeBeyondTheRangeOfTheClockNeverRotates) {
     }
     EXPECT_TRUE(std::ranges::equal(firstKeyName, secondKeyName)) << lifetime.count();
   }
+}
+
+TEST(TlsTicketKeyStoreTest, RandomKeysAreKeptUntilTheSettingsChange) {
+  static constexpr std::chrono::seconds kLifetime{60};
+  const TLSConfig::SessionTicketKey staticKeys[1]{};
+  TlsTicketKeyStore ticketStore;
+  MacPtr mac(::EVP_MAC_fetch(nullptr, "HMAC", nullptr), &::EVP_MAC_free);
+  ASSERT_NE(mac.get(), nullptr);
+
+  const auto process = [&](unsigned char (&keyName)[16], int enc) {
+    unsigned char iv[EVP_MAX_IV_LENGTH]{};
+    CipherPtr cipherCtx{::EVP_CIPHER_CTX_new(), &::EVP_CIPHER_CTX_free};
+    MacCtxPtr macCtx{::EVP_MAC_CTX_new(mac.get()), &::EVP_MAC_CTX_free};
+    return ticketStore.processTicket(keyName, iv, static_cast<int>(std::size(iv)), cipherCtx.get(), macCtx.get(), enc);
+  };
+  // Whether a ticket issued before 'change' is still accepted after it.
+  const auto keepsKeys = [&](auto change) {
+    unsigned char keyName[16]{};
+    EXPECT_EQ(process(keyName, 1), 1);
+    change();
+    return process(keyName, 0) == 1;
+  };
+
+  ticketStore.configure(kLifetime, 2, {});
+  EXPECT_TRUE(keepsKeys([&] { ticketStore.configure(kLifetime, 2, {}); }));
+  EXPECT_FALSE(keepsKeys([&] { ticketStore.configure(kLifetime, 3, {}); }));
+  EXPECT_FALSE(keepsKeys([&] { ticketStore.configure(2 * kLifetime, 3, {}); }));
+  EXPECT_FALSE(keepsKeys([&] { ticketStore.configure(2 * kLifetime, 3, staticKeys); }));
+  EXPECT_TRUE(keepsKeys([&] { ticketStore.configure(kLifetime, 2, staticKeys); }));
+  EXPECT_FALSE(keepsKeys([&] { ticketStore.configure(kLifetime, 2, {}); }));
+  EXPECT_FALSE(keepsKeys([&] { ticketStore.clear(); }));
 }
 
 TEST(TlsTicketKeyStoreTest, EvpMacParamsWrongTypeParamFails) {
@@ -432,12 +442,12 @@ TEST(TlsTicketKeyStoreTest, EvpMacParamsWrongTypeParamFails) {
 }
 
 TEST(TlsTicketKeyStoreTest, ProcessTicketFailsWhenRandBytesForIvFails) {
-  TlsTicketKeyStore ticketStore(std::chrono::seconds(60), 2);
+  TlsTicketKeyStore ticketStore;
   TLSConfig::SessionTicketKey staticKeys[1];
   for (std::size_t idx = 0; idx < staticKeys[0].size(); ++idx) {
     staticKeys[0][idx] = static_cast<std::byte>(idx);
   }
-  ticketStore.loadStaticKeys(staticKeys);
+  ticketStore.configure(std::chrono::seconds(60), 2, staticKeys);
 
   unsigned char keyName[16]{};
   unsigned char iv[EVP_MAX_IV_LENGTH]{};
@@ -456,12 +466,12 @@ TEST(TlsTicketKeyStoreTest, ProcessTicketFailsWhenRandBytesForIvFails) {
 }
 
 TEST(TlsTicketKeyStoreTest, ProcessTicketFailsWhenEncryptInitFails) {
-  TlsTicketKeyStore ticketStore(std::chrono::seconds(60), 2);
+  TlsTicketKeyStore ticketStore;
   TLSConfig::SessionTicketKey staticKeys[1];
   for (std::size_t idx = 0; idx < staticKeys[0].size(); ++idx) {
     staticKeys[0][idx] = static_cast<std::byte>(idx);
   }
-  ticketStore.loadStaticKeys(staticKeys);
+  ticketStore.configure(std::chrono::seconds(60), 2, staticKeys);
 
   unsigned char keyName[16]{};
   unsigned char iv[EVP_MAX_IV_LENGTH]{};
@@ -480,12 +490,12 @@ TEST(TlsTicketKeyStoreTest, ProcessTicketFailsWhenEncryptInitFails) {
 }
 
 TEST(TlsTicketKeyStoreTest, ProcessTicketFailsWhenDecryptInitFails) {
-  TlsTicketKeyStore ticketStore(std::chrono::seconds(60), 2);
+  TlsTicketKeyStore ticketStore;
   TLSConfig::SessionTicketKey staticKeys[1];
   for (std::size_t idx = 0; idx < staticKeys[0].size(); ++idx) {
     staticKeys[0][idx] = static_cast<std::byte>(idx);
   }
-  ticketStore.loadStaticKeys(staticKeys);
+  ticketStore.configure(std::chrono::seconds(60), 2, staticKeys);
 
   unsigned char keyName[16]{};
   unsigned char iv[EVP_MAX_IV_LENGTH]{};
@@ -515,12 +525,12 @@ TEST(TlsTicketKeyStoreTest, ProcessTicketFailsWhenDecryptInitFails) {
 }
 
 TEST(TlsTicketKeyStoreTest, ProcessTicketFailsWhenInitMacContextFailsOnDecrypt) {
-  TlsTicketKeyStore ticketStore(std::chrono::seconds(60), 2);
+  TlsTicketKeyStore ticketStore;
   TLSConfig::SessionTicketKey staticKeys[1];
   for (std::size_t idx = 0; idx < staticKeys[0].size(); ++idx) {
     staticKeys[0][idx] = static_cast<std::byte>(idx);
   }
-  ticketStore.loadStaticKeys(staticKeys);
+  ticketStore.configure(std::chrono::seconds(60), 2, staticKeys);
 
   unsigned char keyName[16]{};
   unsigned char iv[EVP_MAX_IV_LENGTH]{};
@@ -551,7 +561,8 @@ TEST(TlsTicketKeyStoreTest, ProcessTicketFailsWhenInitMacContextFailsOnDecrypt) 
 
 TEST(TlsTicketKeyStoreTest, ProcessTicketIssuesNoTicketWhenKeyGenerationFails) {
   // No key yet: issuing a ticket generates one, with RAND_bytes.
-  TlsTicketKeyStore ticketStore(std::chrono::seconds(60), 2);
+  TlsTicketKeyStore ticketStore;
+  ticketStore.configure(std::chrono::seconds(60), 2, {});
   unsigned char keyName[16]{};
   unsigned char iv[EVP_MAX_IV_LENGTH]{};
   CipherPtr cipherCtx{::EVP_CIPHER_CTX_new(), &::EVP_CIPHER_CTX_free};
@@ -571,20 +582,13 @@ TEST(TlsTicketKeyStoreTest, ProcessTicketIssuesNoTicketWhenKeyGenerationFails) {
             1);
 }
 
-TEST(TlsTicketKeyStoreTest, LoadStaticKeysEmptyThrowsWhenRandBytesFailsGeneratingKey) {
-  TlsTicketKeyStore ticketStore(std::chrono::seconds(60), 2);
-  std::span<const TLSConfig::SessionTicketKey> emptyKeys;
-
-  ScopedFailNext randFail(gFailRandBytes);
-  EXPECT_THROW(ticketStore.loadStaticKeys(emptyKeys), std::runtime_error);
-}
 TEST(TlsTicketKeyStoreTest, ProcessTicketFailsWhenEvpMacCtxSetParamsFails) {
-  TlsTicketKeyStore ticketStore(std::chrono::seconds(60), 2);
+  TlsTicketKeyStore ticketStore;
   TLSConfig::SessionTicketKey staticKeys[1];
   for (std::size_t idx = 0; idx < staticKeys[0].size(); ++idx) {
     staticKeys[0][idx] = static_cast<std::byte>(idx);
   }
-  ticketStore.loadStaticKeys(staticKeys);
+  ticketStore.configure(std::chrono::seconds(60), 2, staticKeys);
 
   unsigned char keyName[16]{};
   unsigned char iv[EVP_MAX_IV_LENGTH]{};

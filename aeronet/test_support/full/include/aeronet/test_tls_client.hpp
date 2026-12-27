@@ -134,4 +134,12 @@ class TlsClient {
   SSL_CTXUniquePtr _ctx{nullptr, ::SSL_CTX_free};
   SSLUniquePtr _ssl{nullptr, ::SSL_free};
 };
+
+// Session of a new connection, after a request so that the client processed the TLS 1.3 NewSessionTicket messages.
+// Null if the handshake or the request fails. A TLS 1.3 session resumes at most once.
+[[nodiscard]] TlsClient::SessionUniquePtr NewTlsSession(uint16_t port);
+
+// Whether a new connection offering the given session is resumed by the server.
+[[nodiscard]] bool NewConnectionResumes(uint16_t port, SSL_SESSION* session);
+
 }  // namespace aeronet::test

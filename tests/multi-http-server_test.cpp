@@ -57,8 +57,6 @@
 #endif
 
 #ifdef AERONET_ENABLE_OPENSSL
-#include <openssl/ssl.h>
-
 #include "aeronet/test-tls-helper.hpp"
 #include "aeronet/test_tls_client.hpp"
 #include "aeronet/tls-config.hpp"
@@ -321,23 +319,89 @@ TEST(MultiHttpServer, SessionTicketsResumeOnAnyWorker) {
   auto handle = multi.startDetached();
 
   for (int attempt = 0; attempt < 8; ++attempt) {
-    test::TlsClient first(multi.port());
-    ASSERT_TRUE(first.handshakeOk());
-    // A request, so that the client processed the tickets sent after the handshake.
-    ASSERT_TRUE(first.get("/").starts_with("HTTP/1.1 200"));
-    const auto session = first.get1Session();
+    const auto session = test::NewTlsSession(multi.port());
     ASSERT_NE(session.get(), nullptr);
 
     std::this_thread::sleep_for(10ms);
     test::TlsClient other(multi.port());
     ASSERT_TRUE(other.handshakeOk());
 
-    test::TlsClient::Options opts;
-    opts.reuseSession = session.get();
-    test::TlsClient resumed(multi.port(), std::move(opts));
-    ASSERT_TRUE(resumed.handshakeOk());
-    EXPECT_EQ(::SSL_session_reused(resumed.sslHandle()), 1) << attempt;
+    EXPECT_TRUE(test::NewConnectionResumes(multi.port(), session.get())) << attempt;
   }
+
+  handle.stop();
+  handle.rethrowIfError();
+}
+
+namespace {
+
+using TlsSessions = std::vector<test::TlsClient::SessionUniquePtr>;
+
+// Enough sessions, and connections resuming them, to reach every worker.
+TlsSessions NewTlsSessions(uint16_t port) {
+  TlsSessions sessions;
+  for (int connection = 0; connection < 16; ++connection) {
+    sessions.push_back(test::NewTlsSession(port));
+    EXPECT_NE(sessions.back().get(), nullptr);
+  }
+  return sessions;
+}
+
+std::ptrdiff_t NbResumed(uint16_t port, const TlsSessions& sessions) {
+  return std::ranges::count_if(sessions,
+                               [port](const auto& session) { return test::NewConnectionResumes(port, session.get()); });
+}
+
+}  // namespace
+
+TEST(MultiHttpServer, SessionTicketsEnabledByAnUpdateResumeOnAnyWorker) {
+  const auto [certPem, keyPem] = test::MakeEphemeralCertKey();
+  HttpServerConfig cfg = MakeConfig(4U);
+  cfg.withTlsCertKeyMemory(certPem, keyPem);
+  MultiHttpServer multi(std::move(cfg));
+  multi.router().setDefault([](const HttpRequestView& req) { return req.makeResponse("TLS"); });
+  auto handle = multi.startDetached();
+  EXPECT_EQ(NbResumed(multi.port(), NewTlsSessions(multi.port())), 0);
+
+  PostConfigUpdateToAllWorkers(multi, [](HttpServerConfig& config) { config.tls.withTlsSessionTickets(true); });
+  EXPECT_EQ(NbResumed(multi.port(), NewTlsSessions(multi.port())), 16);
+
+  handle.stop();
+  handle.rethrowIfError();
+}
+
+TEST(MultiHttpServer, SessionTicketSettingsUpdateRenewsTheKeysOfAllWorkers) {
+  const auto [certPem, keyPem] = test::MakeEphemeralCertKey();
+  HttpServerConfig cfg = MakeConfig(4U);
+  cfg.withTlsCertKeyMemory(certPem, keyPem);
+  cfg.tls.withTlsSessionTickets(true);
+  MultiHttpServer multi(std::move(cfg));
+  multi.router().setDefault([](const HttpRequestView& req) { return req.makeResponse("TLS"); });
+  auto handle = multi.startDetached();
+  const auto port = multi.port();
+
+  // Another TLS setting: the keys are kept.
+  TlsSessions sessions = NewTlsSessions(port);
+  PostConfigUpdateToAllWorkers(multi, [](HttpServerConfig& config) { config.withTlsHandshakeTimeout(5s); });
+  EXPECT_EQ(NbResumed(port, sessions), 16);
+
+  const auto expectRenewedKeys = [&multi, port](std::string_view name, auto updater) {
+    const TlsSessions previous = NewTlsSessions(port);
+    PostConfigUpdateToAllWorkers(multi, updater);
+    EXPECT_EQ(NbResumed(port, previous), 0) << name;
+    EXPECT_EQ(NbResumed(port, NewTlsSessions(port)), 16) << name;
+  };
+  expectRenewedKeys("maxKeys", [](HttpServerConfig& config) { config.tls.withTlsSessionTicketMaxKeys(3); });
+  expectRenewedKeys("lifetime", [](HttpServerConfig& config) { config.tls.withTlsSessionTicketLifetime(1h); });
+  expectRenewedKeys("static", [](HttpServerConfig& config) { config.tls.withTlsSessionTicketKey({}); });
+  expectRenewedKeys("no static", [](HttpServerConfig& config) { config.tls.clearTlsSessionTicketKeys(); });
+
+  // Two updates in a row: the workers do not apply them in step.
+  sessions = NewTlsSessions(port);
+  multi.postConfigUpdate([](HttpServerConfig& config) { config.tls.withTlsSessionTickets(false); });
+  PostConfigUpdateToAllWorkers(multi, [](HttpServerConfig& config) { config.tls.withTlsSessionTickets(true); });
+  EXPECT_EQ(NbResumed(port, sessions), 0);
+  EXPECT_EQ(NbResumed(port, NewTlsSessions(port)), 16);
 
   handle.stop();
   handle.rethrowIfError();

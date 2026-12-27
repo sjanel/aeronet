@@ -13,10 +13,12 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/event.hpp"
@@ -457,6 +459,22 @@ void TlsClient::loadTrustedServerCert(SSL_CTX* ctx) const {
   }
   // Ignore duplicate insertion errors (multiple tests may reuse same PEM)
   ::X509_STORE_add_cert(store, ca.get());
+}
+
+TlsClient::SessionUniquePtr NewTlsSession(uint16_t port) {
+  TlsClient client(port);
+  if (!client.handshakeOk() || !client.get("/").starts_with("HTTP/1.1 200")) {
+    return {nullptr, ::SSL_SESSION_free};
+  }
+  // A copy: OpenSSL marks the session of a connection freed without a TLS shutdown as not resumable.
+  return {::SSL_SESSION_dup(client.get1Session().get()), ::SSL_SESSION_free};
+}
+
+bool NewConnectionResumes(uint16_t port, SSL_SESSION* session) {
+  TlsClient::Options opts;
+  opts.reuseSession = session;
+  TlsClient client(port, std::move(opts));
+  return client.handshakeOk() && ::SSL_session_reused(client.sslHandle()) == 1;
 }
 
 }  // namespace aeronet::test

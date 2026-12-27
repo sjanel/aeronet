@@ -18,13 +18,14 @@ namespace aeronet {
 // and supports injecting deterministic key material from configuration.
 class TlsTicketKeyStore {
  public:
-  // A randomly generated key is replaced by a new one after 'lifetime' (sub-second in tests, never if it is max()).
-  TlsTicketKeyStore(std::chrono::milliseconds lifetime, std::uint32_t maxKeys);
+  // Uses the static keys (at most maxKeys, the first one encrypts). Without any, uses random keys, each replaced by a
+  // new one after 'lifetime' (sub-second in tests, never if it is max()): the current ones are kept if the settings did
+  // not change, dropped otherwise. Nothing changes if it throws.
+  void configure(std::chrono::milliseconds lifetime, std::uint32_t maxKeys,
+                 std::span<const TLSConfig::SessionTicketKey> staticKeys);
 
-  // Replace internal key material with the provided static keys (first entry is primary).
-  // Supplying at least one key automatically enables session tickets even if auto-rotation
-  // is disabled. Keys are truncated to the configured maxKeys.
-  void loadStaticKeys(std::span<const TLSConfig::SessionTicketKey> keys);
+  // Drops the keys: the tickets issued before are no longer accepted.
+  void clear() noexcept;
 
   // Entry point used by the OpenSSL session ticket callback (EVP variant for OpenSSL 3.0+).
   // When enc==1 a new ticket is issued (populate keyName/iv and initialize cipher/MAC contexts).
@@ -77,8 +78,8 @@ class TlsTicketKeyStore {
   void rotateIfNeededUnlocked();
   const KeyMaterial* findKeyUnlocked(const unsigned char keyName[16]) const;
 
-  std::chrono::milliseconds _lifetime;
-  std::uint32_t _maxKeys;
+  std::chrono::milliseconds _lifetime{};
+  std::uint32_t _maxKeys{1};
   bool _autoRotate{true};
   mutable std::mutex _mutex;
   vector<KeyMaterial> _keys;

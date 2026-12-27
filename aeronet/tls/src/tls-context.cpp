@@ -507,11 +507,14 @@ TlsContext::TlsContext(const TLSConfig& cfg, std::shared_ptr<TlsTicketKeyStore> 
   _ocspResponse = LoadOcspResponse(_sniRoutes.charStorage, cfg.ocspResponseFile());
   _keyLogWriter = MakeKeyLogWriter(cfg);
   initAlpn(cfg);
-  // Once the main certificate is known to be valid: it replaces the static keys of a store shared with other contexts.
-  initTicketKeyStore(cfg);
+  if (cfg.sessionTickets.enabled && !_ticketKeyStore) {
+    _ticketKeyStore = std::make_shared<TlsTicketKeyStore>();
+  }
   attachSharedState(ctx, cfg, sessionIdContext, &_ocspResponse);
 
   initSniRoutes(cfg, sessionIdContext);
+  // Last: the store may be shared with other contexts, which must not see the settings of a context failing to build.
+  configureTicketKeyStore(cfg);
 
   const auto opts = ::SSL_CTX_get_options(ctx);
   const bool ktlsAllowed = (opts & SSL_OP_ENABLE_KTLS) != 0;
@@ -584,16 +587,12 @@ void TlsContext::initAlpn(const TLSConfig& cfg) {
   }
 }
 
-void TlsContext::initTicketKeyStore(const TLSConfig& cfg) {
-  if (!cfg.sessionTickets.enabled) {
-    return;
-  }
-  if (!_ticketKeyStore) {
-    _ticketKeyStore = std::make_shared<TlsTicketKeyStore>(ClampToMilliseconds(cfg.sessionTickets.lifetime),
-                                                          cfg.sessionTickets.maxKeys);
-  }
-  if (!cfg.sessionTicketKeys().empty()) {
-    _ticketKeyStore->loadStaticKeys(cfg.sessionTicketKeys());
+void TlsContext::configureTicketKeyStore(const TLSConfig& cfg) {
+  if (cfg.sessionTickets.enabled) {
+    _ticketKeyStore->configure(ClampToMilliseconds(cfg.sessionTickets.lifetime), cfg.sessionTickets.maxKeys,
+                               cfg.sessionTicketKeys());
+  } else if (_ticketKeyStore) {
+    _ticketKeyStore->clear();
   }
 }
 

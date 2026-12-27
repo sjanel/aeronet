@@ -8,7 +8,6 @@
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/connection-state.hpp"
 #include "aeronet/native-handle.hpp"
-#include "aeronet/tls-config.hpp"
 #include "aeronet/tls-context.hpp"
 #include "aeronet/tls-metrics.hpp"
 #include "aeronet/tls-ticket-key-store.hpp"
@@ -34,9 +33,9 @@ class TlsAcceptor {
   // Whether the server accepts TLS connections.
   [[nodiscard]] bool hasContext() const noexcept { return _ctxHolder != nullptr; }
 
-  // Builds a TLS context from the current configuration, replacing the current context which was built from
-  // currentContextConfig (its session ticket keys are kept while the session ticket settings do not change).
-  [[nodiscard]] std::shared_ptr<TlsContext> makeContext(const TLSConfig& currentContextConfig) const;
+  // Builds a TLS context from the current configuration, to replace the current one. The session ticket keys are kept,
+  // unless the session ticket settings changed. Nothing changes if it throws.
+  [[nodiscard]] std::shared_ptr<TlsContext> makeContext() const;
 
   // Replaces the TLS context used by the next connections (the existing ones keep theirs, see
   // ConnectionState::tlsContextKeepAlive).
@@ -45,7 +44,8 @@ class TlsAcceptor {
   // Rebuilds the TLS context if one of the files it was built from changed on disk, keeping it if the rebuild fails.
   void reloadChangedFiles();
 
-  // Session ticket key store shared by the servers of a MultiHttpServer (null otherwise).
+  // Session ticket key store shared by the servers of a MultiHttpServer (null otherwise). Never replaced while they
+  // run: the first one applying an update of the session ticket settings changes the keys of all of them.
   [[nodiscard]] const std::shared_ptr<TlsTicketKeyStore>& sharedTicketKeyStore() const noexcept {
     return _sharedTicketKeyStore;
   }
@@ -86,11 +86,6 @@ class TlsAcceptor {
   // Admission control of the handshakes: concurrency and token bucket rate limiting, before allocating OpenSSL objects.
   // Returns false (reported) if the handshake is rejected.
   bool admitHandshake(ConnectionState& state, NativeHandle fd);
-
-  // Session ticket key store for a TLS context built from the current configuration, replacing the current context
-  // which was built from currentContextConfig. Null to let the new context create its own.
-  [[nodiscard]] std::shared_ptr<TlsTicketKeyStore> ticketKeyStoreForNewContext(
-      const TLSConfig& currentContextConfig) const;
 
   ServerContext* _pCtx;
 

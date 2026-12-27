@@ -44,8 +44,6 @@
 #endif
 
 #ifdef AERONET_ENABLE_OPENSSL
-#include "aeronet/duration-string.hpp"
-#include "aeronet/tls-config.hpp"
 #include "aeronet/tls-handshake-callback.hpp"
 #include "aeronet/tls-ticket-key-store.hpp"
 
@@ -522,18 +520,14 @@ void MultiHttpServer::ensureNextServersBuilt() {
   firstServer.applyPendingUpdates();
 
 #ifdef AERONET_ENABLE_OPENSSL
-  // Set up shared session ticket key store on firstServer BEFORE duplication.
-  // This ensures all copied servers will have the shared store when their TLS contexts are built.
-  const TLSConfig& tlsConfig = firstServer._ctx.config.tls;
-  if (tlsConfig.sessionTickets.enabled && !firstServer._ctx.tls.sharedTicketKeyStore()) {
-    auto sharedTicketKeyStore = std::make_shared<TlsTicketKeyStore>(
-        ClampToMilliseconds(tlsConfig.sessionTickets.lifetime), tlsConfig.sessionTickets.maxKeys);
-    if (!tlsConfig.sessionTicketKeys().empty()) {
-      sharedTicketKeyStore->loadStaticKeys(tlsConfig.sessionTicketKeys());
+  // One session ticket key store for all the workers, inherited by the copies of the first server. Created even if the
+  // tickets are disabled: a configuration update may enable them.
+  if (!firstServer._ctx.tls.sharedTicketKeyStore()) {
+    firstServer._ctx.tls.shareTicketKeyStore(std::make_shared<TlsTicketKeyStore>());
+    if (firstServer._ctx.config.tls.sessionTickets.enabled) {
+      // Rebuilds its TLS context, that its constructor created with a key store of its own.
+      firstServer._ctx.tls.initContext();
     }
-    firstServer._ctx.tls.shareTicketKeyStore(std::move(sharedTicketKeyStore));
-    // Rebuilds its TLS context, that its constructor created with a key store of its own.
-    firstServer._ctx.tls.initContext();
   }
 #endif
 

@@ -369,12 +369,12 @@ EvpMacCtxPtr createMacContext() {
 }  // namespace
 
 TEST(HttpTlsSessionTickets, StaticKeyStoreEncryptsAndDecrypts) {
-  TlsTicketKeyStore store(std::chrono::seconds(3600), 4);
+  TlsTicketKeyStore store;
   TLSConfig::SessionTicketKey material{};
   for (std::size_t i = 0; i < material.size(); ++i) {
     material[i] = static_cast<std::byte>(i);
   }
-  store.loadStaticKeys(std::span<const TLSConfig::SessionTicketKey>{&material, 1});
+  store.configure(std::chrono::seconds(3600), 4, std::span<const TLSConfig::SessionTicketKey>{&material, 1});
 
   unsigned char name[16]{};
   unsigned char iv[EVP_MAX_IV_LENGTH]{};
@@ -395,7 +395,8 @@ TEST(HttpTlsSessionTickets, StaticKeyStoreEncryptsAndDecrypts) {
 
 TEST(HttpTlsSessionTickets, AutoRotationRefreshesPrimaryKeyAndRejectsUnknown) {
   static constexpr std::chrono::milliseconds kLifetime{50};
-  TlsTicketKeyStore store(kLifetime, 2);
+  TlsTicketKeyStore store;
+  store.configure(kLifetime, 2, {});
 
   auto issue = [&](unsigned char (&out)[16]) {
     unsigned char iv[EVP_MAX_IV_LENGTH]{};
