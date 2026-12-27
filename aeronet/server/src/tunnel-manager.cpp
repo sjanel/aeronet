@@ -311,8 +311,9 @@ NativeHandle TunnelManager::registerUpstream(NativeHandle clientFd, ConnectResul
 
 void TunnelManager::resolveTarget(NativeHandle clientFd, uint32_t streamId, std::size_t consumedBytes,
                                   std::string_view host, uint16_t port) {
+  // From now: a handler may have blocked since the start of the event loop iteration.
   auto pending = std::make_shared<PendingTunnel>(host, port, clientFd, streamId, consumedBytes,
-                                                 _ctx.connections.now + _ctx.config.keepAliveTimeout);
+                                                 std::chrono::steady_clock::now() + _ctx.config.keepAliveTimeout);
   _pendingTunnels.push_back(pending);
   _resolver.resolve(std::move(pending));
 }

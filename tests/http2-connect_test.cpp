@@ -14,6 +14,8 @@
 #include <thread>
 
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/http-request-view.hpp"
+#include "aeronet/http-response.hpp"
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/http2-config.hpp"
 #include "aeronet/http2-frame-types.hpp"
@@ -715,6 +717,36 @@ TEST(Http2ConnectTest, UnresolvedTargetIsAnswered504AfterKeepAliveTimeout) {
   EXPECT_EQ(client.get("/").statusCode, 404);
   ASSERT_TRUE(client.sendTunnelData(openStreamId, {}, true));
   EXPECT_EQ(client.waitAndGetResponse(openStreamId).value_or(test::TlsHttp2Client::Response{}).statusCode, 404);
+}
+
+// The keep-alive timeout bounds the resolution from the CONNECT request, not from before the handler it waited for.
+TEST(Http2ConnectTest, SlowSynchronousHandlerDoesNotShortenTheResolution) {
+  static constexpr std::chrono::milliseconds kKeepAliveTimeout{100};
+  static constexpr std::chrono::milliseconds kHandlerDuration{150};
+  test::TlsHttp2TestServer ts;
+  AllowConnectHost(ts, "localhost");
+  ts.setDefault([](const HttpRequestView&) {
+    std::this_thread::sleep_for(kHandlerDuration);
+    return HttpResponse("slow");
+  });
+  test::TlsHttp2Client client(ts.port());
+  ASSERT_TRUE(client.isConnected());
+  // Its open stream keeps the connection busy while the timeout is short.
+  const uint32_t slowStreamId = client.openRequestStream("POST", "/slow");
+  ASSERT_GT(slowStreamId, 0U);
+  ts.server.postConfigUpdate([](HttpServerConfig& cfg) { cfg.withKeepAliveTimeout(kKeepAliveTimeout); });
+
+  // The resolution never completes: only the keep-alive timeout can answer the CONNECT stream.
+  const test::GetAddrInfoHold getAddrInfoHold;
+  const auto sendTp = std::chrono::steady_clock::now();
+  // The end of the slow request is sent with the CONNECT request: the server reads both at once.
+  ASSERT_EQ(client.connection().sendData(slowStreamId, {}, true), http2::ErrorCode::NoError);
+  const uint32_t streamId = client.sendConnect("localhost:9");
+  ASSERT_GT(streamId, 0U);
+  const auto response = client.waitAndGetResponse(streamId, 5s).value_or(test::TlsHttp2Client::Response{});
+  EXPECT_EQ(response.statusCode, 504);
+  EXPECT_GE(std::chrono::steady_clock::now() - sendTp, kHandlerDuration + kKeepAliveTimeout);
+  EXPECT_EQ(client.waitAndGetResponse(slowStreamId).value_or(test::TlsHttp2Client::Response{}).statusCode, 200);
 }
 
 TEST(Http2ConnectTest, TooManyUnresolvedTargetsAreAnswered503) {
