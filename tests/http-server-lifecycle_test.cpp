@@ -732,7 +732,7 @@ TEST(HttpRouterUpdate, StopWhileUpdateIsPending) {
   SingleHttpServer server(cfg);
   std::jthread updater;
   // Called by the event loop, between its iterations (except the first time).
-  server.runUntil([&server, &updater, nbCalls = 0]() mutable {
+  server.runUntil([&server, &updater, nbCalls = 0] mutable {
     if (++nbCalls == 1) {
       return false;
     }
@@ -757,7 +757,7 @@ TEST(HttpRouterUpdate, UpdatesQueuedAtStopAreAppliedInOrder) {
     server.router().setPath(http::Method::GET, path,
                             [body = std::string(body)](const HttpRequestView&) { return HttpResponse(body); });
   };
-  server.runUntil([&setRoute, nbCalls = 0]() mutable {
+  server.runUntil([&setRoute, nbCalls = 0] mutable {
     if (++nbCalls == 1) {
       return false;
     }

@@ -77,8 +77,8 @@ bool IsSignaled(const EventFd& wakeupFd) {
 // Waits until 'expected' resolutions signaled 'wakeupFd', without allocating. Tells whether they did.
 bool WaitForSignals(const EventFd& wakeupFd, eventfd_t expected) {
   eventfd_t nbSignals = 0;
-  pollfd pollFd{.fd = wakeupFd.fd(), .events = POLLIN, .revents = 0};
-  while (nbSignals < expected && ::poll(&pollFd, 1, 10000) == 1) {
+  pollfd pollFd{.fd = wakeupFd.fd(), .events = POLLIN, .revents = 0};  // NOLINT(misc-include-cleaner)
+  while (nbSignals < expected && ::poll(&pollFd, 1, 10000) == 1) {     // NOLINT(misc-include-cleaner)
     eventfd_t nbNewSignals = 0;
     if (::eventfd_read(wakeupFd.fd(), &nbNewSignals) == 0) {
       nbSignals += nbNewSignals;
@@ -304,7 +304,7 @@ TEST(HostResolverTest, ResolutionsArePublishedWithoutMemory) {
   {
     const test::FailAllAllocationsGuard failAllAllocations;
     test::ReleaseGetAddrInfoCalls();
-    published = WaitForSignals(wakeupFd, 3U * HostResolver::kMaxThreads);
+    published = WaitForSignals(wakeupFd, eventfd_t{3} * HostResolver::kMaxThreads);
   }
   EXPECT_TRUE(published);
   for (; nbResolutions != 0; --nbResolutions) {

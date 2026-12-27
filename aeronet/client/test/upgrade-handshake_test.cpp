@@ -45,7 +45,6 @@
 #ifdef AERONET_LINUX
 #include <netinet/in.h>
 #include <sys/socket.h>
-#include <unistd.h>
 
 // The send() override: blocked and failed writes.
 #define AERONET_WANT_SOCKET_OVERRIDES

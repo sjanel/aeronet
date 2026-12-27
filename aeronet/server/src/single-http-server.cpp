@@ -375,11 +375,13 @@ void SingleHttpServer::closeListenerAndConnections() {
 void SingleHttpServer::restartKeepAliveIdleWindows(std::span<const EventLoop::EventFd> events, NativeHandle listenFd,
                                                    std::chrono::steady_clock::time_point batchStart) {
   // Keep-alive enabled or not: keepAliveTimeout also bounds the time a response waits for its client without progress.
-  // Batches faster than this fraction of keepAliveTimeout (78 ms by default) do not update their connections a second
-  // time: their idle windows start that much early at most.
-  static constexpr int kIdleWindowPrecision = 64;
+  // The batches too short to matter (see kIdleWindowPrecision) do not update their connections a second time.
+  std::chrono::milliseconds idleTimeout = _ctx.config.keepAliveTimeout;
+#ifdef AERONET_ENABLE_HTTP2
+  idleTimeout = std::min(idleTimeout, _ctx.config.http2.streamIdleTimeout);
+#endif
   const auto workEnd = std::chrono::steady_clock::now();
-  if (workEnd - batchStart < _ctx.config.keepAliveTimeout / kIdleWindowPrecision) {
+  if (workEnd - batchStart < idleTimeout / internal::ConnectionMaintenance::kIdleWindowPrecision) {
     return;
   }
   for (const EventLoop::EventFd event : events) {

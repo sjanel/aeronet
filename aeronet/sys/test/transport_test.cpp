@@ -28,7 +28,6 @@
 #include "aeronet/zerocopy.hpp"
 
 #ifdef AERONET_POSIX
-#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -693,17 +692,19 @@ TEST(PlainTransport, SendFileTransfersFileToSocketPeer) {
 // The end of a write announced as followed by another one is held for it, whatever its number of buffers.
 TEST(PlainTransport, WriteBeforeMoreIsHeldUntilTheNextWrite) {
   const BaseFd listener(::socket(AF_INET, SOCK_STREAM, 0));
+  const auto listenerFd = listener.fd();
+  ASSERT_GT(listenerFd, 0);
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   socklen_t addrLen = sizeof(addr);
   auto* pAddr = reinterpret_cast<sockaddr*>(&addr);
-  ASSERT_EQ(::bind(listener.fd(), pAddr, addrLen), 0);
-  ASSERT_EQ(::listen(listener.fd(), 1), 0);
-  ASSERT_EQ(::getsockname(listener.fd(), pAddr, &addrLen), 0);
+  ASSERT_EQ(::bind(listenerFd, pAddr, addrLen), 0);
+  ASSERT_EQ(::listen(listenerFd, 1), 0);
+  ASSERT_EQ(::getsockname(listenerFd, pAddr, &addrLen), 0);
   const BaseFd client(::socket(AF_INET, SOCK_STREAM, 0));
   ASSERT_EQ(::connect(client.fd(), pAddr, addrLen), 0);
-  const BaseFd server(::accept(listener.fd(), nullptr, nullptr));
+  const BaseFd server(::accept(listenerFd, nullptr, nullptr));
   ASSERT_TRUE(server);
 
   PlainTransport transport(server.fd());

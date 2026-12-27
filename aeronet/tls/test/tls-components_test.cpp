@@ -1596,7 +1596,7 @@ TEST(TlsTransportTest, FailedWriteAfterCloseNotifyIsAnError) {
   const TransportResult readRes = transport.read(buf, sizeof(buf));
   EXPECT_EQ(readRes.want, TransportHint::None);
   EXPECT_EQ(readRes.bytesProcessed, 0U);
-  ASSERT_NE(::SSL_get_shutdown(rawSsl) & SSL_RECEIVED_SHUTDOWN, 0);
+  ASSERT_NE(::SSL_get_shutdown(rawSsl) & SSL_RECEIVED_SHUTDOWN, 0);  // NOLINT(bugprone-signed-bitwise)
 
   ControlledBioState readState{};
   ControlledBioState writeState{};

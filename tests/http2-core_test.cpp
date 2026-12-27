@@ -947,6 +947,35 @@ TEST(Http2Core, UnfinishedHeaderBlockClosesTheConnectionAfterStreamIdleTimeout) 
             "Header Block Timeout");
 }
 
+TEST(Http2Core, SlowHandlerDoesNotShortenTheIdleTimeOfItsStream) {
+  // The rest of the response waits for credit from the end of the handler, not from the reception of its request.
+  static constexpr std::chrono::milliseconds kStreamIdleTimeout{100};
+  static constexpr std::chrono::milliseconds kHandlerDuration{150};
+  test::TestServer server(HttpServerConfig{}
+                              .withHttp2(Http2Config{}.withEnableH2c(true).withStreamIdleTimeout(kStreamIdleTimeout))
+                              .withKeepAliveTimeout(std::chrono::hours{1}));
+  server.router().setPath(http::Method::GET, "/slow-big", [](const HttpRequestView& req) {
+    std::this_thread::sleep_for(kHandlerDuration);
+    return req.makeResponse(std::string(2UL * kDefaultInitialWindowSize, 'q'));
+  });
+
+  ManualH2cClient h2(server.port(), Http2Config{}.withInitialWindowSize(kDefaultInitialWindowSize));
+  const auto sendTp = std::chrono::steady_clock::now();
+  h2.sendRequest(1, http::Method::GET, "/slow-big", true);
+
+  // The frames are read without being processed: the client grants no credit.
+  std::string received;
+  const auto nbResets = [&received] {
+    return std::ranges::count_if(ParseFrames(std::as_bytes(std::span<const char>(received))),
+                                 [](const ParsedFrame& frame) { return frame.header.type() == FrameType::RstStream; });
+  };
+  while (nbResets() == 0 && std::chrono::steady_clock::now() < sendTp + std::chrono::seconds{10}) {
+    received += test::recvWithTimeout(h2.cnx.fd(), std::chrono::seconds{1}, 1);
+  }
+  EXPECT_EQ(nbResets(), 1);
+  EXPECT_GE(std::chrono::steady_clock::now() - sendTp, kHandlerDuration + kStreamIdleTimeout);
+}
+
 namespace {
 
 // A file downloaded slowly (see SlowDownload): the kernel takes little of the output of the server, which refills it
@@ -1291,6 +1320,9 @@ TEST(Http2Core, HalfCloseBehindRequestsLeftAtTheOutputLimitStillGetsTheirRespons
 }
 
 #ifdef AERONET_LINUX
+
+namespace {
+
 // Downloads over h2c a file that is not in the page cache, whose loads from the disk last as long as heldPreads.
 class Http2FileLoad : public ::testing::Test {
  protected:
@@ -1324,6 +1356,8 @@ class Http2FileLoad : public ::testing::Test {
   // Last: the server stops once its loads in progress end.
   test::HeldPreads heldPreads;
 };
+
+}  // namespace
 
 // The stream idle timeout is the one of the client: it does not count the time that the disk takes.
 TEST_F(Http2FileLoad, SlowDiskDoesNotTimeOut) {

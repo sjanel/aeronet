@@ -52,6 +52,7 @@
 #include "aeronet/http2-process-result-error-msg.hpp"
 #include "aeronet/http2-test-helpers.hpp"
 #include "aeronet/log-capture.hpp"
+#include "aeronet/log.hpp"
 #include "aeronet/lower-ascii-key.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/raw-bytes.hpp"
@@ -98,9 +99,8 @@ std::string MakeLargeBody() {
   return body;
 }
 
-// Bodies of the same size, too large to be copied into their response.
-const std::string kIdentityCodedBody(5000, 'i');
-const std::string kSameSizeCodedBody(5000, 's');
+// The size of the bodies of /identity-coding and /same-size-coded, too large to be copied into their response.
+constexpr std::size_t kCodedBodySize = 5000;
 
 std::atomic<bool> lastSeenHttp2{false};
 
@@ -170,7 +170,9 @@ test::TestServer CreateTestServer() {
   // A body whose only coding is identity: nothing to decode.
   routerProxy.setPath(http::Method::GET, "/identity-coding", [](const HttpRequestView& req) {
     Observe(req);
-    return req.makeResponse().contentEncoding(http::identity).body(kIdentityCodedBody, "text/plain");
+    return req.makeResponse()
+        .contentEncoding(http::identity)
+        .body(std::string_view(std::string(kCodedBodySize, 'i')), "text/plain");
   });
   // A body of the same size, compressed by the handler.
   routerProxy.setPath(http::Method::GET, "/same-size-coded", [](const HttpRequestView& req) {
@@ -178,7 +180,7 @@ test::TestServer CreateTestServer() {
     const Encoding enc = test::SupportedEncodings().front();
     return req.makeResponse()
         .contentEncoding(GetEncodingStr(enc))
-        .body(std::string_view(test::Compress(enc, kSameSizeCodedBody)), "text/plain");
+        .body(std::string_view(test::Compress(enc, std::string(kCodedBodySize, 's'))), "text/plain");
   });
   routerProxy.setPath(http::Method::GET, "/redirect", [](const HttpRequestView& req) {
     Observe(req);
@@ -1597,7 +1599,7 @@ TEST(HttpClientHttp2TransportTest, TrailersBeyondMaxResponseBytesAreTooLarge) {
   const std::string largeValue(config.maxResponseBytes, 'x');
 
   for (const std::string_view value : {std::string_view{"abc"}, std::string_view{largeValue}}) {
-    ScriptedHttp2Transport transport("x-checksum", value, /*inTrailers=*/true, /*trailersEndStream=*/true);
+    ScriptedHttp2Transport transport("x-checksum", value, /*inTrailers=*/true, /*endStream=*/true);
     internal::ClientConnection connection(config);
     bool requestSent = false;
     const auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
@@ -2585,7 +2587,7 @@ TEST(HttpClientHttp2E2ETest, IdentityCodingInstallsTheReceivedBody) {
   HttpClient client = MakeHttp2Client();
   auto resp = client.get(Url("/identity-coding")).value();
   EXPECT_EQ(resp.status(), 200);
-  EXPECT_EQ(resp.bodyInMemory(), kIdentityCodedBody);
+  EXPECT_EQ(resp.bodyInMemory(), std::string(kCodedBodySize, 'i'));
   EXPECT_TRUE(resp.hasBodyCaptured());  // the receive buffer allocation, transferred
 
   if (test::SupportedEncodings().empty()) {
@@ -2596,17 +2598,17 @@ TEST(HttpClientHttp2E2ETest, IdentityCodingInstallsTheReceivedBody) {
 
   EXPECT_TRUE(resp.headerValueOrEmpty(http::ContentEncoding).empty());
   EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodingHeaderName), http::identity);
-  EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodedLengthHeaderName), std::to_string(kIdentityCodedBody.size()));
+  EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodedLengthHeaderName), std::to_string(kCodedBodySize));
 
   // A sink leaves its decoded body in the decompression scratch.
   test::CollectingBodySink sink;
   auto sinkResult = client.get(Url("/same-size-coded"), sink);
   ASSERT_TRUE(sinkResult) << ErrcToStr(sinkResult.error());
-  EXPECT_EQ(sink.body, kSameSizeCodedBody);
+  EXPECT_EQ(sink.body, std::string(kCodedBodySize, 's'));
 
   resp = client.get(Url("/identity-coding")).value();
   EXPECT_EQ(resp.status(), 200);
-  EXPECT_EQ(resp.bodyInMemory(), kIdentityCodedBody);
+  EXPECT_EQ(resp.bodyInMemory(), std::string(kCodedBodySize, 'i'));
   EXPECT_TRUE(resp.headerValueOrEmpty(http::ContentEncoding).empty());
 }
 

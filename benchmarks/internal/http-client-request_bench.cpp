@@ -108,6 +108,7 @@ class CountingServer {
     }
     // The reset sent when the client closes first leaves no connection in TIME_WAIT, which would use up its ports.
     static constexpr linger kAbortiveClose{.l_onoff = 1, .l_linger = 0};
+    // NOLINTNEXTLINE(misc-include-cleaner)
     if (::setsockopt(acceptFd.fd(), SOL_SOCKET, SO_LINGER, &kAbortiveClose, sizeof(kAbortiveClose)) < 0) {
       throw std::runtime_error("unable to ::setsockopt");
     }

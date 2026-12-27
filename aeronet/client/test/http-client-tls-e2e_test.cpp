@@ -4,6 +4,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/types.h>
 #endif
 #include <openssl/bio.h>
 #include <openssl/crypto.h>

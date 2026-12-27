@@ -136,6 +136,10 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// @return false when a timer of the connection expired: it should be closed.
   [[nodiscard]] bool onSweep(std::chrono::steady_clock::time_point now, bool draining) override;
 
+  /// Restarts from workEnd the idle times (Http2Config::streamIdleTimeout) started since the last activity of the
+  /// connection: its handlers, which ran until workEnd, may have blocked.
+  void restartStreamIdleTimes(std::chrono::steady_clock::time_point workEnd) noexcept;
+
   /// An open stream, or the upstream of a tunnel writing the last bytes of its client after its stream closed. None
   /// once the connection failed (see onTransportClosing()): its output, waiting for its client, is bounded by
   /// keepAliveTimeout.
@@ -369,6 +373,10 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// written.
   void requestCloseIfGoAwayCompleted();
 
+  /// The current time without clock read: the start of the event loop iteration, or the end of its handlers if they
+  /// blocked (see restartStreamIdleTimes()).
+  [[nodiscard]] std::chrono::steady_clock::time_point cachedNow() const noexcept;
+
   /// The end of the idle time of a stream waiting for the client from now (see Http2Config::streamIdleTimeout),
   /// time_point::max() without timeout.
   [[nodiscard]] std::chrono::steady_clock::time_point streamIdleDeadline() const noexcept;
@@ -592,8 +600,8 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   // Bytes owned by flow-control-deferred in-memory response bodies and trailers across all streams.
   std::size_t _deferredOutputBytes{0};
 
-  // The time of the event loop iteration of the last write of the output, and of the last one of an output holding DATA
-  // (see onOutputWritten()).
+  // The time (see cachedNow()) of the last write of the output, and of the last one of an output holding DATA (see
+  // onOutputWritten()).
   std::chrono::steady_clock::time_point _lastOutputWrite;
   std::chrono::steady_clock::time_point _lastDataWrite;
 

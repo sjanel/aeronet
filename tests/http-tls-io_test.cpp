@@ -1154,11 +1154,11 @@ TEST(HttpTlsIdleBuffers, IdleConnectionReleasesTheBufferOfItsLastFile) {
   ASSERT_TRUE(client.handshakeOk());
   EXPECT_TRUE(KeepAliveExchange(client, kIdleBodyRequest, kIdleBody).starts_with("HTTP/1.1 200"));
   ASSERT_TRUE(WaitForIdleBufferReleases(localTs, 1));
-  const std::size_t nbBytesBefore = *test::AllocatedHeapBytes();
+  const std::size_t nbBytesBefore = test::AllocatedHeapBytes().value_or(0);
   for (uint64_t releases = 2; releases <= 3; ++releases) {
     EXPECT_GT(KeepAliveExchange(client, "GET /file HTTP/1.1\r\nHost: x\r\n\r\n", kIdleBody).size(), kFileSize);
     ASSERT_TRUE(WaitForIdleBufferReleases(localTs, releases));
-    EXPECT_LT(*test::AllocatedHeapBytes(), nbBytesBefore + (kFileSize / 2));
+    EXPECT_LT(test::AllocatedHeapBytes().value_or(0), nbBytesBefore + (kFileSize / 2));
   }
 }
 

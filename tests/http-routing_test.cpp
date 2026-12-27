@@ -1151,6 +1151,7 @@ TEST(RouterUpdateProxy, SetPathWithMethodBitmapAndAsyncHandler) {
   const std::string postResp = test::requestOrThrow(ts.port(), postOpts);
   EXPECT_TRUE(postResp.starts_with("HTTP/1.1 200 async-default-POST")) << postResp;
 }
+#endif
 
 TEST(RouterUpdateProxy, PathEntryProxyCorsPolicy) {
   RouterUpdateProxy router = ts.resetRouterAndGet();
@@ -1512,6 +1513,7 @@ TEST(RouterUpdateProxy, SetDefaultStreamingHandler) {
   EXPECT_TRUE(response.contains("/unmatched-path")) << response;
 }
 
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
 #ifdef AERONET_WINDOWS
 #pragma warning(push)
 #pragma warning(disable : 4702)

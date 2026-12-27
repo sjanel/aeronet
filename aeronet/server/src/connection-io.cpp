@@ -901,7 +901,9 @@ bool ConnectionIo::startLingeringClose(ConnectionIt cnxIt) {
   state.closeMode = ConnectionState::CloseMode::Linger;
   state.inBuffer.clear();
   releaseServedInBuffer(state);
-  ctx.maintenance.armDeadline(state, fd, ctx.connections.now + ctx.config.lingeringCloseTimeout);
+  // From now: a handler may have blocked since the start of the event loop iteration.
+  state.lastActivity = std::chrono::steady_clock::now();
+  ctx.maintenance.armDeadline(state, fd, state.lastActivity + ctx.config.lingeringCloseTimeout);
   ctx.telemetry.counterAdd("aeronet.connections.lingering_closes");
   return true;
 }

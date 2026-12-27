@@ -427,7 +427,7 @@ TEST_P(ProtocolParity, LogsEscapeTheInputOfTheClient) {
     SCOPED_TRACE(route);
     HttpClient client = MakeClient();
     // The connection of a failed streaming response closes: only the logs are checked.
-    static_cast<void>(client.get(url(Format("/{}/{}", route, kEncoded))));
+    [[maybe_unused]] const auto result = client.get(url(Format("/{}/{}", route, kEncoded)));
     const std::string logs = capture.take();
     EXPECT_TRUE(logs.contains(Format("/{}/{}", route, kEscaped))) << logs;
     EXPECT_FALSE(logs.contains("\nforged")) << logs;
@@ -1099,6 +1099,7 @@ TEST_P(ProtocolParity, SuspendedAsyncHandlersKeepTheirOwnCompressedBody) {
     for (const std::string_view path : {"/coroutine", "/function", "/appended"}) {
       SCOPED_TRACE(Format("{} {}", GetEncodingStr(encoding), path));
       std::vector<std::jthread> clients;
+      clients.reserve(kNbClients);
       for (int idx = 0; idx < kNbClients; ++idx) {
         clients.emplace_back([this, idx, path, encoding, &bodyOf] {
           HttpClientConfig cfg;
