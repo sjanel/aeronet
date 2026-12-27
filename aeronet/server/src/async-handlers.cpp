@@ -24,7 +24,6 @@
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/internal/connection-storage.hpp"
 #include "aeronet/internal/http1-pipeline.hpp"
-#include "aeronet/internal/pending-updates.hpp"
 #include "aeronet/internal/protocol-dispatch.hpp"
 #include "aeronet/internal/server-context.hpp"
 #include "aeronet/log.hpp"
@@ -36,6 +35,7 @@
 #include "aeronet/request-task.hpp"
 #include "aeronet/router.hpp"
 #include "aeronet/single-http-server.hpp"
+#include "aeronet/thread-pool-task.hpp"
 
 #ifdef AERONET_ENABLE_HTTP2
 #include "aeronet/http2-protocol-handler.hpp"
@@ -338,48 +338,49 @@ void SingleHttpServer::resumeInputAfterAsyncHandler(NativeHandle fd) {
   }
 }
 
-void SingleHttpServer::processAsyncCallbacks() {
-  for (const internal::PendingUpdates::AsyncCallback& callback :
-       _ctx.updates.take(_ctx.updates.asyncCallbacks, _ctx.updates.hasAsyncCallbacks)) {
-    const auto cnxIt = _ctx.connections.findConnection(callback.connectionFd, callback.connectionGeneration);
+void SingleHttpServer::processAsyncResumptions() {
+  ThreadPoolTaskQueue resumptions = _ctx.updates.take(_ctx.updates.asyncResumptions, _ctx.updates.hasAsyncResumptions);
+  while (!resumptions.empty()) {
+    // Copied: the coroutine frame holding it is destroyed below, or reused by the next work of the coroutine.
+    const DeferredWork work = static_cast<const DeferredWork&>(resumptions.pop());
+    const AsyncResumePoster& poster = work.resumePoster;
+    const auto cnxIt = _ctx.connections.findConnection(poster.connectionFd, poster.connectionGeneration);
     if (cnxIt == _ctx.connections.end()) {
       // The connection was closed while the work was running: its coroutine was kept for it, release it now.
-      _ctx.connections.releaseOrphanedAsyncTask(callback.connectionGeneration, callback.handle,
+      _ctx.connections.releaseOrphanedAsyncTask(poster.connectionGeneration, work.handle,
                                                 _ctx.config.maxCachedConnections);
     } else {
-      _ctx.io.serveOrClose(callback.connectionFd, [&] { processAsyncCallback(cnxIt, callback); });
+      _ctx.io.serveOrClose(poster.connectionFd, [&] { processAsyncResumption(cnxIt, work); });
     }
   }
 }
 
-void SingleHttpServer::processAsyncCallback(ConnectionIt cnxIt,
-                                            const internal::PendingUpdates::AsyncCallback& callback) {
+void SingleHttpServer::processAsyncResumption(ConnectionIt cnxIt, const DeferredWork& work) {
   internal::ConnectionStorage& connections = _ctx.connections;
 #ifdef AERONET_ENABLE_HTTP2
   if (const ConnectionState& state = connections.connectionState(cnxIt);
       state.protocol == ProtocolType::Http2 && state.protocolHandler != nullptr) {
-    resumeHttp2AsyncHandler(cnxIt, callback);
+    resumeHttp2AsyncHandler(cnxIt, work);
   } else
 #endif
   {
-    resumeHttp1AsyncHandler(cnxIt, callback);
+    resumeHttp1AsyncHandler(cnxIt, work);
   }
 
   // Close connection immediately if response was sent and drain-and-close is pending.
   // On platforms without a real timer fd (Windows, macOS), sweep maintenance may not
   // run often enough, causing Connection: close requests to linger.
-  cnxIt = connections.findConnection(callback.connectionFd, callback.connectionGeneration);
+  cnxIt = connections.findConnection(work.resumePoster.connectionFd, work.resumePoster.connectionGeneration);
   if (cnxIt != connections.end() && connections.connectionState(cnxIt).canCloseConnectionForDrain()) {
     _ctx.io.closeConnection(cnxIt);
   }
 }
 
-void SingleHttpServer::resumeHttp1AsyncHandler(ConnectionIt cnxIt,
-                                               const internal::PendingUpdates::AsyncCallback& callback) {
+void SingleHttpServer::resumeHttp1AsyncHandler(ConnectionIt cnxIt, const DeferredWork& work) {
   // The coroutine frame is kept until its deferred work completes: a coroutine created meanwhile cannot have the same
   // address, the handle identifies it.
   AsyncHandlerState* pAsyncState = _ctx.connections.connectionState(cnxIt).pAsyncHandlerState();
-  if (pAsyncState == nullptr || !pAsyncState->task.runs(callback.handle)) {
+  if (pAsyncState == nullptr || !pAsyncState->task.runs(work.handle)) {
     return;
   }
   pAsyncState->task.onWorkCompleted();
@@ -390,16 +391,15 @@ void SingleHttpServer::resumeHttp1AsyncHandler(ConnectionIt cnxIt,
   }
   _ctx.http1.resumeAsyncHandler(cnxIt);
   if (!pAsyncState->active) {
-    resumeInputAfterAsyncHandler(callback.connectionFd);
+    resumeInputAfterAsyncHandler(work.resumePoster.connectionFd);
   }
 }
 
 #ifdef AERONET_ENABLE_HTTP2
-void SingleHttpServer::resumeHttp2AsyncHandler(ConnectionIt cnxIt,
-                                               const internal::PendingUpdates::AsyncCallback& callback) {
+void SingleHttpServer::resumeHttp2AsyncHandler(ConnectionIt cnxIt, const DeferredWork& work) {
   // The protocol handler tracks the async state of each stream.
   auto& handler = static_cast<http2::Http2ProtocolHandler&>(*_ctx.connections.connectionState(cnxIt).protocolHandler);
-  if (!handler.resumeAsyncTaskByHandle(callback.handle)) {
+  if (!handler.resumeAsyncTaskByHandle(work.handle)) {
     return;
   }
   // Flush any pending output generated by the completed async handler
@@ -408,7 +408,7 @@ void SingleHttpServer::resumeHttp2AsyncHandler(ConnectionIt cnxIt,
   }
   // The deferred work is not idle time, like a slow synchronous handler (HTTP/1 goes through
   // tryFlushPendingAsyncResponse instead).
-  _ctx.maintenance.restartKeepAliveIdleWindow(callback.connectionFd);
+  _ctx.maintenance.restartKeepAliveIdleWindow(work.resumePoster.connectionFd);
 }
 #endif
 
@@ -422,8 +422,8 @@ void SingleHttpServer::waitForOrphanedAsyncWork() {
   static constexpr auto kLogPeriod = std::chrono::seconds{5};
   auto nextLog = std::chrono::steady_clock::now() + kLogPeriod;
   while (_ctx.connections.hasOrphanedConnectionStates()) {
-    if (_ctx.updates.hasAsyncCallbacks.load(std::memory_order_acquire)) {
-      processAsyncCallbacks();
+    if (_ctx.updates.hasAsyncResumptions.load(std::memory_order_acquire)) {
+      processAsyncResumptions();
       continue;
     }
     const auto now = std::chrono::steady_clock::now();

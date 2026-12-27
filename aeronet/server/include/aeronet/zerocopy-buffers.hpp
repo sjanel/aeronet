@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <amc/type_traits.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -20,8 +21,6 @@ namespace aeronet {
 // MSG_ZEROCOPY, while buffers are retained), over few entries (see canRetain()).
 class ZerocopyBuffers {
  public:
-  using trivially_relocatable = std::true_type;
-
   // Makes room for 'nbBuffers' more buffers: retaining them, once the kernel reads them, then never fails.
   void ensureRoomFor(std::size_t nbBuffers) { internal::ReserveExponential(_buffers, _buffers.size() + nbBuffers); }
 
@@ -75,10 +74,12 @@ class ZerocopyBuffers {
 
   [[nodiscard]] bool empty() const noexcept { return _buffers.empty(); }
 
+  using trivially_relocatable = std::true_type;
+
  private:
   struct Entry {
     // The payload of HttpMessageData lives in its heap buffer: moving it around does not move the bytes sent.
-    using trivially_relocatable = std::true_type;
+    using trivially_relocatable = amc::is_trivially_relocatable<HttpMessageData>::type;
 
     HttpMessageData data;
     std::uint32_t seqEnd;

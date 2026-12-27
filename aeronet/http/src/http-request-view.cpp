@@ -56,7 +56,6 @@
 #include <system_error>
 
 #include "aeronet/async-await-state.hpp"
-#include "aeronet/log.hpp"
 #include "aeronet/thread-pool-task.hpp"
 #include "aeronet/thread-pool.hpp"
 #endif
@@ -64,10 +63,6 @@
 namespace aeronet {
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
-void LogAsyncCallbackPostFailure(const char* what) noexcept {
-  log::error("Exception posting async callback: {}", what);
-}
-
 bool HttpRequestView::deferToThreadPool(ThreadPoolTask& task, std::exception_ptr& error) const noexcept {
   assert(_pAsyncAwait != nullptr && _pAsyncAwait->pThreadPool != nullptr);
   const ThreadPool::SubmitStatus status = _pAsyncAwait->pThreadPool->submit(task);

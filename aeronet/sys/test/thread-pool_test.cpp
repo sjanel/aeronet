@@ -130,6 +130,24 @@ ThreadPoolConfig MakeConfig(uint16_t maxThreads, uint32_t maxQueuedTasks = std::
 
 }  // namespace
 
+TEST(ThreadPoolTaskQueueTest, TasksAreRemovedInOrderAndCanBeQueuedAgain) {
+  FunctionTask tasks[3];
+  ThreadPoolTaskQueue queue;
+  EXPECT_TRUE(queue.empty());
+  for (int round = 0; round < 2; ++round) {
+    queue.push(tasks[0]);
+    queue.push(tasks[1]);
+    EXPECT_EQ(&queue.pop(), tasks);
+    queue.push(tasks[2]);
+    queue.push(tasks[0]);
+    EXPECT_EQ(&queue.pop(), tasks + 1);
+    EXPECT_EQ(&queue.pop(), tasks + 2);
+    EXPECT_FALSE(queue.empty());
+    EXPECT_EQ(&queue.pop(), tasks);
+    EXPECT_TRUE(queue.empty());
+  }
+}
+
 TEST(ThreadPoolConfig, Validate) {
   EXPECT_NO_THROW(ThreadPoolConfig{}.validate());
   EXPECT_NO_THROW(MakeConfig(1, 0, milliseconds{0}).validate());

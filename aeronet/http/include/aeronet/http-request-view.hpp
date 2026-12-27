@@ -74,12 +74,6 @@ namespace test {
 struct HttpRequestViewTestAccess;
 }  // namespace test
 
-#ifdef AERONET_ENABLE_ASYNC_HANDLERS
-// Logs (at error level) a failure to post an async callback back to the event loop.
-// Defined in http-request-view.cpp so the logging dependency stays out of this widely-included header.
-void LogAsyncCallbackPostFailure(const char* what) noexcept;
-#endif
-
 class HttpRequestView {
  public:
   static constexpr std::size_t kDefaultReadBodyChunk = 4096;
@@ -140,12 +134,12 @@ class HttpRequestView {
   // await_resume() is called, propagating it through the coroutine normally. The same goes for work that the thread
   // pool rejects (std::system_error, see ThreadPoolConfig).
   template <typename Result, typename WorkFn>
-  class DeferredWorkAwaitable : private ThreadPoolTask {
+  class DeferredWorkAwaitable : private DeferredWork {
    public:
     using AeronetAwaitableTag = void;
 
     DeferredWorkAwaitable(HttpRequestView& request, WorkFn work)
-        : ThreadPoolTask{&Run}, _request(request), _resumePoster(request.asyncResumePoster()), _work(std::move(work)) {}
+        : DeferredWork{{&Run}, request.asyncResumePoster(), {}}, _request(request), _work(std::move(work)) {}
 
     // Queued in the thread pool by address.
     DeferredWorkAwaitable(const DeferredWorkAwaitable&) = delete;
@@ -157,8 +151,8 @@ class HttpRequestView {
 
     [[nodiscard]] bool await_ready() const noexcept { return false; }
 
-    bool await_suspend(std::coroutine_handle<> handle) noexcept {
-      _handle = handle;
+    bool await_suspend(std::coroutine_handle<> coroutine) noexcept {
+      handle = coroutine;
       // Rejected work resumes right away, await_resume() rethrowing the error.
       return _request.deferToThreadPool(*this, _exception);
     }
@@ -195,21 +189,10 @@ class HttpRequestView {
       // is destroyed by the event loop, with the coroutine frame.
       self._work.reset();
       // Once posted, the coroutine may resume and destroy this awaitable.
-      const AsyncResumePoster resumePoster = self._resumePoster;
-      const std::coroutine_handle<> handle = self._handle;
-      try {
-        resumePoster(handle);
-      } catch (const std::exception& ex) {
-        // Only fails on memory exhaustion: the coroutine is then never resumed.
-        // Logging is delegated to a non-template free function (defined in http-request-view.cpp) so the
-        // (heavy) logging dependency stays out of this widely-included header.
-        LogAsyncCallbackPostFailure(ex.what());
-      }
+      self.resumePoster.pPost(self);
     }
 
     HttpRequestView& _request;
-    AsyncResumePoster _resumePoster;
-    std::coroutine_handle<> _handle;
     std::exception_ptr _exception;
     // std::optional: destroyed by the thread of the pool once run, and Result does not need to be default
     // constructible.

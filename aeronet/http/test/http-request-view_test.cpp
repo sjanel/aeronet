@@ -725,14 +725,8 @@ TEST_F(HttpRequestViewTest, HasMoreBodyWhileAsyncHandlerWaitsForBody) {
 namespace {
 
 // Resume poster of the deferred work tests: raises the std::atomic<bool> of its context.
-void RaisePostedFlag(const AsyncResumePoster& poster, std::coroutine_handle<> /*handle*/) {
-  static_cast<std::atomic<bool>*>(poster.pContext)->store(true, std::memory_order_release);
-}
-
-// Resume poster simulating a broken event-loop channel: raises the std::atomic<bool> of its context, then throws.
-void RaisePostedFlagThenThrow(const AsyncResumePoster& poster, std::coroutine_handle<> handle) {
-  RaisePostedFlag(poster, handle);
-  throw std::runtime_error("connection closed while background work was running");
+void RaisePostedFlag(DeferredWork& work) noexcept {
+  static_cast<std::atomic<bool>*>(work.resumePoster.pContext)->store(true, std::memory_order_release);
 }
 
 // Whether 'flag' is raised within 5 seconds.
@@ -770,24 +764,8 @@ TEST_F(HttpRequestViewTest, AwaitablesUpdateTheAsyncAwaitState) {
 
   // The poster of the request is the one of its async handler.
   const AsyncResumePoster poster = callAsyncResumePoster();
-  poster(std::coroutine_handle<>{});
-  EXPECT_TRUE(posted.load(std::memory_order_acquire));
-}
-
-// When the resume poster throws (memory exhaustion), the thread of the deferred work logs it: nothing escapes.
-TEST_F(HttpRequestViewTest, DeferredWorkPostFailureIsAbsorbedAndLogged) {
-  std::atomic<bool> postCallbackInvoked{false};
-  // Destroyed after the awaitable: waits for its thread, which logs the error once the poster threw.
-  ThreadPool pool(ThreadPoolConfig{});
-  AsyncAwaitState asyncAwait;
-  asyncAwait.resumePoster = {.pPost = &RaisePostedFlagThenThrow, .pContext = &postCallbackInvoked};
-  asyncAwait.pThreadPool = &pool;
-  setAsyncAwait(&asyncAwait);
-
-  auto awaitable = req.deferWork([] { return 42; });
-  ASSERT_TRUE(awaitable.await_suspend(std::coroutine_handle<>{}));
-  EXPECT_EQ(asyncAwait.reason, AsyncAwaitState::Reason::WaitingForCallback);
-  ASSERT_TRUE(WaitForFlag(postCallbackInvoked));
+  EXPECT_EQ(poster.pPost, &RaisePostedFlag);
+  EXPECT_EQ(poster.pContext, &posted);
 }
 
 TEST_F(HttpRequestViewTest, DeferredWorkRunsOnTheThreadPoolOfItsRequest) {
@@ -864,7 +842,7 @@ TEST_F(HttpRequestViewTest, DeferredWorkRejectedByAFullQueueIsRethrownByAwaitRes
 TEST_F(HttpRequestViewTest, DeferredWorkThreadCreationFailureIsRethrownByAwaitResume) {
   ThreadPool pool(ThreadPoolConfig{});
   AsyncAwaitState asyncAwait;
-  asyncAwait.resumePoster = {.pPost = [](const AsyncResumePoster&, std::coroutine_handle<>) {}};
+  asyncAwait.resumePoster = {.pPost = [](DeferredWork&) noexcept {}};
   asyncAwait.pThreadPool = &pool;
   setAsyncAwait(&asyncAwait);
 

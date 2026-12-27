@@ -256,16 +256,20 @@ class AsyncResumeRecorder {
  public:
   explicit AsyncResumeRecorder(Http2ProtocolLoopback& loop) : _pCtx(&loop.ctx) {}
 
-  [[nodiscard]] int nbPosts() const;
+  // The number of posts since the construction. Takes the new ones from the server context, as its event loop would:
+  // they live in the frames of their coroutines.
+  [[nodiscard]] int nbPosts();
 
   // Waits (5 s at most) until the deferred work posted 'nbExpectedPosts' resumptions.
-  [[nodiscard]] ::testing::AssertionResult waitForPosts(int nbExpectedPosts) const;
+  [[nodiscard]] ::testing::AssertionResult waitForPosts(int nbExpectedPosts);
 
-  // The coroutine of the last post, to read once nbPosts() acknowledged it.
-  [[nodiscard]] std::coroutine_handle<> handle() const;
+  // The coroutine of the last post acknowledged by nbPosts().
+  [[nodiscard]] std::coroutine_handle<> handle() const noexcept { return _lastHandle; }
 
  private:
   ::aeronet::internal::ServerContext* _pCtx;
+  std::coroutine_handle<> _lastHandle;
+  int _nbPosts{0};
 };
 
 // Deferred work running until released, which outlives the events of its stream (a reset, a timeout, a connection

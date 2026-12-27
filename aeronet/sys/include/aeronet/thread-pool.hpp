@@ -47,8 +47,7 @@ class ThreadPool {
   std::mutex _mutex;
   // Notified for the threads when a task is queued, and for the destructor when the last thread stops.
   std::condition_variable _cv;
-  ThreadPoolTask* _pHead{nullptr};
-  ThreadPoolTask* _pTail{nullptr};
+  ThreadPoolTaskQueue _queue;
   ThreadPoolConfig _config;
   uint32_t _nbQueued{0};
   uint16_t _nbThreads{0};

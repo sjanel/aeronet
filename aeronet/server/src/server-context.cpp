@@ -24,7 +24,6 @@
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 #include <atomic>
-#include <coroutine>
 
 #include "aeronet/async-resume-poster.hpp"
 #include "aeronet/thread-pool.hpp"
@@ -238,11 +237,11 @@ std::size_t ServerContext::loadedFileBytes(const FilePayload& filePayload, FileL
 }
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
-void ServerContext::PostAsyncResume(const AsyncResumePoster& poster, std::coroutine_handle<> handle) {
-  auto& ctx = *static_cast<ServerContext*>(poster.pContext);
+void ServerContext::PostAsyncResume(DeferredWork& work) noexcept {
+  auto& ctx = *static_cast<ServerContext*>(work.resumePoster.pContext);
   std::scoped_lock lock(ctx.updates.lock);
-  ctx.updates.asyncCallbacks.emplace_back(poster.connectionFd, poster.connectionGeneration, handle);
-  ctx.updates.hasAsyncCallbacks.store(true, std::memory_order_release);
+  ctx.updates.asyncResumptions.push(work);
+  ctx.updates.hasAsyncResumptions.store(true, std::memory_order_release);
   // Still under the lock: once it is released, the server may be destroyed (see
   // SingleHttpServer::waitForOrphanedAsyncWork()).
   ctx.lifecycle.wakeupFd.send();
