@@ -146,6 +146,7 @@ class HttpResponseTest : public ::testing::Test {
     bool varyAcceptEncodingListed = false;  // decided by HttpRequestView::makeResponse() for a body set at construction
     bool addTrailerHeader = false;
     bool close = false;
+    bool connectionLineReserved = false;  // with the value of 'close'
     bool sendContentLengthHeader = true;
     Encoding expectedEncoding = Encoding::none;
     // if we remove {}, we get a compiler warning about missing initializer...
@@ -207,6 +208,9 @@ class HttpResponseTest : public ::testing::Test {
     }
     if (opts.close) {
       httpMessageOpts.setClose();
+    }
+    if (opts.connectionLineReserved) {
+      httpMessageOpts.reserveConnectionLine(opts.close);
     }
 #ifdef AERONET_ENABLE_HTTP2
     if (!opts.sendContentLengthHeader) {
@@ -604,6 +608,63 @@ TEST_F(HttpResponseTest, StatusCodeNoReason) {
   auto full = concatenated(std::move(resp));
   EXPECT_EQ(full,
             "HTTP/1.1 200 \r\ndate: Thu, 01 Jan 1970 00:00:00 GMT\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+}
+
+// The Connection line is written in its room, hidden from the getters until then. The body only moves when its value is
+// not the expected one.
+TEST_F(HttpResponseTest, ReservedConnectionLine) {
+  enum class Body : std::uint8_t { None, Inline, Captured, Head };
+  const std::string body(200, 'b');
+  ConcatenatedHeaders gh;
+  gh.append("server: aeronet");
+
+  for (const Body bodyKind : {Body::None, Body::Inline, Body::Captured, Body::Head}) {
+    for (const std::string_view reason : {"", "Fine"}) {
+      for (const bool expectedClose : {true, false}) {
+        for (const bool close : {true, false}) {
+          SCOPED_TRACE(Format("body={} reason={} expected={} close={}", static_cast<int>(bodyKind), reason,
+                              expectedClose, close));
+          const bool head = bodyKind == Body::Head;
+          const PreparedOptions opts{.head = head, .close = expectedClose, .connectionLineReserved = true, .gh = gh};
+          HttpResponse resp = bodyKind == Body::Captured
+                                  ? makePreparedCaptured(opts, http::StatusCodeOK, body)
+                                  : makePrepared(opts, http::StatusCodeOK, bodyKind == Body::None ? "" : body);
+          if (bodyKind == Body::Inline) {
+            EXPECT_EQ(resp.capacityInlined(), resp.sizeInlined());
+          }
+          if (!reason.empty()) {
+            resp.reason("Longer than the final one");
+            resp.reason(reason);
+          }
+          EXPECT_EQ(resp.reason(), reason);
+          EXPECT_EQ(resp.statusLineSize(), std::string_view("HTTP/1.1 200 \r\n").size() + reason.size());
+          EXPECT_FALSE(resp.hasHeader(http::Connection));
+          EXPECT_TRUE(resp.headersFlatView().starts_with("server: aeronet\r\n"));
+
+          std::string expected = Format("HTTP/1.1 200 {}\r\nconnection: {}\r\ndate: {}\r\nserver: aeronet\r\n", reason,
+                                        close ? http::close : http::keepalive, kDateHeader);
+          if (bodyKind == Body::None) {
+            expected += "content-length: 0\r\n\r\n";
+          } else {
+            expected += "content-type: text/plain\r\ncontent-length: 200\r\n\r\n";
+            expected += head ? std::string_view{} : std::string_view(body);
+          }
+
+          const char* pBody = resp.bodyInMemory().data();
+          const HttpMessageData data = finalizePrepared(HttpResponse(resp), gh, head, kAddTrailerHeader, !close,
+                                                        /*minCapturedBodySize=*/0, http::HTTP_1_0);
+          EXPECT_EQ(std::string(data.firstBuffer()).append(data.secondBuffer()), expected);
+
+          const HttpMessageData moved = finalizePrepared(std::move(resp), gh, head, kAddTrailerHeader, !close,
+                                                         /*minCapturedBodySize=*/0, http::HTTP_1_1);
+          EXPECT_EQ(std::string(moved.firstBuffer()).append(moved.secondBuffer()), expected);
+          if (bodyKind == Body::Inline && close == expectedClose) {
+            EXPECT_EQ(moved.firstBuffer().data() + moved.firstBuffer().size() - body.size(), pBody);
+          }
+        }
+      }
+    }
+  }
 }
 
 // =============================================================================

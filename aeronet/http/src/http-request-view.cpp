@@ -1004,6 +1004,7 @@ void HttpRequestView::reset(std::size_t maxKeptBuckets) noexcept {
   _framingFields = 0;
   _addTrailerHeader = false;
   _addVaryAcceptEncoding = false;
+  _connectionPersists = true;
   _doNotSendContentLengthHeader = false;
 }
 #endif
@@ -1115,9 +1116,13 @@ HttpResponse::Options HttpRequestView::makeResponseOptions() const noexcept {
 #else
   HttpResponse::Options opts;
 #endif
+  const bool isHttp10 = version() == http::HTTP_1_0;
   // The trailers of an HTTP/1.0 response are dropped (it cannot be chunked): none to announce, even for HEAD.
-  if (_addTrailerHeader && version() != http::HTTP_1_0) {
+  if (_addTrailerHeader && !isHttp10) {
     opts.addTrailerHeader();
+  }
+  if (isHttp10 || !_connectionPersists) {
+    opts.reserveConnectionLine(!_connectionPersists);
   }
   // The body of a HEAD response is dropped as soon as it is set, unless a content coding was negotiated: it is then
   // built like the GET one, as its Content-Length must be the length of the compressed body (RFC 9110 §8.6).

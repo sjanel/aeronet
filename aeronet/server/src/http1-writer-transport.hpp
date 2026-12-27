@@ -61,10 +61,9 @@ class Http1WriterTransport final : public IWriterTransport {
 
     // The head announces the close of the connection after this response, whatever its reason (RFC 9112 §9.6). It is
     // decided when the head is sent, so that it also announces a drain that began while the handler ran.
-    if (closeDelimited || !_ctx.http1.isKeepAlive(request)) {
-      response._opts.setClose();
-      _closeAnnounced = true;
-    }
+    _closeAnnounced = closeDelimited || !_ctx.http1.isKeepAlive(request);
+    HttpResponse::Options opts = response._opts;
+    opts.setClose(_closeAnnounced);
 
     // Transfer-Encoding or Content-Length header. Without a declared length, the GET response is chunked: the HEAD one
     // has no Content-Length, as the length is not known (RFC 9110 §8.6). A declared length of 0 is an empty body with
@@ -93,10 +92,10 @@ class Http1WriterTransport final : public IWriterTransport {
     // The body is streamed separately (chunked framing, a fixed Content-Length declared above, or the close of the
     // connection), so the buffer finalized here is header-only: tell finalizeForHttp1 not to synthesize a
     // Content-Length: 0.
-    response._opts.setStreamingBody();
+    opts.setStreamingBody();
 
     if (!queue(_ctx.connections.iterator(_fd),
-               response.finalizeForHttp1(_ctx.dateHeader.current(), request.version(), response._opts, nullptr,
+               response.finalizeForHttp1(_ctx.dateHeader.current(), request.version(), opts, nullptr,
                                          _ctx.config.minCapturedBodySize))) {
       log::error("Http1WriterTransport: failed to enqueue headers fd # {} err={} msg={}", _fd, LastSystemError(),
                  SystemErrorMessage(LastSystemError()));

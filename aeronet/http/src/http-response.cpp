@@ -44,15 +44,15 @@ namespace {
 // Date header will always be present at headersStartPos.
 constexpr std::size_t kDateHeaderLenWithCRLF = http::HeaderSize(http::Date.size(), RFC7231DateStrLen);
 
-constexpr void InitData(char* data, std::string_view reason) {
+constexpr void InitData(char* data, std::string_view reason, [[maybe_unused]] std::size_t connectionLineSize) {
   data[http::HTTP10Sv.size()] = ' ';          // SP after the HTTP version
   data[HttpResponse::kReasonBeg - 1U] = ' ';  // mandatory SP before the reason-phrase (RFC 9112 §4)
 #ifndef NDEBUG
   // In debug, this allows for easier inspection of the response data before finalization.
   // In release, it's not needed because the final HTTP version and date will be written at finalization step.
   http::HTTP_1_1.writeFull(data);
-  TimeToStringRFC7231(SysClock::now(),
-                      AppendFixed<http::CRLFDateHeaderSep>(data + HttpResponse::kReasonBeg + reason.size()));
+  TimeToStringRFC7231(SysClock::now(), AppendFixed<http::CRLFDateHeaderSep>(data + HttpResponse::kReasonBeg +
+                                                                            reason.size() + connectionLineSize));
 #endif
   if (reason.empty()) {
     // Set last, so the debug pre-write above lands on this byte;
@@ -124,10 +124,11 @@ void HttpResponse::initHeadInline(http::StatusCode code, std::string_view reason
     _opts.setHasContentEncoding();
   }
   char* const pFirst = _data.data();
-  InitData(pFirst, reason);
+  const std::size_t connectionLineSize = ConnectionLineSize(_opts);
+  InitData(pFirst, reason, connectionLineSize);
   status(code);
 
-  char* pData = pFirst + kInitialSize + reason.size() - http::DoubleCRLF.size();
+  char* pData = pFirst + kInitialSize + reason.size() + connectionLineSize - http::DoubleCRLF.size();
   if (!concatenatedHeaders.empty()) {
     pData = AppendFixed<http::CRLF>(pData);
     pData = Append(concatenatedHeaders, pData);
@@ -149,7 +150,8 @@ void HttpResponse::initHeadInline(http::StatusCode code, std::string_view reason
       pData = AppendFixed<http::DoubleCRLF>(pData);
     }
   }
-  setHeadPositions(kReasonBeg + reason.size() + kDateHeaderLenWithCRLF, static_cast<std::uint64_t>(pData - pFirst));
+  setHeadPositions(kReasonBeg + reason.size() + connectionLineSize + kDateHeaderLenWithCRLF,
+                   static_cast<std::uint64_t>(pData - pFirst));
 }
 
 void HttpResponse::initHead(http::StatusCode code, std::string_view concatenatedHeaders, std::size_t bodySize,
@@ -214,25 +216,36 @@ HttpResponse& HttpResponse::reason(std::string_view newReason) & {
   }
   const auto oldReasonSz = reasonLength();
 
-  const int32_t diff = static_cast<int32_t>(newReason.size()) - static_cast<int32_t>(oldReasonSz);
-
-  HeadGrowthManager headGrowthManager(*this, diff);
-
   // The mandatory SP that separates the status code from the reason-phrase (kReasonBeg - 1) is always
   // present, so only the reason characters themselves are inserted/removed: shift the [reason-end, end)
-  // tail by `diff`. For an empty reason the reason region is itself empty (reason-end == kReasonBeg).
-  char* pReasonEnd = _data.data() + kReasonBeg + oldReasonSz;
+  // tail. For an empty reason the reason region is itself empty (reason-end == kReasonBeg).
+  shiftFrom(kReasonBeg + oldReasonSz, static_cast<int32_t>(newReason.size()) - static_cast<int32_t>(oldReasonSz));
 
-  std::memmove(pReasonEnd + diff, pReasonEnd, _data.size() - (kReasonBeg + oldReasonSz));
-
-  adjustHeadersAndBodyStart(diff);
   if (newReason.empty()) {
     _data[kReasonBeg] = '\n';  // marker for empty reason (overwritten by the status-line CRLF at finalization)
   } else {
     Copy(newReason, _data.data() + kReasonBeg);
   }
-  _data.adjustSize(diff);
   return *this;
+}
+
+void HttpResponse::shiftFrom(std::size_t pos, int32_t diff) {
+  HeadGrowthManager headGrowthManager(*this, diff);
+
+  char* pFrom = _data.data() + pos;
+  std::memmove(pFrom + diff, pFrom, _data.size() - pos);
+
+  adjustHeadersAndBodyStart(diff);
+  _data.adjustSize(diff);
+}
+
+void HttpResponse::writeReservedConnectionLine(bool isClose) {
+  const uint32_t lineSize = ConnectionLineSize(isClose);
+  if (isClose != _opts.isClose()) [[unlikely]] {
+    shiftFrom(dateHeaderStartPos(), static_cast<int32_t>(lineSize) - static_cast<int32_t>(ConnectionLineSize(_opts)));
+  }
+  WriteCRLFHeader(http::Connection, isClose ? http::close : http::keepalive,
+                  _data.data() + dateHeaderStartPos() - lineSize);
 }
 
 // IMPORTANT: This method finalizes the response by appending reserved headers,
@@ -244,6 +257,10 @@ HttpMessageData HttpResponse::finalizeForHttp1(const char* cachedDateHeader, htt
   // The status line carries the highest minor version of HTTP/1 the server conforms to, also for an HTTP/1.0 request
   // (RFC 9110 §2.5 and §6.2). The request version still decides the framing and the persistence of the response.
   CopyFixed<http::HTTP11Sv>(_data.data());
+
+  if (_opts.isConnectionLineReserved()) {
+    writeReservedConnectionLine(opts.isClose());
+  }
 
   // Write date header
   CopyCRLFDateHeader(cachedDateHeader, _data.data() + dateHeaderStartPos());

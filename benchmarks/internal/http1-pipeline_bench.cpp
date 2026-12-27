@@ -64,6 +64,9 @@ constexpr std::string_view kGet = "GET /pipelined HTTP/1.1\r\nHost: localhost\r\
 constexpr std::string_view kPost =
     "POST /pipelined HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\r\n0123456789abcdef";
 constexpr std::string_view kBodyGet = "GET /body HTTP/1.1\r\nHost: localhost\r\nUser-Agent: bench\r\n\r\n";
+// Its response carries a Connection header.
+constexpr std::string_view kBodyGetHttp10 =
+    "GET /body HTTP/1.0\r\nHost: localhost\r\nUser-Agent: bench\r\nConnection: keep-alive\r\n\r\n";
 constexpr std::string_view kChunkedGet = "GET /chunked HTTP/1.1\r\nHost: localhost\r\nUser-Agent: bench\r\n\r\n";
 constexpr std::string_view kFixedGet = "GET /fixed HTTP/1.1\r\nHost: localhost\r\nUser-Agent: bench\r\n\r\n";
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
@@ -268,14 +271,14 @@ BENCHMARK_REGISTER_F(PipelineFixture, PipelinedPostWithBody)
     ->ArgNames({"batch", "nodelay"})
     ->UseRealTime();
 
-// Argument 2: the size of the body of the responses.
+// Argument 2: the size of the body of the responses. Argument 3: whether the requests are HTTP/1.0 ones.
 BENCHMARK_DEFINE_F(PipelineFixture, MakeResponseBody)(benchmark::State& state) {
   responseBody.assign(static_cast<std::size_t>(state.range(2)), 'x');
-  run(state, kBodyGet);
+  run(state, state.range(3) != 0 ? kBodyGetHttp10 : kBodyGet);
 }
 BENCHMARK_REGISTER_F(PipelineFixture, MakeResponseBody)
-    ->ArgsProduct({{1, 16}, {1}, {16, 1024, 4096, 16384, 49152}})
-    ->ArgNames({"batch", "nodelay", "body"})
+    ->ArgsProduct({{1, 16}, {1}, {16, 1024, 4096, 16384, 49152}, {0, 1}})
+    ->ArgNames({"batch", "nodelay", "body", "http10"})
     ->UseRealTime();
 
 // Argument 2: the size of the chunks.

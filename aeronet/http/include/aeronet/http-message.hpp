@@ -904,6 +904,8 @@ class HttpMessage {
     static constexpr BmpType VaryAcceptEncodingListed = 1U << 12U;
     // See compressesBodyAtOnce(), which holds for all requests too.
     static constexpr BmpType CompressBodyAtOnce = 1U << 13U;
+    // See reserveConnectionLine().
+    static constexpr BmpType ConnectionLineReserved = 1U << 14U;
 
     Options() noexcept = default;
 
@@ -912,6 +914,9 @@ class HttpMessage {
 #endif
 
     [[nodiscard]] constexpr bool isClose() const noexcept { return (_optionsBitmap & Close) != 0; }
+    [[nodiscard]] constexpr bool isConnectionLineReserved() const noexcept {
+      return (_optionsBitmap & ConnectionLineReserved) != 0;
+    }
     [[nodiscard]] constexpr bool isAddTrailerHeader() const noexcept {
       return (_optionsBitmap & AddTrailerHeader) != 0;
     }
@@ -974,10 +979,23 @@ class HttpMessage {
 
     // Tells whether the response has been pre-configured already.
     // If it's the case, then global headers have already been applied, addTrailerHeader and headMethod options
-    // are known. Close is only best effort - it may still be changed later (from not close to close).
+    // are known. Close is only best effort, set along with ConnectionLineReserved - it may still change later.
     [[nodiscard]] constexpr bool isPrepared() const noexcept { return (_optionsBitmap & Prepared) != 0; }
 
-    constexpr void setClose() noexcept { _optionsBitmap |= Close; }
+    constexpr void setClose(bool isClose = true) noexcept {
+      if (isClose) {
+        _optionsBitmap |= Close;
+      } else {
+        _optionsBitmap &= static_cast<BmpType>(~Close);
+      }
+    }
+
+    // Reserves the room of the 'connection: close' or 'connection: keep-alive' line in the head of an HTTP/1 response,
+    // before its Date, so that its finalization does not move its body. Only for the options given to its constructor.
+    constexpr void reserveConnectionLine(bool isClose) noexcept {
+      _optionsBitmap |= ConnectionLineReserved;
+      setClose(isClose);
+    }
 
     constexpr void addTrailerHeader() noexcept { _optionsBitmap |= AddTrailerHeader; }
 

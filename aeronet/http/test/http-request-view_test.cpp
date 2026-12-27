@@ -229,6 +229,7 @@ class HttpRequestViewTest : public ::testing::Test {
     req._responsePossibleEncoding = Encoding::gzip;
     req._framingFields = 1;
     req._headPinned = req._addTrailerHeader = req._addVaryAcceptEncoding = req._doNotSendContentLengthHeader = true;
+    req._connectionPersists = false;
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
     AsyncAwaitState asyncAwait;
     req._pAsyncAwait = &asyncAwait;
@@ -270,6 +271,7 @@ class HttpRequestViewTest : public ::testing::Test {
     EXPECT_EQ(req._headPinned, newRequest._headPinned);
     EXPECT_EQ(req._addTrailerHeader, newRequest._addTrailerHeader);
     EXPECT_EQ(req._addVaryAcceptEncoding, newRequest._addVaryAcceptEncoding);
+    EXPECT_EQ(req._connectionPersists, newRequest._connectionPersists);
     EXPECT_EQ(req._doNotSendContentLengthHeader, newRequest._doNotSendContentLengthHeader);
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
     EXPECT_EQ(req._pAsyncAwait, newRequest._pAsyncAwait);
@@ -428,6 +430,7 @@ class HttpRequestViewTest : public ::testing::Test {
     req._headers.try_emplace(key, dataPtr, len);
   }
   void setAddTrailerHeader(bool addTrailerHeader) { req._addTrailerHeader = addTrailerHeader; }
+  void setConnectionPersists(bool connectionPersists) { req._connectionPersists = connectionPersists; }
 
   void setTrailerViewToPtr(std::string_view key, const char* dataPtr, std::size_t len) {
     req._trailers.try_emplace(key, dataPtr, len);
@@ -3277,6 +3280,29 @@ TEST_F(HttpRequestViewTest, MakeResponseCapturingEmptyBodyHasNoBody) {
   EXPECT_FALSE(resp.hasBody());
   EXPECT_FALSE(resp.hasHeader(http::ContentType));
   EXPECT_EQ(resp.headersFlatView(), req.makeResponse(http::StatusCodeNoContent).headersFlatView());
+}
+
+// The responses that announce the persistence of their connection have room for their Connection header.
+TEST_F(HttpRequestViewTest, MakeResponseReservesTheConnectionHeader) {
+  ASSERT_EQ(reqSet(BuildRaw("GET", "/p", "HTTP/1.1")), http::StatusCodeOK);
+  const std::size_t headSize = req.makeResponse("body").headSize();
+  const std::size_t emptyHeadSize = req.makeResponse().headSize();
+  for (const std::string_view version : {"HTTP/1.0", "HTTP/1.1"}) {
+    for (const bool connectionPersists : {true, false}) {
+      ASSERT_EQ(reqSet(BuildRaw("GET", "/p", version)), http::StatusCodeOK);
+      setConnectionPersists(connectionPersists);
+      std::size_t lineSize = 0;
+      if (!connectionPersists) {
+        lineSize = std::string_view("\r\nconnection: close").size();
+      } else if (version == "HTTP/1.0") {
+        lineSize = std::string_view("\r\nconnection: keep-alive").size();
+      }
+      EXPECT_EQ(req.makeResponse("body").headSize(), headSize + lineSize) << version << connectionPersists;
+      EXPECT_EQ(req.makeResponse(std::string("body")).headSize(), headSize + lineSize) << version << connectionPersists;
+      EXPECT_EQ(req.makeResponse(64, http::StatusCodeOK).headSize(), emptyHeadSize + lineSize)
+          << version << connectionPersists;
+    }
+  }
 }
 
 // The trailers of an HTTP/1.0 response are dropped (it cannot be chunked): a HEAD response does not announce them.
