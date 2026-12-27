@@ -66,6 +66,8 @@ std::chrono::milliseconds IdleCheckDelay(const HttpServerConfig& config,
 
 }  // namespace
 
+void ConnectionMaintenance::reserveDeadline() { _deadlines.reserve(_pCtx->connections.size() + 1U); }
+
 void ConnectionMaintenance::refreshKeepAliveDeadline(ConnectionIt cnxIt) {
   ServerContext& ctx = *_pCtx;
   const HttpServerConfig& config = ctx.config;
@@ -166,97 +168,93 @@ void ConnectionMaintenance::restartKeepAliveIdleWindow(NativeHandle fd, std::chr
 
 bool ConnectionMaintenance::closeExpiredKeepAliveConnections() {
   ServerContext& ctx = *_pCtx;
-  const HttpServerConfig& config = ctx.config;
   bool closedAny = false;
-  const auto now = ctx.connections.now;
   // Checked by HttpServerConfig::validate(): a deadline re-armed at now + keepAliveTimeout leaves this loop.
-  assert(config.keepAliveTimeout.count() > 0);
+  assert(ctx.config.keepAliveTimeout.count() > 0);
 
-  while (!_deadlines.empty()) {
-    const auto& next = _deadlines.top();
-    if (next.expiresAt > now) {
-      break;
-    }
-
+  while (!_deadlines.empty() && _deadlines.top().expiresAt <= ctx.connections.now) {
     const auto expired = _deadlines.pop();
-    auto cnxIt = ctx.connections.iterator(expired.fd);
-    if (!IsValid(ctx.connections, cnxIt) || ctx.connections.pConnectionState(cnxIt) != expired.pState) [[unlikely]] {
-      continue;
-    }
-
-    ConnectionState& state = ctx.connections.connectionState(cnxIt);
-    if (state.isLingering()) {
-      log::debug("sweepIdleConnections: fd # {} closed for lingering close timeout", expired.fd);
-      ctx.io.closeConnectionNow(cnxIt);
-      ctx.telemetry.counterAdd("aeronet.connections.closed_for_lingering_close_timeout");
-      closedAny = true;
-      continue;
-    }
-#ifdef AERONET_ENABLE_WEBSOCKET
-    if (state.protocol == ProtocolType::WebSocket) {
-      closedAny |= checkWebSocketTimeouts(cnxIt);
-      continue;
-    }
-#endif
-#ifdef AERONET_LINUX
-    if (state.hasZerocopySendsInFlight()) {
-      closedAny |= watchZerocopySends(cnxIt);
-      continue;
-    }
-#endif
-    // A handler still working gets here when the deadline was armed to watch a zerocopy send since completed: its
-    // completion arms it again.
-    if (state.isTunneling() || state.tunnelPending || AsyncHandlerWorking(state)) {
-      continue;
-    }
-
-    // keepAliveTimeout applies between requests, after the previous response has completed. An active HTTP/2
-    // stream may be waiting for peer flow-control credit and therefore produce no socket events at all; reaping
-    // it here would truncate a response at the current window boundary. Recheck periodically until all streams
-    // complete, at which point the last event-refreshed deadline resumes normal idle expiry.
-    if (state.protocolHandler && state.protocolHandler->hasRequestsInProgress()) {
-      _deadlines.upsert(state, expired.fd, now + config.keepAliveTimeout);
-      continue;
-    }
-
-    // The writes of the output count as activity (see ConnectionIo::flushOutbound()).
-    const std::chrono::steady_clock::time_point currentExpiry = state.lastActivity + config.keepAliveTimeout;
-    if (currentExpiry > now) {
-      _deadlines.upsert(state, expired.fd, nextIdleCheck(state, currentExpiry));
-      continue;
-    }
-
-    if (state.hasPendingOutputOrFile()) {
-      // The writes retried by the sweeps may not have refreshed the last activity in time: a sweep runs this check
-      // before its own retry (a tick period of keepAliveTimeout would always find it expired), and a sweep retries at
-      // most kMaxFlushRetriesPerSweep connections. Retry once more: a client still reading is kept, and so is one whose
-      // file waits for the disk (possibly since this retry).
-      if (ctx.io.flushOutbound(cnxIt) || state.isFileSendWaitingForDisk()) {
-        _deadlines.upsert(state, expired.fd, now + config.keepAliveTimeout);
-        continue;
-      }
-      log::debug("sweepIdleConnections: fd # {} closed for its stalled output", expired.fd);
-      ctx.io.closeConnection(cnxIt);
-      ctx.telemetry.counterAdd("aeronet.connections.closed_for_stalled_output");
-      closedAny = true;
-      continue;
-    }
-
-    if (state.protocolHandler != nullptr) {
-      // An HTTP/2 one announces its close: its client, whose next request may already be on its way, would not know
-      // otherwise whether it was processed (RFC 9113 §6.8). Once this is written, the connection lingers (closed right
-      // away otherwise, its client not reading).
-      state.protocolHandler->onKeepAliveTimeout();
-      state.requestDrainAndClose();
-      ctx.io.flushOutbound(cnxIt);
-    }
-    log::debug("sweepIdleConnections: fd # {} closed for keep-alive timeout", expired.fd);
-    ctx.io.closeConnection(cnxIt);
-    ctx.telemetry.counterAdd("aeronet.connections.closed_for_keep_alive");
-    closedAny = true;
+    ctx.io.serveOrClose(expired.fd, [&] { closedAny |= checkExpiredDeadline(expired); });
   }
 
   return closedAny;
+}
+
+bool ConnectionMaintenance::checkExpiredDeadline(const KeepAliveDeadlineQueue::Entry& expired) {
+  ServerContext& ctx = *_pCtx;
+  const HttpServerConfig& config = ctx.config;
+  const auto now = ctx.connections.now;
+  auto cnxIt = ctx.connections.iterator(expired.fd);
+  if (!IsValid(ctx.connections, cnxIt) || ctx.connections.pConnectionState(cnxIt) != expired.pState) [[unlikely]] {
+    return false;
+  }
+
+  ConnectionState& state = ctx.connections.connectionState(cnxIt);
+  if (state.isLingering()) {
+    log::debug("sweepIdleConnections: fd # {} closed for lingering close timeout", expired.fd);
+    ctx.io.closeConnectionNow(cnxIt);
+    ctx.telemetry.counterAdd("aeronet.connections.closed_for_lingering_close_timeout");
+    return true;
+  }
+#ifdef AERONET_ENABLE_WEBSOCKET
+  if (state.protocol == ProtocolType::WebSocket) {
+    return checkWebSocketTimeouts(cnxIt);
+  }
+#endif
+#ifdef AERONET_LINUX
+  if (state.hasZerocopySendsInFlight()) {
+    return watchZerocopySends(cnxIt);
+  }
+#endif
+  // A handler still working gets here when the deadline was armed to watch a zerocopy send since completed: its
+  // completion arms it again.
+  if (state.isTunneling() || state.tunnelPending || AsyncHandlerWorking(state)) {
+    return false;
+  }
+
+  // keepAliveTimeout applies between requests, after the previous response has completed. An active HTTP/2
+  // stream may be waiting for peer flow-control credit and therefore produce no socket events at all; reaping
+  // it here would truncate a response at the current window boundary. Recheck periodically until all streams
+  // complete, at which point the last event-refreshed deadline resumes normal idle expiry.
+  if (state.protocolHandler && state.protocolHandler->hasRequestsInProgress()) {
+    _deadlines.upsert(state, expired.fd, now + config.keepAliveTimeout);
+    return false;
+  }
+
+  // The writes of the output count as activity (see ConnectionIo::flushOutbound()).
+  const std::chrono::steady_clock::time_point currentExpiry = state.lastActivity + config.keepAliveTimeout;
+  if (currentExpiry > now) {
+    _deadlines.upsert(state, expired.fd, nextIdleCheck(state, currentExpiry));
+    return false;
+  }
+
+  if (state.hasPendingOutputOrFile()) {
+    // The writes retried by the sweeps may not have refreshed the last activity in time: a sweep runs this check
+    // before its own retry (a tick period of keepAliveTimeout would always find it expired), and a sweep retries at
+    // most kMaxFlushRetriesPerSweep connections. Retry once more: a client still reading is kept, and so is one whose
+    // file waits for the disk (possibly since this retry).
+    if (ctx.io.flushOutbound(cnxIt) || state.isFileSendWaitingForDisk()) {
+      _deadlines.upsert(state, expired.fd, now + config.keepAliveTimeout);
+      return false;
+    }
+    log::debug("sweepIdleConnections: fd # {} closed for its stalled output", expired.fd);
+    ctx.io.closeConnection(cnxIt);
+    ctx.telemetry.counterAdd("aeronet.connections.closed_for_stalled_output");
+    return true;
+  }
+
+  if (state.protocolHandler != nullptr) {
+    // An HTTP/2 one announces its close: its client, whose next request may already be on its way, would not know
+    // otherwise whether it was processed (RFC 9113 §6.8). Once this is written, the connection lingers (closed right
+    // away otherwise, its client not reading).
+    state.protocolHandler->onKeepAliveTimeout();
+    state.requestDrainAndClose();
+    ctx.io.flushOutbound(cnxIt);
+  }
+  log::debug("sweepIdleConnections: fd # {} closed for keep-alive timeout", expired.fd);
+  ctx.io.closeConnection(cnxIt);
+  ctx.telemetry.counterAdd("aeronet.connections.closed_for_keep_alive");
+  return true;
 }
 
 #ifdef AERONET_LINUX
@@ -424,87 +422,90 @@ void ConnectionMaintenance::sweepIdleConnections() {
     return;
   }
 
-  // Cap the number of sendfile / outbound retries per sweep to avoid spending the
-  // entire maintenance tick retrying N connections that all return EAGAIN immediately.
-  static constexpr int kMaxFlushRetriesPerSweep = 128;
-  int flushRetries = 0;
+  int nbFlushRetries = 0;
 
 #ifdef AERONET_WINDOWS
   auto cnxIt = connections.begin();
   while (cnxIt != connections.end()) {
+    const NativeHandle fd = cnxIt->fd();
+    ctx.io.serveOrClose(fd, [&] { sweepConnection(cnxIt, now, nbFlushRetries); });
+    // A close erases the connection from the map (possibly with others), invalidating the iterators.
+    cnxIt = connections.iterator(fd);
+    if (cnxIt == connections.end()) {
+      cnxIt = connections.begin();
+    } else {
+      ++cnxIt;
+    }
+  }
 #else
   for (auto cnxIt = connections.begin(); cnxIt != connections.end(); ++cnxIt) {
-    if (!*cnxIt) {
-      continue;
+    if (*cnxIt) {
+      ctx.io.serveOrClose(cnxIt->fd(), [&] { sweepConnection(cnxIt, now, nbFlushRetries); });
     }
-#endif
-    ConnectionState& state = connections.connectionState(cnxIt);
-
-    // Retry pending outbound flushes (buffered output, file sends, and the output queued behind them) to handle
-    // potential missed EPOLLOUT edges.
-    // On Windows, WSAPoll can fail to report writability on loopback sockets, leaving
-    // buffered response data (including HTTP/2 DATA frames) stuck in the connection indefinitely.
-    // Periodic retry here ensures forward progress regardless of missed poll events.
-    if ((state.isSendingFile() || state.hasPendingOutput()) && state.waitingWritable &&
-        flushRetries < kMaxFlushRetriesPerSweep) {
-      ctx.io.flushOutbound(cnxIt);
-      ++flushRetries;
-    }
-
-#ifdef AERONET_LINUX
-    // EPOLLERR reports the zerocopy completions: polled here as well, in case of a missed event.
-    ctx.io.pollZerocopyCompletions(state);
-#endif
-    // The timers of the protocol handler (HTTP/2 stream deadlines, PING keepalive, GOAWAY of a drain).
-    if (state.protocolHandler) {
-      const NativeHandle fd = cnxIt->fd();
-      const bool keep = state.protocolHandler->onSweep(now, ctx.lifecycle.isDraining());
-      if (!keep) {
-        // The connection failed, the tunnels of its streams with it: releasing the connections to their targets may
-        // have moved the entries of the connection storage (Windows).
-        cnxIt = connections.iterator(fd);
-      }
-      // The output it queued (408 responses, PING and GOAWAY frames): the connection may receive no event to send it.
-      if (state.protocolHandler->hasPendingOutput() && !state.waitingWritable) {
-        ctx.io.flushOutbound(cnxIt);
-      }
-      if (!keep) {
-        ctx.io.closeConnection(cnxIt);
-#ifdef AERONET_WINDOWS
-        cnxIt = connections.begin();
-#endif
-        continue;
-      }
-    }
-    // For DrainThenClose mode, only close after buffers and file payload are fully drained
-    if (state.canCloseConnectionForDrain()) {
-      ctx.io.closeConnection(cnxIt);
-      ctx.telemetry.counterAdd("aeronet.connections.closed_for_drain");
-#ifdef AERONET_WINDOWS
-      cnxIt = connections.begin();
-#endif
-      continue;
-    }
-
-    if (closeIfTimedOut(cnxIt, now)) {
-#ifdef AERONET_WINDOWS
-      cnxIt = connections.begin();
-#endif
-      continue;
-    }
-
-    state.reclaimMemoryFromOversizedBuffers();
-
-#ifdef AERONET_WINDOWS
-    ++cnxIt;
-#endif
   }
+#endif
 
   ctx.telemetry.gauge("aeronet.connections.cached_count", static_cast<int64_t>(connections.nbCachedConnections()));
 
   // Clean up cached connections that have been idle for too long
   connections.sweepCachedConnections(std::chrono::hours{1});
   connections.shrink_to_fit();
+}
+
+void ConnectionMaintenance::sweepConnection(ConnectionIt cnxIt, std::chrono::steady_clock::time_point now,
+                                            int& nbFlushRetries) {
+  // Cap the number of sendfile / outbound retries per sweep to avoid spending the
+  // entire maintenance tick retrying N connections that all return EAGAIN immediately.
+  static constexpr int kMaxFlushRetriesPerSweep = 128;
+  ServerContext& ctx = *_pCtx;
+  ConnectionStorage& connections = ctx.connections;
+  ConnectionState& state = connections.connectionState(cnxIt);
+
+  // Retry pending outbound flushes (buffered output, file sends, and the output queued behind them) to handle
+  // potential missed EPOLLOUT edges.
+  // On Windows, WSAPoll can fail to report writability on loopback sockets, leaving
+  // buffered response data (including HTTP/2 DATA frames) stuck in the connection indefinitely.
+  // Periodic retry here ensures forward progress regardless of missed poll events.
+  if ((state.isSendingFile() || state.hasPendingOutput()) && state.waitingWritable &&
+      nbFlushRetries < kMaxFlushRetriesPerSweep) {
+    ctx.io.flushOutbound(cnxIt);
+    ++nbFlushRetries;
+  }
+
+#ifdef AERONET_LINUX
+  // EPOLLERR reports the zerocopy completions: polled here as well, in case of a missed event.
+  ctx.io.pollZerocopyCompletions(state);
+#endif
+  // The timers of the protocol handler (HTTP/2 stream deadlines, PING keepalive, GOAWAY of a drain).
+  if (state.protocolHandler) {
+    const NativeHandle fd = cnxIt->fd();
+    const bool keep = state.protocolHandler->onSweep(now, ctx.lifecycle.isDraining());
+    if (!keep) {
+      // The connection failed, the tunnels of its streams with it: releasing the connections to their targets may
+      // have moved the entries of the connection storage (Windows).
+      cnxIt = connections.iterator(fd);
+    }
+    // The output it queued (408 responses, PING and GOAWAY frames): the connection may receive no event to send it.
+    if (state.protocolHandler->hasPendingOutput() && !state.waitingWritable) {
+      ctx.io.flushOutbound(cnxIt);
+    }
+    if (!keep) {
+      ctx.io.closeConnection(cnxIt);
+      return;
+    }
+  }
+  // For DrainThenClose mode, only close after buffers and file payload are fully drained
+  if (state.canCloseConnectionForDrain()) {
+    ctx.io.closeConnection(cnxIt);
+    ctx.telemetry.counterAdd("aeronet.connections.closed_for_drain");
+    return;
+  }
+
+  if (closeIfTimedOut(cnxIt, now)) {
+    return;
+  }
+
+  state.reclaimMemoryFromOversizedBuffers();
 }
 
 bool ConnectionMaintenance::closeIfTimedOut(ConnectionIt cnxIt, std::chrono::steady_clock::time_point now) {

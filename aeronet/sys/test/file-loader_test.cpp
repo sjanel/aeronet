@@ -123,7 +123,7 @@ TEST(FileLoader, QueueIsBounded) {
 TEST(FileLoadProgressTest, OnlyTheRegionBeingLoadedCompletes) {
   FileLoadProgress progress;
   EXPECT_FALSE(progress.complete(0));
-  progress.loadedEnd = 100;
+  progress.moveTo(100);
   progress.loading = 1;
   EXPECT_FALSE(progress.complete(0));
   EXPECT_EQ(progress.loading, 1U);

@@ -19,6 +19,7 @@
 #include "aeronet/http-message-data.hpp"
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/internal/connection-storage.hpp"
+#include "aeronet/internal/reserve-exponential.hpp"
 #include "aeronet/internal/server-context.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/memory-utils-sv.hpp"
@@ -41,6 +42,7 @@
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 #include "aeronet/async-handler-state.hpp"
+#include "aeronet/internal/http1-pipeline.hpp"
 #endif
 
 namespace aeronet::internal {
@@ -141,6 +143,11 @@ TransportResult ConnectionIo::writeMessages(ConnectionIt cnxIt, std::span<const 
     } else {
       PlainTransport* plain = state.transport.get<PlainTransport>();
       assert(plain != nullptr);
+      // Written, the buffers must be kept: retained, or queued for the rest of a partial write (see queueUnwritten()),
+      // then taken over if the connection is reset (see releaseConnection()).
+      state.zerocopyBuffers.ensureRoomFor(output.nbMessages);
+      state.outQueue.ensureRoomWhenEmpty();
+      ReserveExponential(_zerocopy.resetBuffers, _zerocopy.resetBuffers.size() + ctx.connections.size());
       const auto [bytesSent, status] = plain->writeZerocopy(buffers);
       if (status == ZerocopySendStatus::Sent) {
         zerocopySent = true;
@@ -188,7 +195,7 @@ ZerocopyCompletions ConnectionIo::pollZerocopyCompletions(ConnectionState& state
 void ConnectionIo::releaseResetZerocopyBuffers(std::chrono::steady_clock::time_point now) {
   auto& buffers = _zerocopy.resetBuffers;
   const auto firstKept = std::ranges::find_if(
-      buffers, [now](const ZerocopyRuntime::ResetBuffer& buffer) { return now < buffer.releaseTime; });
+      buffers, [now](const ZerocopyRuntime::ResetBuffers& reset) { return now < reset.releaseTime; });
   buffers.erase(buffers.begin(), firstKept);
 }
 
@@ -734,6 +741,84 @@ void ConnectionIo::deferOutput(NativeHandle fd, ConnectionState& state) {
 // Close
 // ============================================================================
 
+void ConnectionIo::closeAfterException(NativeHandle fd, std::string_view error) noexcept {
+  log::error("Exception while serving fd # {}, closing its connection: {}", fd, error);
+  _pOutputBatch = nullptr;
+  try {
+    closeFailedConnection(fd);
+  } catch (...) {
+    log::error("Exception while closing fd # {}, left to its timeouts", fd);
+  }
+}
+
+void ConnectionIo::closeFailedConnection(NativeHandle fd) {
+  ServerContext& ctx = *_pCtx;
+  auto cnxIt = ctx.connections.iterator(fd);
+  if (!IsValid(ctx.connections, cnxIt)) {
+    return;  // closed already, or not accepted yet
+  }
+  if (const ConnectionState& state = ctx.connections.connectionState(cnxIt); state.isTunneling()) {
+    // The upstream of an HTTP/2 tunnel, or of a pending one, writes to the connection of its client, whose output may
+    // be the interrupted one: the client connection closes, with its tunnels.
+    const auto peerIt = ctx.connections.iterator(state.peerFd);
+    assert(IsValid(ctx.connections, peerIt));
+    bool servesClient = ctx.connections.connectionState(peerIt).tunnelPending;
+#ifdef AERONET_ENABLE_HTTP2
+    servesClient = servesClient || state.peerStreamId != 0;
+#endif
+    if (servesClient) {
+      fd = state.peerFd;
+      cnxIt = peerIt;
+    }
+  }
+  ConnectionState& state = ctx.connections.connectionState(cnxIt);
+  if (state.tunnelPending) {
+    // No tunneled byte is lost: the responses to the requests before the CONNECT one are written first.
+    ctx.tunnels->cancelHttp1Tunnel(cnxIt);
+    cnxIt = ctx.connections.iterator(fd);  // the entries of the connection storage may have moved (Windows)
+  }
+  if (state.isTunneling()) {
+    // Some tunneled bytes may be lost: both ends close at once.
+    closeConnectionNow(cnxIt);
+  } else {
+    state.requestDrainAndClose();
+    if (state.protocolHandler == nullptr) {
+      // The timeouts of the failed request must not close the connection before its output is written.
+      ctx.maintenance.stopHeaderReadTimer(state);
+      ctx.maintenance.endRequestTimers(state);
+    }
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+    if (AsyncHandlerState* pAsyncState = state.pAsyncHandlerState(); pAsyncState != nullptr) {
+      Http1Pipeline::AbandonAsyncHandler(*pAsyncState);
+    }
+#endif
+    try {
+      if (state.protocolHandler != nullptr) {
+        state.protocolHandler->onInputProcessingException();
+        // What was processed of the input is unknown: none of it is processed again. The output may refer to it (a
+        // WebSocket echo): the handler copies that part first.
+        state.protocolHandler->releaseInput();
+        state.inBuffer.clear();
+      }
+      flushOutbound(cnxIt);
+    } catch (...) {
+      log::error("Output of fd # {} dropped: its write threw too", fd);
+      state.clearBuffers();
+    }
+    releaseServedInBuffer(state);
+    if (state.canCloseConnectionForDrain()) {
+      closeConnection(cnxIt);
+    } else {
+      // Bounds the wait for the rest of the output to be written. From now: a connection failing while its deadline
+      // expires would be checked again at once.
+      ctx.maintenance.armDeadlineIfUnset(state, fd, ctx.connections.now + ctx.config.keepAliveTimeout);
+    }
+  }
+  if (ctx.tunnels != nullptr) {
+    ctx.tunnels->releaseUpstreamsOf(fd);
+  }
+}
+
 void ConnectionIo::closeConnection(ConnectionIt cnxIt) {
   if (!startLingeringClose(cnxIt)) {
     closeConnectionNow(cnxIt);
@@ -744,9 +829,10 @@ bool ConnectionIo::startLingeringClose(ConnectionIt cnxIt) {
   ServerContext& ctx = *_pCtx;
   ConnectionState& state = ctx.connections.connectionState(cnxIt);
   // A connection still waiting for writable events (a TLS read wanting to write) closes right away: a level-triggered
-  // poller (Windows) would keep reporting it writable while it lingers.
+  // poller (Windows) would keep reporting it writable while it lingers. So does one without transport to read from (the
+  // start of its TLS handshake threw).
   if (!state.canCloseConnectionForDrain() || state.waitingWritable || state.eofReceived || state.isTunneling() ||
-      ctx.config.lingeringCloseTimeout.count() == 0) {
+      !state.transport || ctx.config.lingeringCloseTimeout.count() == 0) {
     return false;
   }
   const NativeHandle fd = cnxIt->fd();
@@ -887,13 +973,8 @@ void ConnectionIo::releaseConnection(ConnectionIt cnxIt) {
     // The packets already handed to the network device still reference the buffers for a short while. A fresh clock
     // read: the connection may be closed out of the event loop (server stop), where the cached time is not updated.
     const auto releaseTime = std::chrono::steady_clock::now() + kZerocopyResetGracePeriod;
-    state.zerocopyBuffers.extract([this, releaseTime](HttpMessageData data) {
-      _zerocopy.resetBuffers.emplace_back(std::move(data), releaseTime);
-    });
-    if (state.outQueueFrontZerocopySent) {
-      _zerocopy.resetBuffers.emplace_back(state.outQueue.pop(), releaseTime);
-      state.outQueueFrontZerocopySent = false;
-    }
+    state.retainZerocopySentFront();
+    _zerocopy.resetBuffers.emplace_back(std::move(state.zerocopyBuffers), releaseTime);
     ++ctx.stats.zerocopyResetConnections;
     ctx.telemetry.counterAdd("aeronet.connections.aborted_with_zerocopy_in_flight");
   }

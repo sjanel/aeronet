@@ -341,28 +341,20 @@ void SingleHttpServer::resumeInputAfterAsyncHandler(NativeHandle fd) {
 void SingleHttpServer::processAsyncCallbacks() {
   for (const internal::PendingUpdates::AsyncCallback& callback :
        _ctx.updates.take(_ctx.updates.asyncCallbacks, _ctx.updates.hasAsyncCallbacks)) {
-    try {
-      processAsyncCallback(callback);
-    } catch (const std::exception& ex) {
-      log::error("Exception processing async callback for fd # {}: {}", static_cast<uintptr_t>(callback.connectionFd),
-                 ex.what());
-    } catch (...) {
-      log::error("Unknown exception processing async callback for fd # {}",
-                 static_cast<uintptr_t>(callback.connectionFd));
+    const auto cnxIt = _ctx.connections.findConnection(callback.connectionFd, callback.connectionGeneration);
+    if (cnxIt == _ctx.connections.end()) {
+      // The connection was closed while the work was running: its coroutine was kept for it, release it now.
+      _ctx.connections.releaseOrphanedAsyncTask(callback.connectionGeneration, callback.handle,
+                                                _ctx.config.maxCachedConnections);
+    } else {
+      _ctx.io.serveOrClose(callback.connectionFd, [&] { processAsyncCallback(cnxIt, callback); });
     }
   }
 }
 
-void SingleHttpServer::processAsyncCallback(const internal::PendingUpdates::AsyncCallback& callback) {
+void SingleHttpServer::processAsyncCallback(ConnectionIt cnxIt,
+                                            const internal::PendingUpdates::AsyncCallback& callback) {
   internal::ConnectionStorage& connections = _ctx.connections;
-  auto cnxIt = connections.findConnection(callback.connectionFd, callback.connectionGeneration);
-  if (cnxIt == connections.end()) {
-    // The connection was closed while the work was running: its coroutine was kept for it, release it now.
-    connections.releaseOrphanedAsyncTask(callback.connectionGeneration, callback.handle,
-                                         _ctx.config.maxCachedConnections);
-    return;
-  }
-
 #ifdef AERONET_ENABLE_HTTP2
   if (const ConnectionState& state = connections.connectionState(cnxIt);
       state.protocol == ProtocolType::Http2 && state.protocolHandler != nullptr) {

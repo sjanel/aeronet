@@ -68,9 +68,10 @@ Http1Pipeline::LoopAction Http1Pipeline::processWebSocketUpgrade(ConnectionIt cn
   // The per-route request timeout bounds the upgrade request, not the WebSocket connection that follows.
   ctx.maintenance.clearRequestDeadline(state);
 
+  // Before installing the handler: if it throws, no frame follows.
+  ctx.io.queueData(cnxIt, HttpMessageData(std::move(accept.response)));
   state.protocolHandler = std::move(accept.handler);
   state.protocol = ProtocolType::WebSocket;
-  ctx.io.queueData(cnxIt, HttpMessageData(std::move(accept.response)));
   // Recorded like any answered request (metrics, access log, span ended with 101), not left open for the life of the
   // WebSocket connection. The connection serves no more HTTP/1 requests: nothing of the upgrade request stays pending
   // (the chunks of its body would otherwise be kept, see ConnectionState::reclaimMemoryFromOversizedBuffers()).

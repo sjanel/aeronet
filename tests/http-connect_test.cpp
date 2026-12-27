@@ -895,6 +895,19 @@ TEST_F(HttpConnectDefaultConfig, FailureToStopWatchingThePendingClientClosesIt) 
   EXPECT_TRUE(test::WaitForConnectionInProgress(target.port(), false, 2s));
 }
 
+// A connection to a target that cannot be watched closes, its client being answered.
+TEST_F(HttpConnectDefaultConfig, FailureToWatchTheTargetReturns502) {
+  test::EventLoopHookGuard hookGuard;
+  test::QueueResetGuard epollCtlGuard(test::g_epoll_ctl_add_actions);
+  test::StalledListener target;
+  AllowConnectHost(ts, "127.0.0.1");
+  ts.waitForReceivedInput();  // the client is accepted
+  test::PushEpollCtlAddAction({-1, ENOMEM});
+  ASSERT_NE(SendConnectToStalledTarget(fd, target), -1);
+  EXPECT_TRUE(test::recvUntilClosed(fd, 2s).starts_with("HTTP/1.1 502"));
+  EXPECT_TRUE(test::WaitForConnectionInProgress(target.port(), false, 2s));
+}
+
 // Once connected, the connection to the target is only watched for its writability while bytes wait for it. A failure
 // to change its interests closes the tunnel.
 TEST_F(HttpConnectDefaultConfig, FailureToStopWatchingTheConnectedTargetClosesTheTunnel) {

@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "aeronet/http-message-data.hpp"
+#include "aeronet/internal/reserve-exponential.hpp"
 #include "aeronet/vector.hpp"
 #include "aeronet/zerocopy.hpp"
 
@@ -19,6 +20,11 @@ namespace aeronet {
 // MSG_ZEROCOPY, while buffers are retained), over few entries (see canRetain()).
 class ZerocopyBuffers {
  public:
+  using trivially_relocatable = std::true_type;
+
+  // Makes room for 'nbBuffers' more buffers: retaining them, once the kernel reads them, then never fails.
+  void ensureRoomFor(std::size_t nbBuffers) { internal::ReserveExponential(_buffers, _buffers.size() + nbBuffers); }
+
   // Retains 'data' until the completion of the zerocopy sends numbered before 'seqEnd' (those issued so far).
   void retain(HttpMessageData data, std::uint32_t seqEnd) {
     // Saturated: no retention limit reaches 4 GiB.
@@ -34,15 +40,6 @@ class ZerocopyBuffers {
       ++it;
     }
     _buffers.erase(_buffers.begin(), it);
-  }
-
-  // Calls 'fn' with each retained buffer (moved out), then forgets them.
-  template <class Fn>
-  void extract(Fn&& fn) {
-    for (Entry& entry : _buffers) {
-      fn(std::move(entry.data));
-    }
-    clear();
   }
 
   void clear() noexcept { _buffers.clear(); }

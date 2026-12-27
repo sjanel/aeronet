@@ -273,21 +273,22 @@ void ConnectionState::reset() {
 #endif
   clearBuffer(tunnelOrFileBuffer);
 
-  const auto shrinkAndClear = [](auto& buffer) {
-    buffer.shrink_to_fit();
+  // Cleared first: shrinking what they hold would allocate, and closing a connection must not fail.
+  const auto clearAndRelease = [](auto& buffer) {
     buffer.clear();
+    buffer.shrink_to_fit();
   };
 
   request.shrinkAndMaybeClear();
 
   // Its first entry is not read by the kernel anymore either (see below).
-  shrinkAndClear(outQueue);
+  clearAndRelease(outQueue);
 
 #ifdef AERONET_LINUX
   // The socket is closed at this point (see internal::ConnectionStorage::recycleOrRelease()), and the kernel no longer
   // reads the zerocopy buffers: the server only closes a connection gracefully once its zerocopy sends completed, and
   // takes them over when resetting it (see internal::ConnectionIo::releaseConnection()).
-  shrinkAndClear(zerocopyBuffers);
+  clearAndRelease(zerocopyBuffers);
 #endif
   zerocopyStallCheckQueuedBytes = kNoZerocopyStallCheck;
   // no need to clear request, it's built from scratch from initTrySetHead
@@ -441,8 +442,11 @@ void ConnectionState::reclaimMemoryFromOversizedBuffers() {
   // outQueue: released once empty, as the common case does not use it.
   outQueue.shrink_to_fit();
 #ifdef AERONET_LINUX
-  // zerocopyBuffers: holds one entry per written buffer still read by the kernel.
-  zerocopyBuffers.shrink_to_fit();
+  // zerocopyBuffers: holds one entry per written buffer still read by the kernel. The first entry of outQueue needs the
+  // room kept for it (see retainZerocopySentFront()).
+  if (!outQueueFrontZerocopySent) {
+    zerocopyBuffers.shrink_to_fit();
+  }
 #endif
 }
 
@@ -470,6 +474,13 @@ void ConnectionState::retainZerocopyBuffer(HttpMessageData data) {
   assert(plain != nullptr);
   zerocopyBuffers.retain(std::move(data), plain->zerocopy().nextSeq());
 }
+
+void ConnectionState::retainZerocopySentFront() {
+  if (outQueueFrontZerocopySent) {
+    outQueueFrontZerocopySent = false;
+    retainZerocopyBuffer(outQueue.pop());
+  }
+}
 #endif
 
 void ConnectionState::popWrittenOutput() {
@@ -480,8 +491,8 @@ void ConnectionState::popWrittenOutput() {
   }
 #ifdef AERONET_LINUX
   if (outQueueFrontZerocopySent) {
-    retainZerocopyBuffer(std::move(entry));
     outQueueFrontZerocopySent = false;
+    retainZerocopyBuffer(std::move(entry));
   }
 #endif
 }
@@ -533,10 +544,7 @@ void ConnectionState::outputWritten(std::size_t written, bool zerocopySent) {
 
 void ConnectionState::clearBuffers() {
 #ifdef AERONET_LINUX
-  if (outQueueFrontZerocopySent) {
-    retainZerocopyBuffer(outQueue.pop());
-    outQueueFrontZerocopySent = false;
-  }
+  retainZerocopySentFront();
 #endif
   outQueue.clear();
   // The file to send before outQueue as well: a drain close would wait for it otherwise.

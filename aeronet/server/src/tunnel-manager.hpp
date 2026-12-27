@@ -87,6 +87,13 @@ class TunnelManager {
   // streams), and forget the resolution of its CONNECT target.
   void closeTunnelsOf(ConnectionIt cnxIt);
 
+  // Cancels the pending tunnel of an HTTP/1.1 client connection: the resolution of its target, or its upstream.
+  void cancelHttp1Tunnel(ConnectionIt cnxIt);
+
+  // Releases the upstreams still pointing to the client connection 'clientFd', closing on an exception: possibly not
+  // linked to its tunnel yet, closeTunnelsOf() then ignores them.
+  void releaseUpstreamsOf(NativeHandle clientFd);
+
  private:
 #ifdef AERONET_ENABLE_HTTP2
   class H2Bridge;
@@ -105,6 +112,8 @@ class TunnelManager {
 
   void establishHttp1Tunnel(ConnectionIt cnxIt, NativeHandle upstreamFd);
   void completeHttp1Tunnel(const PendingTunnel& pending);
+  // Answers 504 to a CONNECT request (see expirePendingTunnels()).
+  void expirePendingTunnel(const PendingTunnel& pending);
   // Marks the tunnel of the HTTP/1.1 client connection 'cnxIt' pending (until it is established or refused) or not.
   // Nothing is read from the connection meanwhile: its input is not watched either, which a level-triggered poller
   // (WSAPoll) would report at each poll. Its hang-up is still reported (see handleReadable()).
@@ -133,6 +142,10 @@ class TunnelManager {
   // invalidate the connection iterators. Returns kInvalidHandle on failure.
   NativeHandle registerUpstream(NativeHandle clientFd, ConnectResult&& cres);
 
+  // Releases the upstream of a tunnel of a closing client connection, without notifying it: a TCP reset tells the
+  // target that its tunnel failed (RFC 9113 §8.5).
+  void releaseUpstream(NativeHandle upstreamFd);
+
   // Resolve the target host name of a CONNECT request (HTTP/2 stream, or HTTP/1.1 when streamId is 0) in the
   // background: getaddrinfo can block for seconds.
   void resolveTarget(NativeHandle clientFd, uint32_t streamId, std::size_t consumedBytes, std::string_view host,
@@ -160,9 +173,6 @@ class TunnelManager {
   // The stream of a pending HTTP/2 CONNECT request closed: forgets the resolution of its target, or closes the
   // connection to it in progress.
   void abandonH2Tunnel(NativeHandle clientFd, uint32_t streamId);
-  // Releases the upstream of a tunnel of a closing HTTP/2 client connection, without notifying it: a TCP reset tells
-  // the target that its tunnel failed (RFC 9113 §8.5).
-  void releaseH2Upstream(NativeHandle upstreamFd);
 
   // Relay the input of the upstream of an HTTP/2 tunnel to its stream, within the flow-control windows. Its end ends
   // the stream, the upstream staying open for the bytes of the client until it ends its side too.

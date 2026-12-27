@@ -426,9 +426,10 @@ void* CallRealCalloc(size_t nmemb, size_t size) {
 // skip overrides to avoid AddressSanitizer runtime initialization problems.
 // calloc must be overridden because compilers (e.g. clang -O3) can fold
 // malloc+memset(0) into calloc, bypassing a malloc-only override.
+// noexcept as in glibc: GCC rejects a later inclusion of <malloc.h> otherwise.
 #if AERONET_WANT_MALLOC_OVERRIDES
 // NOLINTBEGIN(misc-definitions-in-headers): interposers, defined once per test binary
-extern "C" void* malloc(size_t size) {
+extern "C" void* malloc(size_t size) noexcept {
   if (aeronet::test::ShouldFailMalloc() || aeronet::test::ShouldFailMallocOfSize(size)) {
     errno = ENOMEM;
     return nullptr;
@@ -436,7 +437,7 @@ extern "C" void* malloc(size_t size) {
   return CallRealMalloc(size);
 }
 
-extern "C" void* calloc(size_t nmemb, size_t size) {
+extern "C" void* calloc(size_t nmemb, size_t size) noexcept {
   if (aeronet::test::ShouldFailMalloc() || aeronet::test::ShouldFailCallocOfSize(nmemb, size)) {
     errno = ENOMEM;
     return nullptr;
@@ -444,7 +445,7 @@ extern "C" void* calloc(size_t nmemb, size_t size) {
   return CallRealCalloc(nmemb, size);
 }
 
-extern "C" void* realloc(void* ptr, size_t size) {
+extern "C" void* realloc(void* ptr, size_t size) noexcept {
   if (aeronet::test::ShouldFailRealloc() || aeronet::test::ShouldFailReallocOfSize(size)) {
     errno = ENOMEM;
     return nullptr;

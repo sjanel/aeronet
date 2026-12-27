@@ -193,6 +193,10 @@ struct ConnectionState : public ConnectionInfo {
   /// Retains 'data', written (in part) with MSG_ZEROCOPY, until the completion of the zerocopy sends issued so far:
   /// the kernel reads it until then. Freeing it earlier would let the kernel send whatever reuses its memory.
   void retainZerocopyBuffer(HttpMessageData data);
+
+  /// Moves the first entry of outQueue to the retained buffers if zerocopy sends may read it. Never fails: the write
+  /// that sent it made room for it, kept until then.
+  void retainZerocopySentFront();
 #endif
 
   /// Queues 'data' (its file payload included) behind the HTTP/1 output not written yet. Neither 'data' nor that output

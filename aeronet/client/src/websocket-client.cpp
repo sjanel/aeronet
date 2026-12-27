@@ -113,7 +113,6 @@ struct WebSocketClientShared {
   // Taken from the posted ones by poll(), swapped to keep their capacity.
   RawBytes takenBytes;
   vector<Posted> taken;
-  vector<std::shared_ptr<HostResolution>> resolved;  // reused by poll()
 };
 
 }  // namespace internal
@@ -997,13 +996,8 @@ void WebSocketClient::serveWakeup() {
   // Drained first: a thread signaling after the takes below wakes the next poll() up.
   shared.wakeup.read();
 
-  if (shared.resolver.hasResolved()) {
-    shared.resolver.takeResolved(shared.resolved);  // after those left by a callback that threw
-  }
-  // Each one removed before it is served: should a callback throw, the next ones stay for the next poll().
-  while (!shared.resolved.empty()) {
-    const std::shared_ptr<internal::HostResolution> resolution = std::move(shared.resolved.back());
-    shared.resolved.pop_back();
+  // Each one taken before it is served: should a callback throw, the next ones stay for the next poll().
+  while (const std::shared_ptr<internal::HostResolution> resolution = shared.resolver.takeResolved()) {
     const auto it =
         std::ranges::find_if(_connections, [&resolution](const auto& pCnx) { return pCnx->_resolution == resolution; });
     if (it == _connections.end()) {
@@ -1185,8 +1179,8 @@ std::size_t WebSocketClient::poll(std::chrono::milliseconds timeout) {
       _pServed->_reconnecting = false;
       _pServed->_endReported = true;
     }
-    if (!_shared->resolved.empty()) {
-      _shared->wakeup.send();  // the resolutions taken with the one whose callback threw: served by the next poll()
+    if (_shared->resolver.hasResolved()) {
+      _shared->wakeup.send();  // the resolutions done besides the one whose callback threw: served by the next poll()
     }
     removeEndedConnections();
     throw;

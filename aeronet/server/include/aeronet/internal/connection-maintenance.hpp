@@ -35,6 +35,9 @@ class ConnectionMaintenance {
   void restartKeepAliveIdleWindow(NativeHandle fd, std::chrono::steady_clock::time_point workEnd);
   void restartKeepAliveIdleWindow(NativeHandle fd) { restartKeepAliveIdleWindow(fd, std::chrono::steady_clock::now()); }
 
+  // Makes room for the deadline of a connection about to be accepted: arming it then never fails.
+  void reserveDeadline();
+
   // Registers the deadlines of all the connections again (the timeouts of the configuration changed).
   void rebuildKeepAliveDeadlines();
 
@@ -162,6 +165,13 @@ class ConnectionMaintenance {
   void updateBodyReception(ConnectionState& state, bool bodyReady) noexcept;
 
   bool closeExpiredKeepAliveConnections();
+
+  // Checks the connection whose deadline elapsed: closes it if it is idle, or arms its next check. Returns true if it
+  // was closed.
+  bool checkExpiredDeadline(const KeepAliveDeadlineQueue::Entry& expired);
+
+  // Sweeps a connection (see sweepIdleConnections()). 'nbFlushRetries' counts the writes retried by the sweep.
+  void sweepConnection(ConnectionIt cnxIt, std::chrono::steady_clock::time_point now, int& nbFlushRetries);
 
   // Next check of a connection whose deadline elapsed, that is not idle for keepAliveTimeout: at keepAliveExpiry, or
   // when it is idle for TLSConfig::idleBufferReleaseDelay if it holds TLS buffers. Releases them if it is idle already.

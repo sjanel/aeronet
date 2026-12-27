@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <new>
 #include <span>
 #include <utility>
 
@@ -19,6 +20,7 @@
 #include "aeronet/file-payload.hpp"
 #include "aeronet/file.hpp"
 #include "aeronet/protocol-handler.hpp"
+#include "aeronet/sys-test-support.hpp"
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 #include "aeronet/async-await-state.hpp"
@@ -200,6 +202,65 @@ TEST(ConnectionStorage, ConnectionStateAddressSurvivesFdVectorGrowth) {
   EXPECT_EQ(storage.pConnectionState(firstFd), pFirstState);
   EXPECT_EQ(&storage.connectionState(storage.iterator(firstFd)).request, pFirstRequest);
 }
+
+#if AERONET_WANT_MALLOC_OVERRIDES
+// Whichever allocation fails, no connection is stored, and the storage goes on.
+TEST(ConnectionStorage, FailedEmplaceStoresNothing) {
+  static constexpr NativeHandle kFirstFd = 1000;
+  static constexpr NativeHandle kFd = 5000;
+  int nbFailures = 0;
+  for (bool failed = true; failed; nbFailures += failed ? 1 : 0) {
+    ConnectionStorage storage;
+    storage.emplace(Connection(BaseFd(kFirstFd)));
+    test::FailNextMalloc(nbFailures, 1);
+    test::FailNextRealloc(nbFailures, 1);
+    failed = false;
+    try {
+      storage.emplace(Connection(BaseFd(kFd)));
+    } catch (const std::bad_alloc&) {
+      failed = true;
+    }
+    test::ResetToSysMalloc();
+    test::ResetToSysRealloc();
+    EXPECT_EQ(storage.size(), failed ? 1U : 2U);
+    EXPECT_EQ(IsValid(storage, storage.iterator(kFd)), !failed);
+    storage.shrink_to_fit();
+    EXPECT_TRUE(IsValid(storage, storage.iterator(kFirstFd)));
+    if (failed) {
+      EXPECT_EQ(storage.emplace(Connection(BaseFd(kFd)))->fd(), kFd);
+      EXPECT_NE(storage.pConnectionState(kFd), nullptr);
+    }
+  }
+  EXPECT_GT(nbFailures, 1);
+}
+
+TEST(ConnectionStorage, ClosingDoesNotAllocate) {
+  static constexpr uint32_t kNbConnections = 20;
+  ConnectionStorage storage;
+  for (uint32_t idx = 0; idx < kNbConnections; ++idx) {
+    [[maybe_unused]] const auto it = storage.emplace(Connection(BaseFd(static_cast<NativeHandle>(1000U + idx))));
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+    if (idx % 2U != 0) {
+      storage.connectionState(it).protocolHandler = std::make_unique<AsyncWorkProtocolHandler>();
+    }
+#endif
+  }
+  {
+    const test::FailAllAllocationsGuard guard;
+    for (uint32_t idx = 0; idx < kNbConnections; ++idx) {
+      EXPECT_NO_THROW(
+          RecycleConnection(storage, kNbConnections, storage.iterator(static_cast<NativeHandle>(1000U + idx))));
+    }
+  }
+  EXPECT_TRUE(storage.empty());
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  EXPECT_EQ(storage.nbCachedConnections(), kNbConnections / 2U);
+  EXPECT_EQ(storage.nbOrphanedConnectionStates(), kNbConnections / 2U);
+#else
+  EXPECT_EQ(storage.nbCachedConnections(), kNbConnections);
+#endif
+}
+#endif
 
 TEST(ConnectionStorage, ShrinkToFitTrimsTrailingNulls) {
   ConnectionStorage storage;

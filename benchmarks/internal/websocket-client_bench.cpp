@@ -27,6 +27,7 @@
 #include <thread>
 #include <utility>
 
+#include "aeronet/base-fd.hpp"
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/websocket-client.hpp"
 #include "aeronet/websocket-config.hpp"
@@ -55,16 +56,16 @@ bool SendAll(int fd, std::string_view data) {
 class FrameServer {
  public:
   explicit FrameServer(std::string frames) : _frames(std::move(frames)) {
-    _listenFd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (_listenFd < 0) {
+    _listenFd = aeronet::BaseFd(::socket(AF_INET, SOCK_STREAM, 0));
+    if (_listenFd.fd() < 0) {
       throw std::runtime_error("unable to create socket");
     }
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     socklen_t len = sizeof(addr);
-    if (::bind(_listenFd, reinterpret_cast<sockaddr*>(&addr), len) != 0 || ::listen(_listenFd, 1) != 0 ||
-        ::getsockname(_listenFd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+    if (::bind(_listenFd.fd(), reinterpret_cast<sockaddr*>(&addr), len) != 0 || ::listen(_listenFd.fd(), 1) != 0 ||
+        ::getsockname(_listenFd.fd(), reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
       return;
     }
     _port = ntohs(addr.sin_port);
@@ -80,23 +81,21 @@ class FrameServer {
     if (_thread.joinable()) {
       _thread.join();
     }
-    ::close(_listenFd);
   }
 
   [[nodiscard]] std::string url() const { return "ws://127.0.0.1:" + std::to_string(_port) + "/"; }
 
  private:
   void serve() {
-    const int fd = ::accept(_listenFd, nullptr, nullptr);
-    if (fd < 0) {
+    const aeronet::BaseFd fd(::accept(_listenFd.fd(), nullptr, nullptr));
+    if (fd.fd() < 0) {
       throw std::runtime_error("unable to accept");
     }
     std::string head;
     char buf[1U << 16U];
     while (!head.contains("\r\n\r\n")) {
-      const auto nbRead = ::recv(fd, buf, sizeof(buf), 0);
+      const auto nbRead = ::recv(fd.fd(), buf, sizeof(buf), 0);
       if (nbRead <= 0) {
-        ::close(fd);
         return;
       }
       head.append(buf, static_cast<std::size_t>(nbRead));
@@ -109,21 +108,20 @@ class FrameServer {
         aeronet::ComputeWebSocketAccept(std::string_view(head).substr(lower.find(kKeyLine) + kKeyLine.size(), 24));
     std::string response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n";
     response.append("Sec-WebSocket-Accept: ").append(accept.view()).append("\r\n\r\n");
-    if (SendAll(fd, response)) {
+    if (SendAll(fd.fd(), response)) {
       if (_frames.empty()) {
-        while (::recv(fd, buf, sizeof(buf), 0) > 0) {
+        while (::recv(fd.fd(), buf, sizeof(buf), 0) > 0) {
         }
       } else {
-        while (SendAll(fd, _frames)) {
+        while (SendAll(fd.fd(), _frames)) {
         }
       }
     }
-    ::close(fd);
   }
 
   std::string _frames;
   std::thread _thread;
-  int _listenFd{-1};
+  aeronet::BaseFd _listenFd{-1};
   uint16_t _port{0};
 };
 

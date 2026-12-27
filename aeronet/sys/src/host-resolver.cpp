@@ -2,9 +2,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <condition_variable>
 #include <cstdint>
-#include <iterator>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -53,8 +53,11 @@ HostResolver::~HostResolver() {
 
 void HostResolver::resolve(std::shared_ptr<HostResolution> resolution) {
   std::unique_lock lock(_shared->mutex);
+  // Room for all the resolutions queued, in progress and done: the threads publish them without allocating.
+  _shared->resolved.reserve(_shared->resolved.size() + _shared->queue.size() + 1U + kMaxThreads);
   _shared->queue.push_back(std::move(resolution));
-  if (_shared->nbIdleThreads == 0 && _shared->nbThreads < kMaxThreads) {
+  // Each idle thread takes one of the queued resolutions, and stays counted as idle until it wakes up.
+  if (_shared->nbIdleThreads < _shared->queue.size() && _shared->nbThreads < kMaxThreads) {
     try {
       std::thread(&HostResolver::ResolveLoop, _shared).detach();
       ++_shared->nbThreads;
@@ -90,16 +93,15 @@ void HostResolver::cancel(const HostResolution& resolution) {
 
 bool HostResolver::hasResolved() const noexcept { return _shared->hasResolved.load(std::memory_order_acquire); }
 
-void HostResolver::takeResolved(vector<std::shared_ptr<HostResolution>>& out) {
-  std::scoped_lock lock(_shared->mutex);
-  if (out.empty()) {
-    out.swap(_shared->resolved);  // the capacities are exchanged, both reused
-  } else {
-    out.insert(out.end(), std::make_move_iterator(_shared->resolved.begin()),
-               std::make_move_iterator(_shared->resolved.end()));
-    _shared->resolved.clear();
+std::shared_ptr<HostResolution> HostResolver::takeResolved() {
+  if (!hasResolved()) {
+    return nullptr;
   }
-  _shared->hasResolved.store(false, std::memory_order_release);
+  std::scoped_lock lock(_shared->mutex);
+  std::shared_ptr<HostResolution> resolution = std::move(_shared->resolved.front());
+  _shared->resolved.erase(_shared->resolved.begin());
+  _shared->hasResolved.store(!_shared->resolved.empty(), std::memory_order_release);
+  return resolution;
 }
 
 void HostResolver::ResolveLoop(const std::shared_ptr<Shared>& shared) {
@@ -124,6 +126,7 @@ void HostResolver::ResolveLoop(const std::shared_ptr<Shared>& shared) {
     if (shared->stopped) {
       break;
     }
+    assert(shared->resolved.size() < shared->resolved.capacity());  // see resolve()
     shared->resolved.push_back(std::move(resolution));
     shared->hasResolved.store(true, std::memory_order_release);
     // Under the lock: the resolver cannot be destroyed (and the event loop it wakes up stopped) meanwhile.

@@ -47,6 +47,13 @@ class OutputQueue {
   // Total size of the queued entries not written yet (their file payloads excluded).
   [[nodiscard]] std::size_t bytes() const noexcept { return _bytes; }
 
+  // Makes room for an entry in an empty queue: push() then does not allocate, hence never loses its data.
+  void ensureRoomWhenEmpty() {
+    if (_entries.capacity() == 0) {
+      _entries.reserve(1);
+    }
+  }
+
   // Queues 'data' (not empty, offset 0): copied at the end of the last entry when CanMerge() allows it, unless that
   // entry is the first one and not 'frontAppendable' (zerocopy sends may read it), moved in otherwise.
   // Returns true if it was copied at the end of the last entry (its buffer is then left to 'data'), false if queued as

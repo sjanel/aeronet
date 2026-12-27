@@ -6,7 +6,6 @@
 
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/tcp-connector.hpp"
-#include "aeronet/vector.hpp"
 
 namespace aeronet {
 
@@ -63,8 +62,8 @@ class HostResolver {
   /// Tell whether resolutions done are waiting to be collected.
   [[nodiscard]] bool hasResolved() const noexcept;
 
-  /// Move the resolutions done to the end of 'out'.
-  void takeResolved(vector<std::shared_ptr<HostResolution>>& out);
+  /// Take the oldest resolution done, nullptr if there is none. Never allocates.
+  [[nodiscard]] std::shared_ptr<HostResolution> takeResolved();
 
  private:
   struct Shared;

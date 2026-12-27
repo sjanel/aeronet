@@ -11,6 +11,12 @@ struct FileLoadProgress {
   // Size of the regions, except the last one of a send.
   static constexpr std::size_t kRegionSize = std::size_t{1} << 20U;
 
+  // Largest value of loadedEnd: offsets of files are signed.
+  static constexpr std::size_t kMaxOffset = std::numeric_limits<std::size_t>::max() >> 1U;
+
+  // Moves to a send at 'offset', whose region is not known to be loaded. The mask only avoids -Wconversion (GCC).
+  void moveTo(std::size_t offset) noexcept { loadedEnd = offset & kMaxOffset; }
+
   // Records the end of the load of the region starting at 'offset'. Returns false if it is not the one being loaded.
   bool complete(std::size_t offset) noexcept {
     if (loading == 0 || offset != loadedEnd) {

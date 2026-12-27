@@ -1509,6 +1509,38 @@ TEST(HttpAsyncHandlers, HandlerThrowingWhenCalledBeforeItsBodyGoesThroughThePipe
   EXPECT_EQ(metricsBytesIn.load(), 0U);
 }
 
+// An exception once the response is sent closes the connection when its output is written: its handler ended, a client
+// that does not read is closed by keepAliveTimeout.
+TEST(HttpAsyncHandlers, ExceptionAfterTheResponseClosesTheConnection) {
+  static constexpr std::size_t kBodySize = std::size_t{16} << 20U;
+  static constexpr auto kKeepAliveTimeout = 100ms;
+  test::TestServer server(
+      HttpServerConfig{}.withKeepAliveTimeout(kKeepAliveTimeout).withSocketSendBufferBytes(256U << 10U));
+  server.server.setMetricsCallback([](const RequestMetrics& metrics) {
+    if (metrics.path == "/large") {
+      throw std::runtime_error("metrics failure");
+    }
+  });
+  server.router().setPath(http::Method::GET, "/large", [](HttpRequestView& req) -> RequestTask<HttpResponse> {
+    co_await req.deferWork([] {});
+    co_return HttpResponse(std::string(kBodySize, 'l'));
+  });
+  server.router().setPath(http::Method::GET, "/next", [](const HttpRequestView&) { return HttpResponse("next"); });
+
+  test::ClientConnection reader(server.port());
+  test::sendAll(reader.fd(), "GET /large HTTP/1.1\r\nHost: x\r\n\r\n");
+  EXPECT_GT(test::recvUntilClosed(reader.fd()).size(), kBodySize);
+
+#ifdef AERONET_LINUX
+  test::ClientConnection stalled(server.port(), 500ms, 256 << 10);
+  test::sendAll(stalled.fd(), "GET /large HTTP/1.1\r\nHost: x\r\n\r\n");
+  std::this_thread::sleep_for(kKeepAliveTimeout * 4);
+  EXPECT_LT(test::recvUntilClosed(stalled.fd()).size(), kBodySize);
+#endif
+
+  EXPECT_TRUE(test::simpleGet(server.port(), "/next").ends_with("next"));
+}
+
 // Recorded once: not again when the abandoned handler completes.
 TEST(HttpAsyncHandlers, TimedOutHandlerIsCountedInTheRequestMetrics) {
   // Before the server, which waits for the deferred work when destroyed.

@@ -52,7 +52,7 @@ server.setMetricsCallback([](const RequestMetrics& metrics) {
 });
 ```
 
-`reusedConnection` tells whether the connection served another request before this one. The views of the record are valid during the call only. Keep the callback short: it runs for every request.
+`reusedConnection` tells whether the connection served another request before this one. The views of the record are valid during the call only. Keep the callback short: it runs for every request. An exception that it throws closes the connection of the request.
 
 `status` is the status sent, here as in the access log, the `http.request` span and the HTTP/2 stream metrics: for a streamed response, the one of its head, set by the handler or changed by the response middleware. A response cut by the time its handler returns, the client being told that it is incomplete (see [Streaming responses](../guides/streaming-responses.md#errors)), is recorded as a `500` whatever its head: a handler throwing after the head, a body not matching its declared length, a failing compression, a write error, or an HTTP/2 stream reset over the pending-output limit.
 

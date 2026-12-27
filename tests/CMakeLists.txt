@@ -32,6 +32,8 @@ endif()
 # /proc/self/fd, MSG_PEEK|MSG_DONTWAIT) or dlsym/RTLD_NEXT.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   aeronet_http_test(http-errors)
+  # An executable of its own: the event loop of the shared server of another one would take its allocation failures.
+  aeronet_http_test(allocation-failures)
 endif()
 
 # Compression tests

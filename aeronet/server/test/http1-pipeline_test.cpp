@@ -6,6 +6,7 @@
 #include <iterator>
 #include <new>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -27,6 +28,7 @@
 #include "aeronet/router.hpp"
 #include "aeronet/sys-test-support.hpp"
 #include "aeronet/test-transport.hpp"
+#include "aeronet/test_util.hpp"
 #include "connection-loopback.hpp"
 
 // HTTP/1.1 requests served in memory (test::ConnectionLoopback): the same request received in any reads.
@@ -394,13 +396,7 @@ TEST(Http1PipelineTest, StreamedResponseWhoseEndThrowsIsFollowedByNoOther) {
     SCOPED_TRACE(nbSuccessfulAllocations);
     test::ConnectionLoopback loop(HttpServerConfig{}, router);
     pLoop = &loop;
-    try {
-      loop.feed("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
-    } catch (const std::bad_alloc&) {
-      // The simulated socket allocates too, after the end of the response.
-      test::ResetToSysMalloc();
-      continue;
-    }
+    loop.feed("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
     test::ResetToSysMalloc();
     const bool closes = loop.closed() || loop.state().isAnyCloseRequested();
     if (!loop.closed()) {
@@ -418,6 +414,30 @@ TEST(Http1PipelineTest, StreamedResponseWhoseEndThrowsIsFollowedByNoOther) {
   EXPECT_GT(nbClosed, 0);
 }
 #endif
+
+// The complete responses are sent, and the requests behind the one that failed are not served.
+TEST(Http1PipelineTest, ExceptionOutsideAHandlerClosesTheConnection) {
+  for (const bool stdException : {true, false}) {
+    test::ConnectionLoopback loop(HttpServerConfig{}, StreamRouter());
+    int nbRequests = 0;
+    loop.ctx.callbacks.metrics = [&](const RequestMetrics&) {
+      if (++nbRequests == 2) {
+        if (stdException) {
+          throw std::runtime_error("metrics failure");
+        }
+        throw 42;  // NOLINT(bugprone-std-exception-baseclass,hicpp-exception-baseclass)
+      }
+    };
+    static constexpr std::string_view kRequest = "GET /plain HTTP/1.1\r\nHost: x\r\n\r\n";
+    loop.feed(std::string(kRequest).append(kRequest).append(kRequest));
+    EXPECT_EQ(loop.nbExceptions(), 1);
+    EXPECT_TRUE(loop.closed() || loop.state().isLingering());
+    EXPECT_EQ(nbRequests, 2);
+    const std::string output = loop.takeOutput();
+    EXPECT_EQ(test::countOccurrences(output, "HTTP/1.1 200"), 2) << output;
+    EXPECT_TRUE(output.ends_with("\r\n\r\nplain")) << output;
+  }
+}
 
 TEST(Http1PipelineTest, ResponseBuffersAreRecycled) {
   test::ConnectionLoopback* pLoop = nullptr;

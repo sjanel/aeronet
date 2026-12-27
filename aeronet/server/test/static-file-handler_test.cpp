@@ -1,11 +1,12 @@
 // Enable syscall overrides for pread in small file inline path (Linux only)
+#include "aeronet/base-fd.hpp"
 #ifdef AERONET_LINUX
 #define AERONET_WANT_SENDFILE_PREAD_OVERRIDES
 #endif
 
-#include "aeronet/static-file-handler.hpp"
-
 #include <gtest/gtest.h>
+
+#include "aeronet/static-file-handler.hpp"
 
 #ifdef AERONET_POSIX
 #include <fcntl.h>
@@ -2561,10 +2562,7 @@ TEST_F(StaticFileHandlerTest, FileReplacedByFifoBeforeOpeningIsNotServed) {
     while (!stopToken.stop_requested() && std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::milliseconds{5});
     }
-    const int fd = ::open(path.c_str(), O_WRONLY | O_NONBLOCK);
-    if (fd != -1) {
-      ::close(fd);
-    }
+    const BaseFd fd(::open(path.c_str(), O_WRONLY | O_NONBLOCK));
   });
   const auto start = std::chrono::steady_clock::now();
   const HttpResponse resp = handler(req);
