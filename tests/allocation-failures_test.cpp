@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 #include <sys/socket.h>
 
+#include <atomic>
 #include <bit>
 #include <cerrno>
 #include <charconv>
@@ -13,9 +14,11 @@
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -85,6 +88,9 @@ namespace {
 using namespace std::chrono_literals;
 using namespace std::string_literals;
 
+// Held while the failures are armed (possibly by deferred work) or disarmed.
+std::mutex gInjectionLock;
+
 // The allocations to fail in the current exchange, if any.
 struct Injection {
   // A single malloc or realloc, or all the allocations until the end of the exchange.
@@ -94,6 +100,7 @@ struct Injection {
 
   // Fails the allocations following the next 'nbSuccesses' ones, once per exchange.
   void arm() {
+    const std::scoped_lock lock(gInjectionLock);
     if (pending) {
       pending = false;
       armed = true;
@@ -108,6 +115,7 @@ struct Injection {
 
   // Back to the allocations of the system. Returns whether some failed.
   bool disarm() {
+    const std::scoped_lock lock(gInjectionLock);
     const auto hasFailed = [this](bool injected, int nbLeft) {
       return armed && injected && nbLeft != (kind == Kind::All ? kAll : 1);
     };
@@ -159,7 +167,8 @@ struct Scenario {
   std::function<std::unique_ptr<Exchange>(bool failing)> newExchange;
   // The bytes of the input sent first, the rest once they are served. All of it with 0.
   std::size_t splitPos{0};
-  // The allocations fail from the first Injection::arm() of a handler, instead of from the accept of the connection.
+  // The allocations fail from the first Injection::arm() of a handler (or of its deferred work), instead of from the
+  // accept of the connection.
   bool fromHandler{false};
   // The allocations fail once the first request is answered, instead of from the accept of the connection.
   bool fromAnswer{false};
@@ -313,10 +322,23 @@ Router SweepRouter(const test::ScopedTempFile* pFile = nullptr) {
   }
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   router.setPath(http::Method::GET, "/async", [](HttpRequestView& req) -> RequestTask<HttpResponse> {
-    const std::string body = co_await req.deferWork([] { return AsyncBody(); });
-    gInjection.arm();
+    const std::string body = co_await req.deferWork([] {
+      std::string result = AsyncBody();
+      gInjection.arm();
+      return result;
+    });
     // Larger than the buffers of the output: its write is interrupted in the middle.
     co_return std::move(HttpResponse(body).header("x-large", std::string(6000, 'h')));
+  });
+  // The thread of its deferred work has no memory left once the work completed.
+  router.setPath(http::Method::GET, "/async-exhausted", [](HttpRequestView& req) -> RequestTask<HttpResponse> {
+    const std::string body = co_await req.deferWork([] {
+      test::g_fail_thread_allocations = false;  // possibly raised by the previous work of this thread
+      std::string result = AsyncBody();
+      test::g_fail_thread_allocations = true;
+      return result;
+    });
+    co_return HttpResponse(body);
   });
   router.setPath(http::Method::POST, "/async-body", [](HttpRequestView& req) -> RequestTask<HttpResponse> {
     const std::string_view body = co_await req.bodyAwaitable();
@@ -501,6 +523,20 @@ TEST(AllocationFailuresTest, Http1ResponseOfDeferredWork) {
                                              .fromHandler = true,
                                          });
 }
+
+// Resuming a coroutine takes no memory from the thread of its deferred work.
+TEST(AllocationFailuresTest, Http1DeferredWorkEndingWithoutMemory) {
+  RunExchanges(SweepRouter(),
+               {
+                   .newExchange =
+                       [](bool) {
+                         return std::make_unique<Http1Exchange>(
+                             Get("/plain") + Get("/async-exhausted") + Get("/async-exhausted") + Get("/plain"),
+                             std::vector{"plain"s, AsyncBody(), AsyncBody(), "plain"s});
+                       },
+               },
+               0);
+}
 #endif
 
 #ifdef AERONET_ENABLE_HTTP2
@@ -657,7 +693,70 @@ TEST(AllocationFailuresTest, Http2ResponseOfDeferredWork) {
                          .fromHandler = true,
                      });
 }
+
+TEST(AllocationFailuresTest, Http2DeferredWorkEndingWithoutMemory) {
+  RunExchanges(
+      SweepRouter(),
+      {
+          .newExchange =
+              [](bool) {
+                return std::make_unique<Http2Exchange>(PathsAndBodies{
+                    {"/async-exhausted", AsyncBody()}, {"/plain", "plain"}, {"/async-exhausted", AsyncBody()}});
+              },
+      },
+      0);
+}
 #endif
+#endif
+
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+namespace {
+
+void ExpectDestroyedWithRunningWork(const std::string& request) {
+  std::atomic<bool> started{false};
+  std::atomic<bool> stopped{false};
+  std::atomic<int> nbFrames{0};
+  struct FrameCounter {
+    explicit FrameCounter(std::atomic<int>& nb) : nbFrames(nb) { ++nbFrames; }
+    FrameCounter(const FrameCounter&) = delete;
+    FrameCounter& operator=(const FrameCounter&) = delete;
+    ~FrameCounter() { --nbFrames; }
+
+    std::atomic<int>& nbFrames;
+  };
+
+  Router router;
+  router.setPath(http::Method::GET, "/held", [&](HttpRequestView& req) -> RequestTask<HttpResponse> {
+    const FrameCounter counter(nbFrames);
+    co_await req.deferWork([&] {
+      started.store(true, std::memory_order_release);
+      while (!stopped.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(1ms);
+      }
+      test::g_fail_thread_allocations = true;
+    });
+    co_return HttpResponse("late");
+  });
+  {
+    SingleHttpServer server(HttpServerConfig{}, std::move(router));
+    const test::ClientConnection client(server.port());
+    test::sendAll(client.fd(), request);
+    server.runUntil([&started] { return started.load(std::memory_order_acquire); });
+    EXPECT_EQ(nbFrames.load(), 1);
+    stopped.store(true, std::memory_order_release);
+  }
+  EXPECT_EQ(nbFrames.load(), 0);
+}
+
+}  // namespace
+
+// Nor does the release of the coroutine of a closed connection, that the destruction of the server waits for.
+TEST(AllocationFailuresTest, ServerDestroyedWithDeferredWorkEndingWithoutMemory) {
+  ExpectDestroyedWithRunningWork(Get("/held"));
+#ifdef AERONET_ENABLE_HTTP2
+  ExpectDestroyedWithRunningWork(Http2Exchange(PathsAndBodies{{"/held", ""}}).input);
+#endif
+}
 #endif
 
 #ifdef AERONET_ENABLE_WEBSOCKET

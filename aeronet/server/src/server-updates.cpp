@@ -401,9 +401,9 @@ void SingleHttpServer::applyPendingUpdates() {
   }
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
-  // Process async callbacks posted from background threads
-  if (_ctx.updates.hasAsyncCallbacks.load(std::memory_order_acquire)) {
-    processAsyncCallbacks();
+  // Resume the coroutines whose deferred work completed on background threads
+  if (_ctx.updates.hasAsyncResumptions.load(std::memory_order_acquire)) {
+    processAsyncResumptions();
   }
 #endif
 }

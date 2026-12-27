@@ -31,8 +31,6 @@
 #include "aeronet/tracing/tracer.hpp"
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
-#include <coroutine>
-
 #include "aeronet/async-resume-poster.hpp"
 #endif
 
@@ -139,9 +137,9 @@ struct ServerContext {
     };
   }
 
-  // Queues the resumption of 'handle' for the event loop of the server context of 'poster', and wakes it up.
-  // Called from background threads, through the poster of the connection.
-  static void PostAsyncResume(const AsyncResumePoster& poster, std::coroutine_handle<> handle);
+  // Queues the resumption of the coroutine of 'work', complete, for the event loop of the server context of its poster,
+  // and wakes it up. Called from background threads, through the poster of the connection.
+  static void PostAsyncResume(DeferredWork& work) noexcept;
 
   // Creates the thread pool of the deferred work from the configuration, unless it already has one (the pool of a
   // previous run, or the one of the first server of its MultiHttpServer).

@@ -54,7 +54,7 @@ Summary of the automated test coverage; the files named are in [tests/](../../te
 | Methods | `HEAD` semantics (no body) | ✅ | `http-core_test.cpp`, `aeronet/http/test/router_test.cpp` |
 | Date | RFC 9110 format, same-second caching, second-boundary refresh, second of generation after a slow handler (buffered, pipelined, streamed, HTTP/1.1 and HTTP/2) | ✅ | `aeronet/server/test/date-header-cache_test.cpp`, `http-core_test.cpp`, `http-protocol-parity_test.cpp` |
 | Diagnostics | Parser error callback (version, bad line, limits) | ✅ | `http-errors_test.cpp` |
-| Errors | Failure of each allocation of the event loop serving a connection: the server goes on, no corrupted nor missing answer on a connection left open | ✅ | `allocation-failures_test.cpp` (glibc only, without sanitizers), `aeronet/server/test/connection-io_test.cpp` |
+| Errors | Failure of each allocation of the event loop serving a connection, and of the ones of a thread completing deferred work: the server goes on, no corrupted nor missing answer on a connection left open | ✅ | `allocation-failures_test.cpp` (glibc only, without sanitizers), `aeronet/server/test/connection-io_test.cpp` |
 | Concurrency | `SO_REUSEPORT` distribution | ✅ | `multi-http-server_test.cpp`, `http-server-lifecycle_test.cpp` |
 | Lifecycle | Move and copy semantics, restart, graceful stop and drain, `start()` | ✅ | `http-server-lifecycle_test.cpp` |
 | Performance | `writev` header and body path | ⚠ | Exercised indirectly (`http-errors_test.cpp`), no direct assertion |

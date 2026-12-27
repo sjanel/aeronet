@@ -41,11 +41,11 @@
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 #include <atomic>
-#include <coroutine>
-#include <mutex>
 #include <thread>
 
+#include "aeronet/async-resume-poster.hpp"
 #include "aeronet/request-task.hpp"
+#include "aeronet/thread-pool-task.hpp"
 #endif
 
 namespace aeronet::http2 {
@@ -427,12 +427,16 @@ std::atomic<bool> gWorkReleased;
 
 }  // namespace
 
-int AsyncResumeRecorder::nbPosts() const {
-  std::scoped_lock lock(_pCtx->updates.lock);
-  return static_cast<int>(_pCtx->updates.asyncCallbacks.size());
+int AsyncResumeRecorder::nbPosts() {
+  auto& updates = _pCtx->updates;
+  ThreadPoolTaskQueue resumptions = updates.take(updates.asyncResumptions, updates.hasAsyncResumptions);
+  for (; !resumptions.empty(); ++_nbPosts) {
+    _lastHandle = static_cast<const DeferredWork&>(resumptions.pop()).handle;
+  }
+  return _nbPosts;
 }
 
-::testing::AssertionResult AsyncResumeRecorder::waitForPosts(int nbExpectedPosts) const {
+::testing::AssertionResult AsyncResumeRecorder::waitForPosts(int nbExpectedPosts) {
   using namespace std::chrono_literals;
   const auto deadline = std::chrono::steady_clock::now() + 5s;
   while (nbPosts() < nbExpectedPosts) {
@@ -443,12 +447,6 @@ int AsyncResumeRecorder::nbPosts() const {
     std::this_thread::sleep_for(1ms);
   }
   return ::testing::AssertionSuccess();
-}
-
-std::coroutine_handle<> AsyncResumeRecorder::handle() const {
-  std::scoped_lock lock(_pCtx->updates.lock);
-  return _pCtx->updates.asyncCallbacks.empty() ? std::coroutine_handle<>{}
-                                               : _pCtx->updates.asyncCallbacks.back().handle;
 }
 
 void HoldWork() { gWorkReleased.store(false, std::memory_order_relaxed); }

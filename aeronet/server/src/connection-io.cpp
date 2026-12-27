@@ -143,41 +143,46 @@ TransportResult ConnectionIo::writeMessages(ConnectionIt cnxIt, std::span<const 
     } else {
       PlainTransport* plain = state.transport.get<PlainTransport>();
       assert(plain != nullptr);
+
       // Written, the buffers must be kept: retained, or queued for the rest of a partial write (see queueUnwritten()),
       // then taken over if the connection is reset (see releaseConnection()).
       state.zerocopyBuffers.ensureRoomFor(output.nbMessages);
       state.outQueue.ensureRoomWhenEmpty();
+
       ReserveExponential(_zerocopy.resetBuffers, _zerocopy.resetBuffers.size() + ctx.connections.size());
+
       const auto [bytesSent, status] = plain->writeZerocopy(buffers);
-      if (status == ZerocopySendStatus::Sent) {
-        zerocopySent = true;
-        ++ctx.stats.zerocopySends;
-        ctx.stats.zerocopyBytes += bytesSent;
-        // Watched until their completion, even when keep-alive does not apply (see
-        // ConnectionMaintenance::watchZerocopySends()).
-        ctx.maintenance.armDeadlineIfUnset(state, cnxIt->fd(), ctx.connections.now + config.keepAliveTimeout);
-        return {bytesSent, TransportHint::None};
+      switch (status) {
+        case ZerocopySendStatus::Sent:
+          zerocopySent = true;
+          ++ctx.stats.zerocopySends;
+          ctx.stats.zerocopyBytes += bytesSent;
+          // Watched until their completion, even when keep-alive does not apply (see
+          // ConnectionMaintenance::watchZerocopySends()).
+          ctx.maintenance.armDeadlineIfUnset(state, cnxIt->fd(), ctx.connections.now + config.keepAliveTimeout);
+          return {bytesSent, TransportHint::None};
+        case ZerocopySendStatus::WouldBlock:
+          return {0, TransportHint::WriteReady};
+        case ZerocopySendStatus::Error:
+          return {0, TransportHint::Error};
+        case ZerocopySendStatus::NoBufferSpace:
+          // Locked memory (RLIMIT_MEMLOCK, for the whole user) or socket option memory (net.core.optmem_max) exhausted:
+          // copy for a while instead of failing each zerocopy send.
+          ++ctx.stats.zerocopyNoBufferSpaceFallbacks;
+          _zerocopy.retryTime = ctx.connections.now + kZerocopyNoBufferSpaceBackoff;
+          if (!_zerocopy.noBufferSpaceLogged) {
+            _zerocopy.noBufferSpaceLogged = true;
+            log::warn(
+                "MSG_ZEROCOPY send failed with ENOBUFS (RLIMIT_MEMLOCK or net.core.optmem_max too low?): copying for "
+                "{} "
+                "ms",
+                std::chrono::duration_cast<std::chrono::milliseconds>(kZerocopyNoBufferSpaceBackoff).count());
+          }
+          break;
+        default:
+          // Nothing was sent (out of buffer space, interrupted, not supported): copy instead.
+          break;
       }
-      if (status == ZerocopySendStatus::WouldBlock) {
-        return {0, TransportHint::WriteReady};
-      }
-      if (status == ZerocopySendStatus::Error) {
-        return {0, TransportHint::Error};
-      }
-      if (status == ZerocopySendStatus::NoBufferSpace) {
-        // Locked memory (RLIMIT_MEMLOCK, for the whole user) or socket option memory (net.core.optmem_max) exhausted:
-        // copy for a while instead of failing each zerocopy send.
-        ++ctx.stats.zerocopyNoBufferSpaceFallbacks;
-        _zerocopy.retryTime = ctx.connections.now + kZerocopyNoBufferSpaceBackoff;
-        if (!_zerocopy.noBufferSpaceLogged) {
-          _zerocopy.noBufferSpaceLogged = true;
-          log::warn(
-              "MSG_ZEROCOPY send failed with ENOBUFS (RLIMIT_MEMLOCK or net.core.optmem_max too low?): copying for {} "
-              "ms",
-              std::chrono::duration_cast<std::chrono::milliseconds>(kZerocopyNoBufferSpaceBackoff).count());
-        }
-      }
-      // Nothing was sent (out of buffer space, interrupted, not supported): copy instead.
     }
   }
 #endif

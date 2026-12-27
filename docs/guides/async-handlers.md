@@ -601,6 +601,7 @@ int main() {
 - **Graceful drain** (`beginDrain()`): in-flight async requests complete normally (their responses close the connection) within the drain deadline; connections still open at the deadline are closed.
 - **Stop**: `stop()` closes the connections; their work functions, running or waiting for a thread, complete in the background, without resuming their coroutines.
 - **Destruction**: the destructor of a server waits for its work functions still running or waiting for a thread (it logs a warning every 5 seconds while waiting). Keep work functions bounded in time.
+- **Memory exhaustion**: resuming or releasing a coroutine once its work completed takes no memory from the thread of the pool, so neither the response nor the destructor can wait for it forever. Tests: `Http1DeferredWorkEndingWithoutMemory`, `Http2DeferredWorkEndingWithoutMemory` and `ServerDestroyedWithDeferredWorkEndingWithoutMemory` in [allocation-failures_test.cpp](../../tests/allocation-failures_test.cpp).
 
 ## Performance
 
@@ -610,7 +611,7 @@ int main() {
 | --- | --- |
 | Dispatching an async handler | One allocation for the coroutine frame (its size depends on the local variables), a copy of the request head in a buffer reused by the next requests of the connection, and a reference count increment on the handler. A handler completing right away makes 3 allocations per request against 2 for a synchronous one |
 | `co_await` of the body, already received | Nothing: it completes without suspending |
-| `co_await req.deferWork(work)` | No allocation: the work is queued in the coroutine frame. A handoff to an idle thread of the pool (or the start of a thread, while fewer than `maxThreads` run), one wake-up of the event loop, one resumption |
+| `co_await req.deferWork(work)` | No allocation: the work, then the resumption of the coroutine, are queued in the coroutine frame. A handoff to an idle thread of the pool (or the start of a thread, while fewer than `maxThreads` run), one wake-up of the event loop, one resumption |
 | Waiting | Nothing on the event loop: a suspended handler costs memory only (its frame and its connection buffers), and its work holds a thread of the pool while it runs |
 
 ### Measurements

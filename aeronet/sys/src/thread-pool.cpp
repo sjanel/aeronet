@@ -40,7 +40,7 @@ ThreadPool::~ThreadPool() {
   _cv.notify_all();
   // The threads run the queued tasks before they stop: a pool with queued tasks always has a thread.
   _cv.wait(lock, [this] { return _nbThreads == 0; });
-  assert(_pHead == nullptr);
+  assert(_queue.empty());
 }
 
 ThreadPool::SubmitStatus ThreadPool::submit(ThreadPoolTask& task) noexcept {
@@ -59,13 +59,7 @@ ThreadPool::SubmitStatus ThreadPool::submit(ThreadPoolTask& task) noexcept {
         return SubmitStatus::QueueFull;
       }
     }
-    task.pNext = nullptr;
-    if (_pTail == nullptr) {
-      _pHead = &task;
-    } else {
-      _pTail->pNext = &task;
-    }
-    _pTail = &task;
+    _queue.push(task);
     ++_nbQueued;
   }
   // Once the lock is released: the woken thread does not wait for it, and the submitter does not have to wake it again
@@ -105,18 +99,14 @@ bool ThreadPool::startThread() noexcept {
 
 void ThreadPool::runThread() noexcept {
   std::unique_lock lock(_mutex);
-  const auto shouldWakeUp = [this] { return _pHead != nullptr || _stopping || _nbThreads > _config.maxThreads; };
+  const auto shouldWakeUp = [this] { return !_queue.empty() || _stopping || _nbThreads > _config.maxThreads; };
   while (true) {
     if (_nbThreads > _config.maxThreads) {
       // Beyond a lowered maximum, also with queued tasks: the remaining threads (at least one) take them.
       break;
     }
-    if (_pHead != nullptr) {
-      ThreadPoolTask& task = *_pHead;
-      _pHead = task.pNext;
-      if (_pHead == nullptr) {
-        _pTail = nullptr;
-      }
+    if (!_queue.empty()) {
+      ThreadPoolTask& task = _queue.pop();
       --_nbQueued;
       --_nbIdle;
       lock.unlock();

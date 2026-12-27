@@ -128,6 +128,8 @@ inline size_t g_realloc_fail_min_size = 0;
 // Same for malloc and calloc (nmemb * size bytes), reset by ResetToSysMalloc().
 inline size_t g_malloc_fail_min_size = 0;
 inline size_t g_calloc_fail_min_size = 0;
+// Optional: every allocation of the thread that raises it fails until it lowers it, those of the others succeeding.
+inline thread_local bool g_fail_thread_allocations = false;
 
 __attribute__((no_sanitize("address"))) inline void FailNextMalloc(int count = 1) {
   // Backwards compatible: request `count` immediate failing allocations.
@@ -200,6 +202,9 @@ __attribute__((no_sanitize("address"))) inline void ResetToSysRealloc() {
 }
 
 [[nodiscard]] inline __attribute__((no_sanitize("address"))) bool ShouldFailMalloc() {
+  if (g_fail_thread_allocations) {
+    return true;
+  }
   // First, consume any configured successful allocation allowances.
   int after = __atomic_load_n(&g_malloc_fail_after, __ATOMIC_RELAXED);
   while (after > 0) {
@@ -225,6 +230,9 @@ __attribute__((no_sanitize("address"))) inline void ResetToSysRealloc() {
 }
 
 [[nodiscard]] inline __attribute__((no_sanitize("address"))) bool ShouldFailRealloc() {
+  if (g_fail_thread_allocations) {
+    return true;
+  }
   int after = __atomic_load_n(&g_realloc_fail_after, __ATOMIC_RELAXED);
   while (after > 0) {
     int desired = after - 1;

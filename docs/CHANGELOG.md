@@ -30,6 +30,7 @@ All notable changes to aeronet are documented in this file.
 ### Bug fixes
 
 - **An exception outside a handler no longer stops the server nor leaves a request unanswered**: a failed allocation, or a throwing metrics callback, ended the event loop over HTTP/1.1, and once an async handler resumed, its client waited for a response that never came. Only the connection being served is closed. See [Connections and keep-alive](guides/server-lifecycle.md#connections-and-keep-alive).
+- **An async handler is always resumed after `deferWork()`**: when its thread had no memory left to post the completion, the client never got its response and the destructor of the server waited forever. See [Router updates, drain and shutdown](guides/async-handlers.md#router-updates-drain-and-shutdown).
 - **A failed allocation in a thread resolving a host name no longer terminates the process**, for a `CONNECT` target as for a `WebSocketClient`. See [Name resolution](protocols/connect.md#name-resolution).
 - **Host names resolved in a burst no longer wait for each other** when a resolver thread was idle: a single thread resolved them all, so that one slow DNS answer delayed the other `CONNECT` targets (up to their `504`) and `WebSocketClient::connectAsync()` handshakes. See [Name resolution](protocols/connect.md#name-resolution).
 - **A response written with `MSG_ZEROCOPY` no longer sends freed memory** when an allocation needed to keep its buffer fails. See [`MSG_ZEROCOPY`](operations/performance.md#msg_zerocopy).

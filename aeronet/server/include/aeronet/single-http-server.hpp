@@ -33,6 +33,10 @@
 #include "aeronet/timer-fd.hpp"
 #include "aeronet/vector.hpp"
 
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+#include "aeronet/async-resume-poster.hpp"
+#endif
+
 #ifdef AERONET_ENABLE_OPENSSL
 #include "aeronet/tls-handshake-callback.hpp"
 #endif
@@ -525,15 +529,15 @@ class SingleHttpServer {
                                    std::chrono::steady_clock::time_point batchStart);
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
-  // Processes the async callbacks posted by background threads: resumes their coroutines, or releases the ones kept for
+  // Processes the deferred work completed by background threads: resumes its coroutines, or releases the ones kept for
   // closed connections.
-  void processAsyncCallbacks();
-  void processAsyncCallback(ConnectionIt cnxIt, const internal::PendingUpdates::AsyncCallback& callback);
+  void processAsyncResumptions();
+  void processAsyncResumption(ConnectionIt cnxIt, const DeferredWork& work);
 
   // Resume the coroutine of a completed deferred work, on its open connection.
-  void resumeHttp1AsyncHandler(ConnectionIt cnxIt, const internal::PendingUpdates::AsyncCallback& callback);
+  void resumeHttp1AsyncHandler(ConnectionIt cnxIt, const DeferredWork& work);
 #ifdef AERONET_ENABLE_HTTP2
-  void resumeHttp2AsyncHandler(ConnectionIt cnxIt, const internal::PendingUpdates::AsyncCallback& callback);
+  void resumeHttp2AsyncHandler(ConnectionIt cnxIt, const DeferredWork& work);
 #endif
 
   // Waits until the deferred work run for closed connections completed (no-op while the event loop runs).

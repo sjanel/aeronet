@@ -62,8 +62,7 @@ RequestTask<HttpResponse> CountedHeldWork(HttpRequestView& req) {
 
 // Sends the request 'headers' on stream 1, whose async handler defers its work once: waits for the post of the work,
 // resumes the handler and delivers its answer to the client.
-void RequestAndResumeDeferredWork(Http2ProtocolLoopback& loop, const AsyncResumeRecorder& resumes,
-                                  const RawChars& headers) {
+void RequestAndResumeDeferredWork(Http2ProtocolLoopback& loop, AsyncResumeRecorder& resumes, const RawChars& headers) {
   const int nbPosts = resumes.nbPosts() + 1;
   loop.sendHeaders(1, headers);
   loop.pumpClientToServer();
