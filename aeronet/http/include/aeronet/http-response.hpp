@@ -265,7 +265,7 @@ class HttpResponse final : public HttpMessageMutators<HttpResponse> {
   }
 
   // Get the size of the status line including CRLF (with HTTP version, status code, reason if any).
-  [[nodiscard]] std::size_t statusLineSize() const noexcept { return dateHeaderStartPos() + http::CRLF.size(); }
+  [[nodiscard]] std::size_t statusLineSize() const noexcept { return statusLineEndPos() + http::CRLF.size(); }
 
   // Synonym for statusLineSize().
   [[nodiscard]] std::size_t statusLineLength() const noexcept { return statusLineSize(); }
@@ -278,7 +278,7 @@ class HttpResponse final : public HttpMessageMutators<HttpResponse> {
 
   // Get the length of the current reason stored in this HttpResponse.
   [[nodiscard]] std::size_t reasonLength() const noexcept {
-    return (dateHeaderStartPos() - kReasonBeg) * static_cast<std::size_t>(hasReason());
+    return (statusLineEndPos() - kReasonBeg) * static_cast<std::size_t>(hasReason());
   }
 
   // Synonym for reasonLength().
@@ -357,9 +357,10 @@ class HttpResponse final : public HttpMessageMutators<HttpResponse> {
   // The RFC does not specify a maximum length for the reason phrase, but in practice it should be reasonable.
   // It's not really used by clients, as they mostly rely on the status code instead.
   // We store the header status line on kHeaderPosNbBits bits, so the reason must have a maximum length of
-  // 2^kHeaderPosNbBits - 1 - kReasonBeg.
+  // 2^kHeaderPosNbBits - 1 - kReasonBeg, minus the lines managed by aeronet before the headers.
   static constexpr std::uint32_t kMaxReasonLength = static_cast<std::uint32_t>(
-      (1U << kHeaderPosNbBits) - 1U - kReasonBeg - http::HeaderSize(http::Date.size(), RFC7231DateStrLen));
+      (1U << kHeaderPosNbBits) - 1U - kReasonBeg - http::HeaderSize(http::Date.size(), RFC7231DateStrLen) -
+      http::HeaderSize(http::Connection.size(), http::keepalive.size()));
 
   // Size of the head of a response without headers nor body: status line, Date header and final CRLF.
   static constexpr std::size_t kInitialSize =
@@ -376,12 +377,23 @@ class HttpResponse final : public HttpMessageMutators<HttpResponse> {
                 : NeededBodyHeadersSize(bodySize, CheckContentType(contentType).size(), sendContentLengthHeader));
   }
 
-  // Same as above for a response made with 'opts', whose body headers may start with a Vary line (see
-  // IdentityVaryLineSize()).
+  // Same as above for a response made with 'opts', which may have a Connection line (see ConnectionLineSize()), and
+  // body headers starting with a Vary line (see IdentityVaryLineSize()).
   static constexpr std::size_t HeadCapacity(std::string_view concatenatedHeaders, std::size_t bodySize,
                                             std::string_view& contentType, const Options& opts) {
     return HeadCapacity(concatenatedHeaders, bodySize, contentType, opts.sendContentLengthHeader()) +
-           IdentityVaryLineSize(opts, bodySize);
+           ConnectionLineSize(opts) + IdentityVaryLineSize(opts, bodySize);
+  }
+
+  // Size of the line "\r\nconnection: close" or "\r\nconnection: keep-alive".
+  static constexpr uint32_t ConnectionLineSize(bool isClose) noexcept {
+    return static_cast<uint32_t>(
+        http::HeaderSize(http::Connection.size(), isClose ? http::close.size() : http::keepalive.size()));
+  }
+
+  // Size of the room of the Connection line in the head of a response made with 'opts', 0 if none.
+  static constexpr uint32_t ConnectionLineSize(const Options& opts) noexcept {
+    return opts.isConnectionLineReserved() ? ConnectionLineSize(opts.isClose()) : 0U;
   }
 
   // Size of the 'vary: accept-encoding' line written before the body headers of a body of 'bodySize' bytes, 0 if none:
@@ -443,6 +455,16 @@ class HttpResponse final : public HttpMessageMutators<HttpResponse> {
   [[nodiscard]] uint32_t dateHeaderStartPos() const noexcept {
     return static_cast<uint32_t>(headersStartPos() - http::HeaderSize(http::Date.size(), RFC7231DateStrLen));
   }
+
+  // Position of the CRLF ending the status line, followed by the room of the Connection line, if any, then by the Date.
+  [[nodiscard]] uint32_t statusLineEndPos() const noexcept { return dateHeaderStartPos() - ConnectionLineSize(_opts); }
+
+  // Moves the bytes from 'pos' (at most dateHeaderStartPos()) to the end of the response by 'diff' bytes.
+  void shiftFrom(std::size_t pos, int32_t diff);
+
+  // Writes the Connection line in its room, resized if the persistence of the connection is not the one expected when
+  // the response was made (drain begun or body not received since then, response made for another request...).
+  void writeReservedConnectionLine(bool isClose);
 
   // Size of the line added by headerAddLocationUnchecked(): a Location header with the percent-encoded 'location',
   // followed by a '/' if 'addSlash' (and preceded by "/." if it would start with "//").

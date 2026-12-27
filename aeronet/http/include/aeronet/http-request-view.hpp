@@ -991,6 +991,8 @@ class HttpRequestView {
   bool _asyncHandler{false};  // answered by an async handler, set just before it is called
   bool _addTrailerHeader{false};
   bool _addVaryAcceptEncoding{false};
+  // HTTP/1.x only: whether the connection persists after the response, as known once the head is parsed.
+  bool _connectionPersists{true};
 #ifdef AERONET_ENABLE_HTTP2
   bool _doNotSendContentLengthHeader{false};
 #endif

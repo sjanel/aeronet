@@ -439,6 +439,112 @@ TEST(Http1PipelineTest, ExceptionOutsideAHandlerClosesTheConnection) {
   }
 }
 
+// The Connection header of a response made with makeResponse() has its room from the start.
+TEST(Http1PipelineTest, ConnectionHeaderOfAMadeResponse) {
+  static constexpr struct {
+    std::string_view version;
+    std::string_view requestHeader;
+    bool enableKeepAlive;
+    uint32_t maxRequestsPerConnection;
+    std::string_view connection;  // of the response, empty if none
+  } kCases[]{
+      {"HTTP/1.1", "", true, 100, ""},
+      {"HTTP/1.1", "Connection: keep-alive\r\n", true, 100, ""},
+      {"HTTP/1.1", "Connection: close\r\n", true, 100, "close"},
+      {"HTTP/1.1", "", false, 100, "close"},
+      {"HTTP/1.1", "", true, 1, "close"},
+      {"HTTP/1.0", "", true, 100, "close"},
+      {"HTTP/1.0", "Connection: keep-alive\r\n", true, 100, "keep-alive"},
+      {"HTTP/1.0", "Connection: keep-alive\r\n", true, 1, "close"},
+  };
+  for (const auto& [version, requestHeader, enableKeepAlive, maxRequests, connection] : kCases) {
+    SCOPED_TRACE(Format("{} {} {} {}", version, requestHeader, enableKeepAlive, maxRequests));
+    HttpServerConfig config;
+    config.withKeepAliveMode(enableKeepAlive).withMaxRequestsPerConnection(maxRequests);
+    Router router;
+    router.setDefault([](const HttpRequestView& req) { return req.makeResponse("body"); });
+    test::ConnectionLoopback loop(std::move(config), std::move(router));
+    loop.feed(Format("GET / {}\r\nHost: x\r\n{}\r\n", version, requestHeader));
+    const std::string output = loop.takeOutput();
+    const std::string expectedStart = connection.empty()
+                                          ? "HTTP/1.1 200 \r\ndate: "
+                                          : Format("HTTP/1.1 200 \r\nconnection: {}\r\ndate: ", connection);
+    EXPECT_TRUE(output.starts_with(expectedStart)) << output;
+    EXPECT_EQ(test::countOccurrences(output, "connection: "), connection.empty() ? 0 : 1) << output;
+    EXPECT_TRUE(output.ends_with("content-length: 4\r\n\r\nbody")) << output;
+    EXPECT_EQ(loop.closed(), connection == "close");
+  }
+}
+
+// The persistence of the connection changes after the response was made: its Connection header tells the final one.
+TEST(Http1PipelineTest, ConnectionHeaderChangedSinceTheResponseWasMade) {
+  test::ConnectionLoopback* pLoop = nullptr;
+  HttpResponse kept;
+  Router router;
+  // A response made for another request.
+  router.setPath(http::Method::GET, "/keep", [&kept](const HttpRequestView& req) {
+    kept = req.makeResponse("body");
+    return kept;
+  });
+  router.setPath(http::Method::GET, "/keep-head", [&kept](const HttpRequestView& req) {
+    kept = req.makeResponse();
+    return req.makeResponse("body");
+  });
+  router.setPath(http::Method::GET, "/kept", [&kept](const HttpRequestView&) { return kept; });
+  // A drain begins.
+  router.setPath(http::Method::GET, "/drain", [&pLoop](const HttpRequestView& req) {
+    HttpResponse resp = req.makeResponse("body");
+    pLoop->ctx.lifecycle.enterDraining();
+    return resp;
+  });
+  // The head of a streamed response replaced by its middleware, its body being delimited by the close.
+  router
+      .setPath(http::Method::GET, "/stream",
+               [](const HttpRequestView&, HttpResponseWriter& writer) {
+                 writer.writeBody("body");
+                 writer.end();
+               })
+      .after([](const HttpRequestView& req, HttpResponse& resp) { resp = req.makeResponse(); });
+  router
+      .setPath(http::Method::GET, "/stream-kept",
+               [](const HttpRequestView&, HttpResponseWriter& writer) {
+                 writer.contentLength(4);
+                 writer.writeBody("body");
+                 writer.end();
+               })
+      .after([&kept](const HttpRequestView&, HttpResponse& resp) { resp = kept; });
+  const auto serve = [&](test::ConnectionLoopback& loop, std::string_view request, std::string_view connection) {
+    pLoop = &loop;
+    loop.feed(request);
+    const std::string output = loop.takeOutput();
+    EXPECT_TRUE(output.starts_with(Format("HTTP/1.1 200 \r\nconnection: {}\r\ndate: ", connection))) << output;
+    EXPECT_EQ(test::countOccurrences(output, "connection: "), 1) << output;
+    EXPECT_TRUE(output.ends_with("\r\n\r\nbody")) << output;
+    EXPECT_EQ(loop.closed(), connection == "close");
+  };
+  const auto persistentGet = [](std::string_view path) {
+    return Format("GET {} HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\n\r\n", path);
+  };
+
+  test::ConnectionLoopback loop(HttpServerConfig{}, router);
+  serve(loop, persistentGet("/keep"), "keep-alive");
+  serve(loop, "GET /kept HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", "close");
+
+  test::ConnectionLoopback closedLoop(HttpServerConfig{}, router);
+  serve(closedLoop, "GET /keep HTTP/1.0\r\n\r\n", "close");
+  test::ConnectionLoopback persistentLoop(HttpServerConfig{}, router);
+  serve(persistentLoop, "GET /kept HTTP/1.1\r\nHost: x\r\n\r\n", "keep-alive");
+
+  test::ConnectionLoopback drainedLoop(HttpServerConfig{}, router);
+  serve(drainedLoop, persistentGet("/drain"), "close");
+  test::ConnectionLoopback streamLoop(HttpServerConfig{}, router);
+  serve(streamLoop, persistentGet("/stream"), "close");
+  test::ConnectionLoopback closedHeadLoop(HttpServerConfig{}, router);
+  serve(closedHeadLoop, "GET /keep-head HTTP/1.0\r\n\r\n", "close");
+  test::ConnectionLoopback keptHeadLoop(HttpServerConfig{}, router);
+  serve(keptHeadLoop, "GET /stream-kept HTTP/1.1\r\nHost: x\r\n\r\n", "keep-alive");
+}
+
 TEST(Http1PipelineTest, ResponseBuffersAreRecycled) {
   test::ConnectionLoopback* pLoop = nullptr;
   Router router;

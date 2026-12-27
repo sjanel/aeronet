@@ -1642,7 +1642,7 @@ void HttpMessage::finalizeForHttp1(http::Version version, Options opts, const Co
   const std::string_view connectionValue = isClose ? http::close : http::keepalive;
   // A response carries an HTTP/1.1 status line, whose connection persists by default (RFC 9112 §9.3): its close is
   // always announced. An HTTP/1.0 recipient closes the connection by default: its persistence is announced too.
-  const bool addConnectionHeader = isClose || isHttp10;
+  const bool addConnectionHeader = (isClose || isHttp10) && !_opts.isConnectionLineReserved();
   const bool hasBodyInlined = this->hasBodyInlined();
 
   // We need to release the embedded payload before overwriting new headers on its storage.

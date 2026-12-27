@@ -52,7 +52,9 @@ class Http1Pipeline {
   // Whether the connection of this HTTP/1.x request stays open after its response: false when the client asked to close
   // it, keep-alive is disabled, the request is the last one allowed on the connection, or the server drains or stops.
   // The response then announces the close (RFC 9112 §9.6).
-  [[nodiscard]] bool isKeepAlive(const HttpRequestView& request) const;
+  [[nodiscard]] bool isKeepAlive(const HttpRequestView& request) const {
+    return request._connectionPersists && serverKeepsAlive(request);
+  }
 
   // Sends the response to the current HTTP/1.1 request, applying the CORS policy of its route (if any). With 'close',
   // the connection closes after it, as when the request does not keep it alive.
@@ -88,6 +90,9 @@ class Http1Pipeline {
   using FramingField = HttpRequestView::FramingField;
 
   enum class BodyDecodeStatus : uint8_t { Ready, NeedMore, Error };
+
+  // The part of isKeepAlive() that does not depend on what the client asked.
+  [[nodiscard]] bool serverKeepsAlive(const HttpRequestView& request) const;
 
   // The loop of processRequests().
   // Returns true if reading should stop (connection closed or paused, output waiting for the socket), false otherwise.

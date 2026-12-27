@@ -428,6 +428,7 @@ AERONET_ALWAYS_INLINE Http1Pipeline::LoopAction Http1Pipeline::readHead(Connecti
 
   if (!headWaitingForBody) {
     request._reqStart = state.lastActivity;
+    request._connectionPersists = serverKeepsAlive(request) && request.clientKeepsAliveForHttp1();
   }
 
   // A full request head (and body, if present) will now be processed; mark header parsing as done.
@@ -704,10 +705,10 @@ bool Http1Pipeline::maybeDecompressRequestBody(ConnectionIt cnxIt, bool usePerCo
   return true;
 }
 
-bool Http1Pipeline::isKeepAlive(const HttpRequestView& request) const {
+bool Http1Pipeline::serverKeepsAlive(const HttpRequestView& request) const {
   const ServerContext& ctx = *_pCtx;
   return ctx.config.enableKeepAlive && request._pConnectionInfo->requestsServed < ctx.config.maxRequestsPerConnection &&
-         ctx.lifecycle.isRunning() && request.clientKeepsAliveForHttp1();
+         ctx.lifecycle.isRunning();
 }
 
 void Http1Pipeline::endRequest(ConnectionState& state, http::StatusCode status) {
