@@ -12,7 +12,6 @@
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/city-hash.hpp"
 #include "aeronet/hash-map.hpp"
-#include "aeronet/object-array-pool.hpp"
 #include "aeronet/raw-chars.hpp"
 
 namespace aeronet {
@@ -20,17 +19,17 @@ namespace aeronet {
 struct RateLimitConfig {
   void validate() const;
 
-  // Idle key eviction threshold.
+  // Once 'maxKeys' is reached, the keys not seen for this duration are evicted first.
   std::chrono::seconds idleTtl{std::chrono::seconds{300}};
   // Sustained token refill rate in requests per second. Must be > 0.
   uint32_t requestsPerSecond{10};
   // Maximum bucket size in tokens. Must be >= requestsPerSecond.
   uint32_t burst{10};
-  // Upper bound for in-memory key count.
+  // Upper bound for in-memory key count, to within one key per shard.
   uint32_t maxKeys{65536};
   // When store/backing callback errors, fail-open continues request processing.
   bool failOpen{true};
-  // Number of shards for the hash map
+  // Number of shards of the in-memory store created by the middleware, which uses fewer if 'maxKeys' is small.
   uint8_t nbShards{64};
 };
 
@@ -82,16 +81,24 @@ class InMemoryTokenBucketRateLimitStore final : public IRateLimitStore {
   using BucketMap = HashMap<RawChars32, Bucket, CityHash, std::equal_to<>>;
 
   struct Shard {
+    // Evicts the idle buckets among the next ones, or the least recently seen of them if none is idle.
+    // Returns the number of evicted buckets (0 only if the shard is empty).
+    uint32_t evict(std::chrono::steady_clock::time_point now, std::chrono::milliseconds idleTtl);
+
     BucketMap buckets;
+    // Next bucket considered for eviction, end() to start again from the first one. Invalidated when 'buckets' grows.
+    BucketMap::iterator evictionHand;
     std::mutex lock;
+    // 'buckets' does not grow by itself below this size.
+    uint32_t nbReserved{0};
   };
 
-  void evictToLimit(const RateLimitConfig& config, std::chrono::steady_clock::time_point now,
-                    std::size_t protectedShardIndex, std::string_view protectedKey);
+  // Adds a full bucket for the new 'key' to its locked shard, after making room for it if the store is full.
+  BucketMap::iterator addBucket(Shard& shard, std::string_view key, std::chrono::steady_clock::time_point now,
+                                const RateLimitConfig& config);
 
   std::unique_ptr<Shard[]> _shards;
   std::atomic<std::size_t> _size;
-  std::mutex _evictionLock;
   uint8_t _nbShards;
 };
 
@@ -132,6 +139,7 @@ struct RedisSlidingWindowConfig {
   bool preferEvalSha{false};
 };
 
+// consume() can be called by several threads at once: it holds no lock, so the callback must be thread-safe.
 class RedisSlidingWindowRateLimitStore final : public IRateLimitStore {
  public:
   using EvalCallback = std::function<RedisEvalResponse(const RedisEvalRequest&)>;
@@ -141,11 +149,10 @@ class RedisSlidingWindowRateLimitStore final : public IRateLimitStore {
   explicit RedisSlidingWindowRateLimitStore(EvalCallback callback, RedisSlidingWindowConfig config = {})
       : _callback(std::move(callback)), _redisConfig(std::move(config)) {}
 
-  std::string_view buildRedisKey(std::string_view key);
-
   // Boundary helpers for adapters.
+  // The key and the arguments of the request are written in 'storage' (cleared first), which must outlive it.
   [[nodiscard]] RedisEvalRequest buildConsumeRequest(std::string_view key, std::chrono::steady_clock::time_point now,
-                                                     const RateLimitConfig& config);
+                                                     const RateLimitConfig& config, RawChars& storage) const;
 
   [[nodiscard]] static RateLimitDecision parseConsumeResponse(const RedisEvalResponse& response,
                                                               const RateLimitConfig& config);
@@ -159,7 +166,6 @@ class RedisSlidingWindowRateLimitStore final : public IRateLimitStore {
  private:
   EvalCallback _callback;
   RedisSlidingWindowConfig _redisConfig;
-  ObjectArrayPool<char> _charStorage;
 };
 
 using RateLimitStorePtr = std::shared_ptr<IRateLimitStore>;

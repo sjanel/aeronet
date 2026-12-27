@@ -1,6 +1,8 @@
 #include "aeronet/rate-limit-middleware.hpp"
 
+#include <algorithm>
 #include <cassert>
+#include <cstdint>
 #include <memory>
 #include <string_view>
 #include <utility>
@@ -46,7 +48,11 @@ RequestMiddleware BuildRateLimitMiddleware(RateLimitRequestMiddlewareBuilder opt
   options.config.validate();
 
   if (!options.store) {
-    options.store = std::make_shared<InMemoryTokenBucketRateLimitStore>(options.config.nbShards);
+    // A new key replaces one of its shard: with too few of them, it could be the one of an active client.
+    static constexpr uint32_t kMinKeysPerShard = 16;
+    const uint32_t nbShards =
+        std::clamp<uint32_t>(options.config.maxKeys / kMinKeysPerShard, 1U, options.config.nbShards);
+    options.store = std::make_shared<InMemoryTokenBucketRateLimitStore>(static_cast<uint8_t>(nbShards));
   }
 
   return [opts = std::move(options)](HttpRequestView& request) mutable {

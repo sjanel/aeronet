@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/raw-chars.hpp"
 
 namespace aeronet {
 namespace {
@@ -253,7 +254,7 @@ TEST(RateLimitStoreTest, ConcurrentDistinctInsertionsRemainUsableDuringEviction)
   EXPECT_EQ(allowedCount.load(std::memory_order_relaxed), std::size(keys));
 }
 
-// No key is idle: the first one is evicted although it was seen last, as with a shorter TTL.
+// No key is idle: only the least recently seen one is evicted, as with a shorter TTL.
 TEST(RateLimitStoreTest, VeryLongIdleTtlNeverExpires) {
   RateLimitConfig cfg;
   cfg.requestsPerSecond = 1;
@@ -262,17 +263,92 @@ TEST(RateLimitStoreTest, VeryLongIdleTtlNeverExpires) {
   cfg.nbShards = 1;
 
   const auto t0 = std::chrono::steady_clock::time_point{};
-  const auto t1 = t0 + std::chrono::seconds{1};
+  const auto t1 = t0 + std::chrono::milliseconds{100};
   // The second one is 8 ms modulo 2^64 nanoseconds.
   for (const std::chrono::seconds idleTtl :
        {std::chrono::seconds{3600}, std::chrono::seconds{2066035336255469781}, std::chrono::seconds::max()}) {
     cfg.idleTtl = idleTtl;
     InMemoryTokenBucketRateLimitStore store(cfg.nbShards);
-    EXPECT_TRUE(store.consume("ip-a", t0, cfg).allowed());
+    EXPECT_TRUE(store.consume("ip-a", t0 + std::chrono::milliseconds{1}, cfg).allowed());
     EXPECT_TRUE(store.consume("ip-b", t0, cfg).allowed());
-    EXPECT_TRUE(store.consume("ip-a", t1, cfg).allowed());
     EXPECT_TRUE(store.consume("ip-c", t1, cfg).allowed());
-    EXPECT_TRUE(store.consume("ip-a", t1, cfg).allowed()) << idleTtl.count();  // a new bucket
+    EXPECT_TRUE(store.consume("ip-a", t1, cfg).rejected()) << idleTtl.count();
+    EXPECT_TRUE(store.consume("ip-b", t1, cfg).allowed()) << idleTtl.count();  // a new bucket
+  }
+}
+
+TEST(RateLimitStoreTest, ActiveKeyStaysLimitedWhileNewKeysRotate) {
+  RateLimitConfig cfg;
+  cfg.requestsPerSecond = 1;
+  cfg.burst = 1;
+  cfg.maxKeys = 256;
+  cfg.nbShards = 4;
+
+  InMemoryTokenBucketRateLimitStore store(cfg.nbShards);
+  auto now = std::chrono::steady_clock::time_point{};
+  EXPECT_TRUE(store.consume("active", now, cfg).allowed());
+
+  // 0.2 s in total: the active key never gets its token back.
+  for (int keyPos = 0; keyPos < 20000; ++keyPos) {
+    now += std::chrono::microseconds{10};
+    ASSERT_TRUE(store.consume("rotating-" + std::to_string(keyPos), now, cfg).allowed());
+    if (keyPos % 16 == 0) {
+      ASSERT_TRUE(store.consume("active", now, cfg).rejected()) << keyPos;
+    }
+  }
+}
+
+TEST(RateLimitStoreTest, ShrinksProgressivelyToLoweredLimit) {
+  RateLimitConfig cfg;
+  cfg.requestsPerSecond = 1;
+  cfg.burst = 1;
+  cfg.nbShards = 1;
+
+  for (int nbOldKeys = 8; nbOldKeys < 32; ++nbOldKeys) {
+    InMemoryTokenBucketRateLimitStore store(cfg.nbShards);
+    auto now = std::chrono::steady_clock::time_point{};
+    const auto consume = [&](std::string_view prefix, int keyPos) {
+      now += std::chrono::milliseconds{1};
+      return store.consume(std::string(prefix) + std::to_string(keyPos), now, cfg);
+    };
+
+    cfg.maxKeys = static_cast<uint32_t>(nbOldKeys);
+    for (int keyPos = 0; keyPos < nbOldKeys; ++keyPos) {
+      EXPECT_TRUE(consume("old-", keyPos).allowed());
+    }
+    // The last inserted ones become the least recently seen.
+    for (int keyPos = nbOldKeys; keyPos-- > 0;) {
+      EXPECT_TRUE(consume("old-", keyPos).rejected());
+    }
+    // Each new key evicts two of them, until the last two keys are left.
+    cfg.maxKeys = 2;
+    const int nbNewKeys = nbOldKeys - 2;
+    for (int keyPos = 0; keyPos < nbNewKeys; ++keyPos) {
+      EXPECT_TRUE(consume("new-", keyPos).allowed());
+    }
+    EXPECT_TRUE(consume("new-", nbNewKeys - 1).rejected()) << nbOldKeys;
+    EXPECT_TRUE(consume("new-", nbNewKeys - 2).rejected()) << nbOldKeys;
+    EXPECT_TRUE(consume("new-", nbNewKeys - 3).allowed()) << nbOldKeys;
+  }
+}
+
+TEST(RateLimitStoreTest, KeepsEvictingAfterLimitIsRaised) {
+  RateLimitConfig cfg;
+  cfg.requestsPerSecond = 1;
+  cfg.burst = 1;
+  cfg.nbShards = 1;
+
+  InMemoryTokenBucketRateLimitStore store(cfg.nbShards);
+  auto now = std::chrono::steady_clock::time_point{};
+  int keyPos = 0;
+  for (const uint32_t maxKeys : {3U, 5U, 100U}) {
+    cfg.maxKeys = maxKeys;
+    for (uint32_t newKeyPos = 0; newKeyPos < 3U * maxKeys; ++newKeyPos) {
+      now += std::chrono::microseconds{1};
+      const std::string key = "ip-" + std::to_string(++keyPos);
+      ASSERT_TRUE(store.consume(key, now, cfg).allowed()) << key;
+      ASSERT_TRUE(store.consume(key, now, cfg).rejected()) << key;
+    }
   }
 }
 
@@ -333,8 +409,8 @@ TEST(RateLimitRedisContractTest, BuildsKeyWithHashTagByDefault) {
   config.namespacePrefix = "aeronet:rl";
   config.useHashTag = true;
   RedisSlidingWindowRateLimitStore store({}, std::move(config));
-  const auto key = store.buildRedisKey("client-1");
-  EXPECT_EQ(key, "aeronet:rl:{client-1}");
+  RawChars storage;
+  EXPECT_EQ(store.buildConsumeRequest("client-1", {}, {}, storage).key, "aeronet:rl:{client-1}");
 }
 
 TEST(RateLimitRedisContractTest, BuildsKeyWithoutHashTagWhenDisabled) {
@@ -343,9 +419,8 @@ TEST(RateLimitRedisContractTest, BuildsKeyWithoutHashTagWhenDisabled) {
   config.useHashTag = false;
   RedisSlidingWindowRateLimitStore store({}, std::move(config));
 
-  const auto key = store.buildRedisKey("client-1");
-
-  EXPECT_EQ(key, "rl:client-1");
+  RawChars storage;
+  EXPECT_EQ(store.buildConsumeRequest("client-1", {}, {}, storage).key, "rl:client-1");
 }
 
 TEST(RateLimitRedisContractTest, BuildsConsumeEvalRequestShape) {
@@ -356,8 +431,9 @@ TEST(RateLimitRedisContractTest, BuildsConsumeEvalRequestShape) {
   cfg.requestsPerSecond = 5;
   cfg.burst = 10;
 
+  RawChars storage;
   const auto req = store.buildConsumeRequest(
-      "client-42", std::chrono::steady_clock::time_point{} + std::chrono::seconds{20000000}, cfg);
+      "client-42", std::chrono::steady_clock::time_point{} + std::chrono::seconds{20000000}, cfg, storage);
 
   EXPECT_EQ(req.key, "aeronet:rl:{client-42}");
   EXPECT_EQ(req.script, RedisSlidingWindowRateLimitStore::luaSlidingWindowScript());
@@ -377,8 +453,9 @@ TEST(RateLimitRedisContractTest, BuildsConsumeEvalRequestWithCustomWindow) {
   RateLimitConfig cfg;
   cfg.requestsPerSecond = 7;
 
+  RawChars storage;
   const auto req = store.buildConsumeRequest(
-      "client-42", std::chrono::steady_clock::time_point{} + std::chrono::milliseconds{2000}, cfg);
+      "client-42", std::chrono::steady_clock::time_point{} + std::chrono::milliseconds{2000}, cfg, storage);
 
   EXPECT_EQ(req.key, "rl:client-42");
   EXPECT_FALSE(req.preferEvalSha);
@@ -539,6 +616,44 @@ TEST(RateLimitRedisStoreTest, MalformedCallbackResponseUsesFailPolicy) {
   const auto denied = store.consume("client", now, cfg);
   EXPECT_TRUE(denied.rejected());
   EXPECT_EQ(denied.retryAfterSeconds, 1U);
+}
+
+// As the event loops of a MultiHttpServer: each callback checks its request once all of them were built.
+TEST(RateLimitRedisStoreTest, ConcurrentConsumeCallsDoNotShareTheirRequests) {
+  constexpr int threadCount = 8;
+  constexpr int requestsPerThread = 64;
+
+  std::barrier allInCallback{threadCount};
+  RedisSlidingWindowRateLimitStore store([&allInCallback](const RedisEvalRequest& req) {
+    allInCallback.arrive_and_wait();
+    RedisEvalResponse resp;
+    resp.allowed = req.key == "aeronet:rl:{client-" + std::string(req.args[0]) + "}" && req.args[1] == "1000" ? 1 : 0;
+    resp.retryAfterSeconds = 1;
+    return resp;
+  });
+  const RateLimitConfig cfg;
+  std::atomic<int> allowedCount{};
+  std::vector<std::thread> threads;
+  threads.reserve(threadCount);
+
+  for (int threadPos = 0; threadPos < threadCount; ++threadPos) {
+    threads.emplace_back([&, threadPos] {
+      for (int requestPos = 0; requestPos < requestsPerThread; ++requestPos) {
+        // The key ends with its 'now' in milliseconds, of a different length in each thread.
+        std::string nowMs(static_cast<std::size_t>(threadPos) + 1U, static_cast<char>('1' + threadPos));
+        nowMs += std::to_string(requestPos);
+        const auto now = std::chrono::steady_clock::time_point{} + std::chrono::milliseconds{std::stoll(nowMs)};
+        if (store.consume("client-" + nowMs, now, cfg).allowed()) {
+          allowedCount.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+  for (std::thread& thread : threads) {
+    thread.join();
+  }
+
+  EXPECT_EQ(allowedCount.load(std::memory_order_relaxed), threadCount * requestsPerThread);
 }
 
 }  // namespace

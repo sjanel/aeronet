@@ -9,6 +9,10 @@
 #include <string>
 #include <string_view>
 
+#include "aeronet/decimal-writer.hpp"
+#include "aeronet/memory-utils-sv.hpp"
+#include "aeronet/nchars.hpp"
+#include "aeronet/ndigits.hpp"
 #include "aeronet/rate-limit.hpp"
 
 namespace aeronet {
@@ -65,19 +69,28 @@ void BM_RateLimitInsertKeys(benchmark::State& state) {
   state.SetItemsProcessed(state.iterations() * static_cast<std::int64_t>(keyCount));
 }
 
+// Each iteration consumes a token of a key never seen, as a client rotating its address, in a store tracking maxKeys
+// other ones, none of them idle.
 void BM_RateLimitInsertAtCapacity(benchmark::State& state) {
-  constexpr std::string_view oldKey = "old-client";
-  constexpr std::string_view newKey = "new-client";
-  const RateLimitConfig config = MakeConfig(1);
+  const RateLimitConfig config = MakeConfig(static_cast<uint32_t>(state.range(0)));
+  InMemoryTokenBucketRateLimitStore store(64U);
   const auto now = Clock::time_point{};
 
-  for ([[maybe_unused]] auto iteration : state) {
-    state.PauseTiming();
-    InMemoryTokenBucketRateLimitStore store(64U);
-    benchmark::DoNotOptimize(store.consume(oldKey, now, config));
-    state.ResumeTiming();
+  static constexpr std::string_view kPrefix = "2001:db8::";
+  char key[kPrefix.size() + nchars(std::numeric_limits<uint64_t>::max())];
+  char* const pKeyNumber = Append(kPrefix, key);
+  uint64_t keyNumber = 0;
+  const auto consumeNewKey = [&] {
+    ++keyNumber;
+    const char* const pEnd = WriteInt(pKeyNumber, keyNumber, ndigits(keyNumber));
+    return store.consume(std::string_view(key, pEnd), now, config);
+  };
+  while (keyNumber < config.maxKeys) {
+    benchmark::DoNotOptimize(consumeNewKey());
+  }
 
-    benchmark::DoNotOptimize(store.consume(newKey, now, config));
+  for ([[maybe_unused]] auto iteration : state) {
+    benchmark::DoNotOptimize(consumeNewKey());
   }
 }
 
@@ -99,7 +112,7 @@ void BM_RateLimitContended(benchmark::State& state) {
 BENCHMARK(BM_RateLimitConstruct)->Arg(16)->Arg(32)->Arg(64);
 BENCHMARK(BM_RateLimitExistingKey);
 BENCHMARK(BM_RateLimitInsertKeys)->Arg(64)->Arg(1024)->Arg(65536);
-BENCHMARK(BM_RateLimitInsertAtCapacity);
+BENCHMARK(BM_RateLimitInsertAtCapacity)->Arg(1024)->Arg(8192)->Arg(65536)->Arg(524288);
 BENCHMARK(BM_RateLimitContended)->Threads(1)->Threads(2)->Threads(4)->Threads(8);
 
 }  // namespace

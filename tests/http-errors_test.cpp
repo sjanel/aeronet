@@ -1026,11 +1026,9 @@ TEST(HttpFileLoad, NoThreadReadsOnTheEventLoop) {
 }
 
 namespace {
-// Waits until the server asked for all the 'path' actions of the page cache: the file is being loaded.
-void WaitForFileLoad(const std::string& path) {
-  for (int attempt = 0; attempt < 5000 && test::g_preadv2_path_actions.size(path) != 0; ++attempt) {
-    std::this_thread::sleep_for(1ms);
-  }
+// Waits until the event loop processed the request sent for 'path', whose load is then started, not only about to be.
+void WaitForFileLoad(test::TestServer& server, const std::string& path) {
+  server.waitForReceivedInput();
   EXPECT_EQ(test::g_preadv2_path_actions.size(path), 0U);
 }
 }  // namespace
@@ -1049,7 +1047,7 @@ TEST(HttpFileLoad, ClosedWhileLoading) {
     test::g_preadv2_path_actions.setActions(path, {kNotInPageCache});
     test::ClientConnection client(localTs.port());
     test::sendAll(client.fd(), "GET /file HTTP/1.1\r\nhost: x\r\n\r\n");
-    WaitForFileLoad(path);
+    WaitForFileLoad(localTs, path);
   }
   localTs.postConfigUpdate([](HttpServerConfig& cfg) { cfg.withMaxFileLoadThreads(1); });
   test::g_preadv2_path_actions.setActions(path, {kNotInPageCache});
@@ -1093,7 +1091,7 @@ TEST(HttpFileLoad, ClientsOfTheSameFileShareItsLoad) {
   test::g_preadv2_path_actions.setActions(path, {kNotInPageCache});
   test::ClientConnection first(localTs.port());
   test::sendAll(first.fd(), "GET /file HTTP/1.1\r\nhost: x\r\n\r\n");
-  WaitForFileLoad(path);
+  WaitForFileLoad(localTs, path);
 
   test::g_preadv2_path_actions.setActions(path, {{1, 0}});
   test::g_dup_path_errnos.setActions(path, {EMFILE});
@@ -1124,7 +1122,7 @@ TEST(HttpFileLoad, SlowDiskDoesNotTimeOut) {
   test::g_preadv2_path_actions.setActions(path, {kNotInPageCache});
   test::ClientConnection client(localTs.port());
   test::sendAll(client.fd(), "GET /file HTTP/1.1\r\nhost: x\r\n\r\n");
-  WaitForFileLoad(path);
+  WaitForFileLoad(localTs, path);
   std::this_thread::sleep_for(300ms);
   test::HeldPreads::release();
   EXPECT_TRUE(RecvUntilEndsWith(client.fd(), payload).ends_with(payload));

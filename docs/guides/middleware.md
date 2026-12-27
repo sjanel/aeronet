@@ -74,9 +74,9 @@ api.addRequestMiddleware(RateLimitRequestMiddlewareBuilder{}.build());
 | --- | --- | --- |
 | `requestsPerSecond` | 10 | Sustained rate per client. |
 | `burst` | 10 | Requests a client may send at once, at least `requestsPerSecond`. |
-| `maxKeys`, `idleTtl` | 65,536, 300 s | Bound on the number of tracked clients; idle clients are forgotten. |
+| `maxKeys`, `idleTtl` | 65,536, 300 s | Bound on the number of tracked clients, to within one per shard. Once it is reached, a new client replaces the ones not seen for `idleTtl`, or else the least recently seen, among a few clients of its shard. |
 | `failOpen` | `true` | When the store fails, let requests through rather than reject them. |
-| `nbShards` | 64 | Lock shards of the in-memory store. |
+| `nbShards` | 64 | Lock shards of the in-memory store, fewer when `maxKeys` is below 16 per shard. |
 
 The client key is chosen by `keyStrategy`:
 
@@ -90,7 +90,7 @@ The client key is chosen by `keyStrategy`:
 !!! warning
     Clients control `X-Forwarded-For` and other request headers. Use `XForwardedForFirst` or `HeaderValue` only behind a proxy that overwrites the header; otherwise, a client escapes the limit by changing the header on each request.
 
-By default, the middleware keeps token buckets in memory, sharded and locked: the copies of a router made for the threads of a `MultiHttpServer` share one store, so the limit applies per process. For a limit shared by several processes, set `store` to a `RedisSlidingWindowRateLimitStore`. aeronet links no Redis client: you provide a callback that runs the store's Lua script (`luaSlidingWindowScript()`) with the client of your choice, and returns its result. The callback is called synchronously, on the event-loop thread, for every request: use a low-latency Redis and a persistent connection, and keep `failOpen` in mind for outages.
+By default, the middleware keeps token buckets in memory, sharded and locked: the copies of a router made for the threads of a `MultiHttpServer` share one store, so the limit applies per process. For a limit shared by several processes, set `store` to a `RedisSlidingWindowRateLimitStore`. aeronet links no Redis client: you provide a callback that runs the store's Lua script (`luaSlidingWindowScript()`) with the client of your choice, and returns its result. The callback is called synchronously, on the event-loop thread, for every request: use a low-latency Redis and a persistent connection, and keep `failOpen` in mind for outages. The threads of a `MultiHttpServer` call it at the same time: it must be thread-safe, with one connection per thread for instance.
 
 ## Middleware metrics
 

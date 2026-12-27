@@ -295,7 +295,7 @@ TEST_F(HttpClientTlsE2ETest, PostFileBodyOverTlsUsesReadWriteFallback) {
 
   HttpClientConfig cfg;
   cfg.tlsVerifyPeer = false;
-  cfg.decompression.maxExpansionRatio = 10000;
+  cfg.withDecompression(false);  // the echoed body crosses the wire whole
   HttpClient client(cfg);
   auto req = client.makeRequest(http::Method::POST, url("/echo")).file(std::move(file), "application/octet-stream");
   auto resp = Unwrap(client.request(std::move(req)));
@@ -319,7 +319,7 @@ TEST_F(HttpClientTlsE2ETest, PostFileBodyOverTlsWithKeepAliveOff) {
   HttpClientConfig cfg;
   cfg.tlsVerifyPeer = false;
   cfg.keepAlive = false;
-  cfg.decompression.maxExpansionRatio = 10000;
+  cfg.withDecompression(false);  // the echoed body crosses the wire whole
   HttpClient client(cfg);
   auto req = client.makeRequest(http::Method::POST, url("/echo")).file(std::move(file), "application/octet-stream");
   for (int attempt = 0; attempt < 2; ++attempt) {
@@ -356,6 +356,7 @@ TEST_F(HttpClientTlsE2ETest, BodiesOfManyRecordsAreReadWhole) {
       cfg.tlsMinVersion = version;
       cfg.tlsMaxVersion = version;
       cfg.minReadChunkBytes = readChunkBytes;
+      cfg.withDecompression(false);  // a compressed body would fit in one record
       HttpClient client(cfg);
       for (int requestIdx = 0; requestIdx < 2; ++requestIdx) {
         const HttpResponse resp = Unwrap(client.post(url("/echo"), body, "application/test"));
