@@ -165,6 +165,7 @@ Found by the new fuzz tests, and by a review of their fixes.
 - **HTTP client: requests built at the same time with `requestCompression` keep their own body**: the body of the second one could be sent for the first, or the request throw `std::runtime_error`, as did a kept request whose body compressed more than 1000 times. See [Direct compression](guides/compression.md#direct-compression).
 - **HTTP client: a request following a TLS setup failure through a proxy** (a host too long for the SNI) no longer times out.
 - **HTTP client: a response whose `Content-Encoding` is kept (decompression disabled)**, returned by a handler, is no longer compressed again by the server.
+- **macOS: timeouts shorter than `pollInterval` (500 ms by default) are enforced on time**, as on Linux: `keepAliveTimeout`, `headerReadTimeout`, `bodyReadTimeout` and the TLS `handshakeTimeout` were only checked when a poll timed out, or every `pollInterval` under load. See [Settings](operations/performance.md#settings).
 
 ### Performance
 

@@ -133,8 +133,10 @@ None of these gains is proven: measure before changing code.
 - **kTLS for file responses only**: kTLS is [off by default](protocols/tls.md#kernel-tls-ktls) (slower for in-memory bodies, much faster for files), but OpenSSL decides it at the handshake and does not expose what enabling it later needs.
 - **Client reconnection latency**: a bounded DNS cache and TLS session reuse, once resolver, TCP and handshake times are measured apart.
 - **PGO / BOLT**: evaluate against Release + IPO, as an opt-in build recipe.
-- **Windows IOCP backend** instead of WSAPoll: a shift from readiness to completion.
-- **macOS `EVFILT_TIMER`**: `TimerFd::armPeriodic()` is a no-op there (poll timeouts instead).
+- **Windows IOCP backend** instead of WSAPoll, whose cost grows with all the registered sockets, not only the active ones. To measure first on many idle connections, then to choose between:
+  - readiness through `IOCTL_AFD_POLL` (as wepoll, mio and libuv do): mostly limited to `EventLoop`, on every Windows version, but not documented by Microsoft;
+  - readiness through [`ProcessSocketNotifications`](https://learn.microsoft.com/en-us/windows/win32/winsock/winsock-socket-state-notifications): documented, but needs Windows 11 or Server 2022 (build 20348), so WSAPoll stays as a fallback. Its edge-triggered mode does not report a condition that already holds when the socket is registered, unlike epoll and kqueue: use the level-triggered one;
+  - completion (overlapped `WSARecv()` / `WSASend()`): a second I/O path through `ConnectionIo`, the transports, TLS and the tunnels, as in the [`io_uring` study](#linux-io_uring-backend-design-study).
 
 ## Security and robustness
 

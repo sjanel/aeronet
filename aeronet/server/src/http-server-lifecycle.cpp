@@ -228,7 +228,7 @@ SingleHttpServer::SingleHttpServer(SingleHttpServer&& other)
       _portReservation(std::move(other._portReservation)),
 #endif
       _maintenanceTimer(std::move(other._maintenanceTimer)),
-#ifndef AERONET_LINUX
+#ifdef AERONET_WINDOWS
       _lastMaintenanceTp(other._lastMaintenanceTp),
 #endif
       _internalHandle(std::move(other._internalHandle)),
@@ -270,7 +270,7 @@ SingleHttpServer& SingleHttpServer::operator=(SingleHttpServer&& other) {
     _portReservation = std::move(other._portReservation);
 #endif
     _maintenanceTimer = std::move(other._maintenanceTimer);
-#ifndef AERONET_LINUX
+#ifdef AERONET_WINDOWS
     _lastMaintenanceTp = other._lastMaintenanceTp;
 #endif
     _internalHandle = std::move(other._internalHandle);
