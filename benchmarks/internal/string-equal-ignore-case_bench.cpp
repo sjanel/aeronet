@@ -104,7 +104,7 @@ inline bool SseLower16Equal(const char* pLhs, const char* pRhs) {
 
 // SSE prototype: mirrors the shipped CaseInsensitiveEqual exactly -- 16 bytes at a time (overlapping tail),
 // 8-byte SWAR for [8,16), scalar for <8. always_inline for the same reason as CIEqualSwar.
-[[gnu::always_inline]] inline bool CIEqualSse(std::string_view lhs, std::string_view rhs) noexcept {
+AERONET_ALWAYS_INLINE bool CIEqualSse(std::string_view lhs, std::string_view rhs) noexcept {
   const std::size_t len = lhs.size();
   if (len != rhs.size()) {
     return false;
@@ -180,7 +180,7 @@ inline bool Avx2Lower32Equal(const char* pLhs, const char* pRhs) {
 // x86-64), falling back to the SSE path for shorter inputs or non-AVX2 CPUs. The 32-byte step itself stays an
 // out-of-line target("avx2") call (it cannot be inlined into generic code) -- that is the structural cost the
 // benchmark exposes; everything else is inlined like the other candidates for a fair comparison.
-[[gnu::always_inline]] inline bool CIEqualAvx2(std::string_view lhs, std::string_view rhs) noexcept {
+AERONET_ALWAYS_INLINE bool CIEqualAvx2(std::string_view lhs, std::string_view rhs) noexcept {
   static const bool kHasAvx2 = HasAvx2();
   const std::size_t len = lhs.size();
   if (len != rhs.size()) {

@@ -78,13 +78,19 @@ class TunnelManager {
   // HTTP/1.1 client), and writes the bytes buffered for the endpoint.
   CloseStatus handleWritable(ConnectionIt cnxIt);
 
+  // The connection of a tunnel endpoint failed, no read telling it if its input ended before. What it sent until then
+  // is still relayed (RFC 9110 §9.3.6): returns Close if it closes now, its HTTP/1.1 peer then writing these bytes
+  // first (see closeTunnelsOf()), Keep for the upstream of an HTTP/2 tunnel still holding some for its stream.
+  CloseStatus handleFailure(ConnectionIt cnxIt);
+
   // The bytes that 'cnxIt' had to write toward the other end of its tunnels (relayPausedByBacklog) are written: resume
   // the relays that stopped because of them. The HTTP/1.1 peer, or the upstreams of an HTTP/2 client connection, are
   // read again from the next event-loop iteration, and an HTTP/2 tunnel stream gets flow-control credit again.
   void resumeRelaysTowards(ConnectionIt cnxIt);
 
   // Close the other end of the tunnels of a closing connection (its peer endpoint, or the upstreams of its HTTP/2
-  // streams), and forget the resolution of its CONNECT target.
+  // streams), and forget the resolution of its CONNECT target. The peer of an HTTP/1.1 endpoint that ended its input
+  // only closes once it wrote it.
   void closeTunnelsOf(ConnectionIt cnxIt);
 
   // Cancels the pending tunnel of an HTTP/1.1 client connection: the resolution of its target, or its upstream.
@@ -116,7 +122,7 @@ class TunnelManager {
   void expirePendingTunnel(const PendingTunnel& pending);
   // Marks the tunnel of the HTTP/1.1 client connection 'cnxIt' pending (until it is established or refused) or not.
   // Nothing is read from the connection meanwhile: its input is not watched either, which a level-triggered poller
-  // (WSAPoll) would report at each poll. Its hang-up is still reported (see handleReadable()).
+  // (Windows) would report at each poll. Its hang-up is still reported (see handleReadable()).
   void setHttp1TunnelPending(ConnectionIt cnxIt, bool pending);
   // When the connection to the upstream of the HTTP/1.1 CONNECT request of 'cnxIt' (ending at consumedBytes in its
   // input buffer) is in progress, records it and returns true: the request is answered once it completes, the client
@@ -156,11 +162,17 @@ class TunnelManager {
   // Same, moving the data out of sourceBuffer (swapped when possible, to avoid a copy).
   bool forward(ConnectionIt targetIt, RawChars& sourceBuffer);
 
-  // Half-close the write side of a tunnel endpoint, once the bytes buffered for it are written. Returns true if the
-  // endpoint was closed (with its peer).
-  bool shutdownWrite(ConnectionIt peerIt);
+  // Half-close the write side of a tunnel endpoint, once the bytes buffered for it are written. Closes the endpoint
+  // (with its peer) on failure.
+  void shutdownWrite(ConnectionIt peerIt);
 
-  // Reads the input of a tunnel endpoint into its input buffer. A short read ends it only with stopOnShortRead.
+  // Unlinks an endpoint of an HTTP/1.1 tunnel that is over from its peer. It closes once the bytes it still holds are
+  // written, like a connection after its last response: keepAliveTimeout bounds their wait without progress. Returns
+  // Close if it holds none.
+  CloseStatus unlinkEndpoint(ConnectionIt cnxIt);
+
+  // Reads the input of a tunnel endpoint into its input buffer, which is not watched anymore once its end is read. A
+  // short read ends it only with stopOnShortRead.
   CloseStatus readInput(ConnectionIt cnxIt, std::size_t& bytesReadThisEvent, bool& hitEagain, bool stopOnShortRead);
 
 #ifdef AERONET_ENABLE_HTTP2

@@ -208,8 +208,10 @@ void TunnelManager::refuseHttp1Tunnel(NativeHandle clientFd, std::size_t consume
 }
 
 CloseStatus TunnelManager::relayInput(ConnectionIt cnxIt, bool stopOnShortRead) {
-  const auto selfFd = cnxIt->fd();
   ConnectionState& state = _ctx.connections.connectionState(cnxIt);
+  if (state.eofReceived) {
+    return CloseStatus::Keep;  // its end is relayed already: an input deferred before it
+  }
   const auto peerIt = _ctx.connections.iterator(state.peerFd);
   const bool peerValid = IsValid(_ctx.connections, peerIt);
   std::size_t bytesReadThisEvent = 0;
@@ -240,18 +242,27 @@ CloseStatus TunnelManager::relayInput(ConnectionIt cnxIt, bool stopOnShortRead) 
         return CloseStatus::Close;
       }
       if (!forward(peerIt, state.inBuffer)) [[unlikely]] {
-        // Fatal transport error while forwarding to peer: close both sides.
-        return CloseStatus::Close;
+        // Fatal transport error while forwarding to peer: it closes, and this side with it (see closeTunnelsOf()).
+        _ctx.io.closeConnection(peerIt);
+        return CloseStatus::Keep;
       }
     }
 
     if (state.eofReceived) {
-      if (peerValid && shutdownWrite(peerIt)) {
-        return CloseStatus::Keep;  // peer closed and cleaned up
+      if (!peerValid) [[unlikely]] {
+        return CloseStatus::Close;
       }
-      // Stop reading from this side: wait for the peer to close or drain.
-      return _ctx.eventLoop.mod(EventLoop::EventFd{selfFd, EventOut | EventRdHup | EventEt}) ? CloseStatus::Keep
-                                                                                             : CloseStatus::Close;
+      if (!_ctx.connections.connectionState(peerIt).eofReceived) {
+        // This side is not read anymore, and still written to until the peer ends too.
+        shutdownWrite(peerIt);
+        return CloseStatus::Keep;
+      }
+      // Both sides ended: each one closes once its last bytes are written.
+      const NativeHandle fd = cnxIt->fd();
+      if (unlinkEndpoint(peerIt) == CloseStatus::Close) {
+        _ctx.io.closeConnection(peerIt);
+      }
+      return unlinkEndpoint(_ctx.connections.iterator(fd));  // the iterators may be invalid (Windows)
     }
   } while (!hitEagain);
   return CloseStatus::Keep;
@@ -415,7 +426,7 @@ CloseStatus TunnelManager::handleWritable(ConnectionIt cnxIt) {
   // Write the tunneled bytes buffered for this endpoint, then its half-close if it waits for them. The relays that
   // these bytes stopped resume once the HTTP/1 output is written too (see ConnectionIo::resumeInputIfOutputDrained()).
   if ((!state.tunnelOrFileBuffer.empty() || state.shutdownWritePending) && !state.tunnelTransportWrite(fd)) {
-    return CloseStatus::Close;
+    return handleFailure(cnxIt);
   }
 #ifdef AERONET_ENABLE_HTTP2
   // The upstream of an HTTP/2 tunnel ended by both sides wrote the last bytes of its client (see closeUpstream()).
@@ -427,7 +438,7 @@ CloseStatus TunnelManager::handleWritable(ConnectionIt cnxIt) {
 
   if (connected) {
     // Registered for its writable event to learn the completion of its connection (see registerUpstream()), it is
-    // from now on only while bytes wait for it, like the other connections: a level-triggered poller (WSAPoll) would
+    // from now on only while bytes wait for it, like the other connections: a level-triggered poller (Windows) would
     // report it writable at each poll, and kqueue each time its send buffer drains.
     const bool updated =
         state.waitingWritable ||
@@ -440,6 +451,61 @@ CloseStatus TunnelManager::handleWritable(ConnectionIt cnxIt) {
     // this iteration: no event reports them again.
     _ctx.io.deferInput(fd, state);
   }
+  return CloseStatus::Keep;
+}
+
+CloseStatus TunnelManager::handleFailure([[maybe_unused]] ConnectionIt cnxIt) {
+#ifdef AERONET_ENABLE_HTTP2
+  ConnectionState& state = _ctx.connections.connectionState(cnxIt);
+  if (state.peerStreamId != 0 && state.eofReceived) {
+    // The client connection releases the upstreams of its tunnels when it closes (see closeTunnelsOf()).
+    const auto peerIt = _ctx.connections.iterator(state.peerFd);
+    assert(IsValid(_ctx.connections, peerIt));
+    auto* pH2Handler =
+        static_cast<http2::Http2ProtocolHandler*>(_ctx.connections.connectionState(peerIt).protocolHandler.get());
+    const http2::Http2Stream* pStream = pH2Handler->connection().getStream(state.peerStreamId);
+    if (pStream != nullptr && pStream->canSend()) {
+      // The stream still waits for the last bytes of the target, or for the end of its side (see relayToStream()). A
+      // level-triggered poller (Windows) would report the failure at each poll meanwhile.
+      state.failedAfterEnd = true;
+      _ctx.eventLoop.del(cnxIt->fd());
+      _ctx.io.forgetWritableInterest(state);
+      state.tunnelOrFileBuffer.clear();
+      state.shutdownWritePending = false;
+      if (state.relayPausedByBacklog) {
+        resumeRelaysTowards(cnxIt);  // the next bytes of the client are dropped
+      }
+      return CloseStatus::Keep;
+    }
+  }
+#endif
+  return CloseStatus::Close;
+}
+
+CloseStatus TunnelManager::unlinkEndpoint(ConnectionIt cnxIt) {
+  ConnectionState& state = _ctx.connections.connectionState(cnxIt);
+  // The other side is not read while the HTTP/1 output of this one waits (see relayInput()), and it ended since.
+  assert(!state.hasPendingOutputOrFile());
+  state.peerFd = kInvalidHandle;
+  state.shutdownWritePending = false;
+  state.relayPausedByBacklog = false;
+  state.inBuffer.clear();
+  state.requestDrainAndClose();
+  if (!state.tunnelOrFileBuffer.empty()) {
+    (void)state.queueOutput(HttpMessageData(std::exchange(state.tunnelOrFileBuffer, {})));
+    // Its input is not read meanwhile, and a level-triggered poller (Windows) would report it at each poll: watched
+    // again once this output is written, for a lingering close.
+    assert(state.waitingWritable);
+    if (!_ctx.eventLoop.mod(EventLoop::EventFd{cnxIt->fd(), EventOut | EventEt})) [[unlikely]] {
+      state.clearBuffers();
+    }
+  }
+  if (state.canCloseConnectionForDrain()) {
+    return CloseStatus::Close;
+  }
+  // A tunnel has no keep-alive deadline: its idle time only counts from now.
+  state.lastActivity = std::max(state.lastActivity, _ctx.connections.now);
+  _ctx.maintenance.refreshKeepAliveDeadline(cnxIt);
   return CloseStatus::Keep;
 }
 
@@ -592,12 +658,18 @@ void TunnelManager::closeTunnelsOf(ConnectionIt cnxIt) {
         }
       } else
 #endif
-          if (peerState.peerFd == fd) [[likely]] {
-        _ctx.maintenance.forgetConnectionMaintenance(peerState);
-        _ctx.io.releaseConnection(peerIt);
-      } else {
+          if (peerState.peerFd != fd) [[unlikely]] {
         log::error("Tunnel peer mismatch while closing fd # {} (peerFd={}, peer.peerFd={})", fd, state.peerFd,
                    peerState.peerFd);
+      } else if (state.eofReceived && state.inBuffer.empty()) {
+        // This endpoint ended its side, then failed: what it sent before is still written to its peer (RFC 9110
+        // §9.3.6).
+        if (unlinkEndpoint(peerIt) == CloseStatus::Close) {
+          _ctx.io.closeConnection(peerIt);
+        }
+      } else {
+        _ctx.maintenance.forgetConnectionMaintenance(peerState);
+        _ctx.io.releaseConnection(peerIt);
       }
     }
   }
@@ -712,19 +784,20 @@ bool TunnelManager::forward(ConnectionIt targetIt, RawChars& sourceBuffer) {
   return sourceBuffer.empty() || bufferRemainder();
 }
 
-bool TunnelManager::shutdownWrite(ConnectionIt peerIt) {
+void TunnelManager::shutdownWrite(ConnectionIt peerIt) {
   ConnectionState& peer = _ctx.connections.connectionState(peerIt);
   peer.shutdownWritePending = true;
   // A peer still connecting half-closes once connected (see handleWritable()).
   if (peer.tunnelOrFileBuffer.empty() && !peer.connectPending) {
     if (!ShutdownWrite(peerIt->fd())) {
       log::warn("Failed to shutdown write for peer fd # {}", peerIt->fd());
-      _ctx.io.closeConnection(peerIt);
-      return true;  // peerIt and its peer are now recycled — do not touch state
+      if (handleFailure(peerIt) == CloseStatus::Close) {
+        _ctx.io.closeConnection(peerIt);  // possibly with its peer: their states must not be used anymore
+      }
+      return;
     }
     peer.shutdownWritePending = false;
   }
-  return false;
 }
 
 CloseStatus TunnelManager::readInput(ConnectionIt cnxIt, std::size_t& bytesReadThisEvent, bool& hitEagain,
@@ -740,6 +813,9 @@ CloseStatus TunnelManager::readInput(ConnectionIt cnxIt, std::size_t& bytesReadT
     }
     if (bytesRead == 0 && want == TransportHint::None) {
       state.eofReceived = true;
+      if (!_ctx.io.updateReadInterest(cnxIt)) [[unlikely]] {
+        return CloseStatus::Close;
+      }
       break;
     }
     if (want != TransportHint::None) {
@@ -933,11 +1009,14 @@ CloseStatus TunnelManager::relayToStream(ConnectionIt cnxIt, bool stopOnShortRea
       }
       // The target ended its side, its bytes all relayed: so does the stream (RFC 9113 §8.5: END_STREAM is the TCP
       // FIN). Its client may still send, the upstream staying open until the client ends its side too. The tunnel ended
-      // then once the upstream wrote the last bytes of its client, and the end of its input (see handleWritable()).
+      // then once the upstream wrote the last bytes of its client, and the end of its input (see handleWritable()). An
+      // upstream that failed meanwhile now resets the stream.
+      const bool failed = state.failedAfterEnd;
       const bool tunnelEnded = pH2Handler->endTunnelStream(streamId);
       _ctx.io.flushOutbound(peerIt);
-      return tunnelEnded && state.tunnelOrFileBuffer.empty() && !state.shutdownWritePending ? CloseStatus::Close
-                                                                                            : CloseStatus::Keep;
+      return failed || (tunnelEnded && state.tunnelOrFileBuffer.empty() && !state.shutdownWritePending)
+                 ? CloseStatus::Close
+                 : CloseStatus::Keep;
     }
 
     // Looked up at each round, rather than kept across the writes of the previous one. Its client is not read
@@ -978,8 +1057,13 @@ bool TunnelManager::writeToUpstream(NativeHandle upstreamFd, std::span<const std
   // The handler forgets the upstream of a stream when it closes (closeTunnelsOf() and drainTunnelUpstreamFds()).
   assert(IsValid(_ctx.connections, upIt));
   ConnectionState& upState = _ctx.connections.connectionState(upIt);
+  if (upState.failedAfterEnd) {
+    return true;  // dropped, the stream being reset once the last bytes of the target are relayed
+  }
   if (!forward(upIt, std::string_view(reinterpret_cast<const char*>(data.data()), data.size()))) [[unlikely]] {
-    _ctx.io.closeConnection(upIt);
+    if (handleFailure(upIt) == CloseStatus::Close) {
+      _ctx.io.closeConnection(upIt);
+    }
   } else if (!upState.tunnelOrFileBuffer.empty()) {
     // The client stream gets no more flow-control credit until these bytes are written (see resumeRelaysTowards()).
     upState.relayPausedByBacklog = true;
@@ -990,7 +1074,7 @@ bool TunnelManager::writeToUpstream(NativeHandle upstreamFd, std::span<const std
 
 void TunnelManager::shutdownUpstreamWrite(NativeHandle upstreamFd) {
   auto upIt = _ctx.connections.iterator(upstreamFd);
-  if (IsValid(_ctx.connections, upIt)) {
+  if (IsValid(_ctx.connections, upIt) && !_ctx.connections.connectionState(upIt).failedAfterEnd) {
     shutdownWrite(upIt);
   }
 }

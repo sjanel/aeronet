@@ -4,5 +4,5 @@
   "description": "Minimal overlay for Amadeus AMC dependency (headers + interface target)",
   "homepage": "https://github.com/AmadeusITGroup/amc",
   "license": "MIT",
-  "supports": "linux"
+  "supports": "linux | osx | windows"
 }

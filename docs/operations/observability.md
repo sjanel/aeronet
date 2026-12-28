@@ -98,7 +98,7 @@ HttpServerConfig config;
 config.withTelemetryConfig(std::move(telemetry));
 ```
 
-The OTLP exporter sends over HTTP. Each `SingleHttpServer` owns an independent telemetry context; aeronet does not install a process global provider. `TelemetryConfig::endpoint()` is used as the trace endpoint, and aeronet derives `/v1/metrics` for the metric exporter. Export intervals, timeouts, trace sampling, exporter HTTP headers, and histogram buckets are all instance-specific. With an `exportInterval` of `std::chrono::milliseconds::max()`, the metrics are not exported periodically, but at the destruction of the context.
+The OTLP exporter sends over HTTP. Each `SingleHttpServer` owns an independent telemetry context; aeronet does not install a process global provider. `TelemetryConfig::endpoint()` is used as the trace endpoint, and aeronet derives `/v1/metrics` for the metric exporter. Export intervals, timeouts, trace sampling, exporter HTTP headers, and histogram buckets are all instance-specific. The metrics are exported every `exportInterval`, and a last time at the destruction of the context: only then with an `exportInterval` of `std::chrono::milliseconds::max()`.
 
 `withSampleRate(rate)` records that proportion of the spans, decided at random for each span before it is created: an unsampled request costs nothing, as with tracing disabled. aeronet does not read an incoming trace context (`traceparent`): each span starts a trace of its own, so that this draw samples like the trace id ratio sampler of the SDK.
 

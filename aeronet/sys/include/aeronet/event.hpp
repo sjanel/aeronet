@@ -9,7 +9,7 @@ using EventBmp = uint32_t;
 // Platform-abstract event flags.
 // On Linux, implementations verify these match the corresponding EPOLL* values.
 // On macOS, the kqueue backend maps to/from native kevent flags internally.
-// On Windows, the WSAPoll backend maps to/from poll-based semantics internally.
+// On Windows, the AFD backend maps to/from the events of the driver internally, and ignores EventEt (level-triggered).
 inline constexpr EventBmp EventIn = 0x001U;
 inline constexpr EventBmp EventOut = 0x004U;
 inline constexpr EventBmp EventErr = 0x008U;

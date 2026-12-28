@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <memory>
 #include <span>
@@ -469,6 +470,26 @@ TEST_F(HttpConnectDefaultConfig, UpstreamNotReadingStopsReadingTheClient) {
 
   // Once the upstream reads, the relay resumes until every byte reached it.
   EXPECT_EQ(test::ReceiveAndDiscard(upstreamFd, written, 30s), written);
+}
+
+// The connection to the target failing when it takes bytes again closes the tunnel: the ones buffered for it are lost.
+TEST_F(HttpConnectDefaultConfig, FailureToWriteTheBufferedBytesClosesTheTunnel) {
+  test::QueueResetGuard writeActionsGuard(test::g_write_actions);
+  test::LoopbackPeer upstream(kTestEndBufferSize);
+  AllowConnectHost(ts, "127.0.0.1");
+  ts.postConfigUpdate([](HttpServerConfig& cfg) { cfg.maxOutboundBufferBytes = 256UL << 10U; });
+
+  test::sendAll(fd, "CONNECT 127.0.0.1:" + std::to_string(upstream.port()) + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+  ASSERT_TRUE(RecvConnectResponseHead(fd, 5000ms).starts_with("HTTP/1.1 200"));
+  const int serverFd = test::g_last_connect_fd.load(std::memory_order_acquire);
+  const NativeHandle upstreamFd = upstream.accept();
+  ASSERT_TRUE(SetNonBlocking(fd));
+  const std::size_t written = test::WriteUntilStalled(fd, kTunnelFloodBytes);
+
+  test::SetWriteActions(serverFd, {{-1, EPIPE}});
+  EXPECT_LT(test::ReceiveAndDiscard(upstreamFd, written, 30s), written);
+  ASSERT_NE(test::PollSocket(fd, EventIn, 5s), 0U);
+  EXPECT_TRUE(test::WaitForPeerClose(fd, 2s));
 }
 
 // A relay reads at most maxOutboundBufferBytes before forwarding them. Below the read budget of an event, it reads
@@ -945,6 +966,51 @@ TEST_F(HttpConnectDefaultConfig, FailureToStopWatchingTheConnectedTargetClosesTh
   test::g_epoll_ctl_actions.push({-1, ENOMEM});
   (void)target.release(5s);
   EXPECT_TRUE(test::WaitForPeerClose(fd, 2s));
+}
+
+// The endpoint of an established tunnel is not watched for its input anymore once it ended. A failure to change its
+// interests closes the tunnel.
+TEST_F(HttpConnectDefaultConfig, FailureToStopWatchingTheEndedClientClosesTheTunnel) {
+  test::EventLoopHookGuard hookGuard;
+  test::QueueResetGuard epollCtlGuard(test::g_epoll_ctl_actions);
+  test::LoopbackPeer target;
+  AllowConnectHost(ts, "127.0.0.1");
+  test::sendAll(fd, "CONNECT 127.0.0.1:" + std::to_string(target.port()) + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+  ASSERT_TRUE(RecvConnectResponseHead(fd, 5000ms).starts_with("HTTP/1.1 200"));
+  (void)target.accept();
+  ts.waitForReceivedInput();  // the changes of interests of the establishment are done
+  test::g_epoll_ctl_actions.push({-1, ENOMEM});
+  ASSERT_TRUE(ShutdownWrite(fd));
+  EXPECT_TRUE(test::WaitForPeerClose(fd, 2s));
+}
+
+// The last bytes of a target wait for a slow client, whose connection is then only watched for its writability. A
+// failure to change its interests closes it without them, instead of leaving it open until its timeout.
+TEST_F(HttpConnectDefaultConfig, FailureToWatchTheClientOfTheLastBytesClosesIt) {
+  test::EventLoopHookGuard hookGuard;
+  test::LoopbackPeer target;
+  AllowConnectHost(ts, "127.0.0.1");
+  // More than what the socket buffers take (up to 4 MiB for a send buffer), and less than what the server holds.
+  const std::string lastBytes(8UL << 20U, 'l');
+  ts.postConfigUpdate([&lastBytes](HttpServerConfig& cfg) {
+    cfg.maxOutboundBufferBytes = static_cast<uint32_t>(2 * lastBytes.size());
+  });
+  test::ClientConnection slowClient(ts.port(), 500ms, 64 * 1024);
+  test::sendAll(slowClient.fd(),
+                "CONNECT 127.0.0.1:" + std::to_string(target.port()) + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+  ASSERT_TRUE(RecvConnectResponseHead(slowClient.fd(), 5000ms).starts_with("HTTP/1.1 200"));
+  const NativeHandle targetFd = target.accept();
+  test::sendAll(targetFd, lastBytes, 5s);
+  // Each iteration of the event loop reads up to maxPerEventReadBytes of them: twice the ones that they need.
+  for (std::size_t nbRead = 0; nbRead < lastBytes.size(); nbRead += HttpServerConfig{}.maxPerEventReadBytes) {
+    ts.waitForReceivedInput();
+  }
+
+  test::FailAllEpollCtlMod(ENOMEM);
+  ASSERT_TRUE(ShutdownWrite(targetFd));
+  const test::ReceivedUntilEnd received = test::RecvUntilEnd(slowClient.fd(), 5s);
+  EXPECT_NE(received.end, test::ReceivedUntilEnd::End::TimedOut);
+  EXPECT_LT(received.data.size(), lastBytes.size());
 }
 
 // A CONNECT request refused while the responses before it wait for a client that stopped reading them: keepAliveTimeout

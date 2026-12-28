@@ -100,6 +100,31 @@ The event loop still waits for the disk:
 
 Tests: [http-errors_test.cpp](../../tests/http-errors_test.cpp) (`HttpFileLoad.*`, `HttpStaticFileLoad.*`, `HttpFileSend.LargeFileIsSentInSeveralFlushes`), [file-loader_test.cpp](../../aeronet/sys/test/file-loader_test.cpp), [file_test.cpp](../../aeronet/sys/test/file_test.cpp) (`IsLoaded*`, `ReadLoadedAt*`, `Load*`, `TryOpen*`), and for HTTP/2 [http2-core_test.cpp](../../tests/http2-core_test.cpp) (`Http2FileLoad.*`) and [http2-protocol-handler-flow-control_test.cpp](../../aeronet/server/test/http2-protocol-handler-flow-control_test.cpp) (`FilesLoadedTogetherKeepTheOutputBounded`, `Http2ProtocolHandlerFileLoad.*`). Read-ahead and timeouts: [connection-loopback_test.cpp](../../aeronet/server/test/connection-loopback_test.cpp) (`FileSendLoopbackTest.*`).
 
+## Many idle connections on Windows
+
+The cost of an event loop depends on the connections that are active, not on the idle ones, as with epoll and kqueue. Each socket has its own poll request in the kernel (`IOCTL_AFD_POLL`), completed in an I/O completion port. `WSAPoll()`, used before, scans all the sockets at each call.
+
+Requests per second of one event loop, small keep-alive requests over loopback, clients on the same machine (Windows 10, 8 logical cores):
+
+| Idle connections | Active connections | `WSAPoll()` | Completion port |
+| ---------------- | ------------------ | ----------- | --------------- |
+| 0 | 1 | 35,600 | 34,900 |
+| 0 | 8 | 73,200 | 67,400 |
+| 0 | 32 | 87,600 | 79,200 |
+| 0 | 100 | 85,500 | 86,500 |
+| 100 | 8 | 51,900 | 66,800 |
+| 1000 | 1 | 1,900 | 35,200 |
+| 1000 | 100 | 49,000 | 83,600 |
+| 5000 | 8 | 820 | 66,100 |
+
+A few connections that are all active are served up to 10% slower: a socket that is not ready costs a request to the kernel and its completion. The sockets that were just active are first polled together, by a single request, which avoids most of them under load.
+
+Microsoft does not document this request, but the event loops of libuv (Node.js), mio (Rust) and wepoll (ZeroMQ) rely on it. It needs no configuration, and there is no fallback to `WSAPoll()`.
+
+Urgent data (`MSG_OOB`) is ignored. `WSAPoll()` reported it as input that no read consumed, so that a single byte kept the event loop busy.
+
+Tests: [event-loop-interest_test.cpp](../../aeronet/sys/test/event-loop-interest_test.cpp) (`ReportsTheReadyDescriptorsAmongMany`, `UnreadInputOfSeveralDescriptorsIsReportedAgain`, `UrgentDataIsNotReported`). Benchmark: [event-loop-idle-connections_bench.cpp](../../benchmarks/internal/event-loop-idle-connections_bench.cpp).
+
 ## Writing fast handlers
 
 - Build responses with `req.makeResponse()`, and fill them in order: status, headers, body, trailers (see [Responses](../guides/responses.md)).

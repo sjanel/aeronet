@@ -1808,10 +1808,6 @@ TEST(HttpRouting, DeferWorkCombinedWithBody) {
   EXPECT_TRUE(response.contains("body_size=12")) << response;
 }
 
-// On Windows the WSAPoll-based event loop + socket-pair EventFd does not reliably
-// resume all coroutines when multiple deferWork callbacks fire concurrently.  Unresumed
-// coroutines leave the event loop stuck, which cascades into subsequent tests.
-#ifndef AERONET_WINDOWS
 // Test deferWork(): event loop can process other requests while waiting
 TEST(HttpRouting, DeferWorkEventLoopContinues) {
   std::atomic<int> concurrentRequests{0};
@@ -1859,7 +1855,6 @@ TEST(HttpRouting, DeferWorkEventLoopContinues) {
   EXPECT_GT(maxConcurrent.load(), 1) << "Event loop should handle multiple concurrent requests while waiting for "
                                         "deferWork";
 }
-#endif
 
 // Test deferWork(): work returning bool
 TEST(HttpRouting, DeferWorkReturnsBool) {

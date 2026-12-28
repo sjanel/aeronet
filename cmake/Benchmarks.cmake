@@ -303,6 +303,10 @@ if(AERONET_ENABLE_OPENSSL)
   target_link_libraries(transport-dispatch_bench PRIVATE aeronet_tls)
 endif()
 
+AeronetAddProjectBenchmark(event-loop-idle-connections_bench ${AERONET_BENCH_ROOT}/internal/event-loop-idle-connections_bench.cpp
+                           LIBRARIES aeronet_sys
+                           FOLDER "benchmarks/internal")
+
 # Writes on a Unix socket pair.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   AeronetAddProjectBenchmark(transport-write_bench ${AERONET_BENCH_ROOT}/internal/transport-write_bench.cpp

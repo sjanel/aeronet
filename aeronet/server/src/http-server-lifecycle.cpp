@@ -448,7 +448,7 @@ void SingleHttpServer::runUntilStarted(const std::function<bool()>& predicate) {
 
   // A predicate can become true after eventLoop() returns, bypassing the teardown normally performed inside it.
   // Close all network resources before leaving runUntil() on every platform. This must remain on the event-loop
-  // thread because Windows WSAPoll registrations cannot be mutated safely by the controller thread.
+  // thread because the event loop of Windows cannot be modified safely by the controller thread.
   if (_ctx.lifecycle.isActive()) {
     closeListenerAndConnections();
   }
@@ -543,8 +543,7 @@ void SingleHttpServer::stop() noexcept {
   if (prevState == internal::Lifecycle::State::Running || prevState == internal::Lifecycle::State::Draining) {
     // Wake the event loop immediately so it notices the Stopping state: the event-loop thread then closes the listener
     // and the connections and resets the lifecycle itself. None of them may be touched from here while it may still run
-    // (it polls the listen socket, and a reset lifecycle would allow a restart while it is still running; on Windows,
-    // closing the listen socket while WSAPoll holds it can even hang).
+    // (it polls the listen socket, and a reset lifecycle would allow a restart while it is still running).
     _ctx.lifecycle.wakeupFd.send();
 
     // Joins the event-loop thread if start() was used (non-blocking API). Otherwise (run() / runUntil() from another
@@ -554,7 +553,7 @@ void SingleHttpServer::stop() noexcept {
     // Idle - still ensure the listener is closed.
     // When Stopping, another stop() call (or the event-loop thread) is already
     // handling shutdown.  Calling closeListener() here would race with
-    // the event-loop thread's WSAPoll on Windows.
+    // the event-loop thread.
     // The event loop may also have stopped by itself (drain completed, stop() from a handler): join its thread if
     // start() was used.
     _internalHandle.stop();

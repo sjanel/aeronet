@@ -54,8 +54,12 @@ namespace {
 constexpr std::size_t kMaxGatheredBuffers = ZeroCopyState::kMaxBuffers;
 
 // The events of a connection watched besides its writability: not its input while the tunnel of its HTTP/1.1 CONNECT
-// request is pending, nothing being read until it is established (see TunnelManager::setHttp1TunnelPending()).
+// request is pending, nothing being read until it is established (see TunnelManager::setHttp1TunnelPending()), nor the
+// end of its input once read, which a level-triggered poller (Windows) would report at each poll.
 constexpr EventBmp ReadInterest(const ConnectionState& state) noexcept {
+  if (state.eofReceived) {
+    return EventEt;
+  }
   return (state.tunnelPending ? 0U : EventIn) | EventRdHup | EventEt;
 }
 
@@ -786,7 +790,7 @@ void ConnectionIo::closeFailedConnection(NativeHandle fd) {
     cnxIt = ctx.connections.iterator(fd);  // the entries of the connection storage may have moved (Windows)
   }
   if (state.isTunneling()) {
-    // Some tunneled bytes may be lost: both ends close at once.
+    // Some tunneled bytes may be lost: this end closes at once, and its peer with it (see closeTunnelsOf()).
     closeConnectionNow(cnxIt);
   } else {
     state.requestDrainAndClose();

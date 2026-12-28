@@ -19,6 +19,10 @@
 set(_aeronet_tidy_header_excludes
     aeronet/tech/include/aeronet/internal/city_impl.hpp # fragment of city.hpp
 )
+# Headers of the sources that are only compiled on Windows: they need its SDK.
+if(NOT WIN32)
+  list(APPEND _aeronet_tidy_header_excludes aeronet/sys/src/afd-poller.hpp)
+endif()
 
 file(GLOB_RECURSE _aeronet_tidy_headers CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/aeronet/*.hpp")
 file(GLOB _aeronet_tidy_include_dirs LIST_DIRECTORIES true

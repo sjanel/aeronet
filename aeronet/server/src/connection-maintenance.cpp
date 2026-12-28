@@ -471,10 +471,8 @@ void ConnectionMaintenance::sweepConnection(ConnectionIt cnxIt, std::chrono::ste
   ConnectionState& state = connections.connectionState(cnxIt);
 
   // Retry pending outbound flushes (buffered output, file sends, and the output queued behind them) to handle
-  // potential missed EPOLLOUT edges.
-  // On Windows, WSAPoll can fail to report writability on loopback sockets, leaving
-  // buffered response data (including HTTP/2 DATA frames) stuck in the connection indefinitely.
-  // Periodic retry here ensures forward progress regardless of missed poll events.
+  // potential missed EPOLLOUT edges: buffered response data (including HTTP/2 DATA frames) would otherwise stay stuck
+  // in the connection indefinitely.
   if ((state.isSendingFile() || state.hasPendingOutput()) && state.waitingWritable &&
       nbFlushRetries < kMaxFlushRetriesPerSweep) {
     ctx.io.flushOutbound(cnxIt);

@@ -8,7 +8,7 @@ This document centralizes how to build, install, and consume **aeronet**.
 
 | Component | Minimum / Tested | Notes |
 | --------- | ---------------- | ----- |
-| OS | Linux (x86_64, aarch64), macOS (arm64, x86_64), Windows (x64) | Linux is primary (epoll); macOS uses kqueue; Windows uses WSAPoll |
+| OS | Linux (x86_64, aarch64), macOS (arm64, x86_64), Windows (x64) | Linux is primary (epoll); macOS uses kqueue; Windows uses AFD polling and an I/O completion port |
 | Architecture | 64-bit only (`sizeof(void*) == sizeof(std::size_t) == 8`) | 32-bit targets (i386, armv7, 32-bit MIPS or RISC-V, wasm32...) are rejected, see [64-bit targets only](#64-bit-targets-only) |
 | CMake | 3.28+ | Enforced at configure time; see [Glaze with CMake older than 3.31](#glaze-with-cmake-older-than-331) |
 | C++ | C++23 | `CMAKE_CXX_STANDARD 23` required |
@@ -330,4 +330,4 @@ echo "set(VCPKG_LIBRARY_LINKAGE dynamic)" >> x64-linux-dynamic.cmake
 vcpkg install aeronet --overlay-ports=./ports --triplet x64-linux-dynamic
 ```
 
-The port maps `VCPKG_LIBRARY_LINKAGE=dynamic` to `-D AERONET_BUILD_SHARED=ON` automatically.
+The port maps `VCPKG_LIBRARY_LINKAGE=dynamic` to `-D AERONET_BUILD_SHARED=ON` automatically, except on Windows, where it always builds static libraries.

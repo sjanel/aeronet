@@ -184,7 +184,7 @@ ConnectResult StartConnectTCP(const addrinfo*& pAddress, AddressSpace minAddress
       case error::kAlready:
         // EALREADY: a previous non-blocking connect is already in progress on this socket
         connectResult.status = ConnectResult::Status::Pending;
-        return connectResult;  // completion signalled via poll/epoll/WSAPoll
+        return connectResult;  // completion signalled by the event loop or poll()
       case error::kInterrupted:
         // Interrupted system call; treat as transient and try next address
         break;

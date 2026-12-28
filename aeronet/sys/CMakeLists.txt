@@ -6,6 +6,11 @@ if(NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     list(REMOVE_ITEM AERONET_SYS_SRC_LIST src/zerocopy.cpp)
 endif()
 
+# The backend of EventLoop on Windows
+if(NOT WIN32)
+    list(REMOVE_ITEM AERONET_SYS_SRC_LIST src/afd-poller.cpp)
+endif()
+
 AeronetAddProjectLibrary(aeronet_sys
     ${AERONET_SYS_SRC_LIST}
 )

@@ -1782,8 +1782,8 @@ TEST(ConnectionManagerErrors, SweepRetriesPendingOutboundData) {
 // The sweep can retry the output of a handler that outlived keepAliveTimeout in the iteration of that handler, after
 // its idle window restarted from the end of the handler (see SingleHttpServer::restartKeepAliveIdleWindows()): its
 // write must not take the connection back to the start of the iteration, or the next sweep closes it right after its
-// response. Seen on Windows, whose WSAPoll can miss the writability of a loopback socket, and whose maintenance runs in
-// any iteration (no timer event).
+// response. Seen on Windows, whose maintenance runs in any iteration (no timer event), when its event loop missed the
+// writability of a socket.
 TEST(ConnectionManagerErrors, SweepRetryAfterASlowHandlerKeepsTheConnection) {
   test::QueueResetGuard<decltype(test::g_writev_actions)> guardWritev(test::g_writev_actions);
 

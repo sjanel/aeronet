@@ -321,7 +321,7 @@ for (int iteration = 0; iteration < 100; ++iteration) {
 }
 ```
 
-`eventLoopHandle()` is `kInvalidHandle` on Windows, whose `WSAPoll` has no such descriptor (`OuterEventLoopWatchesTheClient`).
+`eventLoopHandle()` is `kInvalidHandle` on Windows, where an event loop has no such descriptor (`OuterEventLoopWatchesTheClient`).
 
 ## Idle connections
 

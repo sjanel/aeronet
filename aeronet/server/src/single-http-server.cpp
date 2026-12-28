@@ -58,6 +58,15 @@ namespace {
 // Whether the accepted sockets get TCP_NODELAY (see TcpNoDelayMode).
 bool TcpNoDelayActive(const HttpServerConfig& config) { return config.tcpNoDelay != TcpNoDelayMode::Disabled; }
 
+// Tells whether the connection of a socket reported with 'events' failed: reset by its peer, for instance.
+bool IsConnectionFailed([[maybe_unused]] NativeHandle fd, [[maybe_unused]] EventBmp events) noexcept {
+#ifdef AERONET_WINDOWS
+  return (events & EventErr) != 0;  // not told by SO_ERROR
+#else
+  return GetSocketError(fd) != 0;  // kqueue only reports a hang-up
+#endif
+}
+
 }  // namespace
 
 // ============================================================================
@@ -190,6 +199,14 @@ AERONET_ALWAYS_INLINE void SingleHttpServer::handleConnectionEvent(EventLoop::Ev
   }
 #endif
   bool readTrigger = readEvents != 0;
+  // No read tells that the connection of a tunnel endpoint failed after the end of its input: a level-triggered poller
+  // (Windows) would report it at each poll.
+  if (readTrigger && eventState.eofReceived && eventState.isTunneling() && IsConnectionFailed(fd, readEvents)) {
+    if (_ctx.tunnels->handleFailure(cnxIt) == CloseStatus::Close) {
+      _ctx.io.closeConnection(cnxIt);
+    }
+    return;
+  }
   if ((bmp & EventOut) != 0) {
 #ifdef AERONET_ENABLE_OPENSSL
     // A TLS handshake waiting for the socket to be writable (its flight did not fit in the socket send buffer)
@@ -356,11 +373,8 @@ void SingleHttpServer::closeListener() noexcept {
     // so removing the fd from the event loop while the poll thread is blocked is fine.
     _ctx.eventLoop.del(_listenSocket.fd());
 #endif
-    // On Windows, EventLoop::del() mutates the user-space WSAPoll array.
-    // Calling it from a different thread while WSAPoll() is blocked is a data race.
-    // Just close the socket; the next WSAPoll() iteration will report POLLNVAL for
-    // the stale entry, which the event loop handles gracefully (fd won't match
-    // listen/wakeup/timer and the connection lookup returns not-found — logged and skipped).
+    // On Windows, EventLoop::del() modifies user-space structures: calling it from a different thread while the event
+    // loop polls would be a data race. Just close the socket: the event loop drops it by itself.
     _listenSocket.close();
     // Trigger wakeup to break any blocking poll quickly.
     _ctx.lifecycle.wakeupFd.send();
