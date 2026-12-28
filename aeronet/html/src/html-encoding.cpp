@@ -15,7 +15,6 @@
 
 #include "aeronet/header-value-parameters.hpp"
 #include "aeronet/raw-chars.hpp"
-#include "aeronet/string-equal-ignore-case.hpp"
 #include "aeronet/utf8-scalar.hpp"
 #include "lexbor-utils.hpp"
 
@@ -34,13 +33,7 @@ constexpr std::size_t kDecodeBufferSize = kDecodeInputChunkSize + 8;
 
 std::string_view CharsetParameter(std::string_view contentType) noexcept {
   http::HeaderParametersIterator parameters(contentType);
-  while (parameters.hasNext()) {
-    const http::HeaderParameter parameter = parameters.next();
-    if (CaseInsensitiveEqual(parameter.name, "charset")) {
-      return parameter.value;
-    }
-  }
-  return {};
+  return http::FindHeaderParameter(parameters, "charset").value;
 }
 
 // The encoding declared by a <meta> element at the start of 'html' (the prescan of the HTML standard), or nullptr.

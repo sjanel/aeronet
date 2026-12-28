@@ -3,6 +3,7 @@
 #include <cassert>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <string_view>
 
@@ -54,14 +55,30 @@ inline char* CopyCRLFDateHeader(const char* cachedHeader, char* pData) noexcept 
   return pData + RFC7231DateStrLen;
 }
 
+// Write the Content-Type header, then the end of the head.
+// Returns the pointer immediately after the last written byte.
+constexpr char* WriteContentTypeDoubleCRLF(std::string_view contentType, char* pData) {
+  pData = AppendFixed<http::ContentTypeHeaderSep>(pData);
+  pData = Append(contentType, pData);
+  return AppendFixed<http::DoubleCRLF>(pData);
+}
+
+// Write the Content-Type and Content-Length headers, then the end of the head. 'nbDigitsBodySize' is
+// ndigits(bodySize), for the callers that already computed it to size their buffer.
+// Returns the pointer immediately after the last written byte.
 constexpr char* WriteContentTypeContentLengthDoubleCRLF(std::string_view contentType, std::size_t bodySize,
-                                                        char* pData) {
+                                                        uint8_t nbDigitsBodySize, char* pData) {
   pData = AppendFixed<http::ContentTypeHeaderSep>(pData);
   pData = Append(contentType, pData);
   pData = AppendFixed<http::CRLFContentLengthHeaderSep>(pData);
-  pData = WriteUInt(pData, bodySize, ndigits(bodySize));
+  pData = WriteUInt(pData, bodySize, nbDigitsBodySize);
 
   return AppendFixed<http::DoubleCRLF>(pData);
+}
+
+constexpr char* WriteContentTypeContentLengthDoubleCRLF(std::string_view contentType, std::size_t bodySize,
+                                                        char* pData) {
+  return WriteContentTypeContentLengthDoubleCRLF(contentType, bodySize, ndigits(bodySize), pData);
 }
 
 }  // namespace aeronet

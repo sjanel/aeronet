@@ -156,7 +156,6 @@ Goals: reduce duplicated code, split oversized multi-responsibility functions, a
 
 ### Low priority
 
-- **Cross-module**: share `http::ConnectionOptions` + `ScanConnectionTokens` in `objects` (`http1-response-parser.cpp` / `http-request-view.cpp`); add a precomputed-digits `WriteContentTypeContentLengthDoubleCRLF` overload and `WriteConcatenatedHeadersTail` (`http-request.cpp` / `http-response.cpp` / `http-message.cpp` / `header-write.hpp`); add `FindHeaderParameter()` in `objects/header-value-parameters.hpp` and `aeronet::isalpha()` in `tech/cctype.hpp`.
 - **`server`**: factor `RequestPipeline::runMiddlewareChain<Phase>` in `http-request-dispatch.cpp`.
 - **`http`**: share `ValidateRemovableHeader`, `ValidateTrailerLine`, `FindRemovableTokenSpan`, and `Trailer:` formatting helpers across `http-message.cpp` and `http-response-writer.cpp`.
 - **`client`**: centralize the OpenSSL `#ifdef` guard in `HttpClient::ensureTlsReady()`; extract `ConfigureAlpn()` and `ConfigureTrustStore()` in `http-client-tls-context.cpp`; outline the idle-drain loop in `Http2ClientEngine::prepareForReuse()`.

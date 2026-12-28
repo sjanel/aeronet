@@ -12,9 +12,11 @@
 #include <type_traits>
 #include <utility>
 
+#include "aeronet/cctype.hpp"
 #include "aeronet/compiler-config.hpp"
 #include "aeronet/compression-config.hpp"
 #include "aeronet/connection-info.hpp"
+#include "aeronet/connection-options.hpp"
 #include "aeronet/encoding.hpp"
 #include "aeronet/find-char.hpp"
 #include "aeronet/header-line-parse.hpp"
@@ -39,7 +41,6 @@
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/safe-cast.hpp"
 #include "aeronet/search-crlf.hpp"
-#include "aeronet/string-equal-ignore-case.hpp"
 #include "aeronet/string-view-size-only-sentinel.hpp"
 #include "aeronet/sv-to-sv-map.hpp"
 #include "aeronet/swar.hpp"
@@ -212,21 +213,11 @@ bool HttpRequestView::hasExpectContinue() const noexcept {
 }
 
 bool HttpRequestView::clientKeepsAliveForHttp1() const {
-  // Connection is a list of connection options (RFC 9110 §7.6.1): the close option wins wherever it is.
-  bool keepAliveSeen = false;
-  for (http::HeaderValueReverseTokensIterator it(
-           framingFieldValue(FramingField::Connection).value_or(std::string_view{}));
-       it.hasNext();) {
-    const std::string_view option = it.next();
-    if (CaseInsensitiveEqual(option, http::close)) {
-      return false;
-    }
-    if (CaseInsensitiveEqual(option, http::keepalive)) {
-      keepAliveSeen = true;
-    }
+  http::ConnectionOptions options;
+  if (const auto optConnection = framingFieldValue(FramingField::Connection); optConnection.has_value()) {
+    http::ScanConnectionTokens(*optConnection, options);
   }
-  // HTTP/1.1 defaults to persistent connections, HTTP/1.0 requires the keep-alive option (RFC 9112 §9.3).
-  return keepAliveSeen || version() == http::HTTP_1_1;
+  return options.persists(version() == http::HTTP_1_1);
 }
 
 void HttpRequestView::init(const HttpServerConfig& config, CompressionState& compressionState,
@@ -417,11 +408,6 @@ static_assert([] {
   return true;
 }());
 
-constexpr bool IsAsciiAlpha(char ch) noexcept {
-  const auto lower = static_cast<unsigned char>(static_cast<unsigned char>(ch) | 0x20U);
-  return lower >= 'a' && lower <= 'z';
-}
-
 // RFC 9112 §3.2: request-target = origin-form / absolute-form / authority-form / asterisk-form.
 enum class RequestTargetForm : uint8_t {
   Invalid,
@@ -447,7 +433,7 @@ constexpr RequestTargetForm ClassifyRequestTarget(const char* pTargetBeg, const 
     return method == http::Method::OPTIONS ? RequestTargetForm::AsPath : RequestTargetForm::Invalid;
   }
   // absolute-form, starting with scheme ":" where scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
-  if (!IsAsciiAlpha(*pTargetBeg)) {
+  if (!isalpha(*pTargetBeg)) {
     return RequestTargetForm::Invalid;
   }
   const auto pSchemeEnd = std::find_if_not(pTargetBeg + 1, pTargetEnd, url::IsSchemeChar);

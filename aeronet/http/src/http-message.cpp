@@ -1354,13 +1354,8 @@ void HttpMessage::removeBodyAndItsHeaders() {
 
 char* HttpMessage::addContentTypeAndContentLengthHeaders(std::string_view contentType, std::size_t bodySize,
                                                          uint8_t nbDigitsBodySize) {
-  char* pData = _data.data() + bodyStartPos() - http::CRLF.size();
-
-  pData = AppendFixed<http::ContentTypeHeaderSep>(pData);
-  pData = Append(contentType, pData);
-  pData = AppendFixed<http::CRLFContentLengthHeaderSep>(pData);
-  pData = WriteUInt(pData, bodySize, nbDigitsBodySize);
-  pData = AppendFixed<http::DoubleCRLF>(pData);
+  char* pData = WriteContentTypeContentLengthDoubleCRLF(contentType, bodySize, nbDigitsBodySize,
+                                                        _data.data() + bodyStartPos() - http::CRLF.size());
 
   setBodyStartPosAndDataEnd(pData);
   return pData;
@@ -1368,11 +1363,7 @@ char* HttpMessage::addContentTypeAndContentLengthHeaders(std::string_view conten
 
 #ifdef AERONET_ENABLE_HTTP2
 char* HttpMessage::addContentTypeHeader(std::string_view contentType) {
-  char* pData = _data.data() + bodyStartPos() - http::CRLF.size();
-
-  pData = AppendFixed<http::ContentTypeHeaderSep>(pData);
-  pData = Append(contentType, pData);
-  pData = AppendFixed<http::DoubleCRLF>(pData);
+  char* pData = WriteContentTypeDoubleCRLF(contentType, _data.data() + bodyStartPos() - http::CRLF.size());
 
   setBodyStartPosAndDataEnd(pData);
   return pData;

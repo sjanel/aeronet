@@ -6,7 +6,9 @@ constexpr bool isdigit(char ch) { return ch >= '0' && ch <= '9'; }
 
 constexpr bool islower(char ch) { return ch >= 'a' && ch <= 'z'; }
 
-constexpr bool isalnum(char ch) { return isdigit(ch) || islower(ch) || (ch >= 'A' && ch <= 'Z'); }
+constexpr bool isalpha(char ch) { return islower(ch) || (ch >= 'A' && ch <= 'Z'); }
+
+constexpr bool isalnum(char ch) { return isdigit(ch) || isalpha(ch); }
 
 constexpr bool isspace(char ch) { return ch == ' ' || (ch >= '\t' && ch <= '\r'); }
 
