@@ -37,14 +37,19 @@ namespace aeronet {
 
 namespace {
 
+constexpr std::string_view PhaseName(MiddlewareMetrics::Phase phase) {
+  return phase == MiddlewareMetrics::Phase::Pre ? "request" : "response";
+}
+
+constexpr std::string_view ScopeName(bool isGlobal) { return isGlobal ? "global" : "route"; }
+
 tracing::SpanRAII StartMiddlewareSpan(const HttpRequestView& request, MiddlewareMetrics::Phase phase, uint32_t index,
                                       bool isGlobal, bool streaming, tracing::SpanPtr span) {
   tracing::SpanRAII spanScope(std::move(span));
 
   if (spanScope.span) {
-    spanScope.span->setAttribute("aeronet.middleware.phase",
-                                 phase == MiddlewareMetrics::Phase::Pre ? "request" : "response");
-    spanScope.span->setAttribute("aeronet.middleware.scope", isGlobal ? "global" : "route");
+    spanScope.span->setAttribute("aeronet.middleware.phase", PhaseName(phase));
+    spanScope.span->setAttribute("aeronet.middleware.scope", ScopeName(isGlobal));
     spanScope.span->setAttribute("aeronet.middleware.index", static_cast<int64_t>(index));
     spanScope.span->setAttribute("aeronet.middleware.streaming", static_cast<int64_t>(streaming));
     spanScope.span->setAttribute("http.method", http::MethodToStr(request.method()));
@@ -68,6 +73,59 @@ void CallMiddlewareMetricsCallback(const HttpRequestView& request, MiddlewareMet
     metrics.index = index;
     metrics.requestPath = request.path();
     metricsCallback(metrics);
+  }
+}
+
+// Run the middleware of a chain, each with its span and its metrics, and log their exceptions.
+// Phase::Pre: the chain ends at the first middleware that answers or throws, 'response' then being its answer or a 500.
+// Phase::Post: each middleware amends 'response', whether the previous ones throw or not.
+template <MiddlewareMetrics::Phase kPhase, class Middleware, class Request>
+void RunMiddlewareChain(std::span<const Middleware> chain, bool isGlobal, bool streaming, Request& request,
+                        HttpResponse& response, const tracing::TelemetryContext& telemetry,
+                        const MiddlewareMetricsCallback& metricsCallback) {
+  static constexpr bool kIsPre = kPhase == MiddlewareMetrics::Phase::Pre;
+
+  for (uint32_t hookIdx = 0; hookIdx < chain.size(); ++hookIdx) {
+    auto spanScope =
+        StartMiddlewareSpan(request, kPhase, hookIdx, isGlobal, streaming, telemetry.createSpan("aeronet.middleware"));
+    bool threwEx = false;
+    bool shortCircuited = false;
+    try {
+      if constexpr (kIsPre) {
+        MiddlewareResult decision = chain[hookIdx](request);
+        shortCircuited = decision.shouldShortCircuit();
+        if (shortCircuited) {
+          response = std::move(decision).takeResponse();
+        }
+      } else {
+        chain[hookIdx](request, response);
+      }
+    } catch (const std::exception& ex) {
+      threwEx = true;
+      log::error("Exception in {} {} middleware: {}", ScopeName(isGlobal), PhaseName(kPhase), LogEscaped(ex.what()));
+    } catch (...) {
+      threwEx = true;
+      log::error("Unknown exception in {} {} middleware", ScopeName(isGlobal), PhaseName(kPhase));
+    }
+    if constexpr (kIsPre) {
+      if (threwEx) {
+        response = request.makeResponse(http::StatusCodeInternalServerError);
+      }
+    }
+
+    if (spanScope.span) {
+      spanScope.span->setAttribute("aeronet.middleware.exception", int64_t{threwEx});
+      spanScope.span->setAttribute("aeronet.middleware.short_circuit", int64_t{shortCircuited});
+    }
+
+    CallMiddlewareMetricsCallback(request, kPhase, isGlobal, hookIdx, shortCircuited, threwEx, streaming,
+                                  metricsCallback);
+
+    if constexpr (kIsPre) {
+      if (shortCircuited || threwEx) {
+        break;
+      }
+    }
   }
 }
 
@@ -164,49 +222,18 @@ HttpResponse ProcessSpecialMethods(const HttpRequestView& request, Router& route
 
 HttpResponse RequestPipeline::runRequestMiddleware(HttpRequestView& request, const Router::RoutingResult& routingResult,
                                                    bool streaming) const {
+  static constexpr auto kPhase = MiddlewareMetrics::Phase::Pre;
+
   request.finalizeBeforeHandlerCall(routingResult.pathParams());
 
   HttpResponse result = internal::HttpResponseAccess::MakeUnallocated();
 
-  const auto applyChain = [&, streaming](std::span<const RequestMiddleware> middlewareChain, bool isGlobal) {
-    for (uint32_t hookIdx = 0; hookIdx < middlewareChain.size(); ++hookIdx) {
-      auto spanScope = StartMiddlewareSpan(request, MiddlewareMetrics::Phase::Pre, hookIdx, isGlobal, streaming,
-                                           _pTelemetry->createSpan("aeronet.middleware"));
-      bool threwEx = false;
-      bool shortCircuited = false;
-      try {
-        MiddlewareResult decision = middlewareChain[hookIdx](request);
-        shortCircuited = decision.shouldShortCircuit();
-        if (shortCircuited) {
-          result = std::move(decision).takeResponse();
-        }
-      } catch (const std::exception& ex) {
-        threwEx = true;
-        log::error("Exception in {} request middleware: {}", isGlobal ? "global" : "route", LogEscaped(ex.what()));
-        result = request.makeResponse(http::StatusCodeInternalServerError);
-      } catch (...) {
-        threwEx = true;
-        log::error("Unknown exception in {} request middleware", isGlobal ? "global" : "route");
-        result = request.makeResponse(http::StatusCodeInternalServerError);
-      }
-
-      if (spanScope.span) {
-        spanScope.span->setAttribute("aeronet.middleware.exception", int64_t{threwEx});
-        spanScope.span->setAttribute("aeronet.middleware.short_circuit", int64_t{shortCircuited});
-      }
-
-      CallMiddlewareMetricsCallback(request, MiddlewareMetrics::Phase::Pre, isGlobal, hookIdx, shortCircuited, threwEx,
-                                    streaming, *_pMiddlewareMetrics);
-
-      if (shortCircuited || threwEx) {
-        break;
-      }
-    }
-  };
-
-  applyChain(_pRouter->globalRequestMiddleware(), true);
-  if (result.empty()) {
-    applyChain(routingResult.preMiddlewareRange(), false);
+  // Most requests have no middleware: an empty chain costs no call.
+  if (const auto chain = _pRouter->globalRequestMiddleware(); !chain.empty()) {
+    RunMiddlewareChain<kPhase>(chain, true, streaming, request, result, *_pTelemetry, *_pMiddlewareMetrics);
+  }
+  if (const auto chain = routingResult.preMiddlewareRange(); !chain.empty() && result.empty()) {
+    RunMiddlewareChain<kPhase>(chain, false, streaming, request, result, *_pTelemetry, *_pMiddlewareMetrics);
   }
 
   return result;
@@ -299,32 +326,14 @@ RequestTask<HttpResponse> RequestPipeline::CallAsyncHandler(const AsyncRequestHa
 
 void RequestPipeline::applyResponseMiddleware(const HttpRequestView& request, HttpResponse& response,
                                               std::span<const ResponseMiddleware> routeChain, bool streaming) const {
-  auto runChain = [this, &request, &response, streaming](std::span<const ResponseMiddleware> postMiddleware,
-                                                         bool isGlobal) {
-    for (uint32_t hookIdx = 0; hookIdx < postMiddleware.size(); ++hookIdx) {
-      auto spanScope = StartMiddlewareSpan(request, MiddlewareMetrics::Phase::Post, hookIdx, isGlobal, streaming,
-                                           _pTelemetry->createSpan("aeronet.middleware"));
-      bool threwEx = false;
-      try {
-        postMiddleware[hookIdx](request, response);
-      } catch (const std::exception& ex) {
-        threwEx = true;
-        log::error("Exception in {} response middleware: {}", isGlobal ? "global" : "route", LogEscaped(ex.what()));
-      } catch (...) {
-        threwEx = true;
-        log::error("Unknown exception in {} response middleware", isGlobal ? "global" : "route");
-      }
+  static constexpr auto kPhase = MiddlewareMetrics::Phase::Post;
 
-      if (spanScope.span) {
-        spanScope.span->setAttribute("aeronet.middleware.exception", int64_t{threwEx});
-        spanScope.span->setAttribute("aeronet.middleware.short_circuit", int64_t{0});
-      }
-      CallMiddlewareMetricsCallback(request, MiddlewareMetrics::Phase::Post, isGlobal, hookIdx, false, threwEx,
-                                    streaming, *_pMiddlewareMetrics);
-    }
-  };
-  runChain(routeChain, false);
-  runChain(_pRouter->globalResponseMiddleware(), true);
+  if (!routeChain.empty()) {
+    RunMiddlewareChain<kPhase>(routeChain, false, streaming, request, response, *_pTelemetry, *_pMiddlewareMetrics);
+  }
+  if (const auto chain = _pRouter->globalResponseMiddleware(); !chain.empty()) {
+    RunMiddlewareChain<kPhase>(chain, true, streaming, request, response, *_pTelemetry, *_pMiddlewareMetrics);
+  }
 }
 
 void RequestPipeline::prepareStreamingHead(const HttpRequestView& request, HttpResponse& head,
