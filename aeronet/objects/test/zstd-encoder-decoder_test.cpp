@@ -176,6 +176,28 @@ TEST(ZstdEncoderContext, MoveConstructor) {
   ctx2 = std::move(self);
 }
 
+TEST(ZstdEncoderTest, MovedEncoderOutlivesItsSource) {
+  const std::string payload = test::MakePatternedPayload(64UL * 1024);
+  test::UseMovedCodecs([] { return ZstdEncoder(CompressionConfig{}.zstd); },
+                       [&](ZstdEncoder& encoder) {
+                         RawChars compressed;
+                         EncodeFull(encoder, payload, compressed);
+                         EXPECT_EQ(std::string_view(test::Decompress(Encoding::zstd, compressed)), payload);
+                       });
+}
+
+TEST(ZstdDecoderTest, MovedDecoderOutlivesItsSource) {
+  const std::string payload = test::MakePatternedPayload(64UL * 1024);
+  const RawChars compressed = test::Compress(Encoding::zstd, payload);
+  test::UseMovedCodecs(
+      [] { return ZstdDecoder{}; },
+      [&](ZstdDecoder& decoder) {
+        RawChars decompressed;
+        ASSERT_TRUE(decoder.decompressFull(compressed, kMaxPlainBytes, kDecoderChunkSize, decompressed));
+        EXPECT_EQ(std::string_view(decompressed), payload);
+      });
+}
+
 TEST(ZstdEncoderDecoderTest, EncodeFullRoundTripsPayloads) {
   for (const auto& payload : SamplePayloads()) {
     SCOPED_TRACE(testing::Message() << "payload bytes=" << payload.size());

@@ -325,6 +325,23 @@ TEST(BrotliEncoderTest, MoveAssignOverInitializedEncoder) {
   ExpectOneShotRoundTrip(initialized, "works after move assignment");
 }
 
+TEST(BrotliEncoderTest, MovedEncoderOutlivesItsSource) {
+  test::UseMovedCodecs([] { return BrotliEncoder(CompressionConfig{}.brotli); },
+                       [](BrotliEncoder& encoder) { ExpectOneShotRoundTrip(encoder, "some-data"); });
+}
+
+TEST(BrotliDecoderTest, MovedDecoderOutlivesItsSource) {
+  const std::string payload = test::MakePatternedPayload(64UL * 1024);
+  const RawChars compressed = test::Compress(Encoding::br, payload);
+  test::UseMovedCodecs(
+      [] { return BrotliDecoder{}; },
+      [&](BrotliDecoder& decoder) {
+        RawChars decompressed;
+        ASSERT_TRUE(decoder.decompressFull(compressed, kMaxPlainBytes, kDecoderChunkSize, decompressed));
+        EXPECT_EQ(std::string_view(decompressed), payload);
+      });
+}
+
 TEST(BrotliEncoderDecoderTest, MoveConstructor) {
   BrotliScratch scratch;
   BrotliEncoderContext ctx1(scratch);

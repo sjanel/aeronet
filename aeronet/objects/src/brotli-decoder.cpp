@@ -16,25 +16,34 @@
 
 namespace aeronet {
 
-BrotliDecoderContext::BrotliDecoderContext(BrotliDecoderContext&& rhs) noexcept
-    : _cache(std::move(rhs._cache)), _pState(std::exchange(rhs._pState, nullptr)) {}
+namespace {
+
+void DestroyState(void*& pState) noexcept {
+  BrotliDecoderDestroyInstance(reinterpret_cast<BrotliDecoderState*>(std::exchange(pState, nullptr)));
+}
+
+}  // namespace
+
+// The state keeps the address of its cache: destroyed before its cache moves, it is created again by init().
+BrotliDecoderContext::BrotliDecoderContext(BrotliDecoderContext&& rhs) noexcept {
+  DestroyState(rhs._pState);
+  _cache = std::move(rhs._cache);
+}
 
 BrotliDecoderContext& BrotliDecoderContext::operator=(BrotliDecoderContext&& rhs) noexcept {
   if (this != &rhs) [[likely]] {
-    BrotliDecoderDestroyInstance(reinterpret_cast<BrotliDecoderState*>(_pState));
+    DestroyState(_pState);
+    DestroyState(rhs._pState);
     _cache = std::move(rhs._cache);
-    _pState = std::exchange(rhs._pState, nullptr);
   }
   return *this;
 }
 
-BrotliDecoderContext::~BrotliDecoderContext() {
-  BrotliDecoderDestroyInstance(reinterpret_cast<BrotliDecoderState*>(_pState));
-}
+BrotliDecoderContext::~BrotliDecoderContext() { DestroyState(_pState); }
 
 void BrotliDecoderContext::init() {
   // Destroy and recreate with custom allocator to reuse cached buffers
-  BrotliDecoderDestroyInstance(reinterpret_cast<BrotliDecoderState*>(_pState));
+  DestroyState(_pState);
   _pState = BrotliDecoderCreateInstance(&internal::BufferCache::Alloc, &internal::BufferCache::Free, &_cache);
   if (_pState == nullptr) [[unlikely]] {
     throw std::bad_alloc();
