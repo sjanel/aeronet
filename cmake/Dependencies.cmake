@@ -649,6 +649,35 @@ if(AERONET_BUILD_FUZZ_TESTS)
     aeronet_add_options_to_dir_targets("${fuzztest_SOURCE_DIR}" -fsanitize=address)
   endif()
 
+  # The HPACK encoder and decoder of nghttp2, second oracle of the HPACK fuzz tests. Its CMakeLists is not run
+  # (SOURCE_SUBDIR names a directory that does not exist): it creates a 'check' target, as abseil does, and caches the
+  # results of its checks under generic names (HAVE_...). Its HPACK sources need neither.
+  if(AERONET_ENABLE_HTTP2)
+    enable_language(C)
+    FetchContent_Declare(
+      nghttp2
+      URL https://github.com/nghttp2/nghttp2/archive/refs/tags/v1.72.0.tar.gz
+      URL_HASH SHA256=0c26590f19f5f152fc05e67eef1d9bae41ffb334d813b8fbd0cb88c30178a4c5
+      DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+      SOURCE_SUBDIR aeronet-sources-only
+    )
+    FetchContent_MakeAvailable(nghttp2)
+    add_library(aeronet_nghttp2_hpack STATIC EXCLUDE_FROM_ALL)
+    foreach(_source IN ITEMS buf hd hd_huffman hd_huffman_data helper mem rcbuf)
+      target_sources(aeronet_nghttp2_hpack PRIVATE ${nghttp2_SOURCE_DIR}/lib/nghttp2_${_source}.c)
+    endforeach()
+    # The version header that nghttp2.h includes: its macros are not used.
+    set(PACKAGE_VERSION "")
+    set(PACKAGE_VERSION_NUM 0)
+    configure_file(${nghttp2_SOURCE_DIR}/lib/includes/nghttp2/nghttp2ver.h.in
+                   ${nghttp2_BINARY_DIR}/includes/nghttp2/nghttp2ver.h @ONLY)
+    unset(PACKAGE_VERSION)
+    unset(PACKAGE_VERSION_NUM)
+    target_include_directories(aeronet_nghttp2_hpack SYSTEM PUBLIC ${nghttp2_SOURCE_DIR}/lib/includes
+                                                                   ${nghttp2_BINARY_DIR}/includes)
+    target_compile_definitions(aeronet_nghttp2_hpack PUBLIC NGHTTP2_STATICLIB PRIVATE HAVE_ARPA_INET_H)
+  endif()
+
   # Fuzzing mode (-D FUZZTEST_FUZZING_MODE=ON): coverage instrumentation and AddressSanitizer for the targets configured
   # from here on, the aeronet libraries and the fuzz tests. FuzzTest sets them for its own dependencies, the ones
   # populated above keep their flags.

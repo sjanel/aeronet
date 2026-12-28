@@ -18,8 +18,9 @@ constexpr int DecodeHexPair(const char* digits) {
 
 // Decodes [first, last) to 'out', which may overlap the input as long as it does not start after it, and returns the
 // end of the decoded chars.
-// Percent-encoded sequences that are invalid, or that decode to keep1 or keep2, make the decoding fail (nullptr) if
-// strictInvalid, or are kept as is otherwise.
+// A '%' that does not start a valid percent-encoded sequence, or whose sequence decodes to keep1 or keep2, makes the
+// decoding fail (nullptr) if strictInvalid. Otherwise it is kept, and the chars behind it are decoded as any other
+// ("%%41" as "%A"), like in a form (WHATWG URL §5.1).
 char* DecodeTo(const char* first, const char* last, char* out, char plusAs, bool strictInvalid, int keep1, int keep2) {
   for (; first < last; ++first) {
     const char ch = *first;
@@ -31,8 +32,7 @@ char* DecodeTo(const char* first, const char* last, char* out, char plusAs, bool
       *out++ = ch;
       continue;
     }
-    const bool isComplete = last - first > 2;
-    const int decoded = isComplete ? DecodeHexPair(first + 1) : -1;
+    const int decoded = last - first > 2 ? DecodeHexPair(first + 1) : -1;
     if (decoded >= 0 && decoded != keep1 && decoded != keep2) {
       *out++ = static_cast<char>(decoded);
       first += 2;
@@ -42,10 +42,6 @@ char* DecodeTo(const char* first, const char* last, char* out, char plusAs, bool
       return nullptr;
     }
     *out++ = '%';
-    if (isComplete) {
-      *out++ = *++first;
-      *out++ = *++first;
-    }
   }
   return out;
 }

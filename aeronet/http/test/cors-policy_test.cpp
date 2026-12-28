@@ -410,6 +410,23 @@ TEST_F(CorsPolicyTest, MaxAgeMustBeNonNegative) {
   EXPECT_THROW(policy.maxAge(std::chrono::seconds{-1}), std::invalid_argument);
 }
 
+// The denial replaces the body of the response with its content coding and its trailers.
+TEST_F(CorsPolicyTest, ApplyOriginDeniedReplacesAnEncodedBodyWithTrailers) {
+  policy.allowOrigin("https://allowed.example");
+  ASSERT_EQ(parse(BuildRawHttp11(http::GET, "/resource", "Origin: https://not.allowed\r\n")), http::StatusCodeOK);
+
+  response.headerAddLine("x-kept", "1").contentEncoding("gzip").body("encoded", "application/json");
+  response.trailerAddLine("x-checksum", "abc");
+  EXPECT_EQ(policy.applyToResponse(request, response), CorsPolicy::ApplyStatus::OriginDenied);
+
+  EXPECT_EQ(response.status(), http::StatusCodeForbidden);
+  EXPECT_EQ(response.bodyInMemory(), "Forbidden by CORS policy");
+  EXPECT_EQ(response.headerValueOrEmpty(http::ContentType), http::ContentTypeTextPlain);
+  EXPECT_FALSE(response.hasHeader(http::ContentEncoding));
+  EXPECT_EQ(response.headerValueOrEmpty("x-kept"), "1");
+  EXPECT_TRUE(response.trailersFlatView().empty());
+}
+
 TEST_F(CorsPolicyTest, ApplyOriginDeniedSetsForbidden) {
   policy.allowOrigin("https://allowed.example");
 

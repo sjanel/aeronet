@@ -56,7 +56,7 @@ Tests: `HeadLimitAndBareLineEndsCountInOrder` in [http-request-view_test.cpp](..
 
 ### Query parameters
 
-The query string is decoded once: `%XX` escapes are decoded and `+` becomes a space, in keys and values. A parameter without `=` has an empty value, and empty pairs (`?&a=1&&b`) are skipped, as by `URLSearchParams` (`QueryParamsSkipEmptyPairs` in [http-request-view_test.cpp](../../aeronet/http/test/http-request-view_test.cpp)). A malformed escape is kept literally rather than rejected.
+The query string is decoded once: `%XX` escapes are decoded in keys and values, and `+` becomes a space in values only: a key keeps its `+`, so a client must send a space in a key as `%20`. A parameter without `=` has an empty value, and empty pairs (`?&a=1&&b`) are skipped, as by `URLSearchParams` (`QueryParamsSkipEmptyPairs` in [http-request-view_test.cpp](../../aeronet/http/test/http-request-view_test.cpp)). A malformed escape is kept literally rather than rejected.
 
 - `queryParams()` and `queryParamValue(key)` look parameters up by key. When a key appears several times, the last occurrence wins.
 - `queryParamsRange()` iterates over all parameters in their order, duplicates included, for parameters that are lists (`?tag=a&tag=b`).
@@ -176,7 +176,7 @@ router.setPath(http::Method::PUT, "/objects/{key}", [](const HttpRequestView& re
 });
 ```
 
-Fields needed before the content is received (RFC 9110 §6.5.1), that would change how the message is framed, routed, authenticated or processed, are forbidden in trailers, and a request carrying one is rejected with `400`:
+Fields needed before the content is received (RFC 9110 §6.5.1), that would change how the message is framed, routed, authenticated or processed, are forbidden in trailers, and a request carrying one is rejected with `400` (over HTTP/2, its stream is reset with `PROTOCOL_ERROR`):
 
 - framing, routing and connection: `transfer-encoding`, `content-length`, `host`, `connection`, `upgrade`, `trailer`, `te`;
 - authentication: `authorization`, `proxy-authorization`, `proxy-authenticate`, `www-authenticate`, `cookie`, `set-cookie`;
@@ -185,7 +185,7 @@ Fields needed before the content is received (RFC 9110 §6.5.1), that would chan
 
 A repeated trailer follows the rules of a [repeated header](#header-names): it is merged, or the request is rejected.
 
-Tests: `ValidTrailersAreParsed` and `InvalidTrailersAreRejected` in [http-core_test.cpp](../../tests/http-core_test.cpp), the list in [reserved-headers_test.cpp](../../aeronet/objects/test/reserved-headers_test.cpp), `DuplicateTrailersOfCompressedBody` in [http-request-decompression_test.cpp](../../tests/http-request-decompression_test.cpp), and `TrailersOfBodyDecompressedToNothingSurviveOtherConnections` in [http-async_test.cpp](../../tests/http-async_test.cpp).
+Tests: `ValidTrailersAreParsed` and `InvalidTrailersAreRejected` in [http-core_test.cpp](../../tests/http-core_test.cpp), `MalformedRequestTrailersAreRejected` (HTTP/2) in [http2-protocol-handler-request_test.cpp](../../aeronet/server/test/http2-protocol-handler-request_test.cpp), the list in [reserved-headers_test.cpp](../../aeronet/objects/test/reserved-headers_test.cpp), `DuplicateTrailersOfCompressedBody` in [http-request-decompression_test.cpp](../../tests/http-request-decompression_test.cpp), and `TrailersOfBodyDecompressedToNothingSurviveOtherConnections` in [http-async_test.cpp](../../tests/http-async_test.cpp).
 
 ### Forms and file uploads
 

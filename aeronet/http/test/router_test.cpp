@@ -2311,6 +2311,20 @@ TEST_F(RouterTest, ClampConfigsPerRouteExceedingGlobalIsCapped) {
   }
 }
 
+// The requests without route follow the global limits, also the ones redirected to the other variant of their path.
+TEST_F(RouterTest, ClampConfigsApplyToRequestsWithoutRoute) {
+  Router redirecting(RouterConfig().withTrailingSlashPolicy(RouterConfig::TrailingSlashPolicy::Redirect));
+  redirecting.setPath(http::Method::GET, "/literal", OkHandler);
+  redirecting.setPath(http::Method::GET, "/items/{id}/", OkHandler);
+  redirecting.clampConfigs(4096, 8192);
+  for (const std::string_view path : {"/literal/", "/items/42", "/missing"}) {
+    const auto res = redirecting.match(http::Method::GET, path);
+    EXPECT_EQ(res.redirectSlashMode() == Router::RoutingResult::RedirectSlashMode::None, path == "/missing") << path;
+    EXPECT_EQ(res.pathConfig().maxHeaderBytes, 4096U) << path;
+    EXPECT_EQ(res.pathConfig().maxBodyBytes, 8192U) << path;
+  }
+}
+
 // The limits are computed again from the configured ones at each clamp: a route without its own limits follows the
 // global limits, and a capped route gets its own limits back once the global limits allow them.
 TEST_F(RouterTest, ClampConfigsFollowGlobalLimitChanges) {

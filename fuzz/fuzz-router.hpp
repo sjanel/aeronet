@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <compare>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -30,18 +31,22 @@ struct FieldView {
   std::string_view value;
 };
 
-// What the server parsed of a request: its method, target, header fields and trailers (sorted), and body.
-inline std::string Describe(const HttpRequestView& req, std::string_view body) {
+// What the server parsed of a request: its method, target, header fields (but the ones named 'skippedFields') and
+// trailers (sorted), and body.
+inline std::string Describe(const HttpRequestView& req, std::string_view body,
+                            std::span<const std::string_view> skippedFields = {}) {
   std::string out(http::MethodToStr(req.method()));
   out.append(" ").append(req.path());
   for (const auto& [key, value] : req.queryParamsRange()) {
     out.append(" q:").append(key).append("=").append(value);
   }
   std::vector<FieldView> fields;
-  const auto appendSorted = [&fields, &out](const auto& fieldRange, std::string_view prefix) {
+  const auto appendSorted = [&fields, &out, skippedFields](const auto& fieldRange, std::string_view prefix) {
     fields.clear();
     for (const auto& [name, value] : fieldRange) {
-      fields.emplace_back(name, value);
+      if (!std::ranges::contains(skippedFields, name)) {
+        fields.emplace_back(name, value);
+      }
     }
     std::ranges::sort(fields);
     for (const FieldView& field : fields) {

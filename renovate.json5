@@ -163,6 +163,19 @@
         "/^cmake\\/Dependencies\\.cmake$/"
       ],
       "matchStrings": [
+        "(?<indentation>[ \\t]*)URL https://github\\.com/nghttp2/nghttp2/archive/refs/tags/v(?<currentValue>[^\\s/]+)\\.tar\\.gz"
+      ],
+      "depNameTemplate": "nghttp2/nghttp2",
+      "datasourceTemplate": "github-tags",
+      "versioningTemplate": "semver",
+      "autoReplaceStringTemplate": "{{{indentation}}}URL https://github.com/nghttp2/nghttp2/archive/refs/tags/v{{{newValue}}}.tar.gz"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^cmake\\/Dependencies\\.cmake$/"
+      ],
+      "matchStrings": [
         "(?<indentation>[ \\t]*)URL https://github\\.com/google/fuzztest/archive/refs/tags/(?<currentValue>[^\\s/]+)\\.tar\\.gz"
       ],
       "depNameTemplate": "google/fuzztest",

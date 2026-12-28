@@ -85,6 +85,7 @@ void ModelHpackDecoder::setLimit(std::size_t limit) {
 bool ModelHpackDecoder::decode(std::span<const std::byte> block, vector<ModelField>& fields) {
   _data = block;
   _pos = 0;
+  _longestInteger = 0;
   fields.clear();
   bool fieldSeen = false;
   std::size_t smallestUpdate = std::numeric_limits<std::size_t>::max();
@@ -169,6 +170,7 @@ bool ModelHpackDecoder::readInteger(uint32_t prefixBits, uint64_t& value) {
     }
     const uint8_t byte = byteAt(_pos++);
     value += static_cast<uint64_t>(byte & 0x7FU) << shift;
+    _longestInteger = std::max(_longestInteger, (shift / 7U) + 1U);
     if ((byte & 0x80U) == 0) {
       return true;
     }

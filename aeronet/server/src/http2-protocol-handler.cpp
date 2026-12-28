@@ -49,6 +49,7 @@
 #include "aeronet/internal/http-response-access.hpp"
 #include "aeronet/internal/server-context.hpp"
 #include "aeronet/log.hpp"
+#include "aeronet/lower-ascii-key.hpp"
 #include "aeronet/metric-label.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/object-pool.hpp"
@@ -57,6 +58,7 @@
 #include "aeronet/protocol-handler.hpp"
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/reserved-headers.hpp"
 #include "aeronet/router.hpp"
 #include "aeronet/safe-cast.hpp"
 #include "aeronet/simple-charconv.hpp"
@@ -454,7 +456,7 @@ void Http2ProtocolHandler::awaitRequestBody(StreamRequestPtr& request, DeclaredB
     const Router::RoutingResult routingResult = _pCtx->router.match(req.method(), req.path());
     const std::size_t knownBodySize =
         declaredBody.length == StreamRequest::kUnknownBodyLength ? 0 : declaredBody.length;
-    if (answerBeforeHandler(request, routingResult, knownBodySize)) {
+    if (refuseBeyondRouteLimits(request, routingResult, knownBodySize) || answerBeforeHandler(request, routingResult)) {
       return;
     }
     request->requestMiddlewareRan = true;
@@ -577,30 +579,24 @@ void Http2ProtocolHandler::finalizeRequestBodyAndDispatch(StreamsMap::iterator i
 
   // Nothing is awaited from the client anymore.
   StreamRequestPtr request = extractRequest(it);
-  StreamRequest& streamReq = *request;
-  HttpRequestView& req = streamReq.request;
-
-  // Set body on HttpRequestView, applying any request-body decompression.
-  req._body = body;
-
-  if (!body.empty()) {
-    const auto res = HttpCodec::MaybeDecompressRequestBody(_pCtx->decompressionState, _pCtx->config.decompression, req,
-                                                           streamReq.bodyBuffer, _pCtx->sharedBuffers.buf);
-    if (res.message != nullptr) {
-      HttpResponse resp = req.makeResponse(res.status, res.message);
-      if (res.status == http::StatusCodeUnsupportedMediaType) {
-        // Lists the decoded codings, as the HTTP/1 error does (RFC 9110 §12.5.3).
-        resp.headerAddLine(http::AcceptEncoding, internal::kSupportedAcceptEncoding);
-      }
-      answerInMemory(request, std::move(resp));
-      return;
-    }
-  }
-
-  // The whole body is received: let the handlers read it with body() as well as with readBody() / readBodyAsync().
-  req.installAggregatedBodyBridge(streamReq.bodyContext);
-
+  request->request._body = body;
   dispatchRequest(request);
+}
+
+bool Http2ProtocolHandler::decompressBody(StreamRequestPtr& request) {
+  HttpRequestView& req = request->request;
+  const auto res = HttpCodec::MaybeDecompressRequestBody(_pCtx->decompressionState, _pCtx->config.decompression, req,
+                                                         request->bodyBuffer, _pCtx->sharedBuffers.buf);
+  if (res.message == nullptr) {
+    return true;
+  }
+  HttpResponse resp = req.makeResponse(res.status, res.message);
+  if (res.status == http::StatusCodeUnsupportedMediaType) {
+    // Lists the decoded codings, as the HTTP/1 error does (RFC 9110 §12.5.3).
+    resp.headerAddLine(http::AcceptEncoding, internal::kSupportedAcceptEncoding);
+  }
+  answerInMemory(request, std::move(resp));
+  return false;
 }
 
 void Http2ProtocolHandler::onTrailersReceived(uint32_t streamId, DecodedHeaders& trailers, bool endStream) {
@@ -625,6 +621,13 @@ void Http2ProtocolHandler::onTrailersReceived(uint32_t streamId, DecodedHeaders&
   }
   if (trailers.hasPseudoHeaders()) {
     rejectMalformedRequest(streamId, "pseudo-header field in trailers");
+    return;
+  }
+  // The names of the decoded fields are in lower case.
+  if (std::ranges::any_of(trailers.headers, [](const auto& field) {
+        return http::IsForbiddenTrailerHeader(LowerAsciiKey{std::string_view(field.first)});
+      })) {
+    rejectMalformedRequest(streamId, "forbidden field in trailers");
     return;
   }
 
@@ -1195,7 +1198,16 @@ void Http2ProtocolHandler::dispatchRequest(StreamRequestPtr& request) {
   assert(!req.path().empty() && "path should have been validated in onHeadersDecoded");
 
   const Router::RoutingResult routingResult = _pCtx->router.match(req.method(), req.path());
-  if (answerBeforeHandler(request, routingResult, req._body.size())) {
+  // The limits of the route apply to the body as received, before its decompression.
+  if (refuseBeyondRouteLimits(request, routingResult, req._body.size()) ||
+      (!req._body.empty() && !decompressBody(request))) {
+    return;
+  }
+  // The whole body is received, or the request has none: let the handlers read it with body() as well as with
+  // readBody() / readBodyAsync().
+  req.installAggregatedBodyBridge(request->bodyContext);
+
+  if (answerBeforeHandler(request, routingResult)) {
     return;
   }
 
@@ -1215,8 +1227,8 @@ void Http2ProtocolHandler::dispatchRequest(StreamRequestPtr& request) {
 #endif
 }
 
-bool Http2ProtocolHandler::answerBeforeHandler(StreamRequestPtr& request, const Router::RoutingResult& routingResult,
-                                               std::size_t bodySize) {
+bool Http2ProtocolHandler::refuseBeyondRouteLimits(StreamRequestPtr& request,
+                                                   const Router::RoutingResult& routingResult, std::size_t bodySize) {
   HttpRequestView& req = request->request;
 
   // Check path-specific HTTP/2 config
@@ -1236,6 +1248,11 @@ bool Http2ProtocolHandler::answerBeforeHandler(StreamRequestPtr& request, const 
     answerInMemory(request, req.makeResponse(http::StatusCodePayloadTooLarge));
     return true;
   }
+  return false;
+}
+
+bool Http2ProtocolHandler::answerBeforeHandler(StreamRequestPtr& request, const Router::RoutingResult& routingResult) {
+  HttpRequestView& req = request->request;
 
   // Handle OPTIONS and TRACE via shared protocol-agnostic code
   if (req.method() == http::Method::OPTIONS || req.method() == http::Method::TRACE) {

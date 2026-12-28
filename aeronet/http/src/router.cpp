@@ -952,7 +952,7 @@ Router::RoutingResult Router::match(http::Method method, std::string_view path) 
   auto redirectSlashMode = RoutingResult::RedirectSlashMode::None;
   const PathHandlerEntry* pEntry =
       resolveSlashVariant(pLiteral->handlers, pLiteral->slashVariants, pathHasTrailingSlash, redirectSlashMode);
-  return pEntry == nullptr ? RoutingResult(redirectSlashMode) : makeMatchedResult(method, *pEntry);
+  return pEntry == nullptr ? RoutingResult(redirectSlashMode, _defaultPathConfig) : makeMatchedResult(method, *pEntry);
 }
 
 Router::RoutingResult Router::matchNonLiteral(http::Method method, std::string_view path, bool pathHasTrailingSlash) {
@@ -966,7 +966,7 @@ Router::RoutingResult Router::matchNonLiteral(http::Method method, std::string_v
   const PathHandlerEntry* pEntry =
       resolveSlashVariant(pMatchedNode->handlers, pMatchedNode->slashVariants, pathHasTrailingSlash, redirectSlashMode);
   if (pEntry == nullptr) {
-    return RoutingResult(redirectSlashMode);
+    return {redirectSlashMode, _defaultPathConfig};
   }
 
   // Build path params from match state

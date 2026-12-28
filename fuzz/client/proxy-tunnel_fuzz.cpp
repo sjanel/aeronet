@@ -99,11 +99,16 @@ void ReadsTheResponsesOfTheProxy(const std::string& received, const std::vector<
   }
 }
 
+// Beyond kMaxProxyTunnelResponse, unlike the strings of FuzzTest by default.
+constexpr std::size_t kMaxInputSize = 10000;
+
 FUZZ_TEST(ProxyTunnelFuzz, ReadsTheResponsesOfTheProxy)
-    .WithDomains(fuzztest::OneOf(fuzztest::String().WithDictionary(std::vector<std::string>{
-                                     "HTTP/1.1 ", "HTTP/1.0 ", "200", "100", "101", "103", "407", "199", "299", " OK",
-                                     "\r\n", "\r\n\r\n", "Proxy-Agent: p", ":", " ", "\t", "\n"}),
-                                 fuzztest::Arbitrary<std::string>()),
+    .WithDomains(fuzztest::OneOf(fuzztest::String()
+                                     .WithDictionary(std::vector<std::string>{
+                                         "HTTP/1.1 ", "HTTP/1.0 ", "200", "100", "101", "103", "407", "199", "299",
+                                         " OK", "\r\n", "\r\n\r\n", "Proxy-Agent: p", ":", " ", "\t", "\n"})
+                                     .WithMaxSize(kMaxInputSize),
+                                 fuzztest::String().WithMaxSize(kMaxInputSize)),
                  fuzztest::VectorOf(fuzztest::OneOf(fuzztest::InRange<uint16_t>(1, 16),
                                                     fuzztest::InRange<uint16_t>(1, 9000))))
     .WithSeeds([] {

@@ -230,7 +230,7 @@ std::vector<std::tuple<std::vector<std::string>, uint32_t, bool, uint32_t, uint3
 }
 
 FUZZ_TEST(WebSocketDeflateFuzz, AnyDataIsInflatedTheSameWay)
-    .WithDomains(fuzztest::VectorOf(fuzztest::String()).WithMaxSize(8),
+    .WithDomains(fuzztest::VectorOf(fuzztest::String()).WithMaxSize(16),
                  fuzztest::OneOf(fuzztest::InRange<uint32_t>(0, 1000), fuzztest::InRange<uint32_t>(0, 200000)),
                  fuzztest::Arbitrary<bool>(), fuzztest::InRange<uint32_t>(1, 64), fuzztest::InRange<uint32_t>(0, 20000))
     .WithSeeds(InflateSeeds);

@@ -95,6 +95,37 @@ TEST(Http2ProtocolHandler, AsyncHandlerRunsToCompletion) {
   EXPECT_EQ(loop.clientData[0].data, "async-ok");
 }
 
+// A handler awaiting the body of a request that has none, or an empty one, is answered.
+TEST(Http2ProtocolHandler, AsyncHandlerAwaitsTheBodyOfARequestWithoutBody) {
+  Router router;
+  router.setPath(http::kAllMethods, "/whole", [](HttpRequestView& req) -> RequestTask<HttpResponse> {
+    co_return HttpResponse(200, "[" + std::string(co_await req.bodyAwaitable()) + "]");
+  });
+  router.setPath(http::kAllMethods, "/chunk", [](HttpRequestView& req) -> RequestTask<HttpResponse> {
+    co_return HttpResponse(200, "[" + std::string(co_await req.readBodyAsync()) + "]");
+  });
+
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+  uint32_t streamId = 1;
+  for (const std::string_view path : {"/whole", "/chunk"}) {
+    SCOPED_TRACE(path);
+    loop.request(streamId, MakeGetHeaders(path));
+    EXPECT_EQ(loop.status(streamId), "200");
+    streamId += 2;
+
+    loop.sendHeaders(streamId, MakeRequestHeaders("POST", path), false);
+    loop.sendData(streamId, "", true);
+    loop.roundTrip();
+    EXPECT_EQ(loop.status(streamId), "200");
+    streamId += 2;
+  }
+  ASSERT_EQ(loop.clientData.size(), 4U);
+  for (const DataEvent& event : loop.clientData) {
+    EXPECT_EQ(event.data, "[]");
+  }
+}
+
 TEST(Http2ProtocolHandler, AsyncHandlerInvalidTaskReturns500) {
   Router router;
   router.setPath(http::Method::GET, "/async-invalid", [](HttpRequestView&) -> RequestTask<HttpResponse> { return {}; });

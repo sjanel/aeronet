@@ -54,6 +54,13 @@ class HttpResponseAccess {
     response.headerAddLocationUnchecked(location, addSlash);
   }
 
+  // Drops the body of 'response', if any, with its trailers, its content type and its content coding.
+  static void DropBody(HttpResponse& response) {
+    if (response.hasBodyHeaders()) {
+      response.removeBodyAndItsHeaders();
+    }
+  }
+
   // Tells that a Content-Encoding line was added to 'response' (see HttpMessage::hasContentEncoding()).
   AERONET_ALWAYS_INLINE static void SetHasContentEncoding(HttpResponse& response) noexcept {
     response._opts.setHasContentEncoding();

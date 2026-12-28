@@ -13,15 +13,18 @@ function(aeronet_add_fuzz_test name)
   link_fuzztest(${name})
   add_dependencies(aeronet-fuzz-tests ${name})
   add_test(NAME ${name} COMMAND ${name} --corpus_database=)
+  # FuzzTest only prints a message for a seed out of the domains of its FUZZ_TEST, which it skips.
   set_tests_properties(${name} PROPERTIES
     LABELS fuzz
+    FAIL_REGULAR_EXPRESSION "Skipping WithSeeds"
     ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1 abort_on_error=1 print_stacktrace=1")
 endfunction()
 
 if(AERONET_ENABLE_HTTP2)
   aeronet_add_fuzz_test(http2-frame_fuzz http2/http2-frame_fuzz.cpp LIBRARIES aeronet_http2)
-  # The HPACK model of the unit tests (aeronet/hpack-model.hpp) is the oracle.
-  aeronet_add_fuzz_test(hpack_fuzz http2/hpack_fuzz.cpp LIBRARIES aeronet_http2 aeronet_test_support)
+  # The HPACK model of the unit tests (aeronet/hpack-model.hpp) and nghttp2 are the oracles.
+  aeronet_add_fuzz_test(hpack_fuzz http2/hpack_fuzz.cpp LIBRARIES aeronet_http2 aeronet_test_support
+                        aeronet_nghttp2_hpack)
   aeronet_add_fuzz_test(http2-connection_fuzz http2/http2-connection_fuzz.cpp LIBRARIES aeronet_http2
                         aeronet_test_support)
   if(AERONET_ENABLE_HTTP_SERVER)
@@ -29,9 +32,12 @@ if(AERONET_ENABLE_HTTP2)
     aeronet_add_fuzz_test(http2-pipeline_fuzz http2/http2-pipeline_fuzz.cpp LIBRARIES aeronet_protocol_loopback)
     # The connections served in memory as by the event loop (ConnectionLoopback), whose first bytes select the protocol.
     aeronet_add_fuzz_test(h2c-prior-knowledge_fuzz http2/h2c-prior-knowledge_fuzz.cpp LIBRARIES aeronet_protocol_loopback)
+    # The same requests, served in memory over HTTP/1.1 and over HTTP/2.
+    aeronet_add_fuzz_test(protocol-parity_fuzz server/protocol-parity_fuzz.cpp LIBRARIES aeronet_protocol_loopback)
   endif()
 endif()
 
+aeronet_add_fuzz_test(text-kernels_fuzz tech/text-kernels_fuzz.cpp LIBRARIES aeronet_http aeronet_basic_test_support)
 aeronet_add_fuzz_test(http1-request-head_fuzz http1/http1-request-head_fuzz.cpp
                       LIBRARIES aeronet_http aeronet_basic_test_support)
 
