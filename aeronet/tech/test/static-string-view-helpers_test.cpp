@@ -58,6 +58,31 @@ struct test6 {
   static_assert(make_joined_string_view<kSep, kStrArr>::value == "apples|bananas|oranges|blueberries|strawberries");
 };
 
+struct test7 {
+  static constexpr std::string_view kEmpty = "";
+  static constexpr std::string_view kStr = "str";
+
+  static_assert(JoinStringView_v<kEmpty, kEmpty>.empty());
+  static_assert(JoinStringView_v<kEmpty, kStr, kEmpty> == "str");
+  static_assert(JoinStringView<>::c_str[0] == '\0');
+  static_assert(std::string_view(JoinStringView<kStr, kStr>::c_str) == "strstr");
+};
+
+struct test8 {
+  static constexpr std::string_view kSep = ", ";
+  static constexpr std::string_view kEmpty = "";
+  static constexpr std::string_view kStr = "str";
+
+  static_assert(JoinStringViewWithSep_v<kSep>.empty());
+  static_assert(JoinStringViewWithSep_v<kSep, kEmpty>.empty());
+  static_assert(JoinStringViewWithSep_v<kSep, kStr> == "str");
+  // An empty string is separated from the others like any other one.
+  static_assert(JoinStringViewWithSep_v<kSep, kEmpty, kEmpty> == ", ");
+  static_assert(JoinStringViewWithSep_v<kSep, kEmpty, kStr> == ", str");
+  static_assert(JoinStringViewWithSep_v<kSep, kStr, kEmpty, kStr> == "str, , str");
+  static_assert(std::string_view(JoinStringViewWithSep<kSep, kStr, kStr>::c_str) == "str, str");
+};
+
 }  // namespace
 
 // IntToStringView

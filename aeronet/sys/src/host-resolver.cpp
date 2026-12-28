@@ -57,25 +57,18 @@ void HostResolver::resolve(std::shared_ptr<HostResolution> resolution) {
   _shared->resolved.reserve(_shared->resolved.size() + _shared->queue.size() + 1U + kMaxThreads);
   _shared->queue.push_back(std::move(resolution));
   // Each idle thread takes one of the queued resolutions, and stays counted as idle until it wakes up.
-  if (_shared->nbIdleThreads < _shared->queue.size() && _shared->nbThreads < kMaxThreads) {
-    try {
-      std::thread(&HostResolver::ResolveLoop, _shared).detach();
-      ++_shared->nbThreads;
-    } catch (const std::system_error& ex) {
-      // The queued resolutions wait for a running thread. Without any, fail them right away.
-      log::error("Unable to start a host resolver thread: {}", ex.what());
-      if (_shared->nbThreads == 0) {
-        for (auto& failed : _shared->queue) {
-          _shared->resolved.push_back(std::move(failed));
-        }
-        _shared->queue.clear();
-        _shared->hasResolved.store(true, std::memory_order_release);
-        lock.unlock();
-        // Called from the event loop thread: the wakeup makes it collect the failed resolutions at its next iteration.
-        _shared->pWakeupFd->send();
-        return;
-      }
+  const bool needsThread = _shared->nbIdleThreads < _shared->queue.size() && _shared->nbThreads < kMaxThreads;
+  if (needsThread && !tryStartThreadLocked() && _shared->nbThreads == 0) {
+    // The queued resolutions would wait for a running thread. Without any, fail them right away.
+    for (auto& failed : _shared->queue) {
+      _shared->resolved.push_back(std::move(failed));
     }
+    _shared->queue.clear();
+    _shared->hasResolved.store(true, std::memory_order_release);
+    lock.unlock();
+    // Called from the event loop thread: the wakeup makes it collect the failed resolutions at its next iteration.
+    _shared->pWakeupFd->send();
+    return;
   }
   lock.unlock();
   _shared->condition.notify_one();
@@ -102,6 +95,17 @@ std::shared_ptr<HostResolution> HostResolver::takeResolved() {
   _shared->resolved.erase(_shared->resolved.begin());
   _shared->hasResolved.store(!_shared->resolved.empty(), std::memory_order_release);
   return resolution;
+}
+
+bool HostResolver::tryStartThreadLocked() {
+  try {
+    std::thread(&HostResolver::ResolveLoop, _shared).detach();
+  } catch (const std::system_error& ex) {
+    log::error("Unable to start a host resolver thread: {}", ex.what());
+    return false;
+  }
+  ++_shared->nbThreads;
+  return true;
 }
 
 void HostResolver::ResolveLoop(const std::shared_ptr<Shared>& shared) {
