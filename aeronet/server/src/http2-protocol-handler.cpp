@@ -1199,7 +1199,9 @@ void Http2ProtocolHandler::dispatchRequest(StreamRequestPtr& request) {
     return;
   }
 
-  if (HttpResponse response = RequestPipeline::CallRequestHandler(req, routingResult); !response.empty()) {
+  if (HttpResponse response =
+          RequestPipeline::CallRequestHandler(req, routingResult, _pCtx->config.maxFileLoadThreads != 0);
+      !response.empty()) {
     sendPipelineResponse(request, routingResult, std::move(response));
     return;
   }
@@ -1679,7 +1681,8 @@ void Http2ProtocolHandler::startAsyncHandler(StreamRequestPtr& request, const Ro
   // The path parameter names are owned by the router, which may be updated while the coroutine is suspended.
   req.pinPathParamKeys(pendingTask.pathParamKeys);
 
-  auto requestTask = RequestPipeline::CallAsyncHandler(*routingResult.sharedAsyncRequestHandler(), req);
+  auto [handler, pThreadPool] = _pCtx->asyncRoute(req, routingResult);
+  auto requestTask = RequestPipeline::CallAsyncHandler(*handler, req);
   if (!requestTask.valid()) {
     request = releaseAsyncTask(it);
     HttpResponse response = req.makeResponse(http::StatusCodeInternalServerError, "Async handler inactive");
@@ -1688,9 +1691,9 @@ void Http2ProtocolHandler::startAsyncHandler(StreamRequestPtr& request, const Ro
     return;
   }
 
-  pendingTask.task.start(std::move(requestTask), routingResult.sharedAsyncRequestHandler(), routingResult.corsPolicy(),
+  pendingTask.task.start(std::move(requestTask), std::move(handler), routingResult.corsPolicy(),
                          routingResult.postMiddlewareRange(),
-                         _pCtx->asyncResumePoster(_fd, _pConnectionState->generation), *_pCtx->threadPool);
+                         _pCtx->asyncResumePoster(_fd, _pConnectionState->generation), *pThreadPool);
   pendingTask.task.bind(req);
 
   // Run the coroutine (it starts suspended due to initial_suspend = suspend_always) until it completes or suspends to

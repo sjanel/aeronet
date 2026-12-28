@@ -5,7 +5,14 @@
 #include <sys/types.h>
 
 #ifdef AERONET_LINUX
+#include <sys/syscall.h>
 #include <sys/uio.h>
+#if defined(SYS_openat2) && __has_include(<linux/openat2.h>)
+#include <linux/openat2.h>
+#ifdef RESOLVE_CACHED
+#define AERONET_HAS_OPENAT2
+#endif
+#endif
 #endif
 
 #ifdef AERONET_POSIX
@@ -42,53 +49,62 @@ namespace aeronet {
 
 namespace {
 
-inline int Flags(File::OpenMode mode) {
-  if (mode == File::OpenMode::ReadOnly) {
 #ifdef AERONET_POSIX
-    // O_NONBLOCK has no effect on regular files, but the opening of a FIFO (or of some devices) no longer blocks until
-    // a writer comes, when a path checked to be a regular file was replaced in between (see File::isRegularFile()).
-    return O_RDONLY | O_CLOEXEC | O_NONBLOCK;
+// O_NONBLOCK has no effect on regular files, but the opening of a FIFO (or of some devices) does not block until a
+// writer comes (see File::isRegularFile()).
+constexpr int kReadOnlyFlags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
 #elifdef AERONET_WINDOWS
-    return _O_RDONLY | _O_BINARY;
+constexpr int kReadOnlyFlags = _O_RDONLY | _O_BINARY;
 #endif
-  } else {
-    throw std::invalid_argument("Unsupported File::OpenMode");
-  }
-}
 
-inline void CheckFileFd(std::string_view path, int fd) {
-  if (fd == -1) [[unlikely]] {
-    log::error("Unable to open file '{}' (error {}: {})", LogEscaped(path), errno, SystemErrorMessage(errno));
-  }
-}
-
-inline BaseFd CreateFileBaseFd(std::string_view path, File::OpenMode mode) {
+inline BaseFd OpenFileBaseFd(const char* path) noexcept {
 #ifdef AERONET_POSIX
-  const int fd = ::open(std::string(path).c_str(), Flags(mode));
+  return BaseFd(::open(path, kReadOnlyFlags));
 #elifdef AERONET_WINDOWS
-  const int fd = _open(std::string(path).c_str(), Flags(mode));
-#endif
-  CheckFileFd(path, fd);
-#ifdef AERONET_WINDOWS
-  return BaseFd(static_cast<NativeHandle>(fd), BaseFd::HandleKind::CrtFd);
-#else
-  return BaseFd(fd);
+  return BaseFd(static_cast<NativeHandle>(_open(path, kReadOnlyFlags)), BaseFd::HandleKind::CrtFd);
 #endif
 }
 
 inline BaseFd CreateFileBaseFd(const char* path, File::OpenMode mode) {
-#ifdef AERONET_POSIX
-  const int fd = ::open(path, Flags(mode));
-#elifdef AERONET_WINDOWS
-  const int fd = _open(path, Flags(mode));
-#endif
-  CheckFileFd(path, fd);
-#ifdef AERONET_WINDOWS
-  return BaseFd(static_cast<NativeHandle>(fd), BaseFd::HandleKind::CrtFd);
+  if (mode != File::OpenMode::ReadOnly) {
+    throw std::invalid_argument("Unsupported File::OpenMode");
+  }
+  BaseFd fd = OpenFileBaseFd(path);
+  if (!fd) [[unlikely]] {
+    log::error("Unable to open file '{}' (error {}: {})", LogEscaped(path), errno, SystemErrorMessage(errno));
+  }
+  return fd;
+}
+
+inline BaseFd OpenFileBaseFd([[maybe_unused]] const char* path, [[maybe_unused]] File::PathLookup lookup) noexcept {
+#ifdef AERONET_HAS_OPENAT2
+  open_how how{};
+  how.flags = static_cast<decltype(how.flags)>(kReadOnlyFlags);
+  how.resolve = (lookup.refuseLinks ? RESOLVE_NO_SYMLINKS : 0U) | (lookup.onlyCached ? RESOLVE_CACHED : 0U);
+  return BaseFd(static_cast<int>(::syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how))));
 #else
-  return BaseFd(fd);
+  errno = ENOSYS;
+  return BaseFd();
 #endif
 }
+
+#ifdef AERONET_POSIX
+inline void ReadStat(const struct stat& st, std::size_t& sizeOut, SysTimePoint& mtimeOut, auto& identity,
+                     bool& isRegularOut) {
+  identity.device = static_cast<uint64_t>(st.st_dev);
+  identity.inode = static_cast<uint64_t>(st.st_ino);
+  isRegularOut = S_ISREG(st.st_mode);
+  sizeOut = static_cast<std::size_t>(st.st_size);
+  // POSIX names the modification-time timespec `st_mtim`; Apple/BSD name it `st_mtimespec`.
+#ifdef AERONET_MACOS
+  const auto& mtimespec = st.st_mtimespec;
+#else
+  const auto& mtimespec = st.st_mtim;
+#endif
+  mtimeOut =
+      SaturatedSysTimePoint(static_cast<std::int64_t>(mtimespec.tv_sec), static_cast<std::int64_t>(mtimespec.tv_nsec));
+}
+#endif
 
 // Stat the descriptor once, filling size, last-modification time, identity and type. On failure the descriptor is
 // closed, the size is set to File::kError and the mtime is left at the kInvalidTimePoint sentinel.
@@ -96,18 +112,7 @@ inline void StatFile(BaseFd& fd, std::size_t& sizeOut, SysTimePoint& mtimeOut, a
 #ifdef AERONET_POSIX
   struct stat st{};
   if (fd && ::fstat(fd.fd(), &st) == 0) {
-    identity.device = static_cast<uint64_t>(st.st_dev);
-    identity.inode = static_cast<uint64_t>(st.st_ino);
-    isRegularOut = S_ISREG(st.st_mode);
-    sizeOut = static_cast<std::size_t>(st.st_size);
-    // POSIX names the modification-time timespec `st_mtim`; Apple/BSD name it `st_mtimespec`.
-#ifdef AERONET_MACOS
-    const auto& mtimespec = st.st_mtimespec;
-#else
-    const auto& mtimespec = st.st_mtim;
-#endif
-    mtimeOut = SaturatedSysTimePoint(static_cast<std::int64_t>(mtimespec.tv_sec),
-                                     static_cast<std::int64_t>(mtimespec.tv_nsec));
+    ReadStat(st, sizeOut, mtimeOut, identity, isRegularOut);
     return;
   }
 #elifdef AERONET_WINDOWS
@@ -180,14 +185,29 @@ inline BaseFd DuplicateFileBaseFd(const BaseFd& src) {
 
 }  // namespace
 
-File::File(std::string_view path, OpenMode mode)
-    : _fd(CreateFileBaseFd(path, mode)), _mimeMappingIdx(DetermineMIMETypeIdx(path)) {
-  StatFile(_fd, _fileSize, _mtime, _identity, _isRegularFile);
-}
+File::File(std::string_view path, OpenMode mode) : File(std::string(path).c_str(), mode) {}
 
 File::File(const char* path, OpenMode mode)
     : _fd(CreateFileBaseFd(path, mode)), _mimeMappingIdx(DetermineMIMETypeIdx(path)) {
   StatFile(_fd, _fileSize, _mtime, _identity, _isRegularFile);
+}
+
+File File::TryOpen(const char* path, PathLookup lookup) noexcept {
+  File file;
+  file._fd = lookup.refuseLinks || lookup.onlyCached ? OpenFileBaseFd(path, lookup) : OpenFileBaseFd(path);
+  StatFile(file._fd, file._fileSize, file._mtime, file._identity, file._isRegularFile);
+  return file;
+}
+
+File File::TryStat([[maybe_unused]] const char* path) noexcept {
+  File file;
+#ifdef AERONET_POSIX
+  struct stat st{};
+  if (::stat(path, &st) == 0) {
+    ReadStat(st, file._fileSize, file._mtime, file._identity, file._isRegularFile);
+  }
+#endif
+  return file;
 }
 
 File::File(const File& rhs)
@@ -221,9 +241,7 @@ bool File::isAtPath(const char* path) const noexcept {
     return false;
   }
 #ifdef AERONET_POSIX
-  struct stat st{};
-  return ::stat(path, &st) == 0 && static_cast<uint64_t>(st.st_dev) == _identity.device &&
-         static_cast<uint64_t>(st.st_ino) == _identity.inode;
+  return isSameFile(TryStat(path));
 #elifdef AERONET_WINDOWS
   // No access right is requested: only the file information is read (FILE_FLAG_BACKUP_SEMANTICS opens directories too).
   const HANDLE handle = ::CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
@@ -278,6 +296,29 @@ std::size_t File::readAt(std::span<std::byte> dst, std::size_t offset) const {
     totalRead += static_cast<std::size_t>(readResult);
   }
   return totalRead;
+}
+
+std::size_t File::readLoadedAt([[maybe_unused]] std::span<std::byte> dst,
+                               [[maybe_unused]] std::size_t offset) const noexcept {
+#ifdef AERONET_LINUX
+  std::size_t totalRead = 0;
+  while (totalRead < dst.size()) {
+    const iovec ioVec{dst.data() + totalRead, dst.size() - totalRead};
+    const auto readResult = ::preadv2(_fd.fd(), &ioVec, 1, static_cast<off_t>(offset + totalRead), RWF_NOWAIT);
+    if (readResult == 0) {
+      break;  // end of file
+    }
+    if (readResult > 0) {
+      totalRead += static_cast<std::size_t>(readResult);
+    } else if (errno != error::kInterrupted) {
+      return kNotLoaded;
+    }
+  }
+  return totalRead;
+#else
+  errno = ENOSYS;
+  return kNotLoaded;
+#endif
 }
 
 bool File::isLoaded([[maybe_unused]] std::size_t offset, [[maybe_unused]] std::size_t length) const noexcept {

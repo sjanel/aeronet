@@ -15,7 +15,6 @@
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 #include "aeronet/async-handler-state.hpp"
-#include "aeronet/middleware.hpp"
 #include "aeronet/path-handlers.hpp"
 #endif
 
@@ -231,10 +230,8 @@ class Http1Pipeline {
   // before it included): erased once the handler completed if it suspends, the input buffer not moving meanwhile (the
   // caller consumes it otherwise, along with the requests pipelined around it). Without, and with found100Continue,
   // 100 Continue is sent once the handler waits for the body.
-  bool dispatchAsyncHandler(ConnectionIt cnxIt, const SharedAsyncRequestHandler& handler, bool bodyReady,
-                            bool isChunked, bool found100Continue, std::size_t consumedBytes,
-                            const CorsPolicy* pCorsPolicy, std::span<const ResponseMiddleware> responseMiddleware,
-                            std::size_t perRouteMaxBodyBytes);
+  bool dispatchAsyncHandler(ConnectionIt cnxIt, const Router::RoutingResult& routingResult, bool bodyReady,
+                            bool isChunked, bool found100Continue, std::size_t consumedBytes);
   void handleAsyncBodyProgress(ConnectionIt cnxIt);
   void onAsyncHandlerCompleted(ConnectionIt cnxIt);
   // Makes readable the body received after the dispatch of the async handler, decompressing it if needed: done once its

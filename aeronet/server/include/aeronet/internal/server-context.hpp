@@ -32,6 +32,7 @@
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 #include "aeronet/async-resume-poster.hpp"
+#include "aeronet/path-handlers.hpp"
 #endif
 
 #ifdef AERONET_ENABLE_OPENSSL
@@ -123,6 +124,9 @@ struct ServerContext {
   [[nodiscard]] std::size_t loadedFileBytes(const FilePayload& filePayload, FileLoadProgress& progress,
                                             std::size_t maxBytes, NativeHandle connectionFd, uint32_t streamId);
 
+  // Returns the loader of the files that are not in the page cache, creating it if needed.
+  [[nodiscard]] FileLoader& ensureFileLoader();
+
   // Populates and invokes the metrics callback and the access log for a completed request (HTTP/1.x or HTTP/2).
   void emitRequestMetrics(const HttpRequestView& request, http::StatusCode status);
 
@@ -140,6 +144,15 @@ struct ServerContext {
   // Queues the resumption of the coroutine of 'work', complete, for the event loop of the server context of its poster,
   // and wakes it up. Called from background threads, through the poster of the connection.
   static void PostAsyncResume(DeferredWork& work) noexcept;
+
+  struct AsyncRoute {
+    SharedAsyncRequestHandler handler;
+    ThreadPool* pThreadPool;  // runs its deferred work
+  };
+
+  // The async handler of a request that RequestPipeline::CallRequestHandler() did not answer: the one of its route, or
+  // for a StaticFileHandler, one that loads its file in the background, then calls it.
+  [[nodiscard]] AsyncRoute asyncRoute(const HttpRequestView& request, const Router::RoutingResult& routingResult);
 
   // Creates the thread pool of the deferred work from the configuration, unless it already has one (the pool of a
   // previous run, or the one of the first server of its MultiHttpServer).

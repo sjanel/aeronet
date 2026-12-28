@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cerrno>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +24,7 @@
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/compiler-config.hpp"
 #include "aeronet/decimal-writer.hpp"
+#include "aeronet/embedded-payload.hpp"
 #include "aeronet/file.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-message.hpp"
@@ -42,12 +44,19 @@
 #include "aeronet/static-file-config.hpp"
 #include "aeronet/string-equal-ignore-case.hpp"
 #include "aeronet/string-trim.hpp"
+#include "aeronet/system-error-message.hpp"
+#include "aeronet/system-error.hpp"
 #include "aeronet/time-constants.hpp"
 #include "aeronet/timedef.hpp"
 #include "aeronet/timestring.hpp"
 #include "aeronet/url-char-class.hpp"
 #include "aeronet/url-encode.hpp"
 #include "aeronet/vector.hpp"
+
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+#include "aeronet/path-handlers.hpp"
+#include "aeronet/request-task.hpp"
+#endif
 
 namespace aeronet {
 
@@ -106,6 +115,85 @@ bool HasHiddenSegment(std::basic_string_view<CharT> relativePath) {
   }
   return false;
 }
+
+// The null-terminated path of the file that a request designates, built without allocation.
+struct TargetPath {
+  // PATH_MAX of Linux, the largest one: a longer path cannot be opened.
+  static constexpr std::size_t kCapacity = 4096;
+
+  // Appends 'name' after a separator, unless the path is empty or ends with one. Returns false when it is too long.
+  [[nodiscard]] bool append(std::string_view name) noexcept {
+    static constexpr char kSep = static_cast<char>(std::filesystem::path::preferred_separator);
+    if (name.size() >= kCapacity - 1U - size) {
+      return false;
+    }
+    if (size != 0 && data[size - 1U] != kSep) {
+      data[size++] = kSep;
+    }
+    size = static_cast<std::size_t>(Append(name, data + size) - data);
+    data[size] = '\0';
+    return true;
+  }
+
+  [[nodiscard]] std::string_view view() const noexcept { return {data, size}; }
+
+  std::size_t size{0};
+  char data[kCapacity];
+};
+
+// Appends the segments of a decoded request path. Returns false when it designates nothing that may be served: a '..'
+// segment, a hidden name unless 'showHiddenFiles', or a path too long.
+bool AppendRequestPath(std::string_view requestPath, bool showHiddenFiles, TargetPath& target) {
+  while (!requestPath.empty()) {
+    const auto slashPos = requestPath.find('/');
+    const auto segment = requestPath.substr(0, slashPos);
+    if (!segment.empty() && segment != ".") {
+      if (segment == ".." || (!showHiddenFiles && IsHiddenName(segment))) {
+        return false;
+      }
+#ifdef AERONET_WINDOWS
+      // On Windows, a backslash separates path elements and a colon introduces a drive or an alternate data stream.
+      if (segment.find_first_of("\\:") != std::string_view::npos) {
+        return false;
+      }
+#endif
+      if (!target.append(segment)) {
+        return false;
+      }
+    }
+    if (slashPos == std::string_view::npos) {
+      break;
+    }
+    requestPath.remove_prefix(slashPos + 1);
+  }
+  return true;
+}
+
+// Whether the opening of a file failed with 'err' because there is none at its path.
+bool IsMissingFileError(int err) { return err == ENOENT || err == ENOTDIR; }
+
+// Opens the file at 'path', without following links first when 'hasNoLink', which is reset if the file could not be
+// opened this way: the path has a link, or the system cannot tell. With 'onlyCached', such a file is not opened, with
+// the error error::kWouldBlock, rather than wait for the disk.
+File OpenTarget(const char* path, bool onlyCached, bool& hasNoLink) {
+  File file = File::TryOpen(path, {.refuseLinks = hasNoLink, .onlyCached = hasNoLink && onlyCached});
+  if (hasNoLink && !file && !IsMissingFileError(errno) && (!onlyCached || errno != error::kWouldBlock)) {
+    hasNoLink = false;
+    // A link was found: the system supports these lookups.
+    file = File::TryOpen(path, {.onlyCached = onlyCached && errno == ELOOP});
+  }
+  return file;
+}
+
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+// Loads in the page cache what the opening of a file reads from the disk, and its bytes if it has at most 'maxBytes'.
+void LoadFile(const char* path, std::size_t maxBytes) noexcept {
+  const File file = File::TryOpen(path);
+  if (file.isRegularFile() && file.size() <= maxBytes) {
+    file.load(0, file.size());
+  }
+}
+#endif
 
 // The HTML escape sequence of a character, empty when it is written as is.
 constexpr std::string_view HtmlEscapeSequence(char ch) {
@@ -748,42 +836,6 @@ constexpr bool ModifiedNoLaterThan(SysTimePoint lastModified, SysTimePoint date)
   return lastModified < date + std::chrono::seconds{1};
 }
 
-enum class ConditionalOutcome : std::uint8_t { None, NotModified, PreconditionFailed };
-
-// Evaluate the preconditions in the order of RFC 9110 §13.2.2 (steps 1 to 4, If-Range being evaluated with the Range).
-// 'etag' is the strong entity tag of the file, 'lastModified' its modification time.
-ConditionalOutcome EvaluateConditionals(const HttpRequestView& request, std::string_view etag,
-                                        SysTimePoint lastModified) {
-  assert(!etag.empty() && lastModified != kInvalidTimePoint);
-
-  if (auto ifMatch = request.headerValue(http::IfMatch); ifMatch.has_value()) {
-    if (!EtagListMatches(*ifMatch, etag, EtagComparison::Strong)) {
-      return ConditionalOutcome::PreconditionFailed;
-    }
-  } else if (auto ifUnmodified = request.headerValue(http::IfUnmodifiedSince); ifUnmodified.has_value()) {
-    // Ignored with If-Match, or when not a valid HTTP-date (§13.1.4).
-    const auto parsed = TryParseTimeRFC7231(*ifUnmodified);
-    if (parsed != kInvalidTimePoint && !ModifiedNoLaterThan(lastModified, parsed)) {
-      return ConditionalOutcome::PreconditionFailed;
-    }
-  }
-
-  if (auto ifNoneMatch = request.headerValue(http::IfNoneMatch); ifNoneMatch.has_value()) {
-    // If-Modified-Since is ignored with If-None-Match (§13.1.3).
-    return EtagListMatches(*ifNoneMatch, etag, EtagComparison::Weak) ? ConditionalOutcome::NotModified
-                                                                     : ConditionalOutcome::None;
-  }
-
-  if (auto ifModified = request.headerValue(http::IfModifiedSince); ifModified.has_value()) {
-    const auto parsed = TryParseTimeRFC7231(*ifModified);
-    if (parsed != kInvalidTimePoint && ModifiedNoLaterThan(lastModified, parsed)) {
-      return ConditionalOutcome::NotModified;
-    }
-  }
-
-  return ConditionalOutcome::None;
-}
-
 // RFC 9110 §13.1.5: the If-Range validator must exactly match the current one, entity tag (strong comparison: a weak
 // tag never matches) or date (the Last-Modified value, at its one-second resolution).
 bool IfRangeAllowsPartial(std::string_view value, std::string_view etag, SysTimePoint lastModified) {
@@ -995,68 +1047,34 @@ StaticFileHandler& StaticFileHandler::operator=(const StaticFileHandler& rhs) {
   return *this;
 }
 
-StaticFileHandler::ResolveResult StaticFileHandler::resolveTarget(const HttpRequestView& request,
-                                                                  std::filesystem::path& resolvedPath) const {
-  std::string_view rawPath = request.path();
-  const bool requestedTrailingSlash = rawPath.back() == '/';
-
-  rawPath.remove_prefix(1);
-
-  std::filesystem::path relative;
-  while (!rawPath.empty()) {
-    const auto slashPos = rawPath.find('/');
-    const auto segment = rawPath.substr(0, slashPos);
-    if (!segment.empty() && segment != ".") {
-      if (segment == ".." || (!_config.showHiddenFiles && IsHiddenName(segment))) {
-        return ResolveResult::NotFound;
-      }
-#ifdef AERONET_WINDOWS
-      // On Windows, a backslash separates path elements and a colon introduces a drive or an alternate data stream.
-      if (segment.find_first_of("\\:") != std::string_view::npos) {
-        return ResolveResult::NotFound;
-      }
+bool StaticFileHandler::mayBeCalledAgain([[maybe_unused]] const HttpRequestView& request) const noexcept {
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  const auto* pHandler = static_cast<const RequestHandler*>(request._pCalledHandler);
+  return pHandler != nullptr && pHandler->target<StaticFileHandler>() == this;
+#else
+  return false;
 #endif
-      relative /= segment;
-    }
-    if (slashPos == std::string_view::npos) {
-      break;
-    }
-    rawPath.remove_prefix(slashPos + 1);
-  }
-
-  resolvedPath = _root / relative;
-  // Symbolic links are followed: operator() then checks the real path of the target (isRealPathServable()).
-  std::error_code ec;
-  const auto status = std::filesystem::status(resolvedPath, ec);
-  if (ec) {
-    return ResolveResult::NotFound;
-  }
-  if (std::filesystem::is_directory(status)) {
-    // A directory is served (its index file, or its listing) at the URL ending with a slash, against which the relative
-    // references of the page resolve (RFC 3986 §5.2): '/dir' is redirected to '/dir/' first.
-    if (!requestedTrailingSlash && _config.enableDirectoryIndex) {
-      return ResolveResult::DirectoryRedirect;
-    }
-    if (!_config.defaultIndex().empty()) {
-      std::filesystem::path indexPath = resolvedPath / _config.defaultIndex();
-      std::error_code indexEc;
-      const auto indexStatus = std::filesystem::status(indexPath, indexEc);
-      if (!indexEc && std::filesystem::is_regular_file(indexStatus)) {
-        if (!requestedTrailingSlash) {
-          return ResolveResult::DirectoryRedirect;
-        }
-        resolvedPath = std::move(indexPath);
-        return ResolveResult::RegularFile;
-      }
-    }
-    return _config.enableDirectoryIndex ? ResolveResult::Directory : ResolveResult::NotFound;
-  }
-
-  // Only regular files are served: opening a FIFO or a device could block the event loop. The opened file is checked
-  // again (File::isRegularFile()): the path may be replaced in between.
-  return requestedTrailingSlash || !std::filesystem::is_regular_file(status) ? ResolveResult::NotFound
-                                                                             : ResolveResult::RegularFile;
 }
+
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+SharedAsyncRequestHandler StaticFileHandler::makeLoadingHandler(const HttpRequestView& request) const {
+  // As in operator(), which built it before.
+  TargetPath target;
+  [[maybe_unused]] const bool isValid = target.append(PathString(_root).view) &&
+                                        AppendRequestPath(request.path(), _config.showHiddenFiles, target) &&
+                                        (request.path().back() != '/' || target.append(_config.defaultIndex()));
+  assert(isValid);
+  return std::make_shared<AsyncRequestHandler>(
+      [handler = *this, path = std::string(target.view())](HttpRequestView& req) -> RequestTask<HttpResponse> {
+        try {
+          co_await req.deferWork([&] { LoadFile(path.c_str(), handler._config.inlineFileThresholdBytes); });
+        } catch (const std::system_error&) {
+          log::debug("Too many files being loaded: '{}' is read by the event loop", LogEscaped(path));
+        }
+        co_return handler(req);
+      });
+}
+#endif
 
 bool StaticFileHandler::isRealPathServable(const std::filesystem::path& path, const File* pFile,
                                            bool logRefusal) const {
@@ -1094,6 +1112,12 @@ bool StaticFileHandler::isRealPathServable(const std::filesystem::path& path, co
     return false;
   }
   return true;
+}
+
+bool StaticFileHandler::CachedFileHeaders::isOf(const File& file) const noexcept {
+  char fileIdentity[File::kIdentitySize];
+  file.appendIdentityData(fileIdentity);
+  return std::memcmp(identity, fileIdentity, sizeof(identity)) == 0;
 }
 
 void StaticFileHandler::buildHeaderMeta(std::string_view filePath, const File& file, CachedFileHeaders& out) const {
@@ -1135,42 +1159,22 @@ void StaticFileHandler::buildHeaderMeta(std::string_view filePath, const File& f
   out.contentTypeLen = SafeCast<uint32_t>(contentType.size());
 }
 
-const StaticFileHandler::CachedFileHeaders* StaticFileHandler::resolveHeaderMeta(
-    const std::filesystem::path& targetPath, std::string_view filePath, const File& file,
-    CachedFileHeaders& scratch) const {
+StaticFileHandler::CachedFileHeaders* StaticFileHandler::resolveHeaderMeta(std::string_view filePath, const File& file,
+                                                                           CacheNode* pNode, bool hasNoLink,
+                                                                           CachedFileHeaders& scratch) const {
+  // The root containment of a cached file was verified when it was cached. It only needs to be checked again if the
+  // path now leads to another file (a symbolic link retargeted, a file replaced...).
+  if (!hasNoLink && (pNode == nullptr || !pNode->headers.isOf(file)) && !isRealPathServable(filePath, &file)) {
+    return nullptr;
+  }
+  if (pNode != nullptr) {
+    buildHeaderMeta(filePath, file, pNode->headers);
+    lruTouch(pNode);
+    return &pNode->headers;
+  }
   if (_config.headerCacheCapacity == 0) {
-    if (!isRealPathServable(targetPath, &file)) {
-      return nullptr;
-    }
     buildHeaderMeta(filePath, file, scratch);
     return &scratch;
-  }
-
-  auto it = _headerCache.find(filePath);
-  if (it != _headerCache.end()) {
-    CacheNode* pNode = it->second;
-    CachedFileHeaders& headers = pNode->headers;
-
-    // The root containment of this file was verified when it was cached. It only needs to be checked again if the
-    // path now leads to another file (a symbolic link retargeted, a file replaced...).
-    char identity[File::kIdentitySize];
-    file.appendIdentityData(identity);
-    const bool sameFile = std::memcmp(headers.identity, identity, sizeof(identity)) == 0;
-    if (!sameFile && !isRealPathServable(targetPath, &file)) {
-      return nullptr;
-    }
-    if (!sameFile || headers.fileSize != file.size() || headers.lastModified != file.lastModified()) {
-      buildHeaderMeta(filePath, file, headers);
-    }
-    // Pool-owned node: address is stable, so this pointer surgery is safe regardless of what the map does
-    // internally (rehash, backward-shift on other keys, etc).
-    lruUnlink(pNode);
-    lruPushFront(pNode);
-    return &headers;
-  }
-
-  if (!isRealPathServable(targetPath, &file)) {
-    return nullptr;
   }
 
   // Miss: evict first if we're already at the configured budget, then allocate. destroyAndRelease() returns the
@@ -1183,7 +1187,7 @@ const StaticFileHandler::CachedFileHeaders* StaticFileHandler::resolveHeaderMeta
     _headerCachePool.destroyAndRelease(pVictim);
   }
 
-  CacheNode* pNode = _headerCachePool.allocateAndConstruct();
+  pNode = _headerCachePool.allocateAndConstruct();
   pNode->key = RawChars32(filePath);
   buildHeaderMeta(filePath, file, pNode->headers);
   _headerCache.try_emplace(filePath, pNode);
@@ -1191,10 +1195,35 @@ const StaticFileHandler::CachedFileHeaders* StaticFileHandler::resolveHeaderMeta
   return &pNode->headers;
 }
 
-HttpResponse StaticFileHandler::serveDirectory(const HttpRequestView& request, const std::filesystem::path& targetPath,
-                                               ResolveResult resolveResult) const {
-  assert(resolveResult == ResolveResult::Directory || resolveResult == ResolveResult::DirectoryRedirect);
+HttpResponse StaticFileHandler::serveWithoutFile(const HttpRequestView& request,
+                                                 const std::filesystem::path& targetPath, int openError) const {
+  const bool isDirectoryUrl = request.path().back() == '/';
+  std::error_code ec;
+  const auto status = std::filesystem::status(targetPath, ec);
+  bool isFile = false;
+  if (std::filesystem::is_directory(status)) {
+    // A directory is served (its index file, or its listing) at the URL ending with a slash, against which the relative
+    // references of the page resolve (RFC 3986 §5.2): '/dir' is redirected to '/dir/' first.
+    const bool hasIndex =
+        !_config.defaultIndex().empty() && std::filesystem::is_regular_file(targetPath / _config.defaultIndex(), ec);
+    if (isDirectoryUrl ? (_config.enableDirectoryIndex && !hasIndex) : (_config.enableDirectoryIndex || hasIndex)) {
+      return serveDirectory(request, targetPath);
+    }
+    isFile = isDirectoryUrl && hasIndex;
+  } else {
+    isFile = !isDirectoryUrl && std::filesystem::is_regular_file(status);
+  }
+  if (isFile) {
+    // The file exists: a system error (EMFILE for instance), or a file that the server may not read.
+    log::error("Unable to open the file of '{}' (error {}: {})", LogEscaped(PathString(targetPath).view), openError,
+               SystemErrorMessage(openError));
+    return request.makeResponse(http::StatusCodeServiceUnavailable, "Unable to open file\n");
+  }
+  return request.makeResponse(http::StatusCodeNotFound);
+}
 
+HttpResponse StaticFileHandler::serveDirectory(const HttpRequestView& request,
+                                               const std::filesystem::path& targetPath) const {
   // The redirect does not reveal a directory that would be answered 404 once redirected.
   if (!isRealPathServable(targetPath, nullptr)) {
     return request.makeResponse(http::StatusCodeNotFound);
@@ -1202,7 +1231,7 @@ HttpResponse StaticFileHandler::serveDirectory(const HttpRequestView& request, c
 
   const std::string_view requestPath = request.path();
   static constexpr std::string_view kNoCache = "no-cache";
-  if (resolveResult == ResolveResult::DirectoryRedirect) {
+  if (requestPath.back() != '/') {
     static constexpr std::string_view kMovedPermanentlyBody = "Moved Permanently\n";
     static constexpr bool kAddSlash = true;
 
@@ -1254,16 +1283,69 @@ HttpResponse StaticFileHandler::serveDirectory(const HttpRequestView& request, c
   return resp;
 }
 
-bool StaticFileHandler::applyConditionalHeaders(const HttpRequestView& request, const CachedFileHeaders& meta,
-                                                bool useSmallFilesOptimization, HttpResponse& resp) const {
+// In the order of RFC 9110 §13.2.2 (steps 1 to 4, If-Range being evaluated with the Range).
+StaticFileHandler::ConditionalOutcome StaticFileHandler::EvaluateConditionals(const HttpRequestView& request,
+                                                                              const CachedFileHeaders& meta) {
+  const std::string_view etag = meta.etagView();
+  const SysTimePoint lastModified = meta.lastModified;
+  assert(!etag.empty() && lastModified != kInvalidTimePoint);
+
+  if (auto ifMatch = request.headerValue(http::IfMatch); ifMatch.has_value()) {
+    if (!EtagListMatches(*ifMatch, etag, EtagComparison::Strong)) {
+      return ConditionalOutcome::PreconditionFailed;
+    }
+  } else if (auto ifUnmodified = request.headerValue(http::IfUnmodifiedSince); ifUnmodified.has_value()) {
+    // Ignored with If-Match, or when not a valid HTTP-date (§13.1.4).
+    const auto parsed = TryParseTimeRFC7231(*ifUnmodified);
+    if (parsed != kInvalidTimePoint && !ModifiedNoLaterThan(lastModified, parsed)) {
+      return ConditionalOutcome::PreconditionFailed;
+    }
+  }
+
+  if (auto ifNoneMatch = request.headerValue(http::IfNoneMatch); ifNoneMatch.has_value()) {
+    // If-Modified-Since is ignored with If-None-Match (§13.1.3).
+    return EtagListMatches(*ifNoneMatch, etag, EtagComparison::Weak) ? ConditionalOutcome::NotModified
+                                                                     : ConditionalOutcome::None;
+  }
+
+  if (auto ifModified = request.headerValue(http::IfModifiedSince); ifModified.has_value()) {
+    const auto parsed = TryParseTimeRFC7231(*ifModified);
+    if (parsed != kInvalidTimePoint && ModifiedNoLaterThan(lastModified, parsed)) {
+      return ConditionalOutcome::NotModified;
+    }
+  }
+
+  return ConditionalOutcome::None;
+}
+
+HttpResponse StaticFileHandler::makeFileResponse(const HttpRequestView& request, const CachedFileHeaders& meta,
+                                                 ConditionalOutcome outcome) const {
+  // string_view operands: two string literals would decay to 'const char*', measured with strlen() at run time.
+  static constexpr std::string_view kBytes = "bytes";
+  static constexpr std::string_view kNone = "none";
+
   const std::string_view etagView = meta.etagView();
-  const ConditionalOutcome conditionalOutcome =
-      _config.enableConditional ? EvaluateConditionals(request, etagView, meta.lastModified) : ConditionalOutcome::None;
+  const bool isReadIntoBody = meta.fileSize <= _config.inlineFileThresholdBytes;
+
+  // A single allocation: the validators, then the headers and the body of a 200, or the Vary of a 304.
+  std::size_t capacity = http::HeaderSize(http::AcceptRanges.size(), kBytes.size()) +
+                         http::HeaderSize(http::ETag.size(), http::WeakETagPrefix.size() + etagView.size()) +
+                         http::HeaderSize(http::LastModified.size(), RFC7231DateStrLen);
+  if (outcome == ConditionalOutcome::None) {
+    capacity += HttpResponse::BodySize(meta.fileSize, meta.contentTypeLen);
+    if (!isReadIntoBody) {
+      capacity = capacity - meta.fileSize + EmbeddedPayload::kMaxFootprint;
+    }
+  } else {
+    capacity += http::HeaderSize(http::Vary.size(), http::AcceptEncoding.size());
+  }
+  HttpResponse resp = request.makeResponse(capacity, http::StatusCodeOK);
+  resp.headerAddLine(http::AcceptRanges, _config.enableRange ? kBytes : kNone);
 
   // A 304 carries the ETag and the Vary of the 200 it stands for (RFC 9110 §15.4.5): the server compresses a file read
   // into the response like any body in memory, making its ETag weak.
   HttpRequestView::BodyCompressionOutlook notModifiedOutlook;
-  if (conditionalOutcome == ConditionalOutcome::NotModified && useSmallFilesOptimization) {
+  if (outcome == ConditionalOutcome::NotModified && isReadIntoBody) {
     notModifiedOutlook = request.bodyCompressionOutlook(meta.fileSize, meta.contentType());
   }
   if (_config.addEtag) {
@@ -1281,19 +1363,16 @@ bool StaticFileHandler::applyConditionalHeaders(const HttpRequestView& request, 
     resp.headerAddLine(http::LastModified, meta.lastModifiedView());
   }
 
-  if (conditionalOutcome == ConditionalOutcome::NotModified) {
+  if (outcome == ConditionalOutcome::NotModified) {
     if (notModifiedOutlook.varyAcceptEncoding) {
       resp.headerAddLine(http::Vary, http::AcceptEncoding);
     }
     resp.status(http::StatusCodeNotModified);
-    return true;
-  }
-  if (conditionalOutcome == ConditionalOutcome::PreconditionFailed) {
+  } else if (outcome == ConditionalOutcome::PreconditionFailed) {
     resp.status(http::StatusCodePreconditionFailed);
     resp.body("Precondition Failed\n");
-    return true;
   }
-  return false;
+  return resp;
 }
 
 bool StaticFileHandler::tryServeRangeRequest(const HttpRequestView& request, std::string_view rangeHeaderVal,
@@ -1340,50 +1419,68 @@ HttpResponse StaticFileHandler::operator()(const HttpRequestView& request) const
     return MakeMethodNotAllowedResponse(request);
   }
 
-  std::filesystem::path targetPath;
-  const ResolveResult resolveResult = resolveTarget(request, targetPath);
-  if (resolveResult == ResolveResult::NotFound) {
+  const std::string_view requestPath = request.path();
+  TargetPath target;
+  if (!target.append(PathString(_root).view) || !AppendRequestPath(requestPath, _config.showHiddenFiles, target)) {
     return request.makeResponse(http::StatusCodeNotFound);
   }
-  if (resolveResult != ResolveResult::RegularFile) {
-    return serveDirectory(request, targetPath, resolveResult);
+
+  // A directory is served through its index file, opened directly.
+  const std::size_t requestedSize = target.size;
+  const bool isDirectoryUrl = requestPath.back() == '/';
+  if (isDirectoryUrl && (_config.defaultIndex().empty() || !target.append(_config.defaultIndex()))) {
+    return serveWithoutFile(request, target.view(), 0);
   }
 
-  PathString pathString(targetPath);
+  const auto it = _headerCache.find(target.view());
+  CacheNode* pNode = it == _headerCache.end() ? nullptr : it->second;
 
-  File file(pathString.c_str(), File::OpenMode::ReadOnly);
-  if (!file) {
-    // resolveTarget already confirmed the file exists, so failure here is a system error (e.g. EMFILE), not "not
-    // found"
-    return request.makeResponse(http::StatusCodeServiceUnavailable, "Unable to open file\n");
+  ConditionalOutcome outcome = ConditionalOutcome::None;
+  if (pNode != nullptr && _config.enableConditional) {
+    outcome = EvaluateConditionals(request, pNode->headers);
+    // The revalidation of an unchanged file does not need to open it.
+    if (outcome != ConditionalOutcome::None && pNode->headers.isUpToDate(File::TryStat(target.data))) {
+      lruTouch(pNode);
+      return makeFileResponse(request, pNode->headers, outcome);
+    }
   }
-  // Replaced since resolveTarget() checked its type (by a FIFO, opened without blocking, or a device).
+
+  // The file is opened before anything is known of its path, so that a single fstat() gives its type, the metadata that
+  // validates its cached headers, and its size. The real path of a file reached without link is the requested one,
+  // whose segments were checked, unlike the name of the index file. Only a file not cached yet needs to know it.
+  bool hasNoLink =
+      pNode == nullptr && (!isDirectoryUrl || _config.showHiddenFiles || !IsHiddenName(_config.defaultIndex()));
+  const bool mayLoadFirst = mayBeCalledAgain(request);
+  File file = OpenTarget(target.data, mayLoadFirst, hasNoLink);
   if (!file.isRegularFile()) {
-    return request.makeResponse(http::StatusCodeNotFound);
+    const int openError = file ? 0 : errno;
+    if (mayLoadFirst && openError == error::kWouldBlock) {
+      return internal::HttpResponseAccess::MakeUnallocated();
+    }
+    if (IsMissingFileError(openError) && !(isDirectoryUrl && _config.enableDirectoryIndex)) {
+      return request.makeResponse(http::StatusCodeNotFound);
+    }
+    return serveWithoutFile(request, target.view().substr(0, requestedSize), openError);
   }
 
-  // Resolve the per-file formatted headers, reusing the cache when the file is unchanged. The file identity, size and
-  // modification time captured by the File's fstat() double as the cache validation key, so the single stat()
-  // performed at open time covers both serving and cache invalidation (no extra last_write_time() syscall).
   CachedFileHeaders scratchMeta;
-  const CachedFileHeaders* pMeta = resolveHeaderMeta(targetPath, pathString.view, file, scratchMeta);
-  if (pMeta == nullptr) {
-    // Reached through a symbolic link leading outside of the root directory or to a hidden file, or replaced meanwhile.
-    return request.makeResponse(http::StatusCodeNotFound);
+  CachedFileHeaders* pMeta;
+  if (pNode != nullptr && pNode->headers.isUpToDate(file)) {
+    // Its preconditions were evaluated above.
+    lruTouch(pNode);
+    pMeta = &pNode->headers;
+  } else {
+    pMeta = resolveHeaderMeta(target.view(), file, pNode, hasNoLink, scratchMeta);
+    if (pMeta == nullptr) {
+      // Reached through a symbolic link leading outside of the root directory or to a hidden file, or replaced
+      // meanwhile.
+      return request.makeResponse(http::StatusCodeNotFound);
+    }
+    outcome = _config.enableConditional ? EvaluateConditionals(request, *pMeta) : ConditionalOutcome::None;
   }
-  const CachedFileHeaders& meta = *pMeta;
-  const std::size_t fileSize = meta.fileSize;
-  const bool useSmallFilesOptimization = fileSize <= _config.inlineFileThresholdBytes;
-  const std::size_t additionalCapacity = 96UL + (useSmallFilesOptimization ? HttpResponse::BodySize(fileSize) : 0UL);
-
-  // string_view operands: two string literals would decay to 'const char*', measured with strlen() at run time.
-  static constexpr std::string_view kBytes = "bytes";
-  static constexpr std::string_view kNone = "none";
-
-  HttpResponse resp = request.makeResponse(additionalCapacity, http::StatusCodeOK);
-  resp.headerAddLine(http::AcceptRanges, _config.enableRange ? kBytes : kNone);
-
-  if (applyConditionalHeaders(request, meta, useSmallFilesOptimization, resp)) {
+  CachedFileHeaders& meta = *pMeta;
+  HttpResponse resp = makeFileResponse(request, meta, outcome);
+  if (outcome != ConditionalOutcome::None) {
     return resp;
   }
 
@@ -1396,17 +1493,33 @@ HttpResponse StaticFileHandler::operator()(const HttpRequestView& request) const
 
   // Small files: read into the response body (inline) so headers and body can be sent in a single write,
   // avoiding Nagle/delayed-ACK interaction and reducing syscall count. Large files use sendfile() for zero-copy.
-  if (useSmallFilesOptimization) {
-    std::size_t actualBytesRead = File::kError;
+  const std::size_t fileSize = meta.fileSize;
+  if (fileSize <= _config.inlineFileThresholdBytes) {
+    std::size_t actualBytesRead = File::kNotLoaded;
     resp.bodyInlineSet(
         fileSize,
-        [&file, fileSize, &actualBytesRead](std::byte* buf) {
-          actualBytesRead = file.readAt(std::span<std::byte>(buf, fileSize), 0);
+        [&file, &meta, fileSize, mayLoadFirst, &actualBytesRead](std::byte* buf) -> std::size_t {
+          const std::span<std::byte> dst(buf, fileSize);
+          if (mayLoadFirst && meta.maySkipDisk) {
+            actualBytesRead = file.readLoadedAt(dst, 0);
+            if (actualBytesRead == File::kNotLoaded) {
+              if (errno == error::kWouldBlock) {
+                return 0UL;
+              }
+              meta.maySkipDisk = false;
+            }
+          }
+          if (actualBytesRead == File::kNotLoaded) {
+            actualBytesRead = file.readAt(dst, 0);
+          }
           // Convert File::kError (SIZE_MAX) to 0 to signal bodyInlineSet that nothing was written
           return actualBytesRead == File::kError ? 0UL : actualBytesRead;
         },
         meta.contentType());
 
+    if (actualBytesRead == File::kNotLoaded) {
+      return internal::HttpResponseAccess::MakeUnallocated();
+    }
     if (actualBytesRead != fileSize) {
       resp.status(http::StatusCodeInternalServerError);
       resp.body("File read error\n");

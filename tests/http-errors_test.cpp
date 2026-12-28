@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <initializer_list>
 #include <mutex>
 #include <random>
@@ -39,11 +40,13 @@
 #include "aeronet/log-capture.hpp"
 #include "aeronet/multi-http-server.hpp"
 #include "aeronet/native-handle.hpp"
+#include "aeronet/no-new-thread-scope.hpp"
 #include "aeronet/request-metrics.hpp"
 #include "aeronet/reset-before-each-test.hpp"
 #include "aeronet/simple-charconv.hpp"
 #include "aeronet/single-http-server.hpp"
 #include "aeronet/socket-ops.hpp"
+#include "aeronet/static-file-handler.hpp"
 #include "aeronet/sys-test-support.hpp"
 #include "aeronet/system-error.hpp"
 #include "aeronet/tcp-no-delay-mode.hpp"
@@ -777,6 +780,11 @@ TEST(HttpResponseDispatchErrors, InlineFileReadError) {
   test::ScopedTempFile tmp(tmpDir, kPayload);
   const std::string path = tmp.filePath().string();
   ts.router().setDefault([path](const HttpRequestView&) { return HttpResponse(http::StatusCodeOK).file(File(path)); });
+#ifdef AERONET_LINUX
+  // The read limited to the page cache comes first.
+  test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> nowaitGuard(test::g_preadv2_path_actions);
+  test::g_preadv2_path_actions.setActions(path, {{-1, EIO}});
+#endif
   test::SetPreadPathActions(path, {{-1, EIO}});
 
   test::ClientConnection client(ts.port());
@@ -979,7 +987,13 @@ TEST(HttpFileSend, LargeFileIsSentInSeveralFlushes) {
 #ifdef AERONET_LINUX
 namespace {
 constexpr IoAction kNotInPageCache{-1, error::kWouldBlock};
+
+// Waits until the event loop processed the request sent for 'path', whose load is then started, not only about to be.
+void WaitForFileLoad(test::TestServer& server, const std::string& path) {
+  server.waitForReceivedInput();
+  EXPECT_EQ(test::g_preadv2_path_actions.size(path), 0U);
 }
+}  // namespace
 
 // The regions of a file that are not in the page cache are loaded in the background, the response then being sent
 // whole, followed by those of the requests pipelined behind it.
@@ -1010,6 +1024,30 @@ TEST(HttpFileLoad, MissingRegionsAreLoadedThenSent) {
   EXPECT_EQ(test::g_preadv2_path_actions.size(path), 0U);
 }
 
+// A small file, read with the head of its response from the page cache, is loaded in the background otherwise.
+TEST(HttpFileLoad, SmallFileIsLoadedThenSent) {
+  test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> guard(test::g_preadv2_path_actions);
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, "small file");
+  const std::string path = tmp.filePath().string();
+  test::TestServer localTs(HttpServerConfig{});
+  localTs.router().setPath(http::Method::GET, "/file",
+                           [path](const HttpRequestView&) { return HttpResponse(200).file(File(path), 2, 6); });
+  localTs.router().setPath(http::Method::GET, "/ping", [](const HttpRequestView&) { return HttpResponse("pong"); });
+
+  const test::HeldPreads heldPreads;
+  test::g_preadv2_path_actions.setActions(path, {kNotInPageCache, kNotInPageCache});
+  test::ClientConnection client(localTs.port());
+  test::sendAll(client.fd(), "GET /file HTTP/1.1\r\nhost: x\r\n\r\n");
+  WaitForFileLoad(localTs, path);
+  EXPECT_TRUE(test::simpleGet(localTs.port(), "/ping").ends_with("pong"));
+
+  test::HeldPreads::release();
+  const std::string resp = RecvUntilEndsWith(client.fd(), "\r\n\r\nall fi");
+  EXPECT_TRUE(resp.contains(MakeHttp1HeaderLine(http::ContentLength, "6"))) << resp;
+  EXPECT_TRUE(resp.ends_with("\r\n\r\nall fi")) << resp;
+}
+
 // 0 thread: the event loop reads the file, without asking whether it is in the page cache.
 TEST(HttpFileLoad, NoThreadReadsOnTheEventLoop) {
   test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> guard(test::g_preadv2_path_actions);
@@ -1024,14 +1062,6 @@ TEST(HttpFileLoad, NoThreadReadsOnTheEventLoop) {
   EXPECT_TRUE(test::simpleGet(localTs.port(), "/file").ends_with(payload));
   EXPECT_EQ(test::g_preadv2_path_actions.size(path), 1U);
 }
-
-namespace {
-// Waits until the event loop processed the request sent for 'path', whose load is then started, not only about to be.
-void WaitForFileLoad(test::TestServer& server, const std::string& path) {
-  server.waitForReceivedInput();
-  EXPECT_EQ(test::g_preadv2_path_actions.size(path), 0U);
-}
-}  // namespace
 
 // The client closes its connection while its file is loaded: the server goes on, also with another number of threads.
 TEST(HttpFileLoad, ClosedWhileLoading) {
@@ -1149,6 +1179,194 @@ TEST(HttpFileLoad, Http2StreamsWaitForTheirFiles) {
   EXPECT_EQ(test::g_preadv2_path_actions.size(path), 0U);
 }
 #endif
+
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+namespace {
+// A response without its Date, which may change between two requests.
+std::string WithoutDate(std::string response) {
+  const std::size_t datePos = response.find("\r\ndate: ");
+  EXPECT_NE(datePos, std::string::npos);
+  response.erase(datePos, response.find("\r\n", datePos + 2U) - datePos);
+  return response;
+}
+}  // namespace
+
+// The event loop serves the other connections while a file of the static file handler is loaded. Its response is then
+// the one of a file in the page cache, compressed as well.
+TEST(HttpStaticFileLoad, FileIsLoadedThenServed) {
+  test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> guard(test::g_preadv2_path_actions);
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, std::string(50000, 's'));
+  const std::string path = tmp.filePath().string();
+  test::TestServer localTs(HttpServerConfig{});
+  localTs.router().setDefault(StaticFileHandler(tmpDir.dirPath()));
+  localTs.router().setPath(http::Method::GET, "/ping", [](const HttpRequestView&) { return HttpResponse("pong"); });
+  const auto request = [&tmp](std::string_view method, std::string_view headers) {
+    return Format("{} /{} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n{}\r\n", method, tmp.filename(), headers);
+  };
+
+  for (const std::string_view method : {"GET", "HEAD"}) {
+    for (const std::string_view headers : {"", "accept-encoding: gzip, br, zstd\r\n"}) {
+      SCOPED_TRACE(Format("{} {}", method, headers));
+      test::ClientConnection cachedClient(localTs.port());
+      test::sendAll(cachedClient.fd(), request(method, headers));
+      const std::string expected = WithoutDate(test::recvUntilClosed(cachedClient.fd()));
+      EXPECT_TRUE(expected.starts_with("HTTP/1.1 200")) << expected.substr(0, 128);
+
+      const test::HeldPreads heldPreads;
+      test::g_preadv2_path_actions.setActions(path, {kNotInPageCache});
+      test::ClientConnection client(localTs.port());
+      test::sendAll(client.fd(), request(method, headers));
+      WaitForFileLoad(localTs, path);
+      EXPECT_TRUE(test::simpleGet(localTs.port(), "/ping").ends_with("pong"));
+      test::HeldPreads::release();
+      EXPECT_EQ(WithoutDate(test::recvUntilClosed(client.fd())), expected);
+    }
+  }
+}
+
+// A name, or a link, that the kernel never looked up is looked up in the background too. The requests pipelined behind
+// it wait.
+TEST(HttpStaticFileLoad, UnknownPathIsLookedUpThenAnswered) {
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, "content");
+  std::filesystem::create_symlink(tmp.filePath(), tmpDir.dirPath() / "link");
+  // Larger than the files read into their response: only looked up.
+  const std::string largeContent(200000, 'l');
+  test::ScopedTempFile largeFile(tmpDir, largeContent);
+  std::filesystem::create_symlink(largeFile.filePath(), tmpDir.dirPath() / "large-link");
+  test::TestServer localTs(HttpServerConfig{});
+  localTs.router().setDefault(StaticFileHandler(tmpDir.dirPath()));
+  localTs.router().setPath(http::Method::GET, "/end", [](const HttpRequestView&) { return HttpResponse("end"); });
+  test::ClientConnection client(localTs.port());
+  std::string requests;
+  const std::string filename = tmp.filename();
+  for (const std::string_view name : {"never-looked-up"sv, "never-looked-up"sv, "neither/"sv, "link"sv, "link/"sv,
+                                      std::string_view(filename), "large-link"sv, "end"sv}) {
+    requests.append(Format("GET /{} HTTP/1.1\r\nhost: x\r\n\r\n", name));
+  }
+  test::sendAll(client.fd(), requests);
+  const std::string resp = RecvUntilEndsWith(client.fd(), "\r\n\r\nend");
+  std::string statuses;
+  for (std::size_t pos = 0; (pos = resp.find("HTTP/1.1 ", pos)) != std::string::npos; pos += 12U) {
+    statuses.append(resp, pos + 9U, 4U);
+  }
+  EXPECT_EQ(statuses, "404 404 404 200 404 200 200 200 ");
+  EXPECT_EQ(test::countOccurrences(resp, "\r\n\r\ncontent"), 2);
+  EXPECT_TRUE(resp.contains("\r\n\r\n" + largeContent)) << resp.size();
+}
+
+// The event loop reads the file when no thread may load it, or when the handler is called by another one.
+TEST(HttpStaticFileLoad, ReadOnTheEventLoopOtherwise) {
+  test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> guard(test::g_preadv2_path_actions);
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, "content");
+  const std::string path = tmp.filePath().string();
+  const std::string target = "/" + std::string(tmp.filename());
+  const auto get = [&target](const test::TestServer& server) { return test::simpleGet(server.port(), target); };
+  {
+    test::TestServer localTs(HttpServerConfig{}.withMaxFileLoadThreads(0));
+    localTs.router().setDefault(StaticFileHandler(tmpDir.dirPath()));
+    test::g_preadv2_path_actions.setActions(path, {kNotInPageCache});
+    EXPECT_TRUE(get(localTs).ends_with("\r\n\r\ncontent"));
+    EXPECT_EQ(test::g_preadv2_path_actions.size(path), 1U);
+  }
+  test::TestServer localTs(HttpServerConfig{});
+  localTs.router().setDefault([handler = StaticFileHandler(tmpDir.dirPath())](const HttpRequestView& req) {
+    return handler(req).headerAddLine("x-wrapped", "1");
+  });
+  EXPECT_TRUE(get(localTs).ends_with("\r\n\r\ncontent"));
+  EXPECT_EQ(test::g_preadv2_path_actions.size(path), 1U);
+
+  localTs.resetRouterAndGet().setDefault(StaticFileHandler(tmpDir.dirPath()));
+  EXPECT_TRUE(test::CanStartThread());
+  const test::NoNewThreadScope noNewThread;
+  if (noNewThread.active() && !test::CanStartThread()) {
+    EXPECT_TRUE(get(localTs).ends_with("\r\n\r\ncontent"));
+    EXPECT_EQ(test::g_preadv2_path_actions.size(path), 0U);
+  }
+}
+
+// The file system cannot tell whether a file is in the page cache: it is only asked once per file.
+TEST(HttpStaticFileLoad, UnsupportedFileSystemIsAskedOnce) {
+  test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> guard(test::g_preadv2_path_actions);
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, "content");
+  const std::string path = tmp.filePath().string();
+  test::TestServer localTs(HttpServerConfig{});
+  localTs.router().setDefault(StaticFileHandler(tmpDir.dirPath()));
+  test::g_preadv2_path_actions.setActions(path, {{-1, EOPNOTSUPP}, {-1, EOPNOTSUPP}});
+  for (int count = 0; count < 3; ++count) {
+    EXPECT_TRUE(test::simpleGet(localTs.port(), "/" + std::string(tmp.filename())).ends_with("\r\n\r\ncontent"));
+    EXPECT_EQ(test::g_preadv2_path_actions.size(path), 1U);
+  }
+}
+
+// The client closes its connection, or the router is updated, while the file is loaded.
+TEST(HttpStaticFileLoad, ClosedOrRerouted) {
+  test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> guard(test::g_preadv2_path_actions);
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, "content");
+  const std::string path = tmp.filePath().string();
+  test::TestServer localTs(HttpServerConfig{});
+  localTs.router().setDefault(StaticFileHandler(tmpDir.dirPath()));
+  const std::string request = Format("GET /{} HTTP/1.1\r\nhost: x\r\n\r\n", tmp.filename());
+
+  const test::HeldPreads heldPreads;
+  test::g_preadv2_path_actions.setActions(path, {kNotInPageCache});
+  test::ClientConnection client(localTs.port());
+  test::sendAll(client.fd(), request);
+  WaitForFileLoad(localTs, path);
+  {
+    test::g_preadv2_path_actions.setActions(path, {kNotInPageCache});
+    test::ClientConnection closed(localTs.port());
+    test::sendAll(closed.fd(), request);
+    WaitForFileLoad(localTs, path);
+  }
+  localTs.resetRouterAndGet().setDefault([](const HttpRequestView&) { return HttpResponse("other"); });
+  EXPECT_TRUE(test::simpleGet(localTs.port(), "/").ends_with("other"));
+  test::HeldPreads::release();
+  EXPECT_TRUE(RecvUntilEndsWith(client.fd(), "content").ends_with("\r\n\r\ncontent"));
+}
+
+// With its own server: the event loop of the test above may still have to read the file for the closed connection,
+// which would block it once the preads are held again.
+TEST(HttpStaticFileLoad, StoppedWhileLoading) {
+  test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> guard(test::g_preadv2_path_actions);
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, "content");
+  const std::string path = tmp.filePath().string();
+  test::TestServer localTs(HttpServerConfig{});
+  localTs.router().setDefault(StaticFileHandler(tmpDir.dirPath()));
+
+  test::ClientConnection client(localTs.port());
+  const test::HeldPreads heldUntilStop;
+  test::g_preadv2_path_actions.setActions(path, {kNotInPageCache});
+  test::sendAll(client.fd(), Format("GET /{} HTTP/1.1\r\nhost: x\r\n\r\n", tmp.filename()));
+  WaitForFileLoad(localTs, path);
+}
+
+#if defined(AERONET_ENABLE_HTTP2) && defined(AERONET_ENABLE_OPENSSL)
+TEST(HttpStaticFileLoad, Http2StreamWaitsForItsFile) {
+  test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> guard(test::g_preadv2_path_actions);
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, "content");
+  const std::string path = tmp.filePath().string();
+  test::TlsHttp2TestServer h2Ts;
+  h2Ts.setDefault(StaticFileHandler(tmpDir.dirPath()));
+  test::TlsHttp2Client client(h2Ts.port());
+  ASSERT_TRUE(client.isConnected());
+  for (int count = 0; count < 2; ++count) {
+    test::g_preadv2_path_actions.setActions(path, {kNotInPageCache});
+    const auto response = client.get("/" + std::string(tmp.filename()));
+    EXPECT_EQ(response.statusCode, http::StatusCodeOK);
+    EXPECT_EQ(response.body, "content");
+    EXPECT_EQ(test::g_preadv2_path_actions.size(path), 0U);
+  }
+  EXPECT_EQ(client.get("/never-looked-up").statusCode, http::StatusCodeNotFound);
+}
+#endif
+#endif
 #endif
 
 // =============================================================================
@@ -1215,7 +1433,7 @@ TEST(HttpFileLoad, UserSpaceTlsWaitsForTheFile) {
 
 #ifdef AERONET_LINUX
 // Encrypted in user space, a file is read anyway: at most 64 KiB, it is read with its head even under a lower
-// threshold, unless it is 0. Only the larger ones ask whether they are in the page cache.
+// threshold, unless it is 0. Only the first byte of the larger ones is asked to the page cache.
 TEST(HttpFileLoad, UserSpaceTlsReadsTheSmallFilesWithTheirHead) {
   static constexpr std::size_t k64KiB = 64UL << 10U;
   test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> guard(test::g_preadv2_path_actions);
@@ -1240,12 +1458,13 @@ TEST(HttpFileLoad, UserSpaceTlsReadsTheSmallFilesWithTheirHead) {
     });
     localTs.setDefault([path](const HttpRequestView&) { return HttpResponse(200).file(File(path)); });
 
-    test::g_preadv2_path_actions.setActions(path, {{1, 0}});
+    // Fills the buffer that it is given.
+    test::g_preadv2_path_actions.setActions(path, {{static_cast<int64_t>(fileSize), 0}});
     test::TlsClient client(localTs.port());
     ASSERT_TRUE(client.handshakeOk());
     client.writeAll("GET /file HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    EXPECT_TRUE(client.readAll().ends_with(payload));
-    EXPECT_EQ(test::g_preadv2_path_actions.size(path), readWithHead ? 1U : 0U);
+    EXPECT_TRUE(client.readAll().ends_with("\r\n\r\n" + (readWithHead ? std::string(fileSize, 'B') : payload)));
+    EXPECT_EQ(test::g_preadv2_path_actions.size(path), 0U);
   }
 }
 #endif

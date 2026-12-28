@@ -20,7 +20,17 @@ class File {
  public:
   enum class OpenMode : uint8_t { ReadOnly };
 
+  // How TryOpen() looks a path up. Each restriction fails with another errno than the given one on the systems that do
+  // not support it: only Linux does, since 5.6 for the links, and 5.12.
+  struct PathLookup {
+    bool refuseLinks{false};  // fails with ELOOP if the path has a symbolic link, in its directories included
+    bool onlyCached{false};   // fails with EAGAIN rather than read a directory or an inode from the disk
+  };
+
   static constexpr std::size_t kError = std::numeric_limits<std::size_t>::max();
+
+  // Returned by readLoadedAt() only.
+  static constexpr std::size_t kNotLoaded = kError - 1U;
 
  private:
   struct Identity {
@@ -50,6 +60,15 @@ class File {
   // On success, the returned File owns the underlying descriptor and will close it on destruction.
   // On failure, operator bool() returns false.
   explicit File(const char* path, OpenMode mode = OpenMode::ReadOnly);
+
+  // Open a null-terminated path that may well not exist: a failure is not logged, and leaves its reason in errno. The
+  // content type is not detected (see detectedContentType()).
+  [[nodiscard]] static File TryOpen(const char* path) noexcept { return TryOpen(path, PathLookup{}); }
+  [[nodiscard]] static File TryOpen(const char* path, PathLookup lookup) noexcept;
+
+  // Read the metadata of the file at a null-terminated path (symbolic links followed) without opening it: the returned
+  // File has no descriptor. Its size() is kError if they cannot be read, and always on Windows.
+  [[nodiscard]] static File TryStat(const char* path) noexcept;
 
   // Copy: the copy owns its own descriptor to the same underlying file, duplicated (dup) on POSIX, and reopened on
   // Windows so that the copy also has its own file position (readAt() and sendfile position the file there).
@@ -97,6 +116,10 @@ class File {
   // Returns the number of bytes read (0 on EOF). Returns kError on error.
   [[nodiscard]] std::size_t readAt(std::span<std::byte> dst, std::size_t offset) const;
 
+  // As readAt(), but never waits for the disk: returns kNotLoaded if the page cache does not hold the whole region
+  // (errno is then error::kWouldBlock), or if the system cannot tell (another errno). dst is then unspecified.
+  [[nodiscard]] std::size_t readLoadedAt(std::span<std::byte> dst, std::size_t offset) const noexcept;
+
   // Tell whether a region (not empty, within the file) most likely is in the page cache, from its first byte, and its
   // last one if it is large: the page cache reads and drops the pages of a file by groups. True where it cannot tell.
   // A missing byte is read by the kernel meanwhile: once false, only load() tells when the whole region is loaded.
@@ -108,7 +131,7 @@ class File {
   void load(std::size_t offset, std::size_t length) const noexcept;
 
   // Returns the probable content type based on the file extension.
-  // If not found, return 'application/octet-stream'.
+  // If not found, or for a file opened by TryOpen(), return 'application/octet-stream'.
   [[nodiscard]] std::string_view detectedContentType() const;
 
   using trivially_relocatable = amc::is_trivially_relocatable<BaseFd>::type;

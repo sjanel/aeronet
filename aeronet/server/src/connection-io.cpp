@@ -244,13 +244,15 @@ void ConnectionIo::queueData(ConnectionIt cnxIt, HttpMessageData httpResponseDat
   if (pFilePayload != nullptr && pFilePayload->length <= InlineFileThreshold(ctx.config, state) &&
       state.bufferedOutputBytes() + httpResponseData.remainingSize() + pFilePayload->length <=
           ctx.config.maxOutboundBufferBytes) {
-    if (!httpResponseData.inlineFilePayload()) [[unlikely]] {
+    const auto inlining = httpResponseData.inlineFilePayload(ctx.config.maxFileLoadThreads == 0);
+    if (inlining == HttpMessageData::FileInlining::Incomplete) [[unlikely]] {
       // As for a file failing while sent: the connection is closed after the bytes read, which the client reads as an
       // incomplete body (RFC 9112 §8).
       log::warn("File shorter than its response, closing connection fd # {}", cnxIt->fd());
       state.requestDrainAndClose();
     }
-    pFilePayload = nullptr;
+    // A file to read from the disk is sent as a larger one, once loaded (see ServerContext::loadedFileBytes()).
+    pFilePayload = httpResponseData.getIfFilePayload();
   }
   const std::uint64_t extraQueuedBytes = pFilePayload != nullptr ? pFilePayload->length : 0;
 

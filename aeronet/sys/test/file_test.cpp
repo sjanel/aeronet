@@ -23,12 +23,14 @@
 #include <fstream>
 #include <initializer_list>
 #include <ios>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
 #include "aeronet/file-helpers.hpp"
 #include "aeronet/file-sys-test-support.hpp"
+#include "aeronet/log-capture.hpp"
 #include "aeronet/sys-test-support.hpp"
 #include "aeronet/system-error.hpp"
 #include "aeronet/temp-file.hpp"
@@ -204,6 +206,34 @@ TEST(FileTest, IsLoadedChecksBothEndsOfALargeRegion) {
   test::g_preadv2_path_actions.setActions(path, {{-1, EOPNOTSUPP}, {-1, EOPNOTSUPP}});
   EXPECT_TRUE(file.isLoaded(0, kSmallSize + 1U));
   EXPECT_EQ(test::g_preadv2_path_actions.size(path), 0U);
+}
+
+TEST(FileTest, ReadLoadedAtNeverWaitsForTheDisk) {
+  test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> guard(test::g_preadv2_path_actions);
+  ScopedTempDir dir("aeronet-file-read-loaded");
+  ScopedTempFile tmp(dir, "abcdefgh");
+  const std::string path = tmp.filePath().string();
+  const File file(path);
+  std::byte buf[6]{};
+  const auto readChars = [&buf](std::size_t nbBytes) {
+    return std::string_view(reinterpret_cast<const char*>(buf), nbBytes);
+  };
+
+  // Interrupted, then in two parts.
+  test::g_preadv2_path_actions.setActions(path, {{-1, error::kInterrupted}, {2, 0}});
+  EXPECT_EQ(file.readLoadedAt(buf, 0), sizeof(buf));
+  EXPECT_EQ(readChars(sizeof(buf)), "BBcdef");
+  // Up to the end of the file, as readAt().
+  EXPECT_EQ(file.readLoadedAt(buf, 5), 3U);
+  EXPECT_EQ(readChars(3), "fgh");
+  EXPECT_EQ(file.readLoadedAt(std::span<std::byte>{}, 0), 0U);
+
+  // Its end is not in the page cache, then the file system cannot tell.
+  test::g_preadv2_path_actions.setActions(path, {{2, 0}, {-1, error::kWouldBlock}, {-1, EOPNOTSUPP}});
+  EXPECT_EQ(file.readLoadedAt(buf, 0), File::kNotLoaded);
+  EXPECT_EQ(errno, error::kWouldBlock);
+  EXPECT_EQ(file.readLoadedAt(buf, 0), File::kNotLoaded);
+  EXPECT_EQ(errno, EOPNOTSUPP);
 }
 
 TEST(FileTest, LoadReadsTheWholeRegionAndStopsAtTheFirstError) {
@@ -460,6 +490,75 @@ TEST(FileTest, ModificationTimeBeyondClockRangeIsClamped) {
   EXPECT_GT(file.lastModified(),
             SysTimePoint{std::chrono::sys_days{std::chrono::year{2262} / std::chrono::January / 1}});
   EXPECT_NE(file.lastModified(), kInvalidTimePoint);
+}
+#endif
+
+TEST(FileTest, TryOpenFailsWithoutLog) {
+  ScopedTempDir dir("aeronet-file-try-open");
+  ScopedTempFile tmp(dir, "abc");
+  test::LogCapture capture;
+  const File missing = File::TryOpen((dir.dirPath() / "missing").string().c_str());
+  EXPECT_EQ(errno, ENOENT);
+  EXPECT_FALSE(missing);
+  EXPECT_FALSE(missing.isRegularFile());
+  EXPECT_EQ(missing.size(), File::kError);
+  EXPECT_EQ(capture.take(), "");
+
+  const File file = File::TryOpen(tmp.filePath().string().c_str());
+  ASSERT_TRUE(static_cast<bool>(file));
+  EXPECT_TRUE(file.isRegularFile());
+  EXPECT_EQ(file.size(), 3U);
+  EXPECT_EQ(file.detectedContentType(), "application/octet-stream");
+}
+
+#ifdef AERONET_LINUX
+TEST(FileTest, TryOpenRestrictsTheLookup) {
+  ScopedTempDir dir("aeronet-file-lookup");
+  // Without the links that the temporary directory may have.
+  const std::filesystem::path root = std::filesystem::canonical(dir.dirPath());
+  std::filesystem::create_directory(root / "real");
+  std::ofstream(root / "real" / "file") << "abc";
+  std::filesystem::create_symlink(root / "real" / "file", root / "link");
+  std::filesystem::create_directory_symlink(root / "real", root / "link-dir");
+
+  const auto open = [&root](std::string_view name, File::PathLookup lookup) {
+    return File::TryOpen((root / name).c_str(), lookup);
+  };
+  if (!open("real/file", {.refuseLinks = true, .onlyCached = true})) {
+    GTEST_SKIP() << "openat2() is not supported here: errno " << errno;
+  }
+  EXPECT_TRUE(open("real/file", {.refuseLinks = true}).isRegularFile());
+  EXPECT_FALSE(open("real", {.refuseLinks = true}).isRegularFile());
+  for (const std::string_view name : {"link", "link-dir/file"}) {
+    EXPECT_FALSE(open(name, {.refuseLinks = true})) << name;
+    EXPECT_EQ(errno, ELOOP) << name;
+    EXPECT_TRUE(open(name, {}).isRegularFile()) << name;
+  }
+
+  // The kernel only knows that a name does not exist once it looked for it.
+  EXPECT_FALSE(open("never-looked-up", {.onlyCached = true}));
+  EXPECT_EQ(errno, error::kWouldBlock);
+  EXPECT_FALSE(open("never-looked-up", {}));
+  EXPECT_EQ(errno, ENOENT);
+}
+#endif
+
+#ifdef AERONET_POSIX
+TEST(FileTest, TryStatReadsTheMetadataOnly) {
+  ScopedTempDir dir("aeronet-file-try-stat");
+  ScopedTempFile tmp(dir, "abc");
+  const File opened(tmp.filePath().string());
+  const File file = File::TryStat(tmp.filePath().c_str());
+  EXPECT_FALSE(file);
+  EXPECT_TRUE(file.isRegularFile());
+  EXPECT_TRUE(file.isSameFile(opened));
+  EXPECT_EQ(file.size(), 3U);
+  EXPECT_EQ(file.lastModified(), opened.lastModified());
+
+  EXPECT_FALSE(File::TryStat(dir.dirPath().c_str()).isRegularFile());
+  const File missing = File::TryStat((dir.dirPath() / "missing").c_str());
+  EXPECT_EQ(missing.size(), File::kError);
+  EXPECT_FALSE(missing.isSameFile(opened));
 }
 #endif
 

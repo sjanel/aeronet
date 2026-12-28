@@ -7,6 +7,9 @@
 // Without TCP_NODELAY, Nagle's algorithm may hold the end of the file until the client acknowledges its previous
 // partial segment. This client acknowledges it at once, so the time does not show the 40 ms of a client delaying its
 // acknowledgments (curl and wrk do).
+//
+// The same with the StaticFileHandler, whose file is read into its response: whether its headers are cached or not, and
+// a revalidation answered 304.
 #include <benchmark/benchmark.h>
 
 #include <atomic>
@@ -25,6 +28,8 @@
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-server-config.hpp"
 #include "aeronet/single-http-server.hpp"
+#include "aeronet/static-file-config.hpp"
+#include "aeronet/static-file-handler.hpp"
 #include "aeronet/temp-file.hpp"
 #include "aeronet/test_util.hpp"
 
@@ -42,22 +47,17 @@ using namespace std::chrono_literals;
 
 constexpr std::string_view kGet = "GET /file HTTP/1.1\r\nHost: localhost\r\nUser-Agent: bench\r\n\r\n";
 
-class FileResponseFixture : public benchmark::Fixture {
+class FileServerFixture : public benchmark::Fixture {
  public:
-  // Argument 0: the size of the file in KiB. Argument 1: whether the file is read into the buffer of its head, or sent
-  // with sendfile() (inlineFileThresholdBytes set to 0). Argument 2: whether TCP_NODELAY is set.
-  void SetUp(const benchmark::State& state) override {
+  // Creates a file of 'nbKiB' KiB, and starts a server answering all the requests with 'makeHandler()'. The single
+  // connection serves all the iterations.
+  template <class MakeHandler>
+  void start(int64_t nbKiB, HttpServerConfig config, MakeHandler makeHandler) {
     stopFlag.store(false, std::memory_order_relaxed);
-    file = std::make_unique<test::ScopedTempFile>(tmpDir,
-                                                  std::string(static_cast<std::size_t>(state.range(0)) << 10U, 'f'));
-    // The single connection serves all the iterations.
-    HttpServerConfig config =
-        HttpServerConfig{}.withPort(0).withMaxRequestsPerConnection(std::numeric_limits<uint32_t>::max());
-    config.withInlineFileThresholdBytes(state.range(1) == 0 ? 0 : std::numeric_limits<std::size_t>::max());
-    config.withTcpNoDelay(state.range(2) != 0);
+    file = std::make_unique<test::ScopedTempFile>(tmpDir, std::string(static_cast<std::size_t>(nbKiB) << 10U, 'f'));
+    config.withPort(0).withMaxRequestsPerConnection(std::numeric_limits<uint32_t>::max());
     server = std::make_unique<SingleHttpServer>(std::move(config));
-    server->router().setDefault(
-        [path = file->filePath().string()](const HttpRequestView&) { return HttpResponse(200).file(File(path)); });
+    server->router().setDefault(makeHandler());
     loopThread =
         std::jthread([this] { server->runUntil([this] { return stopFlag.load(std::memory_order_relaxed); }); });
     client = std::make_unique<test::ClientConnection>(server->port());
@@ -91,10 +91,10 @@ class FileResponseFixture : public benchmark::Fixture {
     return true;
   }
 
-  void process(benchmark::State& state) {
+  void process(benchmark::State& state, std::string_view request) {
     recvBuffer.resize(std::size_t{1} << 17U);
     // The size of a response, constant (fixed width Date header): measured on a first request.
-    test::sendAll(client->fd(), kGet);
+    test::sendAll(client->fd(), request);
     const std::size_t responseSize = test::recvWithTimeout(client->fd(), 2s).size();
     if (responseSize == 0) {
       state.SkipWithError("no response");
@@ -102,7 +102,7 @@ class FileResponseFixture : public benchmark::Fixture {
     }
 
     for ([[maybe_unused]] auto iter : state) {
-      test::sendAll(client->fd(), kGet, 5s);
+      test::sendAll(client->fd(), request, 5s);
       if (!recvExactly(responseSize)) {
         state.SkipWithError("response not received");
         break;
@@ -121,7 +121,45 @@ class FileResponseFixture : public benchmark::Fixture {
   std::string recvBuffer;
 };
 
-BENCHMARK_DEFINE_F(FileResponseFixture, Get)(benchmark::State& state) { process(state); }
+class FileResponseFixture : public FileServerFixture {
+ public:
+  // Argument 0: the size of the file in KiB. Argument 1: whether the file is read into the buffer of its head, or sent
+  // with sendfile() (inlineFileThresholdBytes set to 0). Argument 2: whether TCP_NODELAY is set.
+  void SetUp(const benchmark::State& state) override {
+    HttpServerConfig config;
+    config.withInlineFileThresholdBytes(state.range(1) == 0 ? 0 : std::numeric_limits<std::size_t>::max());
+    config.withTcpNoDelay(state.range(2) != 0);
+    start(state.range(0), std::move(config), [this] {
+      return [path = file->filePath().string()](const HttpRequestView&) { return HttpResponse(200).file(File(path)); };
+    });
+  }
+};
+
+BENCHMARK_DEFINE_F(FileResponseFixture, Get)(benchmark::State& state) { process(state, kGet); }
+
+class StaticFileFixture : public FileServerFixture {
+ public:
+  // Argument 0: the size of the file in KiB. Argument 1: whether the handler caches the headers of its files.
+  void SetUp(const benchmark::State& state) override {
+    start(state.range(0), HttpServerConfig{}, [this, &state] {
+      StaticFileConfig config;
+      config.headerCacheCapacity = static_cast<std::size_t>(state.range(1));
+      return StaticFileHandler(tmpDir.dirPath(), std::move(config));
+    });
+  }
+
+  [[nodiscard]] std::string request(std::string_view headers) const {
+    std::string ret("GET /");
+    ret.append(file->filename()).append(" HTTP/1.1\r\nHost: localhost\r\nUser-Agent: bench\r\n");
+    return ret.append(headers).append("\r\n");
+  }
+};
+
+BENCHMARK_DEFINE_F(StaticFileFixture, Get)(benchmark::State& state) { process(state, request({})); }
+
+BENCHMARK_DEFINE_F(StaticFileFixture, Revalidate)(benchmark::State& state) {
+  process(state, request("If-Modified-Since: Fri, 31 Dec 9999 23:59:59 GMT\r\n"));
+}
 
 }  // namespace
 
@@ -129,6 +167,12 @@ BENCHMARK_REGISTER_F(FileResponseFixture, Get)
     ->ArgNames({"KiB", "inline", "nodelay"})
     ->ArgsProduct({{1, 4, 16, 32, 64}, {0, 1}, {0, 1}})
     ->UseRealTime();
+
+BENCHMARK_REGISTER_F(StaticFileFixture, Get)
+    ->ArgNames({"KiB", "cached"})
+    ->ArgsProduct({{1, 64}, {0, 1}})
+    ->UseRealTime();
+BENCHMARK_REGISTER_F(StaticFileFixture, Revalidate)->ArgNames({"KiB", "cached"})->Args({1, 1})->UseRealTime();
 
 }  // namespace aeronet
 
