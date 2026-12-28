@@ -77,7 +77,7 @@ class PlainTransport final : public SocketTransportState {
   /// held to be completed by the next write (MSG_MORE). It does what TCP_CORK would, without its two system calls.
   TransportResult writeBeforeMore(std::span<const std::string_view> buffers) { return socketWrite(buffers, true); }
 
-  /// Zero-copy sendfile(2) of a file region straight to the socket (no user-space copy).
+  /// Zero-copy sendfile(2) of a file region straight to the socket (no user-space copy, except on Windows).
   TransportResult sendFile(const File& file, std::size_t& offset, std::size_t count);
 
 #ifdef AERONET_LINUX

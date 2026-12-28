@@ -17,6 +17,7 @@
 #include "aeronet/native-handle.hpp"
 #ifdef AERONET_WINDOWS
 #include "aeronet/saturate-cast.hpp"
+#include "aeronet/socket-ops.hpp"
 #endif
 #include "aeronet/sendfile.hpp"
 #include "aeronet/system-error.hpp"
@@ -45,8 +46,8 @@ TransportResult SendAll(NativeHandle fd, std::string_view data, int flags = kSen
 #ifdef AERONET_POSIX
     const auto nbWritten = ::send(fd, data.data() + ret.bytesProcessed, data.size() - ret.bytesProcessed, flags);
 #elifdef AERONET_WINDOWS
-    const auto nbWritten =
-        ::send(fd, data.data() + ret.bytesProcessed, SaturateCast<int>(data.size() - ret.bytesProcessed), flags);
+    const auto nbWritten = ::send(fd, data.data() + ret.bytesProcessed,
+                                  static_cast<int>(std::min(data.size() - ret.bytesProcessed, kMaxSendSize)), flags);
 #endif
     if (nbWritten == -1) {
       const int err = LastSystemError();
@@ -120,13 +121,22 @@ inline void RemovePrefix(IoVec& ioVec, std::size_t nbBytes) {
   ioVec.len -= static_cast<ULONG>(nbBytes);
 }
 
-// Returns the number of bytes written, or -1 on error.
+// Writes the first kMaxSendSize bytes of 'ioVecs' (not empty). Returns the number of bytes written, or -1 on error.
 inline int64_t SendIoVecs(NativeHandle fd, std::span<IoVec> ioVecs, [[maybe_unused]] int flags) {
+  std::size_t nbBytes = 0;
+  std::size_t nbIoVecs = 0;
+  do {
+    nbBytes += ioVecs[nbIoVecs].len;
+    ++nbIoVecs;
+  } while (nbIoVecs < ioVecs.size() && nbBytes < kMaxSendSize);
+  // The last buffer is cut during the call.
+  ULONG& lastLen = ioVecs[nbIoVecs - 1].len;
+  const ULONG nbCutBytes = nbBytes > kMaxSendSize ? static_cast<ULONG>(nbBytes - kMaxSendSize) : 0;
+  lastLen -= nbCutBytes;
   DWORD bytesSent = 0;
-  if (::WSASend(fd, ioVecs.data(), static_cast<DWORD>(ioVecs.size()), &bytesSent, 0, nullptr, nullptr) != 0) {
-    return -1;
-  }
-  return static_cast<int64_t>(bytesSent);
+  const int result = ::WSASend(fd, ioVecs.data(), static_cast<DWORD>(nbIoVecs), &bytesSent, 0, nullptr, nullptr);
+  lastLen += nbCutBytes;
+  return result == 0 ? static_cast<int64_t>(bytesSent) : -1;
 }
 
 #endif

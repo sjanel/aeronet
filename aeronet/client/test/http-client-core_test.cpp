@@ -3936,7 +3936,6 @@ void WaitFor(const std::atomic<bool>& flag) {
   }
 }
 
-#ifndef AERONET_WINDOWS
 // Server answering 200 from the head, then sending back each piece of the request body of `bodySize` bytes as a chunk
 // before reading the next one: it reads the request only while the client reads the response.
 void ChunkedEcho(NativeHandle fd, std::size_t bodySize) {
@@ -3959,17 +3958,13 @@ void ChunkedEcho(NativeHandle fd, std::size_t bodySize) {
   SendAll(fd, "0\r\n\r\n");
   test::RecvUntilEnd(fd);  // until the client closes the connection
 }
-#endif
 
 }  // namespace
 
-#ifndef AERONET_WINDOWS
 // RFC 9112 §9.5: a client sending a body watches the connection for a response. A server rejecting the request before
 // its end (here holding the connection without reading it) is not sent the rest of the body: the client stops as soon
 // as the response arrives, instead of blocking until the request timeout. The connection, whose server expects the rest
 // of the request, is not reused.
-// Not on Windows, where the upload cannot block: a non-blocking send is accepted whole while the send buffer is not
-// full, and TransmitFile returns once the whole file is sent.
 TEST(HttpClientRawServerTest, EarlyRejectionStopsTheUpload) {
   const std::string body = MakeFilePayload(kLargeUploadSize);
   test::ScopedTempDir tmpDir;
@@ -4006,7 +4001,6 @@ TEST(HttpClientRawServerTest, EarlyRejectionStopsTheUpload) {
     EXPECT_LT(entries[0].size(), body.size()) << fileBody;  // the upload stopped
   }
 }
-#endif
 
 // The response bytes read during the upload are bounded by maxResponseBytes, here those of an endless interim response.
 TEST(HttpClientRawServerTest, EndlessResponseDuringTheUploadIsTooLarge) {
@@ -4084,10 +4078,9 @@ TEST(HttpClientRawServerTest, EarlySuccessDoesNotStopTheUpload) {
   EXPECT_TRUE(entries[0].ends_with(body));
 }
 
-#ifndef AERONET_WINDOWS
 // A 2xx response sent while the server reads the request (full duplex), here an echo of its body, is read during the
 // upload, buffered or streamed to a sink. An inline body with the close option is written from the scratch buffer that
-// the response parser then takes. Not on Windows, where TransmitFile sends a whole file before the response is read.
+// the response parser then takes.
 TEST(HttpClientRawServerTest, SuccessSentDuringTheUploadIsReadAsItArrives) {
   const std::string body = MakeFilePayload(kLargeUploadSize);
   test::ScopedTempDir tmpDir;
@@ -4160,7 +4153,6 @@ TEST(HttpClientRawServerTest, SuccessFailingDuringTheUploadStopsIt) {
     EXPECT_EQ(HttpClientTest::IdleConnections(client), 0U);
   }
 }
-#endif
 
 #ifdef AERONET_LINUX
 // A server rejecting a request may also close the connection at once, without reading the rest of it, which resets

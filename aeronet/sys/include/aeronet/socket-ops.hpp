@@ -155,6 +155,12 @@ bool SetAbortiveClose(NativeHandle fd) noexcept;
 int64_t ReadOffset(NativeHandle fd, void* buffer, std::size_t len, std::size_t offset) noexcept;
 
 #ifdef AERONET_WINDOWS
+// The most bytes to give to the kernel in one send() or WSASend(). While the send buffer of a non-blocking socket is
+// not full, Windows takes the whole write, whatever its size: SO_SNDBUF would not bound the memory of the kernel (64
+// MiB for a body of 64 MiB that the client does not read), and the frames that HTTP/2 sends ahead of its queued output
+// (PING acknowledgements, flow-control credit) would wait behind all of it. Larger writes are not faster.
+inline constexpr std::size_t kMaxSendSize = 256UL << 10U;
+
 // Create a connected non-blocking loopback TCP socket pair, whose ends close abortively (no TIME_WAIT left behind).
 // On success, readFd receives the "read" end and writeFd the "write" end.
 // Retries a few times when a step fails, then throws std::system_error.

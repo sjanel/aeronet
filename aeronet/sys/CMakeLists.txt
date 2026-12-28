@@ -15,7 +15,7 @@ target_link_libraries(aeronet_sys
 )
 
 if(WIN32)
-    target_link_libraries(aeronet_sys PUBLIC ws2_32 mswsock bcrypt)
+    target_link_libraries(aeronet_sys PUBLIC ws2_32 bcrypt)
 endif()
 
 target_include_directories(aeronet_sys
