@@ -2,6 +2,9 @@
 
 #include <gtest/gtest.h>
 
+#ifndef AERONET_WINDOWS
+#include <thread>
+#endif
 #include <utility>
 
 #include "aeronet/adaptive-poll-timeout.hpp"
@@ -66,17 +69,75 @@ TEST(WakeupFdsTest, TimerFdIsQuietUntilArmed) {
   timer.drain();  // does not block without any expiration
 }
 
-TEST(WakeupFdsTest, ArmedTimerFdOnlyFiresOnLinux) {
+#ifdef AERONET_WINDOWS
+TEST(WakeupFdsTest, ArmedTimerFdNeverFires) {
   const TimerFd timer;
   timer.armPeriodic(1ms);
-#ifdef AERONET_LINUX
-  EXPECT_TRUE(IsReadable(timer.fd(), 5s));
-#else
   EXPECT_FALSE(IsReadable(timer.fd(), 20ms));
-#endif
   timer.armPeriodic(0ms);
   timer.drain();
   EXPECT_FALSE(IsReadable(timer.fd(), 5ms));
 }
+#else
+TEST(WakeupFdsTest, ArmedTimerFdFiresUntilDisabled) {
+  const TimerFd timer;
+  timer.armPeriodic(1ms);
+  for (int round = 0; round < 3; ++round) {
+    ASSERT_TRUE(IsReadable(timer.fd(), 5s)) << round;
+    timer.drain();
+  }
+  timer.armPeriodic(0ms);
+  timer.drain();
+  EXPECT_FALSE(IsReadable(timer.fd(), 5ms));
+
+  timer.armPeriodic(-1ms);  // already disabled
+  EXPECT_FALSE(IsReadable(timer.fd(), 5ms));
+  timer.armPeriodic(1ms);
+  EXPECT_TRUE(IsReadable(timer.fd(), 5s));
+}
+
+TEST(WakeupFdsTest, DrainTakesAllTheExpirations) {
+  static constexpr auto kInterval = 50ms;
+  const TimerFd timer;
+  const auto start = std::chrono::steady_clock::now();
+  timer.armPeriodic(kInterval);
+  std::this_thread::sleep_for((2 * kInterval) + 10ms);  // two expirations
+  EXPECT_TRUE(IsReadable(timer.fd(), 5s));
+  timer.drain();
+  const bool readable = IsReadable(timer.fd(), 0ms);
+  if (std::chrono::steady_clock::now() - start < 3 * kInterval) {  // before the third one, unless on a slow machine
+    EXPECT_FALSE(readable);
+  }
+  EXPECT_TRUE(IsReadable(timer.fd(), 5s));
+}
+
+TEST(WakeupFdsTest, ArmingAgainReplacesTheInterval) {
+  const TimerFd timer;
+  timer.armPeriodic(1h);
+  EXPECT_FALSE(IsReadable(timer.fd(), 5ms));
+  timer.armPeriodic(1ms);
+  EXPECT_TRUE(IsReadable(timer.fd(), 5s));
+  timer.armPeriodic(1h);
+  timer.drain();
+  EXPECT_FALSE(IsReadable(timer.fd(), 5ms));
+}
+
+// The timer wakes up a loop whose own poll timeout is much longer, as the maintenance of the server needs.
+TEST(WakeupFdsTest, TimerFdInterruptsALongPoll) {
+  const TimerFd timer;
+  EventLoop loop(PollTimeoutPolicy{.baseTimeout = 30s});
+  loop.addOrThrow(EventLoop::EventFd{timer.fd(), EventIn});
+  timer.armPeriodic(5ms);
+  const auto start = std::chrono::steady_clock::now();
+  for (int round = 0; round < 2; ++round) {
+    const auto events = loop.poll();
+    ASSERT_EQ(events.size(), 1U) << round;
+    EXPECT_EQ(events.front().fd, timer.fd());
+    EXPECT_EQ(events.front().eventBmp, EventIn);
+    timer.drain();
+  }
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 20s);
+}
+#endif
 
 }  // namespace aeronet

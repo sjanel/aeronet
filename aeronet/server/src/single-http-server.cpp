@@ -144,10 +144,10 @@ void SingleHttpServer::eventLoop() {
 
   // Under high load epoll_wait may return immediately and never hit the timeout path.
   // We still need periodic maintenance for timeouts and edge-triggered sendfile progress.
-  // On Windows and macOS the TimerFd does not fire real events (armPeriodic is a no-op);
+  // On Windows the TimerFd does not fire real events (armPeriodic is a no-op);
   // maintenance runs only when poll returns empty (timeout). Under sustained event activity
   // the poll may never timeout, starving maintenance. Fall back to a time-based check.
-#ifndef AERONET_LINUX
+#ifdef AERONET_WINDOWS
   if (!maintenanceTick && now - _lastMaintenanceTp >= _ctx.config.pollInterval) {
     maintenanceTick = true;
   }
@@ -257,7 +257,7 @@ void SingleHttpServer::resumeDeferredConnections() {
 }
 
 void SingleHttpServer::runMaintenance(std::chrono::steady_clock::time_point now) {
-#ifndef AERONET_LINUX
+#ifdef AERONET_WINDOWS
   _lastMaintenanceTp = now;
 #endif
   const auto nbActiveConnections = _ctx.connections.size();

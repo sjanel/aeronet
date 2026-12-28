@@ -569,8 +569,8 @@ class SingleHttpServer {
 #endif
   TimerFd _maintenanceTimer;
 
-#ifndef AERONET_LINUX
-  // Timestamp of last maintenance sweep. Used as fallback on Windows/macOS where the
+#ifdef AERONET_WINDOWS
+  // Timestamp of last maintenance sweep. Used as fallback on Windows where the
   // TimerFd does not fire real events; ensures sweepIdleConnections runs at least once
   // per pollInterval even under sustained event activity.
   std::chrono::steady_clock::time_point _lastMaintenanceTp;

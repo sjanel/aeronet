@@ -3,6 +3,12 @@
 #ifdef AERONET_LINUX
 #include <sys/timerfd.h>
 #include <unistd.h>
+#elifdef AERONET_MACOS
+#include <sys/event.h>
+#include <sys/time.h>
+#include <sys/types.h>
+
+#include <cerrno>
 #endif
 
 #include <cstdint>
@@ -69,7 +75,48 @@ void TimerFd::drain() const {
   }
 }
 
-// ---- macOS, Windows: EventFd that is never signaled ----
+// ---- macOS: kqueue with an EVFILT_TIMER ----
+#elifdef AERONET_MACOS
+
+namespace {
+constexpr uintptr_t kTimerIdent = 1;  // the only timer of its kqueue
+}  // namespace
+
+// Disabled by default: no timer is registered. A kqueue descriptor is always close-on-exec.
+TimerFd::TimerFd() : _timer(::kqueue()) {
+  if (!_timer) {
+    ThrowSystemError("Unable to create a new TimerFd");
+  }
+  log::debug("TimerFd kqueue fd # {} opened", fd());
+}
+
+void TimerFd::armPeriodic(SysDuration interval) const {
+  struct kevent change;
+  if (interval <= SysDuration::zero()) {
+    EV_SET(&change, kTimerIdent, EVFILT_TIMER, EV_DELETE, 0, 0, nullptr);
+  } else {
+    // Adding a timer already registered replaces its interval, and restarts it.
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(interval).count();
+    EV_SET(&change, kTimerIdent, EVFILT_TIMER, EV_ADD, NOTE_NSECONDS, static_cast<intptr_t>(ns), nullptr);
+  }
+  // ENOENT: the timer to disable was not armed.
+  if (::kevent(fd(), &change, 1, nullptr, 0, nullptr) == -1 && LastSystemError() != ENOENT) {
+    const NativeHandle timerFd = fd();
+    ThrowSystemError("kevent EVFILT_TIMER failed (fd # {})", timerFd);
+  }
+}
+
+void TimerFd::drain() const {
+  // One event takes all the expirations accumulated: the filter clears its state once retrieved.
+  struct kevent expirations;
+  static constexpr timespec kNoWait{};
+  if (::kevent(fd(), nullptr, 0, &expirations, 1, &kNoWait) == -1) {
+    const auto err = LastSystemError();
+    log::error("TimerFd drain failed err={}: {}", err, SystemErrorMessage(err));
+  }
+}
+
+// ---- Windows: EventFd that is never signaled ----
 #else
 
 TimerFd::TimerFd() = default;
