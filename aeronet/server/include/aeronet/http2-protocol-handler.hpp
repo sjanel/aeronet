@@ -461,8 +461,8 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// Reset the stream of a malformed request with PROTOCOL_ERROR (RFC 9113 §8.1.1), which releases its state if any.
   AERONET_NOINLINE void rejectMalformedRequest(uint32_t streamId, std::string_view reason);
 
-  /// Install the request body received whole (applying request-body decompression) and dispatch the request. The body
-  /// is in the bodyBuffer of the request, or in the input when it was received in a single frame.
+  /// Install the request body received whole and dispatch the request. The body is in the bodyBuffer of the request, or
+  /// in the input when it was received in a single frame.
   /// Shared by the DATA-END_STREAM path and the trailing-HEADERS (trailers) path.
   void finalizeRequestBodyAndDispatch(StreamsMap::iterator it, std::string_view body);
 
@@ -517,13 +517,20 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// Route a completed request and answer it through the request pipeline (see RequestPipeline).
   void dispatchRequest(StreamRequestPtr& request);
 
-  /// Answer a routed request, with a body of 'bodySize' bytes (0 if not known yet), unless its handler has to: limits
-  /// of its route, OPTIONS and TRACE, request middleware (run once per request, see
-  /// StreamRequest::requestMiddlewareRan) and requests without handler. None of them reads its body: it may not be
-  /// received yet.
+  /// Refuse a routed request beyond the limits of its route, with a body of 'bodySize' bytes as received (0 if not
+  /// known yet), or whose route disables HTTP/2.
   /// @return Whether the request was answered.
-  [[nodiscard]] bool answerBeforeHandler(StreamRequestPtr& request, const Router::RoutingResult& routingResult,
-                                         std::size_t bodySize);
+  [[nodiscard]] bool refuseBeyondRouteLimits(StreamRequestPtr& request, const Router::RoutingResult& routingResult,
+                                             std::size_t bodySize);
+
+  /// Decompress the body of a request, according to its Content-Encoding.
+  /// @return False if it cannot be decompressed: the request was answered.
+  [[nodiscard]] bool decompressBody(StreamRequestPtr& request);
+
+  /// Answer a routed request unless its handler has to: OPTIONS and TRACE, request middleware (run once per request,
+  /// see StreamRequest::requestMiddlewareRan) and requests without handler. Its body may not be received yet.
+  /// @return Whether the request was answered.
+  [[nodiscard]] bool answerBeforeHandler(StreamRequestPtr& request, const Router::RoutingResult& routingResult);
 
   /// Run the response middleware on the response to a routed request, then finalize and send it (see
   /// finalizeAndSendResponse()).

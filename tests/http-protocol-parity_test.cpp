@@ -964,6 +964,23 @@ TEST_P(ProtocolParity, LargeIncompressibleBodiesAreCompressedWhole) {
 #if defined(AERONET_ENABLE_BROTLI) || defined(AERONET_ENABLE_ZLIB) || defined(AERONET_ENABLE_ZSTD)
 // RFC 9110 §12.5.3: a body refused for its content coding is answered 415 with an Accept-Encoding listing the codings
 // that the server decodes. A body failing to decode is not refused for its coding.
+// The body limit of a route applies to the body as received, not to its decompressed bytes.
+TEST_P(ProtocolParity, RouteBodyLimitAppliesToTheReceivedBody) {
+  const std::string payload(5000, 'z');
+  const Encoding encoding = test::SupportedEncodings().front();
+  const RawChars compressed = test::Compress(encoding, payload);
+  ASSERT_LT(compressed.size(), payload.size());
+  const auto handler = [](const HttpRequestView& req) { return HttpResponse(std::to_string(req.body().size())); };
+  ts.router().setPath(http::Method::POST, "/fits", handler).maxBodyBytes(compressed.size());
+  ts.router().setPath(http::Method::POST, "/too-large", handler).maxBodyBytes(compressed.size() - 1U);
+  const auto setBody = [encoding, &compressed](auto& req) {
+    req.contentEncoding(GetEncodingStr(encoding));
+    req.body(std::string_view(compressed));
+  };
+  EXPECT_EQ(send(http::Method::POST, "/fits", setBody).bodyInMemory(), std::to_string(payload.size()));
+  EXPECT_EQ(send(http::Method::POST, "/too-large", setBody).status(), http::StatusCodePayloadTooLarge);
+}
+
 TEST_P(ProtocolParity, UnsupportedContentCodingAnswerListsTheDecodedOnes) {
   ts.router().setDefault([](const HttpRequestView& req) { return HttpResponse(req.body()); });
   auto resp = send(http::Method::POST, "/coding", [](auto& req) {
@@ -1120,6 +1137,27 @@ TEST_P(ProtocolParity, SuspendedAsyncHandlersKeepTheirOwnCompressedBody) {
 #endif
 
 #ifdef AERONET_ENABLE_ZLIB
+// The body of a request that has none is an empty one, ready to be read.
+TEST_P(ProtocolParity, HandlersReadTheBodyOfARequestWithoutBody) {
+  ts.router().setPath(http::Method::GET, "/await", [](HttpRequestView& req) -> RequestTask<HttpResponse> {
+    co_return HttpResponse("[" + std::string(co_await req.bodyAwaitable()) + "]");
+  });
+  ts.router().setPath(http::Method::GET, "/await-chunk", [](HttpRequestView& req) -> RequestTask<HttpResponse> {
+    co_return HttpResponse("[" + std::string(co_await req.readBodyAsync()) + "]");
+  });
+  ts.router()
+      .setPath(http::Method::GET, "/read", [](const HttpRequestView&) { return HttpResponse("[]"); })
+      .before([](HttpRequestView& req) {
+        return req.readBody().empty() ? MiddlewareResult::Continue()
+                                      : MiddlewareResult::ShortCircuit(HttpResponse(400));
+      });
+  for (const std::string_view target : {"/await", "/await-chunk", "/read"}) {
+    const HttpResponse resp = send(http::Method::GET, target);
+    EXPECT_EQ(resp.status(), http::StatusCodeOK) << target;
+    EXPECT_EQ(resp.bodyInMemory(), "[]") << target;
+  }
+}
+
 TEST_P(ProtocolParity, AsyncHandlerReadsACompressedBodyInChunks) {
   ts.router().setPath(http::Method::POST, "/chunks", [](HttpRequestView& req) -> RequestTask<HttpResponse> {
     std::string received;
@@ -1190,6 +1228,19 @@ TEST_P(ProtocolParityTrailingSlashRedirect, RedirectsToCanonicalPath) {
   EXPECT_EQ(addSlash.headerValueOrEmpty(http::Location), "/bar/");
 
   EXPECT_EQ(send(http::Method::GET, "/foo").bodyInMemory(), "foo");
+}
+
+// A request redirected to the other variant of its path is not routed: the body limit of the server applies to it.
+TEST_P(ProtocolParityTrailingSlashRedirect, BodyLimitAppliesToRedirectedRequests) {
+  static constexpr std::size_t kMaxBodyBytes = 100;
+  ts.postConfigUpdate([](HttpServerConfig& cfg) { cfg.withMaxBodyBytes(kMaxBodyBytes); });
+  ts.router().setPath(http::Method::POST, "/foo", [](const HttpRequestView&) { return HttpResponse("foo"); });
+
+  const auto post = [this](std::size_t bodySize) {
+    return send(http::Method::POST, "/foo/", [bodySize](auto& req) { req.body(std::string(bodySize, 'x')); }).status();
+  };
+  EXPECT_EQ(post(kMaxBodyBytes), http::StatusCodeMovedPermanently);
+  EXPECT_EQ(post(kMaxBodyBytes + 1U), http::StatusCodePayloadTooLarge);
 }
 
 constexpr uint16_t kHttpsPort = 8443;

@@ -12,7 +12,9 @@
 #include <string_view>
 #include <utility>
 
+#include "aeronet/compression-test-helpers.hpp"
 #include "aeronet/cors-policy.hpp"
+#include "aeronet/encoding.hpp"
 #include "aeronet/hpack.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-header-view.hpp"
@@ -1032,6 +1034,39 @@ TEST(Http2ProtocolHandler, PerRouteMaxBodyBytes) {
   EXPECT_EQ(loop.status(3), "201");
 }
 
+#ifdef AERONET_ENABLE_ZLIB
+// The body limit of a route applies to the body as received, before its decompression, as over HTTP/1.1.
+TEST(Http2ProtocolHandler, PerRouteMaxBodyBytesAppliesToTheCompressedBody) {
+  const std::string body(5000, 'a');
+  const RawChars compressed = ::aeronet::test::Compress(Encoding::gzip, body);
+  ASSERT_LT(compressed.size(), body.size());
+
+  std::size_t receivedSize = 0;
+  const auto handler = [&receivedSize](const HttpRequestView& req) {
+    receivedSize = req.body().size();
+    return HttpResponse(200);
+  };
+  Router router;
+  router.setPath(http::Method::POST, "/fits", handler).maxBodyBytes(compressed.size());
+  router.setPath(http::Method::POST, "/too-large", handler).maxBodyBytes(compressed.size() - 1U);
+
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+  SendRequestWithBody(loop, 1, MakeRequestHeaders("POST", "/fits", {{"content-encoding", "gzip"}}), compressed);
+  EXPECT_EQ(loop.status(1), "200");
+  EXPECT_EQ(receivedSize, body.size());
+
+  receivedSize = 0;
+  SendRequestWithBody(loop, 3, MakeRequestHeaders("POST", "/too-large", {{"content-encoding", "gzip"}}), compressed);
+  EXPECT_EQ(loop.status(3), "413");
+  // Not decompressed: a body that cannot be is refused for its size too.
+  SendRequestWithBody(loop, 5, MakeRequestHeaders("POST", "/too-large", {{"content-encoding", "gzip"}}),
+                      std::string(compressed.size(), 'x'));
+  EXPECT_EQ(loop.status(5), "413");
+  EXPECT_EQ(receivedSize, 0U);
+}
+#endif
+
 // ============== Expect: 100-continue (RFC 9110 §10.1.1) ==============
 
 // A client waiting for 100 Continue gets it once the server waits for its body, then the final response once the body
@@ -1301,8 +1336,8 @@ TEST(Http2ProtocolHandler, RequestTrailersWithoutBodyDispatchesEmptyBody) {
   EXPECT_TRUE(loop.streamResets.empty());
 }
 
-// A trailing HEADERS block that does not end the stream (RFC 9113 §8.1), or with a pseudo-header field (RFC 9113
-// §8.3), resets the stream with PROTOCOL_ERROR.
+// A trailing HEADERS block that does not end the stream (RFC 9113 §8.1), with a pseudo-header field (RFC 9113 §8.3), or
+// with a field forbidden in trailers (RFC 9110 §6.5.1), resets the stream with PROTOCOL_ERROR.
 TEST(Http2ProtocolHandler, MalformedRequestTrailersAreRejected) {
   Router router;
   bool handlerCalled = false;
@@ -1311,19 +1346,44 @@ TEST(Http2ProtocolHandler, MalformedRequestTrailersAreRejected) {
     return HttpResponse(200, "ok");
   });
 
-  for (const http::HeaderView trailer :
-       {http::HeaderView{"x-checksum", "abc123"}, http::HeaderView{":method", "GET"}}) {
+  for (const http::HeaderView trailer : {http::HeaderView{"x-checksum", "abc123"}, http::HeaderView{":method", "GET"},
+                                         http::HeaderView{"authorization", "Bearer token"},
+                                         http::HeaderView{"content-length", "0"}, http::HeaderView{"te", "trailers"}}) {
     SCOPED_TRACE(trailer.name);
     Http2ProtocolLoopback loop(router);
     loop.connect();
 
     loop.sendHeaders(1, MakeRequestHeaders("POST", "/echo"), false);
-    loop.sendHeaders(1, MakeHeaders({trailer}), trailer.name.starts_with(':'));
+    loop.sendHeaders(1, MakeHeaders({trailer}), trailer.name != "x-checksum");
     loop.roundTrip();
 
     EXPECT_FALSE(handlerCalled);
     EXPECT_EQ(loop.lastStreamReset(), StreamReset(1U, ErrorCode::ProtocolError));
   }
+}
+
+// ============== Requests without body ==============
+
+// readBody() reads an empty body, as over HTTP/1.1.
+TEST(Http2ProtocolHandler, RequestWithoutBodyIsReadAsAnEmptyBody) {
+  Router router;
+  router
+      .setPath(http::Method::GET, "/chunks",
+               [](const HttpRequestView& req) {
+                 EXPECT_TRUE(req.isBodyReady());
+                 EXPECT_FALSE(req.hasMoreBody());
+                 return HttpResponse(200);
+               })
+      .before([](HttpRequestView& req) {
+        EXPECT_EQ(req.readBody(), "");
+        return MiddlewareResult::Continue();
+      });
+
+  Http2ProtocolLoopback loop(router);
+  loop.connect();
+  loop.request(1, MakeGetHeaders("/chunks"));
+
+  EXPECT_EQ(loop.status(1), "200");
 }
 
 // ============== Requests answered before their end ==============

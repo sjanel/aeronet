@@ -228,6 +228,10 @@ class ModelHpackDecoder {
   [[nodiscard]] std::size_t tableSize() const noexcept { return _tableSize; }
   [[nodiscard]] std::size_t maxTableSize() const noexcept { return _maxTableSize; }
 
+  // The number of continuation bytes (RFC 7541 §5.1) of the longest integer read in the last block: each implementation
+  // refuses the integers longer than its own limit.
+  [[nodiscard]] uint32_t longestInteger() const noexcept { return _longestInteger; }
+
  private:
   struct HuffmanNode {
     uint32_t next[2]{};  // 0 (the root, never a child): no code with this prefix
@@ -257,6 +261,7 @@ class ModelHpackDecoder {
   std::size_t _maxTableSizeAtLastBlock{_maxTableSize};
   std::size_t _limit;
   std::size_t _smallestLimit{_limit};
+  uint32_t _longestInteger{0};
   SizeUpdates _sizeUpdates;
 };
 

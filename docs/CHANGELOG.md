@@ -30,6 +30,12 @@ All notable changes to aeronet are documented in this file.
 
 ### Bug fixes
 
+- **`maxBodyBytes` bounds the body of the requests redirected by `TrailingSlashPolicy::Redirect`** over HTTP/1.1: a client could make the server buffer a body of any size. See [Per-route options](guides/routing.md#per-route-options).
+- **An async handler awaiting the body of an HTTP/2 request that has none is answered**: `co_await req.bodyAwaitable()` or `readBodyAsync()` never resumed for a `GET`, and `readBody()` threw. See [HTTP/2 handlers](protocols/http2.md#handlers).
+- **The `maxBodyBytes` of a route applies to the body as received over HTTP/2 too**, instead of its decompressed bytes. See [Per-route options](guides/routing.md#per-route-options).
+- **A CORS denial replaces a response with trailers** (a short-circuit of the request middleware, for instance) instead of closing the connection without answer, and no longer keeps the `Content-Encoding` of the response it replaces. See [CORS](guides/cors.md).
+- **The fields forbidden in trailers are refused over HTTP/2 too** (`authorization`, `content-length`...). See [Chunked bodies and trailers](guides/requests.md#chunked-bodies-and-trailers).
+- **A query parameter with an invalid `%` keeps it only**: the valid sequences right behind it are decoded, as by browsers (`%%41` is `%A`).
 - **A client can no longer forge log lines with a percent-encoded line break in its path** (`/%0D%0A...`), in the access log and in the errors of the async handlers, nor break the fields of an access log line with a quote: control characters, `"` and `\` are escaped as in a JSON string, also in the messages of the exceptions of the handlers and middleware, which may quote the request. `LogEscaped` does it for the logs of your application. See [Untrusted text](operations/observability.md#untrusted-text).
 - **A request middleware that short-circuits is reported to the middleware metrics callback**, with `shortCircuited` set, and by its span: this call had no record, over HTTP/1.1 and HTTP/2. See [Middleware metrics](guides/middleware.md#middleware-metrics).
 - **An exception outside a handler no longer stops the server nor leaves a request unanswered**: a failed allocation, or a throwing metrics callback, ended the event loop over HTTP/1.1, and once an async handler resumed, its client waited for a response that never came. Only the connection being served is closed. See [Connections and keep-alive](guides/server-lifecycle.md#connections-and-keep-alive).

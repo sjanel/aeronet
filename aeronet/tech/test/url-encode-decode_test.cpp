@@ -317,6 +317,27 @@ TEST(UrlEncodeDecode, InPlaceLenientKeepsInvalidSequencesVerbatim) {
   EXPECT_EQ(std::string_view(mixed.data(), last), "aA%G1 %");
 }
 
+TEST(UrlEncodeDecode, QueryParamsDecodeTheCharsBehindAnInvalidPercent) {
+  struct Case {
+    std::string_view encoded;
+    std::string_view decoded;
+  };
+  static constexpr Case kCases[]{
+      {"%%41", "%A"},
+      {"a=%%25", "a\x1F%%"},
+      {"a=%4%41", "a\x1F%4A"},
+      {"a=%+b", "a\x1F% b"},
+      {"%=1%",
+       "%\x1F"
+       "1%"},
+  };
+  for (const auto& [encoded, decoded] : kCases) {
+    RawChars inputStr(encoded);
+    const char* last = url::DecodeQueryParamsInPlace(inputStr.begin(), inputStr.end());
+    EXPECT_EQ(std::string_view(inputStr.begin(), last), decoded) << encoded;
+  }
+}
+
 TEST(UrlEncodeDecode, InPlaceLenientDecodesFF) {
   RawChars inputStr("a%FFb");
   char* last = url::DecodeInPlace(inputStr.begin(), inputStr.end(), '+', /*strictInvalid*/ false);

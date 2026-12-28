@@ -8,7 +8,7 @@ namespace aeronet::url {
 // If strictInvalid is true, returns nullptr (leaving the string in an unspecified partially modified state) on invalid
 // encoding (truncated % or non-hex digits), on an encoded NUL (%00), which would truncate the decoded string for C
 // APIs, and on an encoded slash (%2F, any case), which is not equivalent to a path separator (RFC 3986 §6.2.2.2).
-// Otherwise, invalid percent sequences are kept verbatim.
+// Otherwise, the '%' of an invalid sequence is kept, and the chars behind it are decoded ("%%41" as "%A").
 char* DecodeInPlace(char* first, const char* last, char plusAs = '+', bool strictInvalid = true);
 
 inline constexpr char kNewKeyValueSep = 0x1F;

@@ -12,6 +12,7 @@
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-status-code.hpp"
+#include "aeronet/internal/http-response-access.hpp"
 #include "aeronet/string-equal-ignore-case.hpp"
 #include "aeronet/string-trim.hpp"
 
@@ -143,6 +144,8 @@ CorsPolicy::ApplyStatus CorsPolicy::applyToResponse(const HttpRequestView& reque
     applyResponseHeaders(response, origin);
   } else if (applyStatus == ApplyStatus::OriginDenied) {
     response.status(http::StatusCodeForbidden);
+    // Its trailers and its content coding are not the ones of the new body.
+    internal::HttpResponseAccess::DropBody(response);
     response.body("Forbidden by CORS policy");
     response.headerAppendValueIfAbsent(http::Vary, http::Origin);
   } else if (mirrorsOrigin()) {

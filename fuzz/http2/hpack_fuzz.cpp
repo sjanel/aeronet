@@ -23,12 +23,16 @@
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/reserved-headers.hpp"
 #include "aeronet/vector.hpp"
+#include "nghttp2-hpack.hpp"
 
 namespace aeronet::http2 {
 namespace {
 
 using Error = HpackDecoder::DecodeResult::Error;
 using Representation = ModelField::Representation;
+using fuzz::Nghttp2Deflater;
+using fuzz::Nghttp2Field;
+using fuzz::Nghttp2Inflater;
 
 constexpr uint32_t kNoLimitChange = std::numeric_limits<uint32_t>::max();
 constexpr uint32_t kNoHeaderListLimit = std::numeric_limits<uint32_t>::max();
@@ -281,24 +285,53 @@ void ExpectDecodedAsExpected(const HpackDecoder::DecodeResult& result, const Exp
   EXPECT_EQ(decoded.hasConnectionSpecificField, expected.hasConnectionSpecificField);
 }
 
+// nghttp2 decoded the fields of the model, never indexed for the same ones.
+void ExpectSameFields(const vector<ModelField>& nghttp2Fields, const vector<ModelField>& modelFields) {
+  ASSERT_EQ(nghttp2Fields.size(), modelFields.size());
+  for (uint32_t idx = 0; idx < modelFields.size(); ++idx) {
+    ASSERT_EQ(nghttp2Fields[idx].name, modelFields[idx].name) << idx;
+    ASSERT_EQ(nghttp2Fields[idx].value, modelFields[idx].value) << idx;
+    ASSERT_EQ(nghttp2Fields[idx].representation == Representation::NeverIndexed,
+              modelFields[idx].representation == Representation::NeverIndexed)
+        << idx;
+  }
+}
+
 HpackDecoder::Messages MessagesOf(const DecoderConfig& config) {
   return config.responses ? HpackDecoder::Messages::Responses : HpackDecoder::Messages::Requests;
 }
 
 // ---- Decoder: any header blocks
 
-// Each block is decoded like the model decodes it, then checked by the rules of RFC 9113 §8.2: a compression error for
-// the blocks the model refuses (the connection then fails), otherwise the same fields, merged, or the same first error,
-// and the same dynamic table. A block beyond maxHeaderListSize leaves the storage of the decoded fields no larger than
-// it found it.
+// Sets the limit of the table of nghttp2 as HpackDecoder does: reduced at once by a smaller one, without waiting for
+// the size update of the encoder that nghttp2 then requires.
+void SetLimit(Nghttp2Inflater& nghttp2, uint32_t limit, std::size_t maxTableSize) {
+  nghttp2.setLimit(limit);
+  if (limit < maxTableSize) {
+    ASSERT_TRUE(nghttp2.updateTableSize(limit));
+  }
+}
+
+// Each block is decoded like the model and nghttp2 decode it, then checked by the rules of RFC 9113 §8.2: a compression
+// error for the blocks the model refuses (the connection then fails), otherwise the same fields, merged, or the same
+// first error, and the same dynamic table. A block beyond maxHeaderListSize leaves the storage of the decoded fields no
+// larger than it found it.
 void DecodesLikeTheModel(const std::vector<Block>& blocks, const DecoderConfig& config) {
   HpackDecoder decoder(config.initialTableSize, config.maxHeaderListSize, config.mergeUnknownRequestHeaders,
                        MessagesOf(config));
   ModelHpackDecoder model(config.initialTableSize, ModelHpackDecoder::SizeUpdates::Optional);
+  Nghttp2Inflater nghttp2;
+  nghttp2.setLimit(config.initialTableSize);
+  ASSERT_TRUE(nghttp2.updateTableSize(config.initialTableSize));
+  bool nghttp2Decodes = true;  // until an integer longer than it accepts
   vector<ModelField> fields;
+  vector<ModelField> nghttp2Fields;
   auto storageCapacity = DecodedHeaders::kStorageInitialCapacity;
   for (const Block& block : blocks) {
     if (block.tableLimit != kNoLimitChange) {
+      if (nghttp2Decodes) {
+        ASSERT_NO_FATAL_FAILURE(SetLimit(nghttp2, block.tableLimit, model.maxTableSize()));
+      }
       decoder.setMaxDynamicTableSize(block.tableLimit);
       model.setLimit(block.tableLimit);
     }
@@ -307,9 +340,17 @@ void DecodesLikeTheModel(const std::vector<Block>& blocks, const DecoderConfig& 
 
     const bool modelDecoded = model.decode(input.span(), fields);
     const HpackDecoder::DecodeResult result = decoder.decode(input.span());
+    nghttp2Decodes = nghttp2Decodes && model.longestInteger() <= Nghttp2Inflater::kMaxContinuationBytes;
+    if (nghttp2Decodes) {
+      ASSERT_EQ(nghttp2.decode(input.span(), nghttp2Fields), modelDecoded) << "nghttp2 differs from the model";
+    }
     if (!modelDecoded) {
       EXPECT_TRUE(result.isCompressionError()) << static_cast<int>(result.error);
       return;
+    }
+    if (nghttp2Decodes) {
+      ASSERT_NO_FATAL_FAILURE(ExpectSameFields(nghttp2Fields, fields));
+      ASSERT_EQ(nghttp2.tableDifference(model), "");
     }
     ASSERT_FALSE(result.isCompressionError()) << static_cast<int>(result.error);
     ASSERT_NO_FATAL_FAILURE(ExpectDecodedAsExpected(result, ExpectedDecoding(fields, config)));
@@ -421,7 +462,7 @@ FUZZ_TEST(HpackDecoderFuzz, DecodesLikeTheModel)
     .WithDomains(fuzztest::VectorOf(BlockDomain()).WithMaxSize(16), DecoderConfigDomain())
     .WithSeeds(DecoderSeeds);
 
-// ---- Encoder: any fields, read by the model and by HpackDecoder
+// ---- Encoders: any fields, encoded by HpackEncoder or by nghttp2, read by the model, HpackDecoder and nghttp2
 
 // A field to encode, with a mode modulo 4: the one of the connection (HpackEncoder::IndexingModeOf()), then each of
 // HpackEncoder::IndexingMode.
@@ -437,9 +478,9 @@ struct Message {
   std::vector<EncodedField> fields;
 };
 
-// The blocks of the encoder decode to its fields in the model (which checks that the encoder signals the table sizes
-// set by the peer), each field in a representation of its indexing mode, and the encoder, the model and HpackDecoder
-// keep the same dynamic table.
+// The blocks of the encoder decode to its fields in the model and in nghttp2 (which check that the encoder signals the
+// table sizes set by the peer), each field in a representation of its indexing mode, and the encoder, the model,
+// nghttp2 and HpackDecoder keep the same dynamic table.
 void BlocksDecodeToTheEncodedFields(const std::vector<Message>& messages, uint32_t localTableSize, bool responses) {
   using Mode = HpackEncoder::IndexingMode;
   // Like Http2Connection: both tables start with the initial size, localTableSize capping the one of the encoder.
@@ -447,13 +488,16 @@ void BlocksDecodeToTheEncodedFields(const std::vector<Message>& messages, uint32
   const DecoderConfig config{kDefaultHeaderTableSize, kNoHeaderListLimit, responses, true};
   HpackDecoder decoder(kDefaultHeaderTableSize, kNoHeaderListLimit, true, MessagesOf(config));
   ModelHpackDecoder model(kDefaultHeaderTableSize);
+  Nghttp2Inflater nghttp2;
   vector<ModelField> fields;
+  vector<ModelField> nghttp2Fields;
   RawBytes block;
   for (const Message& message : messages) {
     for (const uint32_t tableSize : message.peerTableSizes) {
       encoder.setMaxDynamicTableSize(std::min(tableSize, localTableSize));
       decoder.setMaxDynamicTableSize(tableSize);
       model.setLimit(tableSize);
+      nghttp2.setLimit(tableSize);
     }
     if (message.fields.empty()) {
       // No block: the encoder signals the new table sizes in its next one, HpackDecoder reduces its table at once.
@@ -480,6 +524,47 @@ void BlocksDecodeToTheEncodedFields(const std::vector<Message>& messages, uint32
       }
     }
     ASSERT_EQ(TableDifference(encoder.dynamicTable(), model), "");
+
+    ASSERT_TRUE(nghttp2.decode(input.span(), nghttp2Fields)) << "block that nghttp2 cannot decode";
+    ASSERT_NO_FATAL_FAILURE(ExpectSameFields(nghttp2Fields, fields));
+    ASSERT_EQ(nghttp2.tableDifference(model), "");
+
+    const HpackDecoder::DecodeResult result = decoder.decode(input.span());
+    ASSERT_NO_FATAL_FAILURE(ExpectDecodedAsExpected(result, ExpectedDecoding(fields, config)));
+    ASSERT_EQ(TableDifference(decoder.dynamicTable(), model), "");
+  }
+}
+
+// The blocks of nghttp2 decode to its fields in HpackDecoder and in the model, which keep its dynamic table.
+void DecodesTheBlocksOfNghttp2(const std::vector<Message>& messages, uint32_t nghttp2TableSize, bool responses) {
+  Nghttp2Deflater nghttp2(nghttp2TableSize);
+  const DecoderConfig config{kDefaultHeaderTableSize, kNoHeaderListLimit, responses, true};
+  HpackDecoder decoder(kDefaultHeaderTableSize, kNoHeaderListLimit, true, MessagesOf(config));
+  ModelHpackDecoder model(kDefaultHeaderTableSize);
+  vector<ModelField> fields;
+  std::vector<Nghttp2Field> nghttp2Fields;
+  for (const Message& message : messages) {
+    for (const uint32_t tableSize : message.peerTableSizes) {
+      nghttp2.setLimit(tableSize);
+      decoder.setMaxDynamicTableSize(tableSize);
+      model.setLimit(tableSize);
+    }
+    if (message.fields.empty()) {
+      continue;
+    }
+    nghttp2Fields.clear();
+    for (const EncodedField& field : message.fields) {
+      nghttp2Fields.emplace_back(field.name, field.value, field.mode % 4U == 3U);
+    }
+    const ExactBytes input(nghttp2.encode(nghttp2Fields));
+
+    ASSERT_TRUE(model.decode(input.span(), fields));
+    ASSERT_EQ(fields.size(), message.fields.size());
+    for (uint32_t idx = 0; idx < fields.size(); ++idx) {
+      ASSERT_EQ(fields[idx].name, message.fields[idx].name) << idx;
+      ASSERT_EQ(fields[idx].value, message.fields[idx].value) << idx;
+    }
+    ASSERT_EQ(nghttp2.tableDifference(model), "");
 
     const HpackDecoder::DecodeResult result = decoder.decode(input.span());
     ASSERT_NO_FATAL_FAILURE(ExpectDecodedAsExpected(result, ExpectedDecoding(fields, config)));
@@ -530,6 +615,12 @@ std::vector<std::tuple<std::vector<Message>, uint32_t, bool>> EncoderSeeds() {
 }
 
 FUZZ_TEST(HpackEncoderFuzz, BlocksDecodeToTheEncodedFields)
+    .WithDomains(fuzztest::VectorOf(MessageDomain()).WithMaxSize(16),
+                 fuzztest::OneOf(fuzztest::InRange<uint32_t>(0, 9000), fuzztest::Just(kDefaultHeaderTableSize)),
+                 fuzztest::Arbitrary<bool>())
+    .WithSeeds(EncoderSeeds);
+
+FUZZ_TEST(HpackDecoderFuzz, DecodesTheBlocksOfNghttp2)
     .WithDomains(fuzztest::VectorOf(MessageDomain()).WithMaxSize(16),
                  fuzztest::OneOf(fuzztest::InRange<uint32_t>(0, 9000), fuzztest::Just(kDefaultHeaderTableSize)),
                  fuzztest::Arbitrary<bool>())

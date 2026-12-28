@@ -151,7 +151,7 @@ router.setPath(http::Method::POST, "/login", [](const HttpRequestView&) { return
 
 | Option | Effect |
 | --- | --- |
-| `maxHeaderBytes(n)`, `maxBodyBytes(n)` | Lower limits for this route. A route can only tighten the server limits (`HttpServerConfig::maxHeaderBytes` and `maxBodyBytes`): a larger value is capped to the server limit, with a warning, also after a config update lowering it. A route without its own limit follows the server limit. Set the server limit to the largest value any route needs. |
+| `maxHeaderBytes(n)`, `maxBodyBytes(n)` | Lower limits for this route. As for the server, `maxBodyBytes` applies to the body as received, [before its decompression](compression.md#request-body-decompression). A route can only tighten the server limits (`HttpServerConfig::maxHeaderBytes` and `maxBodyBytes`): a larger value is capped to the server limit, with a warning, also after a config update lowering it. A route without its own limit follows the server limit. Set the server limit to the largest value any route needs. |
 | `timeout(duration)` | Deadline for the request, from the reception of its head, as over HTTP/2: when it expires, the server answers `408 Request Timeout` and closes the connection. The reception of its body does not push it back, and it ends with the response. Enforced while the body is received and for async and streaming handlers; a synchronous handler cannot be interrupted. |
 | `before(middleware)`, `after(middleware)` | Middleware of this route only, see [Middleware](middleware.md). |
 | `cors(policy)` | CORS policy of this route, see [CORS](cors.md). |

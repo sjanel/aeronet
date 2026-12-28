@@ -25,6 +25,7 @@
 #include "aeronet/internal/connection-storage.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/request-metrics.hpp"
+#include "aeronet/router-config.hpp"
 #include "aeronet/router.hpp"
 #include "aeronet/sys-test-support.hpp"
 #include "aeronet/test-transport.hpp"
@@ -609,6 +610,24 @@ TEST(Http1PipelineTest, ResponseBuffersAreRecycled) {
   EXPECT_GE(largeCapacity, 3000U);
   loop.ctx.sharedBuffers.shrink_to_fit();
   EXPECT_EQ(recycled.capacity(), largeCapacity / 2U);
+}
+
+// maxBodyBytes bounds the body of every request, whatever its route: redirected to the path with or without its
+// trailing slash, or not found.
+TEST(Http1Pipeline, BodyLimitAppliesToRequestsWithoutRoute) {
+  HttpServerConfig config;
+  config.maxBodyBytes = 100;
+  for (const std::string_view path : {"/literal", "/literal/", "/items/1", "/missing"}) {
+    for (const std::string_view framing : {"content-length: 101\r\n\r\n", "transfer-encoding: chunked\r\n\r\n65\r\n"}) {
+      Router router(RouterConfig().withTrailingSlashPolicy(RouterConfig::TrailingSlashPolicy::Redirect));
+      const auto handler = [](const HttpRequestView&) { return HttpResponse(http::StatusCodeOK); };
+      router.setPath(http::Method::POST, "/literal", handler);
+      router.setPath(http::Method::POST, "/items/{id}/", handler);
+      test::ConnectionLoopback loop(config, std::move(router));
+      loop.feed(Format("POST {} HTTP/1.1\r\nhost: h\r\n{}", path, framing));
+      EXPECT_TRUE(loop.takeOutput().starts_with("HTTP/1.1 413")) << path << ' ' << framing;
+    }
+  }
 }
 
 }  // namespace aeronet::internal

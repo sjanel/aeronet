@@ -138,7 +138,7 @@ None of these gains is proven: measure before changing code.
 
 ### Medium priority
 
-- **Fuzzing, further oracles**: HTTP/1.1 vs HTTP/2 parity, nghttp2 as a second HPACK oracle, SIMD vs scalar kernels, OSS-Fuzz.
+- **OSS-Fuzz**: fuzz continuously on the infrastructure of Google, once the project meets its [acceptance criteria](https://google.github.io/oss-fuzz/getting-started/accepting-new-projects/). The [fuzz tests](development/testing.md#fuzzing) build as libFuzzer targets (`FUZZTEST_COMPATIBILITY_MODE=libfuzzer`).
 - **Proxy-based fault injection** (Toxiproxy or a small harness): latency, connection cuts, truncation and partial writes on full binaries, without privileges. Nightly, non-blocking for PRs.
 - **Web pages**: a list of allowed origins, fuzzing of the bindings, an out-of-process sandbox (seccomp, landlock).
 

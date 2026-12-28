@@ -207,11 +207,9 @@ class Router {
       return _pPathEntry == nullptr ? ResponseMiddlewareRange{} : _pPathEntry->postMiddlewareRange();
     }
 
-    // Access the effective per-path configuration. Unmatched and redirect results expose
-    // the default sentinel configuration unless the router installed its clamped defaults.
-    [[nodiscard]] const PathEntryConfig& pathConfig() const noexcept {
-      return _pPathConfig == nullptr ? kDefaultPathConfig : *_pPathConfig;
-    }
+    // Access the effective per-path configuration. Unmatched and redirect results have the global limits, once given
+    // to the router by clampConfigs().
+    [[nodiscard]] const PathEntryConfig& pathConfig() const noexcept { return *_pPathConfig; }
 
     // Access the active CORS policy, if any.
     [[nodiscard]] const CorsPolicy* corsPolicy() const noexcept { return _pCorsPolicy; }
@@ -270,17 +268,16 @@ class Router {
     };
 
     // A path without handlers, redirected unless redirectSlashMode is None.
-    explicit RoutingResult(RedirectSlashMode redirectSlashMode) noexcept : _redirectSlashMode(redirectSlashMode) {}
+    RoutingResult(RedirectSlashMode redirectSlashMode, const PathEntryConfig& pathConfig) noexcept
+        : _pPathConfig(&pathConfig), _redirectSlashMode(redirectSlashMode) {}
 
     RoutingResult(Handler handler, HandlerKind handlerKind, bool methodNotAllowed, const PathHandlerEntry* pPathEntry,
                   const PathEntryConfig* pPathConfig, std::span<const PathParamCapture> pathParams,
                   const CorsPolicy* pCorsPolicy) noexcept;
 
-    static constexpr PathEntryConfig kDefaultPathConfig{};
-
     Handler _handler{};
     const PathHandlerEntry* _pPathEntry{nullptr};
-    const PathEntryConfig* _pPathConfig{nullptr};
+    const PathEntryConfig* _pPathConfig;
     const PathParamCapture* _pPathParams{nullptr};
     const CorsPolicy* _pCorsPolicy{nullptr};
     uint32_t _nbPathParams{0};
