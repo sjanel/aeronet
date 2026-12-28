@@ -36,17 +36,15 @@ namespace {
 }
 
 void* ZAlloc(void* opaque, unsigned items, unsigned size) {
-  return static_cast<internal::BufferCache*>(opaque)->allocate(static_cast<std::size_t>(items) * size);
+  return internal::BufferCache::Alloc(opaque, static_cast<std::size_t>(items) * size);
 }
-
-void ZFree(void* opaque, void* address) noexcept { static_cast<internal::BufferCache*>(opaque)->deallocate(address); }
 
 }  // namespace
 
 void ZStreamRAII::initZcache() {
   stream = {};
-  stream.zalloc = ZAlloc;
-  stream.zfree = ZFree;
+  stream.zalloc = &ZAlloc;
+  stream.zfree = &internal::BufferCache::Free;
   stream.opaque = &_cache;
 }
 

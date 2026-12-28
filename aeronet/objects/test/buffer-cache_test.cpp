@@ -59,6 +59,16 @@ TEST(BufferCacheTest, MoveTransfersCachedBuffer) {
   other.deallocate(buf);
 }
 
+TEST(BufferCacheTest, AllocationFunctionsUseTheCacheGivenAsOpaquePointer) {
+  BufferCache cache;
+  void* buf = BufferCache::Alloc(&cache, 64);
+  ASSERT_NE(buf, nullptr);
+  std::memset(buf, 'a', 64);
+  BufferCache::Free(&cache, buf);
+  EXPECT_EQ(cache.allocate(64), buf);
+  cache.deallocate(buf);
+}
+
 #if AERONET_ASAN_ENABLED
 TEST(BufferCacheTest, AsanPoisonsCachedBuffer) {
   BufferCache cache;

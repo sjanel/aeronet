@@ -49,4 +49,10 @@ void BufferCache::deallocate(void* ptr) noexcept {
   }
 }
 
+void* BufferCache::Alloc(void* opaque, std::size_t size) noexcept {
+  return static_cast<BufferCache*>(opaque)->allocate(size);
+}
+
+void BufferCache::Free(void* opaque, void* address) noexcept { static_cast<BufferCache*>(opaque)->deallocate(address); }
+
 }  // namespace aeronet::internal

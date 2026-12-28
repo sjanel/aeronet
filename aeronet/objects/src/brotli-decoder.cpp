@@ -16,18 +16,6 @@
 
 namespace aeronet {
 
-namespace {
-
-void* BrotliAlloc(void* opaque, std::size_t size) {
-  return static_cast<internal::BufferCache*>(opaque)->allocate(size);
-}
-
-void BrotliFree(void* opaque, void* address) noexcept {
-  static_cast<internal::BufferCache*>(opaque)->deallocate(address);
-}
-
-}  // namespace
-
 BrotliDecoderContext::BrotliDecoderContext(BrotliDecoderContext&& rhs) noexcept
     : _cache(std::move(rhs._cache)), _pState(std::exchange(rhs._pState, nullptr)) {}
 
@@ -47,7 +35,7 @@ BrotliDecoderContext::~BrotliDecoderContext() {
 void BrotliDecoderContext::init() {
   // Destroy and recreate with custom allocator to reuse cached buffers
   BrotliDecoderDestroyInstance(reinterpret_cast<BrotliDecoderState*>(_pState));
-  _pState = BrotliDecoderCreateInstance(BrotliAlloc, BrotliFree, &_cache);
+  _pState = BrotliDecoderCreateInstance(&internal::BufferCache::Alloc, &internal::BufferCache::Free, &_cache);
   if (_pState == nullptr) [[unlikely]] {
     throw std::bad_alloc();
   }
