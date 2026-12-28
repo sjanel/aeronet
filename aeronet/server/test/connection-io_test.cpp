@@ -107,10 +107,15 @@ namespace {
 
 constexpr std::size_t kOutputSize = 1000;
 
-// Queues output that waits for the client, the socket staying full for the next writes.
-void QueueBlockedOutput(ConnectionLoopback& loop) {
+// The socket stays full for the next writes.
+void BlockNextWrites(const ConnectionLoopback& loop) {
   static constexpr IoAction kBlocked{-1, error::kWouldBlock};
   SetWriteActions(loop.fd(), {kBlocked, kBlocked, kBlocked, kBlocked});
+}
+
+// Queues output that waits for the client.
+void QueueBlockedOutput(ConnectionLoopback& loop) {
+  BlockNextWrites(loop);
   loop.state().transport = Transport(loop.fd());
   loop.ctx.io.queueData(loop.ctx.connections.iterator(loop.fd()), MakeMessageData(kOutputSize, 'a'));
   ASSERT_TRUE(loop.state().waitingWritable);
@@ -162,6 +167,28 @@ TEST(ConnectionIoTest, TimeoutsOfTheFailedRequestDoNotDropTheOutputBeforeIt) {
     loop.flush();
     EXPECT_TRUE(state.canCloseConnectionForDrain());
   }
+}
+
+// As when a resumed coroutine blocks before its metrics callback throws.
+TEST(ConnectionIoTest, TimeBlockedBeforeTheFailureIsNotCountedInTheKeepAliveTimeout) {
+  ConnectionLoopback loop;
+  const std::chrono::milliseconds keepAliveTimeout = loop.ctx.config.keepAliveTimeout;
+  const QueueResetGuard<decltype(g_write_actions)> guard(g_write_actions);
+  QueueBlockedOutput(loop);
+  const auto handlerEnd = std::chrono::steady_clock::now();
+  loop.ctx.connections.now = handlerEnd - (2 * keepAliveTimeout);
+  loop.state().lastActivity = loop.ctx.connections.now;
+  loop.ctx.maintenance.rebuildKeepAliveDeadlines();
+
+  FailConnection(loop, loop.fd());
+  loop.ctx.connections.now = handlerEnd + keepAliveTimeout - 1ms;
+  loop.ctx.maintenance.sweepIdleConnections();
+  ASSERT_FALSE(loop.closed());
+
+  BlockNextWrites(loop);
+  loop.ctx.connections.now = std::chrono::steady_clock::now() + keepAliveTimeout;
+  loop.ctx.maintenance.sweepIdleConnections();
+  EXPECT_TRUE(loop.closed());
 }
 
 // Both ends of an established tunnel close at once. Before, no tunneled byte is lost: the client gets the responses to

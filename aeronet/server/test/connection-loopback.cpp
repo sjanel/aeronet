@@ -67,8 +67,8 @@ ConnectionLoopback::ConnectionLoopback(HttpServerConfig config, Router router)
   // As a running server: its connections are persistent.
   ctx.lifecycle.enterStarting();
   ctx.lifecycle.enterRunning();
-  // The time of the event loop does not move: no timeout expires. Not the epoch, which the timers take for unset.
-  ctx.connections.now = std::chrono::steady_clock::time_point(std::chrono::hours(1));
+  // The time of the event loop does not move: no timeout expires.
+  ctx.connections.now = std::chrono::steady_clock::now();
   const auto cnxIt = ctx.connections.emplace(std::move(cnx));
   _fd = serverFd;
   ConnectionState& state = ctx.connections.connectionState(cnxIt);

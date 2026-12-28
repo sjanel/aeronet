@@ -815,9 +815,11 @@ void ConnectionIo::closeFailedConnection(NativeHandle fd) {
     if (state.canCloseConnectionForDrain()) {
       closeConnection(cnxIt);
     } else {
-      // Bounds the wait for the rest of the output to be written. From now: a connection failing while its deadline
-      // expires would be checked again at once.
-      ctx.maintenance.armDeadlineIfUnset(state, fd, ctx.connections.now + ctx.config.keepAliveTimeout);
+      // Bounds the wait for the rest of the output to be written. From now: a handler may have blocked since the start
+      // of the event loop iteration, and a connection failing while its deadline expires would be checked again at
+      // once.
+      state.lastActivity = std::max(std::chrono::steady_clock::now(), ctx.connections.now);
+      ctx.maintenance.armDeadlineIfUnset(state, fd, state.lastActivity + ctx.config.keepAliveTimeout);
     }
   }
   if (ctx.tunnels != nullptr) {
