@@ -5,6 +5,8 @@
 #include <sys/uio.h>  // NOLINT(misc-include-cleaner) used by iovec
 #elifdef AERONET_WINDOWS
 #include <ws2tcpip.h>
+
+#include <algorithm>
 #endif
 
 #include <cstddef>
