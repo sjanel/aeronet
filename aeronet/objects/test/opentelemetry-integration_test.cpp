@@ -20,6 +20,7 @@
 #include "aeronet/memory-utils-sv.hpp"
 #include "aeronet/metric-label.hpp"
 #include "aeronet/native-handle.hpp"
+#include "aeronet/otlp_test_collector.hpp"
 #include "aeronet/sys-test-support.hpp"
 #include "aeronet/telemetry-config.hpp"
 #include "aeronet/temp-file.hpp"
@@ -108,6 +109,8 @@ TEST(OpenTelemetryIntegration, HistogramBuckets) {
 }
 
 TEST(OpenTelemetryIntegration, MetricsOperations) {
+  // A connection refused, without collector, takes 2 s on Windows: too long for the exports of all these contexts.
+  test::OtlpTestCollector collector;
   tracing::TelemetryContext telemetry;
   const MetricLabel labels[]{{"protocol", "h2"}};
 
@@ -126,7 +129,7 @@ TEST(OpenTelemetryIntegration, MetricsOperations) {
 
   // Initialize
   TelemetryConfig cfg;
-  cfg.withEndpoint("http://localhost:4318/v1/metrics");
+  cfg.withEndpoint(collector.endpointForPath("/v1/metrics"));
   cfg.withServiceName("aeronet-test");
 
   for (bool otelEnabled : {false, kDefaultEnabled}) {
@@ -154,7 +157,7 @@ TEST(OpenTelemetryIntegration, MetricsOperations) {
       telemetry.timing("timing.with-empty-labels", std::chrono::milliseconds(25), {});
       telemetry.counterAdd("events.labeled", 2U, labels);
       telemetry.flush();
-      cfg.withEndpoint("http://localhost:4318/v1/metrics/");
+      cfg.withEndpoint(collector.endpointForPath("/v1/metrics/"));
     }
   }
 }

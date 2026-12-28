@@ -6,10 +6,6 @@
 #include <sys/event.h>
 #include <sys/time.h>
 #include <sys/types.h>
-#elifdef AERONET_WINDOWS
-// WSAPoll headers included via winsock2.h
-#include <chrono>
-#include <thread>
 #endif
 
 #include <algorithm>
@@ -34,7 +30,7 @@
 #include "aeronet/system-error-message.hpp"
 #include "aeronet/system-error.hpp"
 #ifdef AERONET_WINDOWS
-#include "poll-events.hpp"
+#include "afd-poller.hpp"
 #endif
 
 namespace aeronet {
@@ -154,11 +150,14 @@ std::size_t NativeEventSize() { return sizeof(epoll_event); }
 #elifdef AERONET_MACOS
 std::size_t NativeEventSize() { return sizeof(struct kevent); }
 #elifdef AERONET_WINDOWS
-// WSAPoll: EventFd[] output buffer uses sizeof(EventFd) directly.
-std::size_t NativeEventSize() { return sizeof(EventLoop::EventFd); }
+std::size_t NativeEventSize() { return internal::AfdPoller::kEventSize; }
 #endif
 
 }  // namespace
+
+#ifdef AERONET_WINDOWS
+void internal::AfdPollerDeleter::operator()(AfdPoller* pPoller) const noexcept { delete pPoller; }
+#endif
 
 // ---- Construction / move / destruction ----
 
@@ -181,20 +180,11 @@ EventLoop::EventLoop(PollTimeoutPolicy timeoutPolicy, uint32_t initialCapacity)
     throw std::runtime_error("event loop creation failed");
   }
 #elifdef AERONET_WINDOWS
-  // WSAPoll doesn't need a kernel object like epoll/kqueue.
-  // Allocate the WSAPOLLFD registration array.
-  _pPollFds = std::malloc(static_cast<std::size_t>(_nbAllocatedEvents) * sizeof(WSAPOLLFD));
-  if (_pPollFds == nullptr) {
-    throw std::bad_alloc();
-  }
+  _pPoller.reset(new internal::AfdPoller());
 #endif
 
   _pEvents = std::malloc(static_cast<std::size_t>(_nbAllocatedEvents) * NativeEventSize());
   if (_pEvents == nullptr) {
-#ifdef AERONET_WINDOWS
-    std::free(_pPollFds);
-    _pPollFds = nullptr;
-#endif
     throw std::bad_alloc();
   }
 
@@ -202,7 +192,7 @@ EventLoop::EventLoop(PollTimeoutPolicy timeoutPolicy, uint32_t initialCapacity)
     log::warn("EventLoop constructed with initialCapacity=0; promoting to 1");
   }
 #ifdef AERONET_WINDOWS
-  log::debug("EventLoop WSAPoll initialized (capacity={})", _nbAllocatedEvents);
+  log::debug("EventLoop completion port opened (capacity={})", _nbAllocatedEvents);
 #else
   log::debug("EventLoop fd # {} opened", static_cast<intptr_t>(_baseFd.fd()));
 #endif
@@ -215,8 +205,7 @@ EventLoop::EventLoop(EventLoop&& rhs) noexcept
       _pEvents(std::exchange(rhs._pEvents, nullptr))
 #ifdef AERONET_WINDOWS
       ,
-      _pPollFds(std::exchange(rhs._pPollFds, nullptr)),
-      _nbRegistered(std::exchange(rhs._nbRegistered, 0U))
+      _pPoller(std::move(rhs._pPoller))
 #endif
 {
 }
@@ -224,28 +213,19 @@ EventLoop::EventLoop(EventLoop&& rhs) noexcept
 EventLoop& EventLoop::operator=(EventLoop&& rhs) noexcept {
   if (this != &rhs) [[likely]] {
     std::free(_pEvents);
-#ifdef AERONET_WINDOWS
-    std::free(_pPollFds);
-#endif
 
     _nbAllocatedEvents = std::exchange(rhs._nbAllocatedEvents, 0);
     _timeout = std::move(rhs._timeout);
     _baseFd = std::move(rhs._baseFd);
     _pEvents = std::exchange(rhs._pEvents, nullptr);
 #ifdef AERONET_WINDOWS
-    _pPollFds = std::exchange(rhs._pPollFds, nullptr);
-    _nbRegistered = std::exchange(rhs._nbRegistered, 0U);
+    _pPoller = std::move(rhs._pPoller);
 #endif
   }
   return *this;
 }
 
-EventLoop::~EventLoop() {
-  std::free(_pEvents);
-#ifdef AERONET_WINDOWS
-  std::free(_pPollFds);
-#endif
-}
+EventLoop::~EventLoop() { std::free(_pEvents); }
 
 // ---- add / mod / del ----
 
@@ -271,28 +251,17 @@ int EventLoop::registerFd(EventFd event) {
     return err;
   }
 #elifdef AERONET_WINDOWS
-  // Grow both buffers if the registration array is full.
-  if (_nbRegistered == _nbAllocatedEvents) {
-    const uint32_t newCap = _nbAllocatedEvents * 2U;
-    void* newPollFds = std::realloc(_pPollFds, static_cast<std::size_t>(newCap) * sizeof(WSAPOLLFD));
-    if (newPollFds == nullptr) {
-      log::error("Failed to grow WSAPoll fd array from {} to {}", _nbAllocatedEvents, newCap);
-      return error::kNoBufferSpace;
-    }
-    _pPollFds = newPollFds;
-    void* newEvents = std::realloc(_pEvents, static_cast<std::size_t>(newCap) * NativeEventSize());
-    if (newEvents == nullptr) {
-      log::error("Failed to grow WSAPoll event buffer from {} to {}", _nbAllocatedEvents, newCap);
-      return error::kNoBufferSpace;
-    }
-    _pEvents = newEvents;
-    _nbAllocatedEvents = newCap;
+  int err = error::kNoBufferSpace;
+  try {
+    err = _pPoller->add(event);
+  } catch (const std::bad_alloc&) {
+    // Reported as such.
   }
-  auto* pollFds = static_cast<WSAPOLLFD*>(_pPollFds);
-  pollFds[_nbRegistered].fd = event.fd;
-  pollFds[_nbRegistered].events = EventBmpToPollEvents(event.eventBmp);
-  pollFds[_nbRegistered].revents = 0;
-  ++_nbRegistered;
+  if (err != 0) [[unlikely]] {
+    log::error("event loop ADD failed (fd # {}, events=0x{:x}, err={}, msg={})", event.fd, event.eventBmp, err,
+               SystemErrorMessage(err));
+    return err;
+  }
 #endif
   return 0;
 }
@@ -316,15 +285,11 @@ bool EventLoop::mod(EventFd event) {
 #elifdef AERONET_MACOS
   return RegisterKqueueFilters(_baseFd.fd(), event, true) == 0;
 #elifdef AERONET_WINDOWS
-  auto* pollFds = static_cast<WSAPOLLFD*>(_pPollFds);
-  for (uint32_t idx = 0; idx < _nbRegistered; ++idx) {
-    if (pollFds[idx].fd == event.fd) {
-      pollFds[idx].events = EventBmpToPollEvents(event.eventBmp);
-      return true;
-    }
+  if (_pPoller == nullptr || !_pPoller->mod(event)) [[unlikely]] {
+    log::error("EventLoop::mod fd # {} not found", event.fd);
+    return false;
   }
-  log::error("EventLoop::mod fd # {} not found in WSAPoll set", static_cast<uintptr_t>(event.fd));
-  return false;
+  return true;
 #endif
 }
 
@@ -347,16 +312,19 @@ void EventLoop::del(NativeHandle fd) {
   }
 
 #elifdef AERONET_WINDOWS
-  auto* pollFds = static_cast<WSAPOLLFD*>(_pPollFds);
-  for (uint32_t idx = 0; idx < _nbRegistered; ++idx) {
-    if (pollFds[idx].fd == fd) {
-      pollFds[idx] = pollFds[--_nbRegistered];
-      return;
-    }
+  if (_pPoller == nullptr || !_pPoller->del(fd, false)) [[unlikely]] {
+    log::debug("EventLoop::del fd # {} not found", fd);
   }
-  log::debug("EventLoop::del fd # {} not found in WSAPoll set", static_cast<uintptr_t>(fd));
 #endif
 }
+
+#ifdef AERONET_WINDOWS
+void EventLoop::delBeforeClose(NativeHandle fd) {
+  if (_pPoller == nullptr || !_pPoller->del(fd, true)) [[unlikely]] {
+    log::debug("EventLoop::delBeforeClose fd # {} not found", fd);
+  }
+}
+#endif
 
 // ---- poll ----
 
@@ -399,22 +367,10 @@ std::span<const EventLoop::EventFd> EventLoop::poll(bool wait) {
   const uint32_t nbReadyEvents = static_cast<uint32_t>(nbReadyFds);
 
 #elifdef AERONET_WINDOWS
-  auto* pollFdsBuf = static_cast<WSAPOLLFD*>(_pPollFds);
-  int nbReadyFds = 0;
-  if (_nbRegistered == 0) {
-    // WSAPoll fails with WSAEINVAL on an empty set, where epoll_wait and kevent wait the timeout: do the same. Not with
-    // ::Sleep, which may return up to one clock tick (~15.6 ms) early.
-    std::this_thread::sleep_for(std::chrono::milliseconds{timeoutMs});
-  } else {
-    nbReadyFds = ::WSAPoll(pollFdsBuf, _nbRegistered, timeoutMs);
-  }
+  const int nbReadyFds = _pPoller->wait(_pEvents, capacityBeforePoll, timeoutMs);
 
-  if (nbReadyFds == SOCKET_ERROR) {
-    auto err = LastSystemError();
-    if (err == error::kInterrupted) {
-      return {std::launder(reinterpret_cast<EventFd*>(_pEvents)), 0U};
-    }
-    log::error("WSAPoll failed (err={}, msg={})", err, SystemErrorMessage(err));
+  if (nbReadyFds == -1) {
+    log::error("GetQueuedCompletionStatusEx failed (timeout_ms={}, err={})", timeoutMs, ::GetLastError());
     return {};
   }
 
@@ -428,8 +384,6 @@ std::span<const EventLoop::EventFd> EventLoop::poll(bool wait) {
   }
 
   // If saturated, grow buffer for subsequent polls.
-  // On Windows, buffer growth is handled in add() when registration count reaches capacity.
-#ifndef AERONET_WINDOWS
   if (nbReadyEvents == capacityBeforePoll) {
     assert(capacityBeforePoll != 0);  // _nbAllocatedEvents is at least 1 (a moved-from loop must not be polled)
     const uint32_t newCapacity = capacityBeforePoll * 2U;
@@ -441,7 +395,6 @@ std::span<const EventLoop::EventFd> EventLoop::poll(bool wait) {
       _nbAllocatedEvents = newCapacity;
     }
   }
-#endif
 
   EventFd* out = std::launder(reinterpret_cast<EventFd*>(_pEvents));
 
@@ -460,15 +413,6 @@ std::span<const EventLoop::EventFd> EventLoop::poll(bool wait) {
     auto nativeHandle = static_cast<NativeHandle>(keventsOut[idx].ident);
     EventBmp bmp = KqueueFilterToEventBmp(keventsOut[idx]);
     out[idx] = EventFd{nativeHandle, bmp};
-  }
-#elifdef AERONET_WINDOWS
-  // Convert ready WSAPOLLFD entries into EventFd[] output buffer.
-  auto* pollFdsConv = static_cast<WSAPOLLFD*>(_pPollFds);
-  uint32_t outIdx = 0;
-  for (uint32_t idx = 0; idx < _nbRegistered && outIdx < nbReadyEvents; ++idx) {
-    if (pollFdsConv[idx].revents != 0) {
-      out[outIdx++] = EventFd{pollFdsConv[idx].fd, PollReventsToEventBmp(pollFdsConv[idx].revents)};
-    }
   }
 #endif
 

@@ -367,6 +367,11 @@ struct ConnectionState : public ConnectionInfo {
   // prior knowledge, or once h2c cannot apply (TLS, disabled): the connection serves HTTP/1.1 (see
   // internal::ProtocolDispatch::processConnectionInput()).
   bool h2cRuledOut : 1 {false};
+
+  // True once the connection of the upstream of an HTTP/2 tunnel failed after the end of its input, while its stream
+  // still waits for the last bytes of the target: nothing more is written to it, and it closes once they are relayed
+  // (see internal::TunnelManager::handleFailure()).
+  bool failedAfterEnd : 1 {false};
 #endif
 
   static constexpr uint8_t kReadSizeShiftNbBits = 5;

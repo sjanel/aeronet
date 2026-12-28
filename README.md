@@ -32,7 +32,7 @@
 - **Batteries included**: beyond the server, a matching HTTP **client** and a **JWT** (JWS) module for signing/verifying tokens - same opt‑in, zero‑extra‑dependency design (both reuse the server's own transport / TLS / crypto bricks).
 - **Reads JavaScript pages, no browser needed**: `WebClient` runs page scripts (QuickJS-ng) over a DOM (lexbor), with cookies, `fetch`, ES modules and timers, so waiting rooms and React apps read like any page (experimental, fully optional).
 - **Cloud native**: Built-in Kubernetes-style health probes, opentelemetry support (metrics, tracing) with built-in spans and metrics, dogstatsd support, perfect for micro-services.
-- **Cross‑platform**: primary platform is **Linux** (epoll); macOS (kqueue) and Windows (WSAPoll) are supported with a portable abstraction layer. Some Linux‑specific optimizations (kTLS, `MSG_ZEROCOPY`, `sendfile`) are automatically disabled on other platforms.
+- **Cross‑platform**: primary platform is **Linux** (epoll); macOS (kqueue) and Windows (AFD polling and an I/O completion port) are supported with a portable abstraction layer. Some Linux‑specific optimizations (kTLS, `MSG_ZEROCOPY`, `sendfile`) are automatically disabled on other platforms.
 
 ### Performance at a glance
 
@@ -136,7 +136,7 @@ The complete list is in the [feature overview](docs/getting-started/overview.md#
 | -------- | ------ | ----------- |
 | **Linux** (x86_64, aarch64) | Full support (primary; tested on Ubuntu and Alpine in CI) | epoll (edge-triggered) |
 | **macOS** (Apple Silicon / x86_64) | Supported | kqueue |
-| **Windows** (x64, MSVC) | Supported | WSAPoll |
+| **Windows** (x64, MSVC) | Supported | AFD polling, I/O completion port |
 
 Linux-specific optimizations (kTLS, `sendfile`, `MSG_ZEROCOPY`, `eventfd` / `timerfd`, DogStatsD over Unix sockets) are automatically disabled on other platforms.
 

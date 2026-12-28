@@ -319,6 +319,7 @@ void ConnectionState::reset() {
   relayPausedByBacklog = false;
 #ifdef AERONET_ENABLE_HTTP2
   h2cRuledOut = false;
+  failedAfterEnd = false;
 #endif
   connectPending = false;
   tunnelPending = false;

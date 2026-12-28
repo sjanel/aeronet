@@ -59,6 +59,11 @@
 #include <opentelemetry/exporters/otlp/otlp_http_metric_exporter_options.h>
 #include <opentelemetry/metrics/meter.h>
 #include <opentelemetry/sdk/metrics/export/periodic_exporting_metric_reader.h>
+#if OPENTELEMETRY_VERSION_MAJOR == 1 && OPENTELEMETRY_VERSION_MINOR < 29
+#include <opentelemetry/sdk/common/exporter_utils.h>
+#include <opentelemetry/sdk/metrics/export/metric_producer.h>
+#include <opentelemetry/sdk/metrics/push_metric_exporter.h>
+#endif
 #endif
 
 namespace aeronet::tracing {
@@ -105,7 +110,45 @@ std::string MetricsEndpoint(std::string_view tracesEndpoint) {
 // nanoseconds, which overflow from 292 years: it would export in a loop, or drop each export as timed out.
 constexpr std::chrono::milliseconds kMaxExportInterval = std::chrono::hours{24 * 365 * 100};
 
-// Exports the metrics over OTLP HTTP every cfg.exportInterval, from a thread of its own.
+#if OPENTELEMETRY_VERSION_MAJOR == 1 && OPENTELEMETRY_VERSION_MINOR < 29
+// Before opentelemetry-cpp 1.29, the periodic reader drops at its shutdown the metrics recorded since its last export:
+// this exporter collects and exports them when the reader shuts it down. The thread of the reader has ended by then, so
+// this last export is never concurrent with a periodic one, which the exporters do not support.
+class LastExportAtShutdown final : public opentelemetry::sdk::metrics::PushMetricExporter {
+ public:
+  explicit LastExportAtShutdown(std::unique_ptr<opentelemetry::sdk::metrics::PushMetricExporter> exporter)
+      : _exporter(std::move(exporter)) {}
+
+  // The reader owning this exporter, to set before it starts.
+  void setReader(opentelemetry::sdk::metrics::MetricReader& reader) noexcept { _pReader = &reader; }
+
+  opentelemetry::sdk::common::ExportResult Export(
+      const opentelemetry::sdk::metrics::ResourceMetrics& data) noexcept override {
+    return _exporter->Export(data);
+  }
+
+  [[nodiscard]] opentelemetry::sdk::metrics::AggregationTemporality GetAggregationTemporality(
+      opentelemetry::sdk::metrics::InstrumentType instrumentType) const noexcept override {
+    return _exporter->GetAggregationTemporality(instrumentType);
+  }
+
+  bool ForceFlush(std::chrono::microseconds timeout) noexcept override { return _exporter->ForceFlush(timeout); }
+
+  bool Shutdown(std::chrono::microseconds timeout) noexcept override {
+    assert(_pReader != nullptr);
+    const bool exported = _pReader->Collect([this](opentelemetry::sdk::metrics::ResourceMetrics& data) {
+      return _exporter->Export(data) == opentelemetry::sdk::common::ExportResult::kSuccess;
+    });
+    return _exporter->Shutdown(timeout) && exported;
+  }
+
+ private:
+  std::unique_ptr<opentelemetry::sdk::metrics::PushMetricExporter> _exporter;
+  opentelemetry::sdk::metrics::MetricReader* _pReader{nullptr};
+};
+#endif
+
+// Exports the metrics over OTLP HTTP every cfg.exportInterval, from a thread of its own, and at its shutdown.
 std::shared_ptr<opentelemetry::sdk::metrics::MetricReader> MakeOtlpMetricReader(const TelemetryConfig& cfg) {
   opentelemetry::exporter::otlp::OtlpHttpMetricExporterOptions exporterOpts;
   if (!cfg.endpoint().empty()) {
@@ -119,8 +162,17 @@ std::shared_ptr<opentelemetry::sdk::metrics::MetricReader> MakeOtlpMetricReader(
   // Still less than the interval: the SDK would replace both with its defaults.
   readerOpts.export_timeout_millis = std::min(cfg.exportTimeout, kMaxExportInterval - std::chrono::milliseconds{1});
 
-  return std::make_shared<opentelemetry::sdk::metrics::PeriodicExportingMetricReader>(
-      std::make_unique<opentelemetry::exporter::otlp::OtlpHttpMetricExporter>(exporterOpts), readerOpts);
+  auto exporter = std::make_unique<opentelemetry::exporter::otlp::OtlpHttpMetricExporter>(exporterOpts);
+#if OPENTELEMETRY_VERSION_MAJOR == 1 && OPENTELEMETRY_VERSION_MINOR < 29
+  auto lastExporter = std::make_unique<LastExportAtShutdown>(std::move(exporter));
+  LastExportAtShutdown& lastExporterRef = *lastExporter;
+  auto reader =
+      std::make_shared<opentelemetry::sdk::metrics::PeriodicExportingMetricReader>(std::move(lastExporter), readerOpts);
+  lastExporterRef.setReader(*reader);
+  return reader;
+#else
+  return std::make_shared<opentelemetry::sdk::metrics::PeriodicExportingMetricReader>(std::move(exporter), readerOpts);
+#endif
 }
 
 // One view per histogram of cfg.histogramBuckets(), with its bucket boundaries.

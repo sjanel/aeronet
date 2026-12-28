@@ -120,6 +120,13 @@ option(AERONET_WARNINGS_AS_ERRORS "Treat warnings as errors" OFF)
 if(NOT AERONET_ENABLE_HTTP_CLIENT AND NOT AERONET_ENABLE_HTTP_SERVER)
   message(FATAL_ERROR "[aeronet] invalid configuration - client and server cannot be both disabled")
 endif()
+if(WIN32 AND AERONET_BUILD_SHARED)
+  # A DLL only exports the symbols marked with __declspec(dllexport), and the aeronet libraries mark none: MSVC then
+  # writes no import library to link with. WINDOWS_EXPORT_ALL_SYMBOLS is not enough, it does not cover the variables
+  # (log::detail::g_level). Not an error: the presets for development enable the option on every platform.
+  message(STATUS "[aeronet] AERONET_BUILD_SHARED is not supported on Windows: building static libraries")
+  set(AERONET_BUILD_SHARED OFF)
+endif()
 if(AERONET_ENABLE_ASAN AND AERONET_ENABLE_TSAN)
   message(FATAL_ERROR "AERONET_ENABLE_ASAN and AERONET_ENABLE_TSAN cannot be enabled together")
 endif()

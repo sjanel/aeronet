@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -8,10 +9,12 @@
 #include <limits>
 #include <memory>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <utility>
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/http-request-view.hpp"
@@ -25,8 +28,10 @@
 #include "aeronet/native-handle.hpp"
 #include "aeronet/raw-bytes.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/single-http-server.hpp"
 #include "aeronet/socket-ops.hpp"
 #include "aeronet/system-error.hpp"
+#include "aeronet/test-tls-helper.hpp"
 #include "aeronet/test_echo_server.hpp"
 #include "aeronet/test_server_fixture.hpp"
 #include "aeronet/test_server_http2_tls_fixture.hpp"
@@ -34,8 +39,9 @@
 #include "aeronet/test_util.hpp"
 
 #ifdef AERONET_POSIX
-// Its getaddrinfo override delays the resolutions.
+// Its getaddrinfo override delays the resolutions, the other ones fail the connections to the targets.
 #define AERONET_WANT_SOCKET_OVERRIDES
+#define AERONET_WANT_READ_WRITE_OVERRIDES
 #include "aeronet/sys-test-support.hpp"
 #endif
 
@@ -129,6 +135,15 @@ const http2::Http2Stream* WaitForStreamClosed(test::TlsHttp2Client& client, uint
   }
 }
 
+// Changes the credit of each stream of the client, with settings that its HTTP/2 connection does not know: its streams
+// keep their receive window, so that it grants no credit of its own.
+bool WriteInitialWindowSize(test::TlsHttp2Client& client, uint32_t initialWindowSize) {
+  RawBytes settings;
+  const http2::SettingsEntry entries[]{{http2::SettingsParameter::InitialWindowSize, initialWindowSize}};
+  http2::WriteSettingsFrame(settings, entries);
+  return client.writeAll(settings);
+}
+
 }  // namespace
 
 TEST(Http2ConnectTest, BasicTunneling) {
@@ -187,16 +202,8 @@ TEST(Http2ConnectTest, InitialWindowSizeIncreaseResumesTheTunnel) {
   test::TlsHttp2Client client(ts.port());
   ASSERT_TRUE(client.isConnected());
 
-  // Settings that the HTTP/2 connection of the client does not know: its streams keep their receive window, so that it
-  // grants no credit of its own.
-  const auto writeInitialWindowSize = [&client](uint32_t initialWindowSize) {
-    RawBytes settings;
-    const http2::SettingsEntry entries[]{{http2::SettingsParameter::InitialWindowSize, initialWindowSize}};
-    http2::WriteSettingsFrame(settings, entries);
-    return client.writeAll(settings);
-  };
   // The tunnel opened next has no credit.
-  ASSERT_TRUE(writeInitialWindowSize(0));
+  ASSERT_TRUE(WriteInitialWindowSize(client, 0));
 
   test::LoopbackPeer upstream;
   const uint32_t streamId = client.connect("127.0.0.1:" + std::to_string(upstream.port()));
@@ -212,7 +219,7 @@ TEST(Http2ConnectTest, InitialWindowSizeIncreaseResumesTheTunnel) {
   client.receiveTunnelData(received, streamId, 0ms);
   EXPECT_TRUE(received.empty());
 
-  ASSERT_TRUE(writeInitialWindowSize(http2::kDefaultInitialWindowSize));
+  ASSERT_TRUE(WriteInitialWindowSize(client, http2::kDefaultInitialWindowSize));
   for (const auto deadline = std::chrono::steady_clock::now() + 5s;
        received.size() < kReply.size() && std::chrono::steady_clock::now() < deadline;) {
     client.receiveTunnelData(received, streamId, 100ms);
@@ -275,6 +282,189 @@ TEST(Http2ConnectTest, TargetEndingItsSideStillReceivesTheClient) {
   EXPECT_EQ(upstreamInput.size(), sent);
   EXPECT_EQ(upstreamInput.find_first_not_of('c'), std::string::npos);
 }
+
+// The end of the input of a target is not reported anymore once relayed: a level-triggered poller (Windows) would
+// report it at each poll, keeping the event loop busy until the client ends its side.
+TEST(Http2ConnectTest, TargetEndingItsSideDoesNotKeepTheEventLoopBusy) {
+  const auto& [certPem, keyPem] = test::SharedEphemeralCertKey();
+  HttpServerConfig cfg;
+  cfg.withPollInterval(20ms).withConnectAllowlist({"127.0.0.1"});
+  cfg.withTlsCertKeyMemory(certPem, keyPem).withTlsAlpnProtocols({"h2"}).withHttp2(Http2Config{.enable = true});
+  SingleHttpServer server(std::move(cfg));
+  std::atomic<uint32_t> nbPolls{0};
+  std::jthread loop([&](const std::stop_token& token) {
+    server.runUntil([&] {
+      nbPolls.fetch_add(1, std::memory_order_relaxed);
+      return token.stop_requested();
+    });
+  });
+  test::TlsHttp2Client client(server.port());
+  ASSERT_TRUE(client.isConnected());
+
+  test::LoopbackPeer upstream;
+  const uint32_t streamId = client.sendConnect("127.0.0.1:" + std::to_string(upstream.port()));
+  ASSERT_GT(streamId, 0U);
+  const NativeHandle upstreamFd = upstream.accept();
+  ASSERT_TRUE(ShutdownWrite(upstreamFd));
+  ASSERT_TRUE(client.waitAndGetResponse(streamId, 5s).has_value());  // its END_STREAM
+
+  const uint32_t nbPollsBefore = nbPolls.load(std::memory_order_relaxed);
+  std::this_thread::sleep_for(200ms);
+  // About one per poll interval, tens of thousands for a busy event loop.
+  EXPECT_LT(nbPolls.load(std::memory_order_relaxed) - nbPollsBefore, 200U);
+}
+
+// The bytes of a target that closed wait for credit when the ones that the client still sends fail its connection. They
+// are relayed all the same, with the end of its side, before the failure resets the stream (RFC 9113 §8.5).
+TEST(Http2ConnectTest, FailureOfTheEndedTargetRelaysItsLastBytes) {
+  for (const bool clientEnds : {false, true}) {
+    SCOPED_TRACE(clientEnds ? "the client ends its side" : "the client does not end its side");
+    test::TlsHttp2TestServer ts;
+    AllowConnectHost(ts, "127.0.0.1");
+    test::TlsHttp2Client client(ts.port());
+    ASSERT_TRUE(client.isConnected());
+    ASSERT_TRUE(WriteInitialWindowSize(client, 0));
+
+    constexpr std::string_view kReply = "sent-without-credit";
+    uint32_t streamId = 0;
+    {
+      test::LoopbackPeer upstream;
+      streamId = client.connect("127.0.0.1:" + std::to_string(upstream.port()));
+      ASSERT_GT(streamId, 0U);
+      test::sendAll(upstream.accept(), kReply);
+    }  // the target closes its connection
+    ts.server.waitForReceivedInput();
+
+    // The first bytes fail the connection, the next ones cannot be written.
+    for (int nbSent = 0; nbSent < 2; ++nbSent) {
+      ASSERT_TRUE(client.sendTunnelData(streamId, std::as_bytes(std::span<const char>("late", 4))));
+      std::this_thread::sleep_for(20ms);
+      EXPECT_EQ(client.request("HEAD", "/").statusCode, 404);  // a later request: they are processed
+    }
+    if (clientEnds) {
+      ASSERT_TRUE(client.sendTunnelData(streamId, {}, /*endStream=*/true));
+    }
+
+    ASSERT_TRUE(WriteInitialWindowSize(client, http2::kDefaultInitialWindowSize));
+    const http2::Http2Stream* pStream = WaitForStreamClosed(client, streamId, 5s);
+    RawChars received;
+    client.receiveTunnelData(received, streamId, 0ms);
+    EXPECT_EQ(std::string_view(received.data(), received.size()), kReply);
+    ASSERT_NE(pStream, nullptr);
+    EXPECT_TRUE(pStream->isClosed());
+    EXPECT_EQ(pStream->errorCode(), clientEnds ? http2::ErrorCode::NoError : http2::ErrorCode::ConnectError);
+    EXPECT_EQ(client.request("HEAD", "/").statusCode, 404);  // the connection still serves its other streams
+  }
+}
+
+// Same with a client that waits for credit, its last bytes not read by the target: they are dropped with the next ones,
+// and the stream gets credit again.
+TEST(Http2ConnectTest, FailureOfTheEndedTargetGrantsCreditToItsClient) {
+  test::TlsHttp2TestServer ts;
+  SetupTunnelBackpressureServer(ts);
+  test::TlsHttp2Client client(ts.port());
+  ASSERT_TRUE(client.isConnected());
+  ASSERT_TRUE(WriteInitialWindowSize(client, 0));
+
+  constexpr std::string_view kReply = "sent-without-credit";
+  uint32_t streamId = 0;
+  {
+    test::LoopbackPeer upstream(kTestEndBufferSize);
+    streamId = client.connect("127.0.0.1:" + std::to_string(upstream.port()));
+    ASSERT_GT(streamId, 0U);
+    const NativeHandle upstreamFd = upstream.accept();
+    test::sendAll(upstreamFd, kReply);
+    ASSERT_TRUE(ShutdownWrite(upstreamFd));
+    ts.server.waitForReceivedInput();
+    EXPECT_LT(SendWhileGranted(client, streamId, kTunnelFloodBytes), kTunnelBufferedBound);
+    ASSERT_LE(client.connection().getStream(streamId)->sendWindow(), 0);
+  }  // the target closes with bytes left to read, which resets its connection
+
+  for (const auto deadline = std::chrono::steady_clock::now() + 5s;
+       client.connection().getStream(streamId)->sendWindow() <= 0 && std::chrono::steady_clock::now() < deadline;) {
+    client.processFrames(10ms);
+  }
+  EXPECT_GT(client.connection().getStream(streamId)->sendWindow(), 0);
+
+  ASSERT_TRUE(WriteInitialWindowSize(client, http2::kDefaultInitialWindowSize));
+  const http2::Http2Stream* pStream = WaitForStreamClosed(client, streamId, 5s);
+  RawChars received;
+  client.receiveTunnelData(received, streamId, 0ms);
+  EXPECT_EQ(std::string_view(received.data(), received.size()), kReply);
+  ASSERT_NE(pStream, nullptr);
+  EXPECT_TRUE(pStream->isClosed());
+  EXPECT_EQ(pStream->errorCode(), http2::ErrorCode::ConnectError);
+}
+
+#ifdef AERONET_POSIX
+// The connection to a target failing when the server writes to it, or tells it that its client ended its side, resets
+// the stream with CONNECT_ERROR: its client would otherwise send to nobody. The last bytes of a target that ended its
+// side are relayed first, even if they wait for credit.
+TEST(Http2ConnectTest, FailureToWriteToTheTargetResetsTheStream) {
+  enum class Target : uint8_t { StillSends, Ended, EndedWithBytesWaitingForCredit };
+  constexpr std::string_view kReply = "sent-without-credit";
+  test::TlsHttp2TestServer ts;
+  AllowConnectHost(ts, "127.0.0.1");
+  for (const bool clientEnds : {false, true}) {
+    for (const Target target : {Target::StillSends, Target::Ended, Target::EndedWithBytesWaitingForCredit}) {
+      if (clientEnds && target == Target::Ended) {
+        continue;  // both sides ended: the tunnel is over, nothing fails
+      }
+      SCOPED_TRACE(std::string(clientEnds ? "the client ends" : "the client sends") + ", target state " +
+                   std::to_string(static_cast<int>(target)));
+      const bool waitsForCredit = target == Target::EndedWithBytesWaitingForCredit;
+      test::QueueResetGuard writeActionsGuard(test::g_write_actions);
+      test::QueueResetGuard shutdownActionsGuard(test::g_shutdown_actions);
+      test::TlsHttp2Client client(ts.port());
+      ASSERT_TRUE(client.isConnected());
+      if (waitsForCredit) {
+        ASSERT_TRUE(WriteInitialWindowSize(client, 0));
+      }
+      test::LoopbackPeer upstream;
+      const uint32_t streamId = client.connect("127.0.0.1:" + std::to_string(upstream.port()));
+      ASSERT_GT(streamId, 0U);
+      const int serverFd = test::g_last_connect_fd.load(std::memory_order_acquire);
+      const NativeHandle upstreamFd = upstream.accept();
+      if (waitsForCredit) {
+        test::sendAll(upstreamFd, kReply);
+      }
+      if (target != Target::StillSends) {
+        ASSERT_TRUE(ShutdownWrite(upstreamFd));
+        ts.server.waitForReceivedInput();
+      }
+      if (target == Target::Ended) {
+        ASSERT_TRUE(client.waitAndGetResponse(streamId, 5s).has_value());  // its END_STREAM
+      }
+
+      if (clientEnds) {
+        test::PushShutdownAction({-1, ENOBUFS});
+        ASSERT_TRUE(client.sendTunnelData(streamId, {}, /*endStream=*/true));
+      } else {
+        test::SetWriteActions(serverFd, {{-1, EPIPE}});
+        ASSERT_TRUE(client.sendTunnelData(streamId, std::as_bytes(std::span<const char>("lost", 4))));
+      }
+      if (waitsForCredit) {
+        EXPECT_EQ(client.request("HEAD", "/").statusCode, 404);  // a later request: the failure is processed
+        ASSERT_FALSE(client.connection().getStream(streamId)->isClosed());
+        ASSERT_TRUE(WriteInitialWindowSize(client, http2::kDefaultInitialWindowSize));
+      }
+      const http2::Http2Stream* pStream = WaitForStreamClosed(client, streamId, 5s);
+      RawChars received;
+      client.receiveTunnelData(received, streamId, 0ms);
+      EXPECT_EQ(std::string_view(received.data(), received.size()), waitsForCredit ? kReply : "");
+      ASSERT_NE(pStream, nullptr);
+      EXPECT_TRUE(pStream->isClosed());
+      EXPECT_TRUE(test::g_shutdown_actions.empty());
+      // Both sides ended once the last bytes are relayed to a client that ended its side.
+      EXPECT_EQ(pStream->errorCode(),
+                clientEnds && waitsForCredit ? http2::ErrorCode::NoError : http2::ErrorCode::ConnectError);
+      std::string upstreamInput;
+      EXPECT_EQ(ReadUntilEnd(upstreamFd, upstreamInput, 3s), InputEnd::Eof);
+      EXPECT_EQ(upstreamInput, "");
+    }
+  }
+}
+#endif
 
 // A tunnel ends once both sides ended, whichever first: the bytes of the client that its target did not read yet are
 // written, then the end of its input, before the connection to the target closes.

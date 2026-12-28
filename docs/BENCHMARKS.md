@@ -115,6 +115,7 @@ Each internal micro-benchmark is its own executable named `aeronet-bench-interna
 | `keep-alive-deadline-queue_bench` | HTTP server | Keep-alive deadline queue. |
 | `zerocopy_bench` | HTTP server | `MSG_ZEROCOPY` sends, including a response streamed to a slow reader. |
 | `event-loop-poll-timeout_bench` | HTTP server, Linux | Event loop poll timeout computation. |
+| `event-loop-idle-connections_bench` | none | A poll of the event loop with 1 or 100 ready sockets among up to 5000 idle ones. |
 | `http-message-construct_bench`, `-http-message-header-search`, `-http-response-payload`, `-init-try-set-head`, `-reserved-header-check` | none | `HttpResponse` construction, header search and payload handling. |
 | `uri-host_bench` | none | Validation of the `Host` header field value, compared with the scan of any header value. |
 | `http_bench1-response-parse`, `-response-streamer` | HTTP client | Client response parser, response streaming. |

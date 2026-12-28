@@ -2,6 +2,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#ifdef AERONET_WINDOWS
+#include <memory>
+#endif
 #include <span>
 
 #ifdef AERONET_LINUX
@@ -27,10 +30,18 @@ struct alignas(1) EpollPad {
 template <>
 struct EpollPad<0> {};
 }  // namespace detail
+#elifdef AERONET_WINDOWS
+namespace internal {
+class AfdPoller;
+
+struct AfdPollerDeleter {
+  void operator()(AfdPoller* pPoller) const noexcept;
+};
+}  // namespace internal
 #endif
 
 // Thin RAII wrapper over a platform event-notification mechanism
-// (epoll on Linux, kqueue on macOS, WSAPoll on Windows).
+// (epoll on Linux, kqueue on macOS, AFD poll requests and an I/O completion port on Windows).
 //
 // Design notes:
 //  * Inherits from BaseFd to reuse unified close()/logging + move semantics.
@@ -100,13 +111,13 @@ class EventLoop {
   // Log on error.
   void del(NativeHandle fd);
 
-  // Same as del() for a fd closed before the next poll: epoll and kqueue drop it by themselves, without a system call.
+  // Same as del() for a fd closed before the next poll: the system drops it by itself, without a system call.
   // epoll may still report it as long as a duplicate lives (in a child process forked meanwhile): to be ignored.
-  void delBeforeClose([[maybe_unused]] NativeHandle fd) {
 #ifdef AERONET_WINDOWS
-    del(fd);
+  void delBeforeClose(NativeHandle fd);
+#else
+  void delBeforeClose([[maybe_unused]] NativeHandle fd) {}
 #endif
-  }
 
   // Polls for ready events up to the poll timeout, or without waiting if wait is false: for a caller with work pending,
   // that only collects the events already ready. An empty poll without waiting does not count as an idle poll for the
@@ -123,7 +134,7 @@ class EventLoop {
   [[nodiscard]] std::span<const EventFd> poll(bool wait = true);
 
   // The epoll (Linux) or kqueue (macOS) descriptor, readable while events are ready: an outer event loop can watch it.
-  // kInvalidHandle on Windows, where WSAPoll has none.
+  // kInvalidHandle on Windows, whose completion port cannot be watched that way: the sockets are only polled by poll().
   [[nodiscard]] NativeHandle fd() const noexcept { return _baseFd.fd(); }
 
   // Current allocated capacity (number of event slots available without reallocation).
@@ -146,8 +157,7 @@ class EventLoop {
   BaseFd _baseFd;
   void* _pEvents = nullptr;
 #ifdef AERONET_WINDOWS
-  void* _pPollFds = nullptr;   // WSAPOLLFD registration array for WSAPoll()
-  uint32_t _nbRegistered = 0;  // number of fds currently registered
+  std::unique_ptr<internal::AfdPoller, internal::AfdPollerDeleter> _pPoller;
 #endif
 };
 

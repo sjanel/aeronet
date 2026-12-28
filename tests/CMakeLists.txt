@@ -48,7 +48,8 @@ aeronet_http_test(http-zerocopy)
 aeronet_http_test(http-backpressure SHARDS 4)
 aeronet_http_test(http-request-decompression)
 aeronet_http_test(http-routing)
-aeronet_http_test(http-server-lifecycle)
+# With the half-closed CONNECT tunnels, whose events differ on each platform.
+aeronet_http_test(http-server-lifecycle http-connect-half-close_test.cpp)
 
 # TLS tests only compiled when OpenSSL support is enabled in the library build.
 if (AERONET_ENABLE_OPENSSL)

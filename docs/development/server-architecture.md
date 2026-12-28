@@ -2,7 +2,7 @@
 
 This page describes how a `SingleHttpServer` is organized internally, for contributors changing the server. It is not needed to use aeronet: the public API is documented in the guides.
 
-A `SingleHttpServer` is one event loop (epoll, kqueue or WSAPoll) serving its connections on the thread that runs it. `MultiHttpServer` runs several of them, one per thread. Everything below happens on the event-loop thread, except the updates posted from other threads (configuration, router, callbacks) and the deferred work of async handlers, which reach the event loop through queues protected by a mutex.
+A `SingleHttpServer` is one event loop (epoll, kqueue, or AFD polling on Windows) serving its connections on the thread that runs it. `MultiHttpServer` runs several of them, one per thread. Everything below happens on the event-loop thread, except the updates posted from other threads (configuration, router, callbacks) and the deferred work of async handlers, which reach the event loop through queues protected by a mutex.
 
 ## Parts of a server
 

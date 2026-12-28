@@ -37,6 +37,11 @@ foreach(f openssl spdlog brotli zlib zstd opentelemetry glaze protobuf html js)
     endif()
 endforeach()
 
+# The aeronet libraries export no symbol from a DLL (see AERONET_BUILD_SHARED in CMakeLists.txt).
+if(VCPKG_TARGET_IS_WINDOWS)
+    vcpkg_check_linkage(ONLY_STATIC_LIBRARY)
+endif()
+
 if(VCPKG_LIBRARY_LINKAGE STREQUAL "dynamic")
     set(AERONET_BUILD_SHARED ON)
 else()

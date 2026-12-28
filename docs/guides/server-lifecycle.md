@@ -71,7 +71,7 @@ Both return immediately: the server stops asynchronously. `isDraining()` reports
 
 A handler may call `stop()` on its own server: the event loops exit once the handler returns. A thread cannot join itself, so a `MultiHttpServer` started with `start()` joins its threads at the next `stop()` called from another thread, or in its destructor, and `isRunning()` stays `true` until then. `run()` returns as usual.
 
-An event loop whose poll fails (`epoll_wait()`, `kevent()` or `WSAPoll()` failing with another error than an interruption by a signal) cannot serve its connections anymore: it logs the error, counts it in `aeronet.events.errors`, and stops its server right away, as `stop()` does.
+An event loop whose poll fails (`epoll_wait()`, `kevent()` or `GetQueuedCompletionStatusEx()` failing with another error than an interruption by a signal) cannot serve its connections anymore: it logs the error, counts it in `aeronet.events.errors`, and stops its server right away, as `stop()` does.
 
 ### Signals
 
