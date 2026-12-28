@@ -16,7 +16,7 @@
 #endif
 
 #ifdef AERONET_LINUX
-#include <dlfcn.h>
+#include <sys/syscall.h>
 
 #include <cstdarg>
 #include <ctime>
@@ -36,7 +36,6 @@
 #include <span>
 #include <sstream>
 #include <stdexcept>
-#include <stop_token>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -70,30 +69,25 @@
 
 #ifdef AERONET_LINUX
 namespace {
-// Path of a file that the next open() replaces with a FIFO before opening it: a file swapped by another process between
-// the check of its type and its opening.
-std::atomic<const char*> gReplaceWithFifoBeforeOpen{nullptr};
+// When not 0, the error of the openat2() system calls: a kernel or a seccomp filter without it.
+std::atomic<int> gOpenat2Error{0};
 }  // namespace
 
-// Interposes open(): libaeronet_sys (File) calls it through the PLT.
-// NOLINTNEXTLINE(readability-inconsistent-declaration-parameter-name)
-extern "C" int open(const char* path, int flags, ...) {
-  mode_t mode = 0;
-  if ((flags & (O_CREAT | O_TMPFILE)) != 0) {  // NOLINT(bugprone-signed-bitwise) int flags of open()
-    va_list args;
-    va_start(args, flags);
-    mode = va_arg(args, mode_t);
-    va_end(args);
+// Interposes syscall(): libaeronet_sys (File) calls it through the PLT.
+extern "C" long syscall(long number, ...) {  // NOLINT(readability-inconsistent-declaration-parameter-name)
+  if (const int error = gOpenat2Error.load(); error != 0 && number == SYS_openat2) {
+    errno = error;
+    return -1;
   }
-  const char* pFifoPath = gReplaceWithFifoBeforeOpen.load();
-  if (pFifoPath != nullptr && std::strcmp(pFifoPath, path) == 0) {
-    gReplaceWithFifoBeforeOpen.store(nullptr);
-    ::unlink(path);
-    ::mkfifo(path, 0600);
+  va_list args;
+  va_start(args, number);
+  long params[6];
+  for (long& param : params) {
+    param = va_arg(args, long);
   }
-  using OpenFn = int (*)(const char*, int, ...);
-  static const auto realOpen = reinterpret_cast<OpenFn>(::dlsym(RTLD_NEXT, "open"));
-  return realOpen(path, flags, mode);
+  va_end(args);
+  static const auto realSyscall = aeronet::test::ResolveNext<long (*)(long, ...)>("syscall");
+  return realSyscall(number, params[0], params[1], params[2], params[3], params[4], params[5]);
 }
 #endif
 
@@ -146,9 +140,9 @@ class StaticFileHandlerTest : public ::testing::Test {
     cs.inBuffer.assign(raw);
   }
 
-  auto setHead() {
+  auto setHead(uint32_t maxHeaderBytes = 4096U) {
     HttpRequestView::HeadParseState headParseState = HttpRequestView::HeadParseState::None;  // a new request
-    return req.initTrySetHead(cs.inBuffer, headParseState, tmpBuffer, 4096U, true, nullptr);
+    return req.initTrySetHead(cs.inBuffer, headParseState, tmpBuffer, maxHeaderBytes, true, nullptr);
   }
 
   // The coding negotiated by the request pipeline (which these tests do not run), and addVaryAcceptEncodingHeader.
@@ -377,10 +371,11 @@ TEST_F(StaticFileHandlerTest, DirectoryIndexDisabledReturnsNotFound) {
   std::filesystem::create_directory(dirPath);
 
   StaticFileHandler handler(tmpDir.dirPath());
-  buildReq("assets/");
-  ASSERT_EQ(setHead(), http::StatusCodeOK);
-  HttpResponse resp = handler(req);
-  EXPECT_EQ(resp.status(), http::StatusCodeNotFound);
+  for (const std::string_view requested : {"assets/", "assets"}) {
+    buildReq(requested);
+    ASSERT_EQ(setHead(), http::StatusCodeOK);
+    EXPECT_EQ(handler(req).status(), http::StatusCodeNotFound) << requested;
+  }
 }
 
 TEST_F(StaticFileHandlerTest, RejectsTraversalSegments) {
@@ -2249,7 +2244,8 @@ TEST_F(StaticFileHandlerTest, FileReadSizeFails) {
   StaticFileConfig cfg;
   StaticFileHandler handler(tmpFile.dirPath(), cfg);
 
-  test::gFstatSizes.setActions(tmpFile.filePath().string(), {-1});
+  // Opened up to twice: without following links, then following them.
+  test::gFstatSizes.setActions(tmpFile.filePath().string(), {-1, -1});
 
   buildReq(tmpFile.filename());
   ASSERT_EQ(setHead(), http::StatusCodeOK);
@@ -2570,33 +2566,140 @@ TEST_F(StaticFileHandlerTest, TruncatedListingKeepsTheFirstEntriesAtLinearCost) 
 }
 
 #ifdef AERONET_LINUX
-// Only regular files are served, as opening a FIFO blocks until a writer opens it (the event loop with it). The type is
-// checked on the path before the opening: a regular file replaced by a FIFO in between (by a process writing in the
-// root) is opened without blocking, and found not to be a regular file on its descriptor.
-TEST_F(StaticFileHandlerTest, FileReplacedByFifoBeforeOpeningIsNotServed) {
-  test::ScopedTempFile tmpFile(tmpDir, "Hello");
-  StaticFileHandler handler(tmpDir.dirPath());
-  const std::string path = tmpFile.filePath().string();
-  buildReq(tmpFile.filename());
-  ASSERT_EQ(setHead(), http::StatusCodeOK);
-
-  gReplaceWithFifoBeforeOpen.store(path.c_str());
-  // Unblocks a reader stuck in open() after 2 s, so that the test ends if it blocks.
-  std::jthread writer([&path](const std::stop_token& stopToken) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
-    while (!stopToken.stop_requested() && std::chrono::steady_clock::now() < deadline) {
-      std::this_thread::sleep_for(std::chrono::milliseconds{5});
+// Without openat2(), the links of the path are resolved after the opening.
+TEST_F(StaticFileHandlerTest, SystemsWithoutOpenat2) {
+  const auto root = tmpDir.dirPath() / "root";
+  std::filesystem::create_directory(root);
+  std::ofstream(root / "file") << "content";
+  std::ofstream(tmpDir.dirPath() / "secret") << "secret";
+  std::filesystem::create_symlink(root / "file", root / "link");
+  std::filesystem::create_symlink(tmpDir.dirPath() / "secret", root / "link-outside");
+  for (const int error : {ENOSYS, EPERM, EINVAL}) {
+    gOpenat2Error.store(error);
+    StaticFileHandler handler(root);
+    for (const auto& [name, body] :
+         {std::pair{"file", "content"}, {"link", "content"}, {"link-outside", ""}, {"none", ""}}) {
+      buildReq(name);
+      ASSERT_EQ(setHead(), http::StatusCodeOK);
+      const HttpResponse resp = handler(req);
+      EXPECT_EQ(resp.status(), *body == '\0' ? http::StatusCodeNotFound : http::StatusCodeOK) << name << ' ' << error;
+      EXPECT_EQ(resp.bodyInMemory(), body) << name << ' ' << error;
     }
-    const BaseFd fd(::open(path.c_str(), O_WRONLY | O_NONBLOCK));
-  });
-  const auto start = std::chrono::steady_clock::now();
-  const HttpResponse resp = handler(req);
-  const auto elapsed = std::chrono::steady_clock::now() - start;
-  gReplaceWithFifoBeforeOpen.store(nullptr);
-  EXPECT_LT(elapsed, std::chrono::seconds{1});
-  EXPECT_EQ(resp.status(), http::StatusCodeNotFound);
+  }
+  gOpenat2Error.store(0);
 }
 #endif
+
+#ifdef AERONET_POSIX
+// The root of the file system already ends with a separator.
+TEST_F(StaticFileHandlerTest, RootOfTheFileSystem) {
+  const auto path = std::filesystem::canonical(tmpDir.dirPath()) / "file";
+  std::ofstream(path) << "content";
+  StaticFileHandler handler("/");
+  buildReq(path.relative_path().string());
+  ASSERT_EQ(setHead(), http::StatusCodeOK);
+  EXPECT_EQ(handler(req).bodyInMemory(), "content");
+}
+
+// A revalidation is answered from the cached headers of the unchanged file, without opening it.
+TEST_F(StaticFileHandlerTest, RevalidationDoesNotOpenTheFile) {
+  test::FileSyscallHookGuard guard;
+  test::ScopedTempFile tmpFile(tmpDir, "Hello");
+  const std::string path = tmpFile.filePath().string();
+  StaticFileHandler handler(tmpDir.dirPath());
+  const auto get = [&](std::string_view extraHeaders) {
+    buildReqWithHeaders(tmpFile.filename(), extraHeaders);
+    EXPECT_EQ(setHead(), http::StatusCodeOK);
+    return handler(req);
+  };
+  const std::string etag(get({}).headerValueOrEmpty(http::ETag));
+
+  // Any opening would fail.
+  test::gFstatSizes.setActions(path, {-EIO, -EIO});
+  const HttpResponse notModified = get("If-None-Match: " + etag);
+  EXPECT_EQ(notModified.status(), http::StatusCodeNotModified);
+  EXPECT_EQ(notModified.headerValueOrEmpty(http::ETag), etag);
+  EXPECT_FALSE(notModified.headerValueOrEmpty(http::LastModified).empty());
+  EXPECT_EQ(get("If-Match: \"other\"").status(), http::StatusCodePreconditionFailed);
+  EXPECT_EQ(get("If-Modified-Since: Fri, 01 Jan 2100 00:00:00 GMT").status(), http::StatusCodeNotModified);
+  EXPECT_EQ(test::gFstatSizes.size(path), 2U);
+  test::gFstatSizes.reset();
+  EXPECT_EQ(get("If-Modified-Since: not a date").status(), http::StatusCodeOK);
+
+  // The cached headers would answer 304, but the file changed.
+  std::ofstream(tmpFile.filePath(), std::ios::app) << ", world";
+  const HttpResponse modified = get("If-None-Match: " + etag);
+  EXPECT_EQ(modified.status(), http::StatusCodeOK);
+  EXPECT_EQ(modified.bodyInMemory(), "Hello, world");
+  EXPECT_NE(modified.headerValueOrEmpty(http::ETag), etag);
+}
+#endif
+
+#ifdef AERONET_LINUX
+// The file exists, but cannot be opened: neither missing, nor a directory without index file. The errors of fstat() are
+// only played where the path of a descriptor is known (/proc).
+TEST_F(StaticFileHandlerTest, FileThatCannotBeOpened) {
+  test::FileSyscallHookGuard guard;
+  std::filesystem::create_directory(tmpDir.dirPath() / "dir");
+  std::ofstream(tmpDir.dirPath() / "dir" / "index.html") << "index";
+  StaticFileConfig cfg;
+  cfg.enableDirectoryIndex = true;
+  StaticFileHandler handler(tmpDir.dirPath(), cfg);
+
+  for (const std::string_view requested : {"dir/index.html", "dir/"}) {
+    // Opened up to twice: without following links, then following them.
+    test::gFstatSizes.setActions((tmpDir.dirPath() / "dir" / "index.html").string(), {-EIO, -EIO});
+    buildReq(requested);
+    ASSERT_EQ(setHead(), http::StatusCodeOK);
+    test::LogCapture capture;
+    const HttpResponse resp = handler(req);
+    // Before the checks: their failures are written to the captured stdout too.
+    const std::string logs = capture.take();
+    EXPECT_EQ(resp.status(), http::StatusCodeServiceUnavailable) << requested;
+    EXPECT_TRUE(logs.contains("Unable to open the file of")) << requested << ": " << logs;
+    test::gFstatSizes.reset();
+  }
+}
+#endif
+
+TEST_F(StaticFileHandlerTest, PathTooLongIsNotFound) {
+  test::ScopedTempFile tmpFile(tmpDir, "Hello");
+  StaticFileConfig cfg;
+  cfg.enableDirectoryIndex = true;
+  StaticFileHandler handler(tmpDir.dirPath(), cfg);
+  // At most 4096 bytes with its null terminator, "index.html" included for a directory.
+  const std::size_t maxSize = 4095U - (tmpDir.dirPath().string().size() + 1U);
+  for (const std::size_t size :
+       {maxSize - 10U, maxSize - 1U, maxSize, maxSize + 1U, std::size_t{4096}, std::size_t{4200}}) {
+    for (const std::string_view end : {"a", "/"}) {
+      buildReq(std::string(size - 1U, 'a').append(end));
+      ASSERT_EQ(setHead(8192U), http::StatusCodeOK);
+      EXPECT_EQ(handler(req).status(), http::StatusCodeNotFound) << size << end;
+    }
+  }
+  // Only the segments that count do.
+  std::string dots;
+  for (int count = 0; count < 2500; ++count) {
+    dots.append("./");
+  }
+  buildReq(dots.append(tmpFile.filename()));
+  ASSERT_EQ(setHead(8192U), http::StatusCodeOK);
+  EXPECT_EQ(handler(req).bodyInMemory(), "Hello");
+}
+
+TEST_F(StaticFileHandlerTest, HiddenIndexFileIsServedAsOtherHiddenFiles) {
+  std::filesystem::create_directory(tmpDir.dirPath() / "dir");
+  std::ofstream(tmpDir.dirPath() / "dir" / ".index.html") << "hidden";
+  for (const bool showHiddenFiles : {false, true}) {
+    StaticFileConfig cfg;
+    cfg.withDefaultIndex(".index.html");
+    cfg.showHiddenFiles = showHiddenFiles;
+    StaticFileHandler handler(tmpDir.dirPath(), cfg);
+    buildReq("dir/");
+    ASSERT_EQ(setHead(), http::StatusCodeOK);
+    EXPECT_EQ(handler(req).bodyInMemory(), showHiddenFiles ? "hidden" : "");
+  }
+}
 
 // A symbolic link answered 404 (leading outside of the root, to a hidden name, or dangling) is left out of the listing
 // of its directory, which does not describe its target. A link inside of the root is listed as its target: a link to a

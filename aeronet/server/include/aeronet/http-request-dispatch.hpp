@@ -83,10 +83,11 @@ class RequestPipeline {
                                                          const Router::RoutingResult& routingResult);
 
   /// Answer a request that went through its request middleware with its request handler (a 500 when it throws).
-  /// Returns nothing when the protocol calls the handler of the route: its streaming handler or its async handler.
-  /// PRECONDITION: !IsAnsweredWithoutHandler().
+  /// Returns nothing when the protocol calls the handler of the route: its streaming handler or its async handler. So
+  /// does a StaticFileHandler whose file has to be loaded from the disk first, if 'mayLoadFile': the protocol then
+  /// calls it as an async handler (see ServerContext::asyncRoute()). PRECONDITION: !IsAnsweredWithoutHandler().
   [[nodiscard]] static HttpResponse CallRequestHandler(HttpRequestView& request,
-                                                       const Router::RoutingResult& routingResult);
+                                                       const Router::RoutingResult& routingResult, bool mayLoadFile);
 
   /// Tell whether the CORS policy of the route of a request denies its origin: its handler must then not be called, the
   /// request being answered by MakeOriginDenial().

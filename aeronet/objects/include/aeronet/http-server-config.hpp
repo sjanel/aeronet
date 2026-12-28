@@ -214,9 +214,7 @@ struct HttpServerConfig {
   // Most background threads of each event loop loading in the page cache the files to send that it does not hold: the
   // event loop then serves its other connections instead of waiting for the disk. They start on demand, and stop once
   // idle for 10 s: a server whose files are cached has none. 0 reads all the files on the event loop, as on the systems
-  // that cannot tell whether a file is cached (macOS, Windows, some file systems). Files sent with the head of their
-  // response are always read on it (see inlineFileThresholdBytes and StaticFileConfig::inlineFileThresholdBytes).
-  // Default: 4.
+  // that cannot tell whether a file is cached (macOS, Windows, some file systems). Default: 4.
   std::uint16_t maxFileLoadThreads{4};
 
   // =============================================

@@ -83,10 +83,15 @@ class HttpMessageData {
 
   [[nodiscard]] bool hasFilePayload() const noexcept { return hasPayload() && payload()->isFilePayload(); }
 
+  enum class FileInlining : std::uint8_t {
+    Complete,
+    Incomplete,  // the file could not be read whole (a read error, or it shrank since its length was taken)
+    NotLoaded,   // the page cache does not hold the whole file: it is still the payload
+  };
+
   // Replaces the file payload by its bytes, read after the message bytes, so that the message is written at once. The
-  // file is closed. Returns false if it could not be read whole (a read error, or the file shrank since its length was
-  // taken): the message then ends with the bytes read, incomplete.
-  [[nodiscard]] bool inlineFilePayload();
+  // file is closed, the message ending with the bytes read, unless it is NotLoaded: only without 'mayWaitForDisk'.
+  [[nodiscard]] FileInlining inlineFilePayload(bool mayWaitForDisk);
 
   void addOffset(std::size_t sz) noexcept {
     assert(offset() + sz <= kOffsetMask);

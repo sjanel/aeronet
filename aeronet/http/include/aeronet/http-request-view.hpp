@@ -753,6 +753,7 @@ class HttpRequestView {
 #endif
   friend class HttpCodec;
   friend class RequestPipeline;
+  friend class StaticFileHandler;
   friend struct AsyncHandlerTask;
 
   static constexpr http::StatusCode kStatusNeedMoreData = static_cast<http::StatusCode>(0);
@@ -924,6 +925,7 @@ class HttpRequestView {
     ClearIfUsed(_queryParams);
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
     _pAsyncAwait = nullptr;
+    _pCalledHandler = nullptr;
 #endif
 
     _headPinned = false;
@@ -957,6 +959,9 @@ class HttpRequestView {
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   // State of the async handler of the request while it runs, owned by its protocol (see AsyncAwaitState).
   AsyncAwaitState* _pAsyncAwait{nullptr};
+  // The RequestHandler that the server calls for the request, if it may be called again once its file is loaded (see
+  // StaticFileHandler::mayBeCalledAgain()). Untyped: its type is not complete here.
+  const void* _pCalledHandler{nullptr};
 #endif
 
   SvToSvMap _headers;

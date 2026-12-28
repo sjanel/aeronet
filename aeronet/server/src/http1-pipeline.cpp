@@ -359,9 +359,8 @@ bool Http1Pipeline::serveRequests(ConnectionIt cnxIt) {
       continue;
     }
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
-    if (dispatchAsyncHandler(cnxIt, routingResult.sharedAsyncRequestHandler(), bodyReady, isChunked, found100Continue,
-                             consumedInput.nbBytes + consumedBytes, pCorsPolicy, routingResult.postMiddlewareRange(),
-                             routingResult.pathConfig().maxBodyBytes) &&
+    if (dispatchAsyncHandler(cnxIt, routingResult, bodyReady, isChunked, found100Continue,
+                             consumedInput.nbBytes + consumedBytes) &&
         state.pAsyncHandlerState()->active) {
       // The request bytes are consumed by the async handler completion. With its body, along with the requests served
       // before it: the input buffer, where its body is, must not move until then. Without, it starts the input buffer
@@ -551,7 +550,9 @@ AERONET_ALWAYS_INLINE Http1Pipeline::LoopAction Http1Pipeline::callHandlers(Conn
   }
 #endif
   const bool isStreaming = routingResult.streamingHandler() != nullptr;
-  if (HttpResponse response = RequestPipeline::CallRequestHandler(request, routingResult); !response.empty()) {
+  if (HttpResponse response =
+          RequestPipeline::CallRequestHandler(request, routingResult, _pCtx->config.maxFileLoadThreads != 0);
+      !response.empty()) {
     sendResponse(cnxIt, std::move(response), routingResult, isStreaming, CloseIfBodyPending(bodyReady));
     return LoopAction::Continue;
   }

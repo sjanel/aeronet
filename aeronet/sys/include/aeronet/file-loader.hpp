@@ -50,6 +50,9 @@ class FileLoader {
   // thread.
   [[nodiscard]] bool load(const File& file, std::size_t length, Requester requester);
 
+  // The threads of the loads, for other work waiting for the disk.
+  [[nodiscard]] ThreadPool& threads() noexcept { return _threads; }
+
   void setMaxThreads(uint16_t maxThreads) noexcept { _threads.setConfig(MakeThreadPoolConfig(maxThreads)); }
 
   // Tells whether loads done are waiting to be collected.

@@ -1235,7 +1235,13 @@ extern "C" __attribute__((no_sanitize("address"))) ssize_t preadv2(int fd, const
   }
   static const auto real =
       aeronet::test::ResolveNext<ssize_t (*)(int, const struct iovec*, int, off_t, int)>("preadv2");
-  return real(fd, iov, iovcnt, offset, flags);
+  const ssize_t ret = real(fd, iov, iovcnt, offset, flags);
+  if (ret == -1 && errno == EOPNOTSUPP && (flags & RWF_NOWAIT) != 0) {
+    // overlayfs (the files of a container) and tmpfs cannot tell what the page cache holds: the files just written by
+    // the tests are in it. The tests of such file systems play EOPNOTSUPP.
+    return real(fd, iov, iovcnt, offset, flags & ~RWF_NOWAIT);
+  }
+  return ret;
 }
 #endif
 

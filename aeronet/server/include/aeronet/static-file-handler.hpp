@@ -13,12 +13,17 @@
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/object-pool.hpp"
+#include "aeronet/path-handlers.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/static-file-config.hpp"
 #include "aeronet/time-constants.hpp"
 #include "aeronet/timedef.hpp"
 
 namespace aeronet {
+
+namespace internal {
+struct ServerContext;
+}
 
 // Serves files from a fixed root directory with RFC 9110 range and conditional-request semantics.
 // Can be used as a RequestHandler callable handler in Router.
@@ -32,12 +37,17 @@ class StaticFileHandler {
   StaticFileHandler& operator=(StaticFileHandler&&) noexcept = default;
 
   /// Build a response for the given request. Only GET and HEAD are served.
+  /// Registered as such in the router, this handler does not wait for the disk where the system can tell that it would
+  /// (Linux): the server loads the file in the background first (see HttpServerConfig::maxFileLoadThreads). Called by
+  /// another handler, it waits.
   [[nodiscard]] HttpResponse operator()(const HttpRequestView& request) const;
 
  private:
-  // DirectoryRedirect: a directory requested without its trailing slash, served (index file or listing) once
-  // redirected.
-  enum class ResolveResult : uint8_t { NotFound, RegularFile, Directory, DirectoryRedirect };
+  friend struct internal::ServerContext;
+
+  struct CacheNode;
+
+  enum class ConditionalOutcome : std::uint8_t { None, NotModified, PreconditionFailed };
 
   // Maximum size of a strong ETag value ("<hex-size>-<hex-nanos>"), quotes included.
   static constexpr std::size_t kMaxHexChars = sizeof(std::uint64_t) * 2;
@@ -51,6 +61,12 @@ class StaticFileHandler {
     [[nodiscard]] std::string_view etagView() const noexcept { return {etag, etagLen}; }
     [[nodiscard]] std::string_view lastModifiedView() const noexcept { return {lastModifiedStr, RFC7231DateStrLen}; }
 
+    // Whether 'file' is the file of these headers, and whether it did not change since.
+    [[nodiscard]] bool isOf(const File& file) const noexcept;
+    [[nodiscard]] bool isUpToDate(const File& file) const noexcept {
+      return isOf(file) && fileSize == file.size() && lastModified == file.lastModified();
+    }
+
     const char* pContentType{};                    // stable storage (MIME table / resolver / config default)
     SysTimePoint lastModified{kInvalidTimePoint};  // also the mtime validator; drives conditional comparisons
     std::size_t fileSize{0};                       // size validator
@@ -59,9 +75,18 @@ class StaticFileHandler {
     char etag[kMaxEtagSize];                  // formatted strong ETag (quotes included), etagLen bytes used
     char lastModifiedStr[RFC7231DateStrLen];  // formatted RFC 7231 date, valid iff lastModified is valid
     std::uint8_t etagLen{0};                  // 0 means no ETag
+    bool maySkipDisk{true};                   // false once File::readLoadedAt() could not tell whether it is loaded
   };
 
-  [[nodiscard]] ResolveResult resolveTarget(const HttpRequestView& request, std::filesystem::path& resolvedPath) const;
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  // Return the async handler answering 'request', for which this handler returned nothing: it loads its file in the
+  // page cache in the background, then calls a copy of this handler.
+  [[nodiscard]] SharedAsyncRequestHandler makeLoadingHandler(const HttpRequestView& request) const;
+#endif
+
+  // Tell whether the server calls this handler, and can thus call it again: it may then return nothing (an unallocated
+  // response) when its file has to be loaded from the disk.
+  [[nodiscard]] bool mayBeCalledAgain(const HttpRequestView& request) const noexcept;
 
   // Tell whether the real path of 'path' (symbolic links and Windows short names resolved) may be served: the root
   // directory or below it, without hidden segment below the root unless showHiddenFiles. 'pFile', when not null, is
@@ -73,24 +98,33 @@ class StaticFileHandler {
   // Format the per-file header fragments (ETag, Last-Modified, Content-Type) for 'file' into 'out'.
   void buildHeaderMeta(std::string_view filePath, const File& file, CachedFileHeaders& out) const;
 
-  // Return the per-file header fragments, reusing a cached entry when the file is unchanged, otherwise (re)building
-  // them and inserting them into the cache (evicting the least-recently-used entry when it exceeds capacity).
-  // Returns nullptr when the real path of 'targetPath' may not be served (checked once per cached file, see
-  // isRealPathServable()).
+  // Build the per-file header fragments of a new or changed file: into 'pNode', the cached entry of 'filePath', or into
+  // a new one if null (evicting the least-recently-used entry when the cache exceeds its capacity).
+  // Returns nullptr when the real path of the file may not be served (see isRealPathServable()): checked once per
+  // cached file, and never when 'hasNoLink', its path being then the real one.
   // When caching is disabled, 'scratch' is used as backing storage for the returned value.
-  [[nodiscard]] const CachedFileHeaders* resolveHeaderMeta(const std::filesystem::path& targetPath,
-                                                           std::string_view filePath, const File& file,
-                                                           CachedFileHeaders& scratch) const;
+  [[nodiscard]] CachedFileHeaders* resolveHeaderMeta(std::string_view filePath, const File& file, CacheNode* pNode,
+                                                     bool hasNoLink, CachedFileHeaders& scratch) const;
 
-  // Serve a directory request: redirect to the URL with a trailing slash, or render its listing.
-  [[nodiscard]] AERONET_NOINLINE HttpResponse serveDirectory(const HttpRequestView& request,
-                                                             const std::filesystem::path& targetPath,
-                                                             ResolveResult resolveResult) const;
+  // Answer a request whose target could not be opened as a regular file: a directory (see serveDirectory()), a file
+  // whose opening failed with 'openError', or something never served. 'targetPath' does not include the name of the
+  // index file.
+  [[nodiscard]] AERONET_NOINLINE HttpResponse serveWithoutFile(const HttpRequestView& request,
+                                                               const std::filesystem::path& targetPath,
+                                                               int openError) const;
 
-  // Evaluate conditional preconditions, emit the validator headers (ETag, Last-Modified, and Vary on 304), and
-  // finalize 'resp' when 304 Not Modified or 412 Precondition Failed applies. Returns true when 'resp' is complete.
-  [[nodiscard]] bool applyConditionalHeaders(const HttpRequestView& request, const CachedFileHeaders& meta,
-                                             bool useSmallFilesOptimization, HttpResponse& resp) const;
+  // Serve a directory: its listing, or the redirect to its URL with a trailing slash when requested without it.
+  [[nodiscard]] HttpResponse serveDirectory(const HttpRequestView& request,
+                                            const std::filesystem::path& targetPath) const;
+
+  // Evaluate the preconditions of a request for the file of 'meta'.
+  [[nodiscard]] static ConditionalOutcome EvaluateConditionals(const HttpRequestView& request,
+                                                               const CachedFileHeaders& meta);
+
+  // Make the response to a request for the file of 'meta' with its validators (ETag, Last-Modified, and Vary on 304):
+  // the whole 304 Not Modified or 412 Precondition Failed for such an 'outcome', a 200 without body otherwise.
+  [[nodiscard]] HttpResponse makeFileResponse(const HttpRequestView& request, const CachedFileHeaders& meta,
+                                              ConditionalOutcome outcome) const;
 
   // Handle Range / If-Range headers on a GET request, populating 'resp' with a 206 or 416 response when handled.
   // Returns true when 'resp' is complete; false falls through to the full 200 response.
@@ -110,6 +144,11 @@ class StaticFileHandler {
     CacheNode* pNext{nullptr};  // neighbor towards the LRU tail
   };
 
+  // Make 'pNode' the most recently used entry.
+  void lruTouch(CacheNode* pNode) const {
+    lruUnlink(pNode);
+    lruPushFront(pNode);
+  }
   void lruUnlink(CacheNode* pNode) const;
   void lruPushFront(CacheNode* pNode) const;
 

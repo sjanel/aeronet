@@ -212,12 +212,16 @@ HttpResponse RequestPipeline::runRequestMiddleware(HttpRequestView& request, con
   return result;
 }
 
-HttpResponse RequestPipeline::CallRequestHandler(HttpRequestView& request, const Router::RoutingResult& routingResult) {
+HttpResponse RequestPipeline::CallRequestHandler(HttpRequestView& request, const Router::RoutingResult& routingResult,
+                                                 [[maybe_unused]] bool mayLoadFile) {
   assert(!IsAnsweredWithoutHandler(request, routingResult));
   const RequestHandler* pHandler = routingResult.requestHandler();
   if (pHandler == nullptr) {
     return internal::HttpResponseAccess::MakeUnallocated();
   }
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  request._pCalledHandler = mayLoadFile ? pHandler : nullptr;
+#endif
   try {
     return (*pHandler)(request);
   } catch (const std::exception& ex) {
@@ -276,6 +280,7 @@ RequestTask<HttpResponse> RequestPipeline::CallAsyncHandler(const AsyncRequestHa
                                                             HttpRequestView& request) {
   RequestTask<HttpResponse> task;
   request._asyncHandler = true;
+  request._pCalledHandler = nullptr;
   try {
     task = handler(request);
   } catch (const std::exception& ex) {

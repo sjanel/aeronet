@@ -24,8 +24,11 @@
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 #include <atomic>
+#include <cassert>
 
 #include "aeronet/async-resume-poster.hpp"
+#include "aeronet/path-handlers.hpp"
+#include "aeronet/static-file-handler.hpp"
 #include "aeronet/thread-pool.hpp"
 #endif
 
@@ -204,10 +207,7 @@ std::size_t ServerContext::loadedFileBytes(const FilePayload& filePayload, FileL
            file.isLoaded(regionOffset, regionLength);
   };
   const auto startLoad = [&] {
-    if (!fileLoader) {
-      fileLoader = std::make_unique<FileLoader>(lifecycle.wakeupFd, config.maxFileLoadThreads);
-    }
-    if (!fileLoader->load(file, end - progress.loadedEnd, {connectionFd, streamId, progress.loadedEnd})) {
+    if (!ensureFileLoader().load(file, end - progress.loadedEnd, {connectionFd, streamId, progress.loadedEnd})) {
       return false;
     }
     progress.loading = 1;
@@ -236,7 +236,24 @@ std::size_t ServerContext::loadedFileBytes(const FilePayload& filePayload, FileL
   return std::min(maxBytes, progress.loadedEnd - offset);
 }
 
+FileLoader& ServerContext::ensureFileLoader() {
+  if (!fileLoader) {
+    fileLoader = std::make_unique<FileLoader>(lifecycle.wakeupFd, config.maxFileLoadThreads);
+  }
+  return *fileLoader;
+}
+
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
+ServerContext::AsyncRoute ServerContext::asyncRoute(const HttpRequestView& request,
+                                                    const Router::RoutingResult& routingResult) {
+  if (const RequestHandler* pHandler = routingResult.requestHandler(); pHandler != nullptr) [[unlikely]] {
+    const auto* pFileHandler = pHandler->target<StaticFileHandler>();
+    assert(pFileHandler != nullptr);  // the only one that may not answer
+    return {pFileHandler->makeLoadingHandler(request), &ensureFileLoader().threads()};
+  }
+  return {routingResult.sharedAsyncRequestHandler(), threadPool.get()};
+}
+
 void ServerContext::PostAsyncResume(DeferredWork& work) noexcept {
   auto& ctx = *static_cast<ServerContext*>(work.resumePoster.pContext);
   std::scoped_lock lock(ctx.updates.lock);

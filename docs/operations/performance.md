@@ -80,9 +80,23 @@ Latency of small requests (8 connections saturating one event loop) while other 
 
 In exchange, a download from the disk takes up to 0.5 ms more: 10% at most for a download alone from this drive, which reads 5 GB/s.
 
-The files read with the head of their response stay read by the event loop (`inlineFileThresholdBytes` of the server, and [the one of the static file handler](../guides/static-files.md#transfers), 128 KiB): so do all of them on macOS and Windows, on the file systems that do not support `RWF_NOWAIT` (some network ones), or when `maxFileLoadThreads` is `0`.
+The small files, [read into their response](../guides/static-files.md#transfers), are loaded by the same threads. The request of a file of the static file handler then waits like the one of an [async handler](../guides/async-handlers.md), and is answered as if the file had been in the page cache, compression included. For a file that is not in its [header cache](../guides/static-files.md#caching-and-conditional-requests), the same goes for the directories and the inodes that its path needs, when the kernel does not have them in memory (`openat2(RESOLVE_CACHED)`, since Linux 5.12).
 
-Tests: [http-errors_test.cpp](../../tests/http-errors_test.cpp) (`HttpFileLoad.*`, `HttpFileSend.LargeFileIsSentInSeveralFlushes`), [file-loader_test.cpp](../../aeronet/sys/test/file-loader_test.cpp), [file_test.cpp](../../aeronet/sys/test/file_test.cpp) (`IsLoaded*`, `Load*`), and for HTTP/2 [http2-core_test.cpp](../../tests/http2-core_test.cpp) (`Http2FileLoad.*`) and [http2-protocol-handler-flow-control_test.cpp](../../aeronet/server/test/http2-protocol-handler-flow-control_test.cpp) (`FilesLoadedTogetherKeepTheOutputBounded`, `Http2ProtocolHandlerFileLoad.*`). Read-ahead and timeouts: [connection-loopback_test.cpp](../../aeronet/server/test/connection-loopback_test.cpp) (`FileSendLoopbackTest.*`).
+Latency of small requests (8 connections saturating one event loop) while other clients request files of 64 KiB evicted from the page cache from the static file handler. The slower storage is emulated, each read from the disk taking 1 ms more, as on network block storage:
+
+| Requests | 99th percentile, read by the event loop | by the background threads |
+| --- | --- | --- |
+| none | 0.07 ms | 0.07 ms |
+| 1000 files per second, NVMe drive | 0.23 ms | 0.08 ms |
+| 300 files per second, 1 ms more per read | 3.3 ms | 0.07 ms |
+
+The event loop still waits for the disk:
+
+- on macOS and Windows, and when `maxFileLoadThreads` is `0`;
+- for the bytes of the files on the file systems that do not support `RWF_NOWAIT`: overlayfs (the files of a container image, unlike those of its volumes), tmpfs, and some network ones;
+- for the static file handler, in directory listings and ranges sent as `multipart/byteranges`, when it is called by another handler rather than registered in the router, and without async handlers (`AERONET_ENABLE_ASYNC_HANDLERS`).
+
+Tests: [http-errors_test.cpp](../../tests/http-errors_test.cpp) (`HttpFileLoad.*`, `HttpStaticFileLoad.*`, `HttpFileSend.LargeFileIsSentInSeveralFlushes`), [file-loader_test.cpp](../../aeronet/sys/test/file-loader_test.cpp), [file_test.cpp](../../aeronet/sys/test/file_test.cpp) (`IsLoaded*`, `ReadLoadedAt*`, `Load*`, `TryOpen*`), and for HTTP/2 [http2-core_test.cpp](../../tests/http2-core_test.cpp) (`Http2FileLoad.*`) and [http2-protocol-handler-flow-control_test.cpp](../../aeronet/server/test/http2-protocol-handler-flow-control_test.cpp) (`FilesLoadedTogetherKeepTheOutputBounded`, `Http2ProtocolHandlerFileLoad.*`). Read-ahead and timeouts: [connection-loopback_test.cpp](../../aeronet/server/test/connection-loopback_test.cpp) (`FileSendLoopbackTest.*`).
 
 ## Writing fast handlers
 

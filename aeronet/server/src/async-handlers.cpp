@@ -116,14 +116,14 @@ bool Http1Pipeline::PauseReadingDuringAsyncHandler(ConnectionState& state) noexc
   return true;
 }
 
-bool Http1Pipeline::dispatchAsyncHandler(ConnectionIt cnxIt, const SharedAsyncRequestHandler& handler, bool bodyReady,
-                                         bool isChunked, bool found100Continue, std::size_t consumedBytes,
-                                         const CorsPolicy* pCorsPolicy,
-                                         std::span<const ResponseMiddleware> responseMiddleware,
-                                         std::size_t perRouteMaxBodyBytes) {
+bool Http1Pipeline::dispatchAsyncHandler(ConnectionIt cnxIt, const Router::RoutingResult& routingResult, bool bodyReady,
+                                         bool isChunked, bool found100Continue, std::size_t consumedBytes) {
   ServerContext& ctx = *_pCtx;
   ConnectionState& state = ctx.connections.connectionState(cnxIt);
   HttpRequestView& request = state.request;
+  const CorsPolicy* pCorsPolicy = routingResult.corsPolicy();
+  const std::span<const ResponseMiddleware> responseMiddleware = routingResult.postMiddlewareRange();
+  auto [handler, pThreadPool] = ctx.asyncRoute(request, routingResult);
   RequestTask<HttpResponse> requestTask = RequestPipeline::CallAsyncHandler(*handler, request);
 
   if (!requestTask.valid()) {
@@ -136,13 +136,13 @@ bool Http1Pipeline::dispatchAsyncHandler(ConnectionIt cnxIt, const SharedAsyncRe
 
   AsyncHandlerState& asyncState = state.ensureAsyncState(ctx.connections.asyncHandlerStatePool());
 
-  asyncState.task.start(std::move(requestTask), handler, pCorsPolicy, responseMiddleware,
-                        ctx.asyncResumePoster(cnxIt->fd(), state.generation), *ctx.threadPool);
+  asyncState.task.start(std::move(requestTask), std::move(handler), pCorsPolicy, responseMiddleware,
+                        ctx.asyncResumePoster(cnxIt->fd(), state.generation), *pThreadPool);
   asyncState.task.await.needsBody = !bodyReady;
   asyncState.bodyReceived = bodyReady;
   asyncState.active = true;
   asyncState.isChunked = isChunked;
-  asyncState.maxBodyBytes = perRouteMaxBodyBytes;
+  asyncState.maxBodyBytes = routingResult.pathConfig().maxBodyBytes;
   asyncState.pendingResponse = internal::HttpResponseAccess::MakeUnallocated();
   state.pendingRequest.continueExpected = found100Continue && !bodyReady;
 
