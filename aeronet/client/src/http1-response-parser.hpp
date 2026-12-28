@@ -5,6 +5,7 @@
 #include <span>
 #include <string_view>
 
+#include "aeronet/connection-options.hpp"
 #include "aeronet/http-client-error.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-status-code.hpp"
@@ -164,8 +165,7 @@ class Http1ResponseParser {
   // What the header fields of the head being parsed tell about its framing and persistence. Reset with = {} for each
   // head, the ones of the discarded interim (1xx) responses included.
   struct HeaderFlags {
-    bool connectionCloseSeen{false};
-    bool connectionKeepAliveSeen{false};
+    http::ConnectionOptions connection;
     bool hasContentLength{false};
     bool hasTransferEncoding{false};
     bool chunked{false};             // the final transfer coding is chunked

@@ -588,6 +588,8 @@ TEST(HtmlDecodeScriptTest, EncodingOrder) {
   EXPECT_EQ(Decode("\xA3", "text/javascript; charset=windows-1252", "iso-8859-2", "iso-8859-2"), "\xC2\xA3");
   EXPECT_EQ(Decode("\xA3", "text/javascript", " ISO-8859-2 ", "windows-1252"), "\xC5\x81");
   EXPECT_EQ(Decode("\xA3", "text/javascript", {}, "windows-1252"), "\xC2\xA3");
+  // A parameter without value is skipped.
+  EXPECT_EQ(Decode("\xA3", "text/javascript; charset; charset=windows-1252", "iso-8859-2"), "\xC2\xA3");
   // Unknown labels are skipped.
   EXPECT_EQ(Decode("\xA3", "text/javascript; charset=bogus", "nope", "windows-1252"), "\xC2\xA3");
   // Without any known encoding: UTF-8.

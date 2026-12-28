@@ -279,15 +279,11 @@ void HttpRequest::initHead(std::size_t extraCapacity, http::Method method, std::
   char* const pFirst = _data.data();
   char* pData = InitData(method, hasNonTlsProxy, hostIsIpv6, res, pFirst);
   const auto headersStartPos = static_cast<uint64_t>(pData - pFirst) - hostHeaderSize;
-  if (!concatenatedHeaders.empty()) {
-    pData = AppendFixed<http::CRLF>(pData);
-    pData = Append(concatenatedHeaders, pData);
-    pData -= http::CRLF.size();  // the last header CRLF is written below with the end of the head
-  }
+  pData = AppendFixed<http::CRLF>(pData);
+  pData = Append(concatenatedHeaders, pData);  // each header line ends with its CRLF
   if (bodySize == 0) {
-    pData = AppendFixed<http::DoubleCRLF>(pData);
-  } else {
     pData = AppendFixed<http::CRLF>(pData);
+  } else {
     pData = WriteContentTypeContentLengthDoubleCRLF(contentType, bodySize, pData);
   }
 

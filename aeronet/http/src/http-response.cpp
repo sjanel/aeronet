@@ -129,15 +129,11 @@ void HttpResponse::initHeadInline(http::StatusCode code, std::string_view reason
   status(code);
 
   char* pData = pFirst + kInitialSize + reason.size() + connectionLineSize - http::DoubleCRLF.size();
-  if (!concatenatedHeaders.empty()) {
-    pData = AppendFixed<http::CRLF>(pData);
-    pData = Append(concatenatedHeaders, pData);
-    pData -= http::CRLF.size();  // the last header CRLF is written below with the end of the head
-  }
+  pData = AppendFixed<http::CRLF>(pData);
+  pData = Append(concatenatedHeaders, pData);  // each header line ends with its CRLF
   if (bodySize == 0) {
-    pData = AppendFixed<http::DoubleCRLF>(pData);
-  } else {
     pData = AppendFixed<http::CRLF>(pData);
+  } else {
     // Room reserved by HeadCapacity().
     if (IdentityVaryLineSize(_opts, bodySize) != 0) {
       pData = AppendFixed<kVaryAcceptEncodingCRLF>(pData);
@@ -145,9 +141,7 @@ void HttpResponse::initHeadInline(http::StatusCode code, std::string_view reason
     if (_opts.sendContentLengthHeader()) {
       pData = WriteContentTypeContentLengthDoubleCRLF(contentType, bodySize, pData);
     } else {
-      pData = AppendFixed<http::ContentTypeHeaderSep>(pData);
-      pData = Append(contentType, pData);
-      pData = AppendFixed<http::DoubleCRLF>(pData);
+      pData = WriteContentTypeDoubleCRLF(contentType, pData);
     }
   }
   setHeadPositions(kReasonBeg + reason.size() + connectionLineSize + kDateHeaderLenWithCRLF,

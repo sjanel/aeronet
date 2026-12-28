@@ -26,7 +26,6 @@
 #include "aeronet/html-document.hpp"
 #include "aeronet/html-element.hpp"
 #include "aeronet/string-equal-ignore-case.hpp"
-#include "aeronet/toupperlower.hpp"
 #include "html-node-access.hpp"
 #include "html-node-ops.hpp"
 #include "html-parse.hpp"
@@ -46,8 +45,6 @@ using internal::CheckCreated;
 using internal::Checked;
 using internal::CheckStatus;
 using internal::HtmlNodeAccess;
-
-constexpr bool IsAsciiAlpha(char ch) noexcept { return islower(tolower(ch)); }
 
 constexpr bool IsNonAscii(char ch) noexcept { return static_cast<unsigned char>(ch) >= 0x80; }
 
@@ -220,7 +217,7 @@ bool HtmlDocument::IsValidElementName(std::string_view localName) noexcept {
   if (localName.empty()) {
     return false;
   }
-  if (IsAsciiAlpha(localName.front())) {
+  if (isalpha(localName.front())) {
     return std::ranges::none_of(localName,
                                 [](char ch) { return IsAsciiWhitespace(ch) || ch == '\0' || ch == '/' || ch == '>'; });
   }
@@ -228,7 +225,7 @@ bool HtmlDocument::IsValidElementName(std::string_view localName) noexcept {
     return false;
   }
   return std::ranges::all_of(localName.substr(1), [](char ch) {
-    return IsAsciiAlpha(ch) || isdigit(ch) || ch == '-' || ch == '.' || ch == ':' || ch == '_' || IsNonAscii(ch);
+    return isalnum(ch) || ch == '-' || ch == '.' || ch == ':' || ch == '_' || IsNonAscii(ch);
   });
 }
 

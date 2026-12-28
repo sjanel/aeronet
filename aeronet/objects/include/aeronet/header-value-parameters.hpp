@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <string_view>
 
+#include "aeronet/string-equal-ignore-case.hpp"
 #include "aeronet/string-trim.hpp"
 
 namespace aeronet::http {
@@ -104,5 +105,18 @@ class HeaderParametersIterator {
   std::string_view _firstElement;
   std::string_view _remaining;  // the text after the last ';' consumed
 };
+
+// Returns the first of the remaining 'parameters' called 'name', compared case-insensitively, that has a value (which
+// may be empty), and consumes the parameters up to it. If there is none, consumes them all and returns a parameter
+// without value (see HeaderParameter::hasValue()).
+constexpr HeaderParameter FindHeaderParameter(HeaderParametersIterator& parameters, std::string_view name) noexcept {
+  while (parameters.hasNext()) {
+    const HeaderParameter parameter = parameters.next();
+    if (parameter.hasValue() && CaseInsensitiveEqual(parameter.name, name)) {
+      return parameter;
+    }
+  }
+  return {};
+}
 
 }  // namespace aeronet::http

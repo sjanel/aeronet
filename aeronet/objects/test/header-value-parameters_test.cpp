@@ -146,4 +146,32 @@ TEST(HeaderParametersIterator, UnterminatedQuotedString) {
   ExpectParameter(parameters[0], "x", R"("a\)");
 }
 
+TEST(FindHeaderParameter, FirstOneWithAValue) {
+  const auto find = [](std::string_view headerValue, std::string_view name) {
+    HeaderParametersIterator parameters(headerValue);
+    return FindHeaderParameter(parameters, name);
+  };
+  static_assert(find("text/html; charset=utf-8", "charset").value == "utf-8");
+
+  ExpectParameter(find("t; a=1; Name=\"x;y\"; name=2", "name"), "Name", "x;y");
+  ExpectParameter(find("t; name=", "name"), "name", "");
+  // A parameter without '=' is skipped.
+  ExpectParameter(find("t; name; name=2", "name"), "name", "2");
+
+  for (const std::string_view headerValue :
+       {"", "name", "name=1", "t", "t;", "t; name", "t; names=1; x=name", "t; a=\";name=1\""}) {
+    EXPECT_FALSE(find(headerValue, "name").hasValue()) << headerValue;
+  }
+}
+
+// Each search starts after the parameter found by the previous one.
+TEST(FindHeaderParameter, ConsumesTheParametersUpToTheOneFound) {
+  HeaderParametersIterator parameters("t; q=1; a=2; q=0.5; b=3");
+  ExpectParameter(FindHeaderParameter(parameters, "q"), "q", "1");
+  ExpectParameter(FindHeaderParameter(parameters, "q"), "q", "0.5");
+  EXPECT_TRUE(parameters.hasNext());
+  EXPECT_FALSE(FindHeaderParameter(parameters, "q").hasValue());
+  EXPECT_FALSE(parameters.hasNext());
+}
+
 }  // namespace aeronet::http

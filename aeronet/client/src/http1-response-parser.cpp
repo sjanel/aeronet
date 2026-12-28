@@ -11,10 +11,10 @@
 #include <system_error>
 
 #include "aeronet/chunk-size-line.hpp"
+#include "aeronet/connection-options.hpp"
 #include "aeronet/http-client-error.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-header-is-valid.hpp"
-#include "aeronet/http-header-value-reverse-tokens-iterator.hpp"
 #include "aeronet/http-message-common.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-status-code.hpp"
@@ -25,7 +25,6 @@
 #include "aeronet/lower-header-name.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/search-crlf.hpp"
-#include "aeronet/string-equal-ignore-case.hpp"
 #include "aeronet/string-trim.hpp"
 #include "aeronet/tolower-str.hpp"
 #include "aeronet/transfer-coding.hpp"
@@ -40,22 +39,6 @@ namespace {
 // Largest room made in a response for the bytes received after its status line. A small response received whole then
 // takes a single allocation; a large body, which has its own buffer most of the time, does not count for more.
 constexpr std::size_t kMaxReceivedRoom = 1024;
-
-// Scan a (possibly comma-separated) Connection token list, flagging the close / keep-alive directives.
-// Connection is defined as a list of options (e.g. "close, foo" / "keep-alive, Upgrade"), so each token
-// must be matched individually rather than comparing the whole value. Flags are only ever set, never
-// cleared, so directives accumulate across repeated Connection header lines (and the tokens can be visited in any
-// order). The value must be trimmed on its extremities.
-void ScanConnectionTokens(std::string_view trimmedValue, bool& closeSeen, bool& keepAliveSeen) {
-  for (http::HeaderValueReverseTokensIterator it(trimmedValue); it.hasNext();) {
-    const std::string_view token = it.next();
-    if (CaseInsensitiveEqual(token, http::close)) {
-      closeSeen = true;
-    } else if (CaseInsensitiveEqual(token, http::keepalive)) {
-      keepAliveSeen = true;
-    }
-  }
-}
 
 }  // namespace
 
@@ -151,13 +134,7 @@ Http1ResponseParser::Status Http1ResponseParser::parse(std::span<char> buffer, b
 }
 
 Http1ResponseParser::Status Http1ResponseParser::decideFraming() {
-  // Connection persistence: HTTP/1.1 defaults to keep-alive, HTTP/1.0 defaults to close.
-  bool keepAlive = _http11;
-  if (_headerFlags.connectionCloseSeen) {
-    keepAlive = false;
-  } else if (_headerFlags.connectionKeepAliveSeen) {
-    keepAlive = true;
-  }
+  bool keepAlive = _headerFlags.connection.persists(_http11);
 
   // The cursor sits on the first body byte (just past the blank line ending the header block).
   _bodyStart = _pos;
@@ -533,7 +510,7 @@ Http1ResponseParser::Status Http1ResponseParser::parseResponse(std::span<char> b
       _headerFlags.chunked = http::LastTransferCodingIsChunked(value);
     } else {
       if (name == http::Connection) {
-        ScanConnectionTokens(value, _headerFlags.connectionCloseSeen, _headerFlags.connectionKeepAliveSeen);
+        http::ScanConnectionTokens(value, _headerFlags.connection);
       } else if (name == http::ContentEncoding) {
         // Content codings are case-insensitive (RFC 9110 §8.4.1): lower-case them in place before storing.
         tolower(lineFirst + (value.data() - line.data()), value.size());

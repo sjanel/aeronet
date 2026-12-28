@@ -24,13 +24,8 @@ using EncodingInt = std::underlying_type_t<Encoding>;
 // The weight of an element of Accept-Encoding, from its remaining parameters: its 'q' parameter, 1 by default, or
 // http::kInvalidQualityValue.
 http::QualityValue ParseQ(http::HeaderParametersIterator& parameters) noexcept {
-  while (parameters.hasNext()) {
-    const http::HeaderParameter parameter = parameters.next();
-    if (parameter.hasValue() && CaseInsensitiveEqual(parameter.name, "q")) {
-      return http::TryParseQualityValue(parameter.value);
-    }
-  }
-  return http::kQualityValueMax;
+  const http::HeaderParameter weight = http::FindHeaderParameter(parameters, "q");
+  return weight.hasValue() ? http::TryParseQualityValue(weight.value) : http::kQualityValueMax;
 }
 
 // Compile-time construction of supported encodings array from reflected keys, in enumeration order (the default server

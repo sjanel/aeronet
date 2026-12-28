@@ -31,6 +31,17 @@ TEST(Cctype, IsLowerBasic) {
   EXPECT_FALSE(islower('-'));
 }
 
+TEST(Cctype, IsAlphaBasic) {
+  static_assert(isalpha('a') && !isalpha('0'));
+  for (const char ch : {'a', 'm', 'z', 'A', 'M', 'Z'}) {
+    EXPECT_TRUE(isalpha(ch)) << ch;
+  }
+  // The characters around the letters, and those that differ from a letter by the high bit.
+  for (const char ch : {'@', '[', '`', '{', '0', '9', '_', ' ', '\0', '\xC1', '\xE1'}) {
+    EXPECT_FALSE(isalpha(ch)) << static_cast<int>(ch);
+  }
+}
+
 TEST(Cctype, IsAlnumBasic) {
   for (const char ch : {'0', '9', 'a', 'z', 'A', 'Z'}) {
     EXPECT_TRUE(isalnum(ch)) << ch;

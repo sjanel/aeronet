@@ -118,6 +118,13 @@ AeronetAddUnitTest(
 )
 
 AeronetAddUnitTest(
+    connection-options_test
+    test/connection-options_test.cpp
+    LIBRARIES
+    aeronet_objects
+)
+
+AeronetAddUnitTest(
     connect-target_test
     test/connect-target_test.cpp
     LIBRARIES

@@ -90,13 +90,7 @@ std::string_view ExtractBoundary(std::string_view contentType) {
   if (!CaseInsensitiveEqual(parameters.firstElement(), kMultipartMediaType)) {
     return {};
   }
-  while (parameters.hasNext()) {
-    const http::HeaderParameter parameter = parameters.next();
-    if (parameter.hasValue() && CaseInsensitiveEqual(parameter.name, "boundary")) {
-      return parameter.value;
-    }
-  }
-  return {};
+  return http::FindHeaderParameter(parameters, "boundary").value;
 }
 
 std::string_view AppendHeader(std::string_view line, const MultipartFormDataOptions& options, std::size_t headerCount,
