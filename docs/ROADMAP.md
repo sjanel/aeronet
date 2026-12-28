@@ -159,7 +159,6 @@ Goals: reduce duplicated code, split oversized multi-responsibility functions, a
 - **`client`**: centralize the OpenSSL `#ifdef` guard in `HttpClient::ensureTlsReady()`; extract `ConfigureAlpn()` and `ConfigureTrustStore()` in `http-client-tls-context.cpp`; outline the idle-drain loop in `Http2ClientEngine::prepareForReuse()`.
 - **`websocket` / `html`**: extract `#ifdef AERONET_ENABLE_ZLIB` from `WebSocketHandler::sendData()` into `trySendCompressed()`; extract `ParseOrThrow()` in `html-parent-node.cpp`.
 - **`objects` / `jwt`**: expose `BufferCache::AllocCallback` / `FreeCallback` to remove 4 codec allocator trampolines; extract `IsFatalSocketPathError()` in `dogstatsd.cpp`; split `JwtKey::FromJwkDoc()` per `kty` with a `constexpr` EC curve table.
-- **`tech` / `sys`**: forward `JoinStringView` to `JoinStringViewWithSep` (`static-string-view-helpers.hpp`); forward `CreateFileBaseFd(std::string_view)` to the `const char*` overload (`file.cpp`); extract `HostResolver::tryStartThreadLocked()` (`host-resolver.cpp`).
 
 ## Tests and CI
 

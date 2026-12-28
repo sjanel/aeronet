@@ -68,6 +68,9 @@ class HostResolver {
  private:
   struct Shared;
 
+  /// Start one more resolver thread, the mutex being locked. Returns false (the error is logged) if it cannot start.
+  [[nodiscard]] bool tryStartThreadLocked();
+
   static void ResolveLoop(const std::shared_ptr<Shared>& shared);
 
   std::shared_ptr<Shared> _shared;
