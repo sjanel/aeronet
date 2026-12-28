@@ -226,7 +226,6 @@ TEST(Http1PipelineTest, BodyReadTimeoutIsRecordedWithItsRequest) {
   test::ConnectionLoopback loop(
       HttpServerConfig{}.withBodyReadTimeout(std::chrono::seconds{1}).withKeepAliveTimeout(std::chrono::hours{2}),
       EchoBodyRouter());
-  loop.ctx.connections.now = std::chrono::steady_clock::now();
   std::string recorded;
   RecordMetrics(loop, recorded);
   loop.feed(
