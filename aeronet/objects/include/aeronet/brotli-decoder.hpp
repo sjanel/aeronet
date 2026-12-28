@@ -15,6 +15,7 @@ class BrotliDecoderContext {
 
   BrotliDecoderContext(const BrotliDecoderContext&) = delete;
   BrotliDecoderContext& operator=(const BrotliDecoderContext&) = delete;
+  // A move only hands over the cached memory: call init() before decoding with the target.
   BrotliDecoderContext(BrotliDecoderContext&& rhs) noexcept;
   BrotliDecoderContext& operator=(BrotliDecoderContext&& rhs) noexcept;
 

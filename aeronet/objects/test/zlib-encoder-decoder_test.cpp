@@ -432,6 +432,21 @@ TEST_P(ZlibEncoderDecoderTest, MoveConstructor) {
   ctx2 = std::move(self);
 }
 
+TEST_P(ZlibEncoderDecoderTest, MovedCodecsOutliveTheirSource) {
+  const auto variant = GetParam();
+  const std::string payload = test::MakePatternedPayload(64UL * 1024);
+  RawChars compressed;
+  test::UseMovedCodecs([] { return ZlibEncoder(CompressionConfig{}.zlib.level); },
+                       [&](ZlibEncoder& encoder) { EncodeFull(encoder, variant, payload, compressed); });
+  test::UseMovedCodecs(
+      [variant] { return ZlibDecoder(variant); },
+      [&](ZlibDecoder& decoder) {
+        RawChars decompressed;
+        ASSERT_TRUE(decoder.decompressFull(compressed, kMaxPlainBytes, kDecoderChunkSize, decompressed));
+        EXPECT_EQ(std::string_view(decompressed), payload);
+      });
+}
+
 TEST_P(ZlibEncoderDecoderTest, InflateErrorOnInvalidData) {
   const auto variant = GetParam();
   RawChars invalidData("NotAValidZlibStream");

@@ -27,6 +27,10 @@ class BufferCache {
   // The buffer may be cached for reuse if it matches the currently tracked allocation, otherwise it will be freed.
   void deallocate(void* ptr) noexcept;
 
+  // allocate() and deallocate() as the allocation functions of a codec library, with this cache as opaque pointer.
+  static void* Alloc(void* opaque, std::size_t size) noexcept;
+  static void Free(void* opaque, void* address) noexcept;
+
  private:
   struct BufSize {
     void* pBuf{};

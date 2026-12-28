@@ -17,18 +17,6 @@
 
 namespace aeronet {
 
-namespace {
-
-void* ZstdDecoderAlloc(void* opaque, std::size_t size) {
-  return static_cast<internal::BufferCache*>(opaque)->allocate(size);
-}
-
-void ZstdDecoderFree(void* opaque, void* address) noexcept {
-  static_cast<internal::BufferCache*>(opaque)->deallocate(address);
-}
-
-}  // namespace
-
 ZstdDecoderContext::ZstdDecoderContext(ZstdDecoderContext&& rhs) noexcept : _cache(std::move(rhs._cache)) {
   // Don't transfer rhs state - it holds a stale opaque pointer to rhs._cache.
   // _pState stays nullptr; init() will create a fresh context with &_cache.
@@ -52,7 +40,8 @@ ZstdDecoderContext::~ZstdDecoderContext() { ZSTD_freeDStream(reinterpret_cast<ZS
 void ZstdDecoderContext::init() {
   _frameComplete = false;
   if (_pState == nullptr) {
-    _pState = ZSTD_createDCtx_advanced(ZSTD_customMem{ZstdDecoderAlloc, ZstdDecoderFree, &_cache});
+    _pState =
+        ZSTD_createDCtx_advanced(ZSTD_customMem{&internal::BufferCache::Alloc, &internal::BufferCache::Free, &_cache});
     if (_pState == nullptr) [[unlikely]] {
       throw std::bad_alloc();
     }

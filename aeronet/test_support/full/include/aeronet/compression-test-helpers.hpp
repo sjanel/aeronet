@@ -3,8 +3,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "aeronet/encoder-result.hpp"
 #include "aeronet/encoding.hpp"
@@ -86,6 +88,24 @@ FedStream FeedNonFinal(DecoderContext& ctx, std::string_view stream, std::size_t
     }
   }
   return res;
+}
+
+// Calls useCodec() on encoders or decoders moved (constructed, then assigned) from used ones, destroyed before the
+// call: under ASAN, a target still referring to its source fails.
+template <class MakeCodec, class UseCodec>
+void UseMovedCodecs(const MakeCodec& makeCodec, const UseCodec& useCodec) {
+  using Codec = decltype(makeCodec());
+  auto source = std::make_unique<Codec>(makeCodec());
+  useCodec(*source);
+  Codec target(std::move(*source));
+  source.reset();
+  useCodec(target);
+
+  source = std::make_unique<Codec>(makeCodec());
+  useCodec(*source);
+  target = std::move(*source);
+  source.reset();
+  useCodec(target);
 }
 
 inline auto SupportedEncodings() {

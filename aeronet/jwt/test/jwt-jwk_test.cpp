@@ -147,6 +147,29 @@ TEST(Jwk, OkpEd25519FromJwk) {
   EXPECT_TRUE(Jwt::tryDecode(token, JwtKey::FromJwk(ed.jwk), NoTemporal(), err).valid()) << ToString(err);
 }
 
+TEST(Jwk, KidOfEveryKeyType) {
+  for (const test::TestKey& testKey : {test::GenerateRsa(), test::GenerateEc("P-256"), test::GenerateEc("P-384"),
+                                       test::GenerateEc("P-521"), test::GenerateEd25519()}) {
+    const JwtKey key = JwtKey::FromJwk(testKey.jwk);
+    EXPECT_TRUE(key.valid()) << testKey.jwk;
+    EXPECT_EQ(key.keyId(), "test-kid") << testKey.jwk;
+  }
+}
+
+TEST(Jwk, InvalidKeyHasNoKid) {
+  for (std::string_view jwk : {
+           R"({"kty":"oct","kid":"k1","k":"@@@"})",
+           R"({"kty":"RSA","kid":"k1","n":"@@@","e":"AQAB"})",
+           R"({"kty":"EC","kid":"k1","crv":"P-999","x":"AA","y":"AA"})",
+           R"({"kty":"OKP","kid":"k1","crv":"Ed25519","x":"AA"})",
+           R"({"kty":"FOO","kid":"k1"})",
+       }) {
+    const JwtKey key = JwtKey::FromJwk(jwk);
+    EXPECT_FALSE(key.valid()) << jwk;
+    EXPECT_TRUE(key.keyId().empty()) << jwk;
+  }
+}
+
 TEST(Jwk, FactoryErrorsReturnInvalid) {
   EXPECT_FALSE(JwtKey::FromJwk("not json").valid());
   EXPECT_FALSE(JwtKey::FromJwk(R"({"kty":"FOO"})").valid());
@@ -158,7 +181,9 @@ TEST(Jwk, FactoryErrorsReturnInvalid) {
   EXPECT_FALSE(JwtKey::FromJwk(R"({"kty":"oct","k":"@@@"})").valid());
   // Invalid base64url inside the RSA / EC coordinate fields.
   EXPECT_FALSE(JwtKey::FromJwk(R"({"kty":"RSA","n":"@@@","e":"AQAB"})").valid());
+  EXPECT_FALSE(JwtKey::FromJwk(R"({"kty":"RSA","n":"AQAB","e":"@@@"})").valid());
   EXPECT_FALSE(JwtKey::FromJwk(R"({"kty":"EC","crv":"P-256","x":"@@@","y":"AA"})").valid());
+  EXPECT_FALSE(JwtKey::FromJwk(R"({"kty":"OKP","crv":"Ed25519","x":"@@@"})").valid());
   // Correct coordinate lengths, but (0,0) is not a point on P-256 → key build fails.
   const std::string zero32(43, 'A');  // 43 base64url 'A's decode to 32 zero bytes
   // A x coordinate of the right length, but not y.

@@ -52,6 +52,28 @@ constexpr std::string_view FormatInteger(std::integral auto value, char* buffer)
   return {buffer, ptr};
 }
 
+// Whether a failed connect() denotes a wrong socket path, and not an agent that may come later (ENOENT...).
+constexpr bool IsFatalSocketPathError(int err) {
+  switch (err) {
+    case ENOTDIR:
+      [[fallthrough]];
+    case EISDIR:
+      [[fallthrough]];
+    case ELOOP:
+      [[fallthrough]];
+    case EINVAL:
+      [[fallthrough]];
+    case ENOTSOCK:
+      [[fallthrough]];
+    case EACCES:
+      [[fallthrough]];
+    case EPERM:
+      return true;
+    default:
+      return false;
+  }
+}
+
 }  // namespace
 
 DogStatsD::DogStatsD(std::string_view socketPath, std::string_view ns) {
@@ -85,18 +107,12 @@ DogStatsD::DogStatsD(std::string_view socketPath, std::string_view ns) {
 
   _buf.setEnd(pData);
 
-  // Perform a single connect attempt to validate the socket path format.
-  // Some errors indicate a structural/problematic path (treat as fatal),
-  // while others (ENOENT) mean the agent isn't present yet and should be
-  // retried later.
+  // Perform a single connect attempt to validate the socket path.
   if (const int serr = connect(); serr != 0) {
-    // Treat these as configuration / syntax / structural errors and throw.
-    if (serr == ENOTDIR || serr == EISDIR || serr == ELOOP || serr == EINVAL || serr == ENOTSOCK || serr == EACCES ||
-        serr == EPERM) {
+    if (IsFatalSocketPathError(serr)) {
       throw std::invalid_argument("DogStatsD: invalid or unusable socket path");
     }
-    // Otherwise treat as transient (e.g., ENOENT) and fall back to retry logic.
-    // mark as disconnected, but with immediate retry at first message.
+    // Transient: disconnected, but with immediate retry at first message.
     _retryConnectionCounter = kReconnectionThreshold;
   }
 }

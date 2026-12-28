@@ -16,10 +16,11 @@
 #include <openssl/rsa.h>
 #include <openssl/types.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
-#include <cstring>
 #include <glaze/json/read.hpp>
+#include <iterator>
 #include <memory>
 #include <span>
 #include <string_view>
@@ -118,7 +119,7 @@ using EcdsaSigPtr = std::unique_ptr<ECDSA_SIG, EcdsaSigDeleter>;
 
 // Fixed P-curve coordinate length (bytes) for the ECDSA "raw" R||S JWS encoding (RFC 7518 §3.4).
 // Only ever called for an EC key signing/verifying with an ES* algorithm.
-[[nodiscard]] std::size_t EcCoordLen(JwtAlgorithm alg) noexcept {
+[[nodiscard]] constexpr std::size_t EcCoordLen(JwtAlgorithm alg) noexcept {
   switch (alg) {
     case JwtAlgorithm::ES256:
       return 32;
@@ -129,6 +130,19 @@ using EcdsaSigPtr = std::unique_ptr<ECDSA_SIG, EcdsaSigDeleter>;
       return 66;  // P-521 → ceil(521/8)
   }
 }
+
+struct EcCurve {
+  std::string_view crv;  // name in a JWK (RFC 7518 §6.2.1.1), also known by OpenSSL
+  int nid;
+  JwtAlgorithm alg;
+  JwtKey::KeyFamily family;
+};
+
+constexpr EcCurve kEcCurves[] = {
+    {"P-256", NID_X9_62_prime256v1, JwtAlgorithm::ES256, JwtKey::KeyFamily::EcP256},
+    {"P-384", NID_secp384r1, JwtAlgorithm::ES384, JwtKey::KeyFamily::EcP384},
+    {"P-521", NID_secp521r1, JwtAlgorithm::ES512, JwtKey::KeyFamily::EcP521},
+};
 
 // A value of a JWK without its '=' padding, tolerated there (a token segment has none: B64UrlDecode() rejects it).
 [[nodiscard]] std::string_view WithoutPadding(std::string_view in) {
@@ -211,13 +225,10 @@ struct DecodeUrlsResult {
   return BuildPublicKeyFromParams("RSA", bld.get());
 }
 
-struct GroupName {
-  char data[5];
-};
-
-// Build an EC public key from a curve name and base64url-decoded affine coordinates.
-[[nodiscard]] EVP_PKEY* EcPublicFromXY(GroupName groupName, std::size_t coordLen, std::span<const char> xCoord,
+// Build an EC public key from its curve and base64url-decoded affine coordinates.
+[[nodiscard]] EVP_PKEY* EcPublicFromXY(const EcCurve& curve, std::span<const char> xCoord,
                                        std::span<const char> yCoord) {
+  const std::size_t coordLen = EcCoordLen(curve.alg);
   if (xCoord.size() != coordLen) {
     return {};
   }
@@ -237,8 +248,8 @@ struct GroupName {
   if (!bld) {
     return {};
   }
-  if (::OSSL_PARAM_BLD_push_utf8_string(bld.get(), OSSL_PKEY_PARAM_GROUP_NAME, groupName.data,
-                                        sizeof(groupName.data)) != 1) {
+  if (::OSSL_PARAM_BLD_push_utf8_string(bld.get(), OSSL_PKEY_PARAM_GROUP_NAME, curve.crv.data(), curve.crv.size()) !=
+      1) {
     return {};
   }
   if (::OSSL_PARAM_BLD_push_octet_string(bld.get(), OSSL_PKEY_PARAM_PUB_KEY, point.data(), point.size()) != 1) {
@@ -313,23 +324,16 @@ namespace {
       // The curve of the key: only those of ES256, ES384 and ES512. A curve of explicit parameters has no name.
       char groupName[32];
       std::size_t groupNameLen = 0;
-      const int curve = ::EVP_PKEY_get_utf8_string_param(pkey, OSSL_PKEY_PARAM_GROUP_NAME, groupName, sizeof(groupName),
-                                                         &groupNameLen) == 1
-                            ? ::OBJ_sn2nid(groupName)
-                            : NID_undef;
-      switch (curve) {
-        case NID_X9_62_prime256v1:
-          out = JwtKey::KeyFamily::EcP256;
-          return true;
-        case NID_secp384r1:
-          out = JwtKey::KeyFamily::EcP384;
-          return true;
-        case NID_secp521r1:
-          out = JwtKey::KeyFamily::EcP521;
-          return true;
-        default:
-          return false;
+      const int nid = ::EVP_PKEY_get_utf8_string_param(pkey, OSSL_PKEY_PARAM_GROUP_NAME, groupName, sizeof(groupName),
+                                                       &groupNameLen) == 1
+                          ? ::OBJ_sn2nid(groupName)
+                          : NID_undef;
+      const auto* pCurve = std::ranges::find(kEcCurves, nid, &EcCurve::nid);
+      if (pCurve == std::ranges::end(kEcCurves)) {
+        return false;
       }
+      out = pCurve->family;
+      return true;
     }
     case EVP_PKEY_ED25519:
       out = JwtKey::KeyFamily::Ed25519;
@@ -361,6 +365,66 @@ class OpenSslErrorQueueCleaner {
     }
   }
 };
+
+// Loaders of a JWK, one per "kty". They return the family of the key, or Empty after logging why it is invalid.
+
+[[nodiscard]] JwtKey::KeyFamily LoadOctJwk(const jwt_detail::JwkDocView& doc, RawChars& secret) {
+  if (!DecodeB64Url(doc.k, secret) || secret.empty()) {
+    log::warn("JWT: invalid or empty oct JWK key");
+    return JwtKey::KeyFamily::Empty;
+  }
+  return JwtKey::KeyFamily::Hmac;
+}
+
+[[nodiscard]] JwtKey::KeyFamily LoadRsaJwk(const jwt_detail::JwkDocView& doc, void*& pKey) {
+  RawChars buf;  // modulus and exponent will be decoded into this single buffer
+  const auto decodeResult = DecodeB64Urls(doc.n, doc.e, buf);
+  if (!decodeResult.valid) {
+    log::warn("JWT: invalid base64url in RSA JWK");
+    return JwtKey::KeyFamily::Empty;
+  }
+  pKey = RsaPublicFromNE(decodeResult.decoded1, decodeResult.decoded2);
+  if (pKey == nullptr) {
+    log::warn("JWT: failed to build RSA public key from JWK");
+    return JwtKey::KeyFamily::Empty;
+  }
+  return JwtKey::KeyFamily::Rsa;
+}
+
+[[nodiscard]] JwtKey::KeyFamily LoadEcJwk(const jwt_detail::JwkDocView& doc, void*& pKey) {
+  const auto* pCurve = std::ranges::find(kEcCurves, doc.crv, &EcCurve::crv);
+  if (pCurve == std::ranges::end(kEcCurves)) {
+    log::warn("JWT: unsupported EC curve in JWK");
+    return JwtKey::KeyFamily::Empty;
+  }
+  RawChars buf;  // x and y coordinates will be decoded into this single buffer
+  const auto decodeResult = DecodeB64Urls(doc.x, doc.y, buf);
+  if (!decodeResult.valid) {
+    log::warn("JWT: invalid base64url in EC JWK");
+    return JwtKey::KeyFamily::Empty;
+  }
+  pKey = EcPublicFromXY(*pCurve, decodeResult.decoded1, decodeResult.decoded2);
+  if (pKey == nullptr) {
+    log::warn("JWT: failed to build EC public key from JWK");
+    return JwtKey::KeyFamily::Empty;
+  }
+  return pCurve->family;
+}
+
+[[nodiscard]] JwtKey::KeyFamily LoadOkpJwk(const jwt_detail::JwkDocView& doc, void*& pKey) {
+  RawChars pub;
+  if (doc.crv != "Ed25519" || !DecodeB64Url(doc.x, pub)) {
+    log::warn("JWT: unsupported or invalid OKP JWK (only Ed25519)");
+    return JwtKey::KeyFamily::Empty;
+  }
+  pKey = ::EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, nullptr, reinterpret_cast<const unsigned char*>(pub.data()),
+                                       pub.size());
+  if (pKey == nullptr) {
+    log::warn("JWT: failed to build Ed25519 public key from JWK");
+    return JwtKey::KeyFamily::Empty;
+  }
+  return JwtKey::KeyFamily::Ed25519;
+}
 
 // To the capacity: the decoding of an invalid JWK leaves a part of the secret beyond the size.
 void ScrubSecret(RawChars& secret) noexcept { SecureZero(secret.data(), secret.capacity()); }
@@ -437,75 +501,19 @@ JwtKey JwtKey::FromJwkDoc(const jwt_detail::JwkDocView& doc) {
   const OpenSslErrorQueueCleaner errorQueueCleaner;
   JwtKey ret;
   if (doc.kty == "oct") {
-    if (!DecodeB64Url(doc.k, ret.secret) || ret.secret.empty()) {
-      log::warn("JWT: invalid or empty oct JWK key");
-      return ret;
-    }
-    ret.family = KeyFamily::Hmac;
+    ret.family = LoadOctJwk(doc, ret.secret);
   } else if (doc.kty == "RSA") {
-    RawChars buf;  // modulus and exponent will be decoded into this single buffer
-    const auto decodeResult = DecodeB64Urls(doc.n, doc.e, buf);
-    if (!decodeResult.valid) {
-      log::warn("JWT: invalid base64url in RSA JWK");
-      return ret;
-    }
-    ret.pKey = RsaPublicFromNE(decodeResult.decoded1, decodeResult.decoded2);
-    if (ret.pKey == nullptr) {
-      log::warn("JWT: failed to build RSA public key from JWK");
-      return ret;
-    }
-    ret.family = KeyFamily::Rsa;
+    ret.family = LoadRsaJwk(doc, ret.pKey);
   } else if (doc.kty == "EC") {
-    RawChars buf;  // x and y coordinates will be decoded into this single buffer
-    const auto decodeResult = DecodeB64Urls(doc.x, doc.y, buf);
-    if (!decodeResult.valid) {
-      log::warn("JWT: invalid base64url in EC JWK");
-      return ret;
-    }
-    std::size_t coord;
-    GroupName groupName;
-    KeyFamily family;
-    if (doc.crv == "P-256") {
-      std::memcpy(groupName.data, "P-256", sizeof(groupName.data));
-      coord = 32;
-      family = KeyFamily::EcP256;
-    } else if (doc.crv == "P-384") {
-      std::memcpy(groupName.data, "P-384", sizeof(groupName.data));
-      coord = 48;
-      family = KeyFamily::EcP384;
-    } else if (doc.crv == "P-521") {
-      std::memcpy(groupName.data, "P-521", sizeof(groupName.data));
-      coord = 66;
-      family = KeyFamily::EcP521;
-    } else {
-      log::warn("JWT: unsupported EC curve in JWK");
-      return ret;
-    }
-    ret.pKey = EcPublicFromXY(groupName, coord, decodeResult.decoded1, decodeResult.decoded2);
-    if (ret.pKey == nullptr) {
-      log::warn("JWT: failed to build EC public key from JWK");
-      return ret;
-    }
-    ret.family = family;
+    ret.family = LoadEcJwk(doc, ret.pKey);
   } else if (doc.kty == "OKP") {
-    RawChars pub;
-    if (doc.crv != "Ed25519" || !DecodeB64Url(doc.x, pub)) {
-      log::warn("JWT: unsupported or invalid OKP JWK (only Ed25519)");
-      return ret;
-    }
-    EVP_PKEY* pKey = ::EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, nullptr,
-                                                   reinterpret_cast<const unsigned char*>(pub.data()), pub.size());
-    if (pKey == nullptr) {
-      log::warn("JWT: failed to build Ed25519 public key from JWK");
-      return ret;
-    }
-    ret.pKey = static_cast<void*>(pKey);
-    ret.family = KeyFamily::Ed25519;
+    ret.family = LoadOkpJwk(doc, ret.pKey);
   } else {
     log::warn("JWT: unsupported JWK key type");
-    return ret;
   }
-  ret.kid.assign(doc.kid);
+  if (ret.valid()) {
+    ret.kid.assign(doc.kid);
+  }
   return ret;
 }
 

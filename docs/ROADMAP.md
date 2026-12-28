@@ -158,7 +158,6 @@ Goals: reduce duplicated code, split oversized multi-responsibility functions, a
 - **`http`**: share `ValidateRemovableHeader`, `ValidateTrailerLine`, `FindRemovableTokenSpan`, and `Trailer:` formatting helpers across `http-message.cpp` and `http-response-writer.cpp`.
 - **`client`**: centralize the OpenSSL `#ifdef` guard in `HttpClient::ensureTlsReady()`; extract `ConfigureAlpn()` and `ConfigureTrustStore()` in `http-client-tls-context.cpp`; outline the idle-drain loop in `Http2ClientEngine::prepareForReuse()`.
 - **`websocket` / `html`**: extract `#ifdef AERONET_ENABLE_ZLIB` from `WebSocketHandler::sendData()` into `trySendCompressed()`; extract `ParseOrThrow()` in `html-parent-node.cpp`.
-- **`objects` / `jwt`**: expose `BufferCache::AllocCallback` / `FreeCallback` to remove 4 codec allocator trampolines; extract `IsFatalSocketPathError()` in `dogstatsd.cpp`; split `JwtKey::FromJwkDoc()` per `kty` with a `constexpr` EC curve table.
 
 ## Tests and CI
 
