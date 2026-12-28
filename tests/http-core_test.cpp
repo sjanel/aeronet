@@ -3831,6 +3831,31 @@ TEST(HttpStreaming, ConnectionsAfterClientLeftDuringFileTransferAreServed) {
   }
 }
 
+// The transfer of a file waits for its client without blocking the event loop, which serves its other connections.
+TEST(HttpStreaming, ClientNotReadingItsFileDoesNotBlockTheOthers) {
+  const std::string payload(16UL << 20U, 'n');  // much more than the socket buffers
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, payload);
+  const std::string path = tmp.filePath().string();
+  ts.router().setPath(http::Method::GET, "/unread-file",
+                      [path](const HttpRequestView& req) { return req.makeResponse().file(File(path)); });
+  ts.router().setPath(http::Method::GET, "/other",
+                      [](const HttpRequestView& req) { return req.makeResponse(http::StatusCodeOK, "served"); });
+
+  test::ClientConnection notReading(ts.port());
+  test::sendAll(notReading.fd(), test::SimpleGetRequest("/unread-file", http::keepalive));
+  // The transfer has started, and fills the socket.
+  ASSERT_FALSE(test::recvWithTimeout(notReading.fd(), 1000ms, 1).empty());
+  std::this_thread::sleep_for(50ms);
+
+  test::ClientConnection other(ts.port());
+  test::sendAll(other.fd(), test::SimpleGetRequest("/other", http::close));
+  const std::string resp = test::recvWithTimeout(other.fd(), 3000ms, 1);
+  // A blocked event loop is released before the end of the test, which it would block too.
+  notReading.close();
+  EXPECT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
+}
+
 TEST(HttpStreaming, WriteBodyAndTrailersShouldFailIfSendFileIsUsed) {
   constexpr std::string_view kPayload = "file body";
   test::ScopedTempDir tmpDir;

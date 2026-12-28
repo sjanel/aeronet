@@ -160,9 +160,9 @@ inline BaseFd DuplicateFileBaseFd(const BaseFd& src) {
   return BaseFd(fd);
 #elifdef AERONET_WINDOWS
   // A duplicated handle (_dup) would share the file object, hence the file position, with its source. Unlike POSIX
-  // pread() and sendfile(), readAt() and TransmitFile position the file before using it, so copies used concurrently
-  // (a cached File copied into the responses of several server threads, say) would race on that position: reopen the
-  // file instead, so that the copy has a file object of its own.
+  // pread(), readAt() positions the file before reading it, so copies used concurrently (a cached File copied into the
+  // responses of several server threads, say) would race on that position: reopen the file instead, so that the copy
+  // has a file object of its own.
   const HANDLE srcHandle = reinterpret_cast<HANDLE>(_get_osfhandle(static_cast<int>(src.fd())));
   const HANDLE handle =
       ::ReOpenFile(srcHandle, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);

@@ -1,6 +1,7 @@
 // Portable (Linux, macOS, Windows) checks that File copies, which duplicate the descriptor, can be sent with
-// sendfile (TransmitFile on Windows) over a real TCP connection, in any order and as many times as needed: a duplicated
-// descriptor shares its file position with the original one, but every transfer must start at its own offset.
+// Sendfile() over a real TCP connection, in any order and as many times as needed: a duplicated descriptor shares its
+// file position with the original one, but every transfer must start at its own offset. Also what the kernel takes from
+// a plain transport whose peer does not read.
 
 #include "aeronet/file.hpp"
 
@@ -11,6 +12,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <optional>
+#include <semaphore>
 #include <span>
 #include <string>
 #include <string_view>
@@ -21,6 +23,7 @@
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/connection.hpp"
 #include "aeronet/native-handle.hpp"
+#include "aeronet/socket-ops.hpp"
 #include "aeronet/socket.hpp"
 #include "aeronet/tcp-connector.hpp"
 #include "aeronet/temp-file.hpp"
@@ -102,19 +105,32 @@ std::string ReceiveExactly(NativeHandle fd, std::size_t size) {
   return ::testing::AssertionSuccess();
 }
 
+// A fresh TCP loopback connection, whose both ends are non-blocking.
+struct Loopback {
+  Loopback() {
+    Socket listener(Socket::Type::Stream);
+    uint16_t port = 0;
+    listener.bindAndListen(false, port);
+
+    char host[] = "127.0.0.1";
+    ConnectResult connectResult = ConnectTCP(std::span<char>(host, sizeof(host) - 1U), port, 0, 5000);
+    EXPECT_EQ(connectResult.status, ConnectResult::Status::Connected);
+    sockaddr_storage peerAddress{};
+    receiver = Connection(listener, peerAddress);
+    sender = std::move(connectResult.cnx);
+    EXPECT_TRUE(isConnected());
+  }
+
+  [[nodiscard]] bool isConnected() const { return sender && receiver; }
+
+  Connection sender;
+  Connection receiver;
+};
+
 // Sends the regions in order with sendfile over a fresh TCP loopback connection, and returns what the peer received.
 std::string TransferOverLoopback(std::initializer_list<FileRegion> regions) {
-  Socket listener(Socket::Type::Stream);
-  uint16_t port = 0;
-  listener.bindAndListen(false, port);
-
-  char host[] = "127.0.0.1";
-  ConnectResult connectResult = ConnectTCP(std::span<char>(host, sizeof(host) - 1U), port, 0, 5000);
-  EXPECT_EQ(connectResult.status, ConnectResult::Status::Connected);
-  sockaddr_storage peerAddress{};
-  Connection receiver(listener, peerAddress);
-  EXPECT_TRUE(connectResult.cnx && receiver);
-  if (!connectResult.cnx || !receiver) {
+  Loopback loopback;
+  if (!loopback.isConnected()) {
     return {};
   }
 
@@ -127,13 +143,13 @@ std::string TransferOverLoopback(std::initializer_list<FileRegion> regions) {
   std::optional<std::string> received;
   {
     std::jthread reader(
-        [&received, fd = receiver.fd(), totalSize] { received.emplace(ReceiveExactly(fd, totalSize)); });
-    PlainTransport sender(connectResult.cnx.fd());
+        [&received, fd = loopback.receiver.fd(), totalSize] { received.emplace(ReceiveExactly(fd, totalSize)); });
+    PlainTransport sender(loopback.sender.fd());
     for (const FileRegion& region : regions) {
       EXPECT_TRUE(SendRegion(sender, region));
     }
     // After a failed transfer, the reader gets EOF instead of waiting for the missing bytes until its timeout.
-    connectResult.cnx.close();
+    loopback.sender.close();
   }
   return std::move(received).value_or(std::string{});
 }
@@ -193,7 +209,7 @@ TEST_P(FileSendfileTest, CopyOutlivingOriginal) {
 }
 
 // Sending a file again must restart from the requested offset, not from where the previous transfer left the file
-// position (TransmitFile on Windows works from the file position).
+// position.
 TEST_P(FileSendfileTest, SameFileTwice) {
   const File original = openFile();
   ASSERT_TRUE(original);
@@ -282,6 +298,99 @@ TEST_P(FileSendfileTest, CopiesSentConcurrentlyBySeveralThreads) {
   }
   for (std::size_t transferPos = 0; transferPos < received.size(); ++transferPos) {
     EXPECT_TRUE(SameBytes(received[transferPos], _payload)) << "transfer " << transferPos;
+  }
+}
+
+// Much more than what the kernel takes from a socket with this send buffer while its peer does not read.
+constexpr std::size_t kUnreadSize = 16UL << 20U;
+constexpr int kSendBufferSize = 64 * 1024;
+
+// The event loop of a server would not serve its other connections while a transfer waits for its client. TransmitFile
+// does on Windows, even on a non-blocking socket.
+TEST(PlainTransportLoopback, SendFileDoesNotWaitForAPeerThatDoesNotRead) {
+  const std::string payload = MakePayload(kUnreadSize);
+  test::ScopedTempDir tmpDir("aeronet-file-sendfile");
+  test::ScopedTempFile tmp(tmpDir, payload);
+  const File file(tmp.filePath().string());
+  ASSERT_TRUE(file);
+  Loopback loopback;
+  ASSERT_TRUE(loopback.isConnected());
+  ASSERT_TRUE(SetSendBufferSize(loopback.sender.fd(), kSendBufferSize));
+  PlainTransport transport(loopback.sender.fd());
+
+  std::size_t offset = 0;
+  TransportResult res;
+  bool waited = false;
+  {
+    std::binary_semaphore socketFull{0};
+    // Ends a transfer waiting for its peer, which would block the test forever.
+    std::jthread watchdog([&loopback, &socketFull, &waited] {
+      if (!socketFull.try_acquire_for(kIoTimeout)) {
+        waited = true;
+        loopback.receiver.close();
+      }
+    });
+    do {
+      res = transport.sendFile(file, offset, payload.size() - offset);
+    } while (res.bytesProcessed != 0 && offset < payload.size());
+    socketFull.release();
+  }
+  ASSERT_FALSE(waited);
+  EXPECT_EQ(res.want, TransportHint::WriteReady);
+  EXPECT_LT(offset, payload.size() / 2);
+
+  // The rest is sent once the peer reads.
+  std::string received;
+  {
+    std::jthread reader([&received, fd = loopback.receiver.fd()] { received = ReceiveExactly(fd, kUnreadSize); });
+    EXPECT_TRUE(SendRegion(transport, {file, offset, payload.size() - offset}));
+  }
+  EXPECT_TRUE(SameBytes(received, payload));
+}
+
+// The send buffer (SO_SNDBUF) bounds what the kernel holds for a peer that does not read, whatever the size of the
+// write: Windows takes a whole write while the send buffer is not full.
+TEST(PlainTransportLoopback, WritesAreBoundedByTheSendBuffer) {
+  const std::string payload = MakePayload(kUnreadSize);
+  for (const bool gather : {false, true}) {
+    SCOPED_TRACE(gather ? "gather write" : "single buffer");
+    Loopback loopback;
+    ASSERT_TRUE(loopback.isConnected());
+    ASSERT_TRUE(SetSendBufferSize(loopback.sender.fd(), kSendBufferSize));
+    PlainTransport transport(loopback.sender.fd());
+    const auto writeFrom = [&transport, &payload, gather](std::size_t pos) {
+      const std::string_view rest = std::string_view(payload).substr(pos);
+      if (!gather) {
+        return transport.write(rest);
+      }
+      // A frame header, a small payload, then most of the bytes.
+      const std::string_view tail = rest.substr(std::min<std::size_t>(rest.size(), 9U + 100'000U));
+      const std::string_view fragments[]{rest.substr(0, 9), rest.substr(std::min<std::size_t>(rest.size(), 9), 100'000),
+                                         tail.substr(0, tail.size() / 2), tail.substr(tail.size() / 2)};
+      return transport.write(std::span<const std::string_view>(fragments));
+    };
+
+    TransportResult res = writeFrom(0);
+    EXPECT_EQ(res.want, TransportHint::WriteReady);
+    EXPECT_LT(res.bytesProcessed, payload.size() / 2);
+
+    // The rest is written once the peer reads, in order.
+    std::string received;
+    {
+      std::jthread reader([&received, fd = loopback.receiver.fd()] { received = ReceiveExactly(fd, kUnreadSize); });
+      const auto deadline = std::chrono::steady_clock::now() + kIoTimeout;
+      std::size_t nbWritten = res.bytesProcessed;
+      while (nbWritten < payload.size() && std::chrono::steady_clock::now() < deadline) {
+        res = writeFrom(nbWritten);
+        ASSERT_NE(res.want, TransportHint::Error);
+        nbWritten += res.bytesProcessed;
+        if (res.want == TransportHint::WriteReady) {
+          std::this_thread::sleep_for(kRetryPause);
+        }
+      }
+      EXPECT_EQ(nbWritten, payload.size());
+    }
+    EXPECT_TRUE(SameBytes(received, payload));
   }
 }
 
