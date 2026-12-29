@@ -927,6 +927,20 @@ TEST_F(HttpConnectDefaultConfig, WritableEventOfAClosedSocketDoesNotCompleteTheC
   EXPECT_EQ(test::recvWithTimeout(fd, 2000ms, reply.size()), reply);
 }
 
+// A CONNECT request sent with the connection changes its interests before its registration in the event loop.
+TEST_F(HttpConnectDefaultConfig, RequestSentWithTheConnection) {
+  test::LoopbackPeer target;
+  AllowConnectHost(ts, "127.0.0.1");
+  const test::ClientConnection cnx = test::SendWithConnection(
+      ts, "CONNECT 127.0.0.1:" + std::to_string(target.port()) + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+  const NativeHandle upstream = target.accept();
+  ASSERT_TRUE(RecvConnectResponseHead(cnx.fd(), 5000ms).starts_with("HTTP/1.1 200"));
+  test::sendAll(cnx.fd(), "to-target");
+  EXPECT_EQ(test::recvWithTimeout(upstream, 2000ms, 9), "to-target");
+  test::sendAll(upstream, "to-client");
+  EXPECT_EQ(test::recvWithTimeout(cnx.fd(), 2000ms, 9), "to-client");
+}
+
 // The connection of a pending tunnel is not watched for its input. A failure to change its interests closes it (once
 // its output is written, none here): its input would not be reported. Its connection to the target is closed with it.
 TEST_F(HttpConnectDefaultConfig, FailureToStopWatchingThePendingClientClosesIt) {
@@ -934,6 +948,7 @@ TEST_F(HttpConnectDefaultConfig, FailureToStopWatchingThePendingClientClosesIt) 
   test::QueueResetGuard epollCtlGuard(test::g_epoll_ctl_actions);
   test::StalledListener target;
   AllowConnectHost(ts, "127.0.0.1");
+  ts.waitForReceivedInput();  // the client is registered: its interests are changed by epoll_ctl(MOD)
   test::g_epoll_ctl_actions.push({-1, ENOMEM});
   ASSERT_NE(SendConnectToStalledTarget(fd, target), -1);
   EXPECT_EQ(test::recvUntilClosed(fd, 2s), "");

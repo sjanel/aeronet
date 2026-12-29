@@ -126,6 +126,30 @@ TEST(HttpLingeringClose, RequestsLeftInTheSocketBehindAClosingResponse) {
 
 #ifdef AERONET_LINUX
 
+// The response to a request sent with the connection fills the socket before the registration of the connection in the
+// event loop: the rest is written once the client reads, and the connection serves its next request.
+TEST(HttpBackpressure, ResponseBlockedBeforeTheRegistrationOfTheConnection) {
+  // No maintenance sweep retries the writes.
+  test::TestServer server(HttpServerConfig{}.withZerocopyMode(ZerocopyMode::Disabled).withKeepAliveTimeout(1h), {}, 1h);
+  const std::string big(16UL << 20U, 'b');
+  auto router = server.router();
+  router.setPath(http::Method::GET, "/big", [&big](const HttpRequestView& req) { return req.makeResponse(big); });
+  router.setPath(http::Method::GET, "/small", [](const HttpRequestView& req) { return req.makeResponse("ok"); });
+
+  const uint64_t nbDeferredWrites = server.server.stats().deferredWriteEvents;
+  const test::ClientConnection cnx = test::SendWithConnection(server, "GET /big HTTP/1.1\r\nHost: x\r\n\r\n");
+  std::string received;
+  while (!received.ends_with(big)) {
+    const std::string part = test::recvWithTimeout(cnx.fd(), 2s, 1);
+    ASSERT_FALSE(part.empty()) << "received " << received.size() << " bytes";
+    received += part;
+  }
+  EXPECT_GT(server.server.stats().deferredWriteEvents, nbDeferredWrites);
+
+  test::sendAll(cnx.fd(), "GET /small HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+  EXPECT_TRUE(test::recvUntilClosed(cnx.fd(), 5s).ends_with("ok"));
+}
+
 // A client that stops reading a large response must not block the server: the response waits in the connection output
 // buffer for the socket to become writable, while other connections keep being served.
 TEST(HttpBackpressure, StalledReaderDoesNotBlockOtherClients) {

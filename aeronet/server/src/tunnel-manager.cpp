@@ -496,7 +496,7 @@ CloseStatus TunnelManager::unlinkEndpoint(ConnectionIt cnxIt) {
     // Its input is not read meanwhile, and a level-triggered poller (Windows) would report it at each poll: watched
     // again once this output is written, for a lingering close.
     assert(state.waitingWritable);
-    if (!_ctx.eventLoop.mod(EventLoop::EventFd{cnxIt->fd(), EventOut | EventEt})) [[unlikely]] {
+    if (!_ctx.io.updateInterest(cnxIt->fd(), EventOut | EventEt)) [[unlikely]] {
       state.clearBuffers();
     }
   }

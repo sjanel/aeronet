@@ -594,6 +594,59 @@ TEST(HttpHeaderTimeout, Emits408WhenHeadersOfKeepAliveRequestNeverComplete) {
   EXPECT_TRUE(resp.contains(MakeHttp1HeaderLine(http::Connection, "close"))) << resp;
 }
 
+namespace {
+
+// Connects a client while the event loop is blocked, accepted right behind a handler running for twice 'timeout', then
+// sends its request within 'timeout' (a timeout of 'config' that starts at the accept) from the end of that handler.
+test::StallOutcome RequestAcceptedBehindSlowHandler(HttpServerConfig config, std::chrono::milliseconds timeout) {
+  test::TestServer server(std::move(config));
+  test::EventLoopBlocker blocker;
+  auto router = server.router();
+  router.setPath(http::Method::GET, "/block", blocker.handler());
+  router.setPath(http::Method::GET, "/slow", [timeout](const HttpRequestView&) {
+    std::this_thread::sleep_for(2 * timeout);
+    return HttpResponse("slow");
+  });
+  router.setPath(http::Method::GET, "/late", [](const HttpRequestView&) { return HttpResponse("late"); });
+
+  test::ClientConnection blocking(server.port());
+  test::sendAll(blocking.fd(), test::SimpleGetRequest("/block", "close"));
+  test::ClientConnection slow;
+  test::ClientConnection late;
+  std::chrono::steady_clock::time_point connectTp;
+  blocker.runWhileBlocked([&] {
+    slow = test::ClientConnection(server.port());
+    test::sendAll(slow.fd(), test::SimpleGetRequest("/slow", "close"));
+    late = test::ClientConnection(server.port());
+    connectTp = std::chrono::steady_clock::now();
+  });
+  if (!test::recvUntilClosed(slow.fd(), 10s).ends_with("slow")) {
+    return {false, false, "no response to the slow request"};
+  }
+  std::this_thread::sleep_for(timeout / 2);
+  test::sendAll(late.fd(), test::SimpleGetRequest("/late", "close"));
+  std::string resp = test::recvUntilClosed(late.fd(), 2s);
+  // Since the earliest accept.
+  const auto clientIdle = std::chrono::steady_clock::now() - (connectTp + 2 * timeout);
+  return {resp.ends_with("late"), clientIdle > timeout * 4 / 5, std::move(resp)};
+}
+
+}  // namespace
+
+// The timer of the first request starts at the accept of its connection, not before the handler that delayed it.
+TEST(HttpHeaderTimeout, StartsAtTheAcceptBehindASlowHandler) {
+  test::RunStallTolerant([](std::chrono::milliseconds timeout) {
+    return RequestAcceptedBehindSlowHandler(HttpServerConfig{}.withHeaderReadTimeout(timeout), timeout);
+  });
+}
+
+// So does its idle window.
+TEST(HttpKeepAlive, IdleWindowStartsAtTheAcceptBehindASlowHandler) {
+  test::RunStallTolerant([](std::chrono::milliseconds timeout) {
+    return RequestAcceptedBehindSlowHandler(HttpServerConfig{}.withKeepAliveTimeout(timeout), timeout);
+  });
+}
+
 // Enabling headerReadTimeout by a configuration update bounds the heads already being received: their timers started
 // with the timeout disabled.
 TEST(HttpHeaderTimeout, EnabledWhileHeadsAreReceived) {
@@ -717,6 +770,21 @@ TEST(HttpKeepAlive, MetricsReportReusedConnection) {
   EXPECT_EQ(serve({"/metrics-buffered", "/metrics-streamed"}), "011");
   EXPECT_EQ(serve({"/metrics-streamed"}), "01");
   ts.server.setMetricsCallback({});
+}
+
+// The request sent with a connection starts at the accept, later than the time of the event loop iteration serving it.
+TEST(HttpKeepAlive, MetricsOfTheRequestSentWithTheConnectionHaveNoNegativeDuration) {
+  test::TestServer server(HttpServerConfig{});
+  std::atomic<std::chrono::nanoseconds> duration{std::chrono::nanoseconds::min()};
+  server.server.setMetricsCallback([&duration](const RequestMetrics& metrics) {
+    if (metrics.path == "/sent") {
+      duration = metrics.duration;
+    }
+  });
+  server.router().setPath(http::Method::GET, "/sent", [](const HttpRequestView&) { return HttpResponse("sent"); });
+  const test::ClientConnection cnx = test::SendWithConnection(server, test::SimpleGetRequest("/sent", "close"));
+  EXPECT_TRUE(test::recvUntilClosed(cnx.fd()).ends_with("sent"));
+  EXPECT_GE(duration.load(), std::chrono::nanoseconds{0});
 }
 
 // Requests immediately followed by the client half-close are reported in a single readable event that also flags the
@@ -1307,6 +1375,22 @@ TEST(HttpLingeringClose, RequestsPipelinedBehindAClosingResponse) {
   const auto received = test::RecvUntilEnd(cnx.fd(), 10s);
   EXPECT_TRUE(received.data.contains("ECHO/first")) << received.data;
   EXPECT_FALSE(received.data.contains("ECHO/second")) << received.data;
+  EXPECT_EQ(received.end, test::ReceivedUntilEnd::End::Closed);
+
+  ASSERT_TRUE(ShutdownWrite(cnx.fd()));
+  EXPECT_TRUE(test::DrainEndsWithin(server.server, 3s));
+}
+
+// Same for requests sent with the connection, closing before its registration in the event loop: the end of its input
+// is reported all the same, long before lingeringCloseTimeout.
+TEST(HttpLingeringClose, ConnectionClosingRightAfterItsAccept) {
+  test::TestServer server(HttpServerConfig{}.withLingeringCloseTimeout(1h));
+  server.router().setDefault([](const HttpRequestView& req) { return HttpResponse(Format("ECHO{}", req.path())); });
+
+  const test::ClientConnection cnx = test::SendWithConnection(
+      server, test::SimpleGetRequest("/first", "close") + test::SimpleGetRequest("/second", "keep-alive"));
+  const auto received = test::RecvUntilEnd(cnx.fd(), 10s);
+  EXPECT_TRUE(received.data.ends_with("ECHO/first")) << received.data;
   EXPECT_EQ(received.end, test::ReceivedUntilEnd::End::Closed);
 
   ASSERT_TRUE(ShutdownWrite(cnx.fd()));

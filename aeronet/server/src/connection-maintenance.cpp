@@ -175,6 +175,16 @@ void ConnectionMaintenance::restartKeepAliveIdleWindow(NativeHandle fd, std::chr
   refreshKeepAliveDeadline(cnxIt);
 }
 
+void ConnectionMaintenance::restartKeepAliveIdleWindow(NativeHandle fd) {
+  ConnectionStorage& connections = _pCtx->connections;
+  if (const auto cnxIt = connections.iterator(fd); IsValid(connections, cnxIt)) {
+    const ConnectionState& state = connections.connectionState(cnxIt);
+    if (!state.parsingHeaders || state.requestsServed != 0) {
+      restartKeepAliveIdleWindow(fd, std::chrono::steady_clock::now());
+    }
+  }
+}
+
 bool ConnectionMaintenance::closeExpiredKeepAliveConnections() {
   ServerContext& ctx = *_pCtx;
   bool closedAny = false;

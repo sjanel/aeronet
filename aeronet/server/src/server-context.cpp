@@ -182,7 +182,8 @@ void ServerContext::emitRequestMetrics(const HttpRequestView& request, http::Sta
       // A request answered before its body is received only holds its Content-Length: none of it was read.
       IsSvSizeOnlyView(request._body) ? 0 : request._body.size(),
       0,
-      connections.now - request.reqStart(),
+      // The request sent with a connection starts at its accept, after the start of the event loop iteration.
+      std::max(connections.now - request.reqStart(), std::chrono::steady_clock::duration::zero()),
   };
 
   if (accessLog) {

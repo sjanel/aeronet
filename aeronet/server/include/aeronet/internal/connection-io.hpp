@@ -11,6 +11,7 @@
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/connection-state.hpp"
+#include "aeronet/event.hpp"
 #include "aeronet/http-message-data.hpp"
 #include "aeronet/internal/connection-storage.hpp"
 #include "aeronet/native-handle.hpp"
@@ -67,6 +68,17 @@ class ConnectionIo {
   // Return true on success, false on failure: the output of the connection is then dropped and it closes.
   bool enableWritableInterest(ConnectionIt cnxIt);
   bool disableWritableInterest(ConnectionIt cnxIt);
+
+  // Tells that a connection just accepted is served before its registration in the event loop: its interests are only
+  // recorded until registerAcceptedConnection(). A connection closed by its first request is never registered.
+  void deferRegistration(NativeHandle fd) noexcept { _unregisteredFd = fd; }
+
+  // Registers the connection just accepted with its current interests, unless it closed meanwhile: the events ready by
+  // then are reported. Closes it on failure.
+  void registerAcceptedConnection();
+
+  // Replaces the events watched for a connection. Returns false on failure (logged).
+  [[nodiscard]] bool updateInterest(NativeHandle fd, EventBmp events);
 
   // Registers the interests of the connection again once its read interest changed (none while the tunnel of its
   // HTTP/1.1 CONNECT request is pending, see ConnectionState::tunnelPending), its writable one kept. Returns false on
@@ -279,6 +291,8 @@ class ConnectionIo {
   ServerContext* _pCtx;
   // See batchOutputOf().
   ConnectionState* _pOutputBatch{nullptr};
+  // See deferRegistration().
+  NativeHandle _unregisteredFd{kInvalidHandle};
   // See deferInput() and deferOutput().
   vector<NativeHandle> _deferredFds;
   // Input buffer of the event loop, lent to the reads of the connections that have no pending input (see
