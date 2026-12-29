@@ -6,6 +6,7 @@
 //   * BM_Http2RequestMetrics        - the metrics of an HTTP/2 request (9 counters, 10 histograms): one datagram each
 //                                     (arg 0, as before batching), or counters summed, histograms buffered and a flush
 //                                     every kFlushPeriod requests (arg 1, as the maintenance tick does).
+//   * BM_DisabledTelemetry          - the calls made for a keep-alive HTTP/1.1 request, telemetry disabled (default).
 
 #include <benchmark/benchmark.h>
 #include <sys/socket.h>
@@ -192,6 +193,19 @@ void BM_Http2RequestMetrics(benchmark::State& state) {
   }
 }
 BENCHMARK(BM_Http2RequestMetrics)->ArgName("batched")->Arg(0)->Arg(1);
+
+void BM_DisabledTelemetry(benchmark::State& state) {
+  tracing::TelemetryContext telemetry;
+  for ([[maybe_unused]] auto iter : state) {
+    benchmark::DoNotOptimize(telemetry);
+    telemetry.counterAdd("aeronet.bytes.read", 64);
+    if (telemetry.createSpan("http.request")) {
+      state.SkipWithError("unexpected span");
+    }
+    telemetry.counterAdd("aeronet.events.processed", 1);
+  }
+}
+BENCHMARK(BM_DisabledTelemetry);
 
 }  // namespace
 }  // namespace aeronet

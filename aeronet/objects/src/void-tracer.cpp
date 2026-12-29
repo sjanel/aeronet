@@ -52,19 +52,13 @@ TelemetryContext::TelemetryContext(TelemetryContext&&) noexcept = default;
 TelemetryContext& TelemetryContext::operator=(TelemetryContext&&) noexcept = default;
 
 // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
-SpanPtr TelemetryContext::createSpan([[maybe_unused]] std::string_view name) const noexcept { return nullptr; }
+SpanPtr TelemetryContext::createSpanImpl([[maybe_unused]] std::string_view name) const noexcept { return nullptr; }
 
-void TelemetryContext::counterAdd(std::string_view name, uint64_t delta, MetricLabels labels) const noexcept {
-  if (_impl) {
-    _impl->pendingCounters.add(name, delta, labels);
-  }
+void TelemetryContext::counterAddImpl(std::string_view name, uint64_t delta, MetricLabels labels) const noexcept {
+  _impl->pendingCounters.add(name, delta, labels);
 }
 
-void TelemetryContext::flush() const noexcept {
-  if (_impl) {
-    _impl->flush();
-  }
-}
+void TelemetryContext::flushImpl() const noexcept { _impl->flush(); }
 
 void TelemetryContext::gauge(std::string_view name, int64_t value, MetricLabels labels) const noexcept {
   if (_impl) {

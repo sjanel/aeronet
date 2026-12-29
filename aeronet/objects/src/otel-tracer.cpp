@@ -365,24 +365,18 @@ TelemetryContext::~TelemetryContext() = default;
 TelemetryContext::TelemetryContext(TelemetryContext&&) noexcept = default;
 TelemetryContext& TelemetryContext::operator=(TelemetryContext&&) noexcept = default;
 
-SpanPtr TelemetryContext::createSpan(std::string_view name) const noexcept {
-  if (!_impl || !_impl->_spanRecorder || !_impl->_spanSampler.sample()) {
+SpanPtr TelemetryContext::createSpanImpl(std::string_view name) const noexcept {
+  if (!_impl->_spanRecorder || !_impl->_spanSampler.sample()) {
     return nullptr;
   }
   return _impl->_spanRecorder->createSpan(name);
 }
 
-void TelemetryContext::counterAdd(std::string_view name, uint64_t delta, MetricLabels labels) const noexcept {
-  if (_impl) {
-    _impl->_pendingCounters.add(name, delta, labels);
-  }
+void TelemetryContext::counterAddImpl(std::string_view name, uint64_t delta, MetricLabels labels) const noexcept {
+  _impl->_pendingCounters.add(name, delta, labels);
 }
 
-void TelemetryContext::flush() const noexcept {
-  if (_impl) {
-    _impl->flush();
-  }
-}
+void TelemetryContext::flushImpl() const noexcept { _impl->flush(); }
 
 void TelemetryContext::gauge(std::string_view name, int64_t value, MetricLabels labels) const noexcept {
   if (_impl) {

@@ -340,6 +340,20 @@ TEST(OpenTelemetryIntegration, DogStatsDMetricsEmission) {
   EXPECT_TRUE(payload.contains("aeronet.test.timing:15|ms"));
 }
 
+TEST(OpenTelemetryIntegration, NoSpanWithDogStatsDOnly) {
+  test::ScopedTempDir tmpDir("aeronet-dsd-dir-");
+  const auto socketPath = tmpDir.dirPath() / "aeronet-dsd.sock";
+  BaseFd serverFd = BindDogStatsDSocket(socketPath.c_str());
+  ASSERT_TRUE(serverFd);
+
+  TelemetryConfig cfg;
+  cfg.withDogStatsdSocketPath(socketPath.string()).enableDogStatsDMetrics(true);
+
+  tracing::TelemetryContext telemetry(cfg);
+  EXPECT_TRUE(telemetry.enabled());
+  EXPECT_EQ(telemetry.createSpan("ignored"), nullptr);
+}
+
 // The telemetry context keeps its own copy of the DogStatsD tags: its owner (HttpClient, SingleHttpServer) may be
 // moved, moving the configuration the context was built from.
 TEST(OpenTelemetryIntegration, DogStatsDTagsDoNotReferToTheConfig) {

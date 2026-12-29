@@ -83,14 +83,20 @@ class TelemetryContext {
   // Its spans are exported in batches of 512 (or every exportInterval, see flush()) by a thread of the context. While
   // that thread is busy, up to 2048 ended spans wait; the next ones are dropped (and counted in a warning).
   // Each span must be released (its SpanPtr destroyed or reset) before the context is destroyed or assigned.
-  [[nodiscard]] SpanPtr createSpan(std::string_view name) const noexcept;
+  [[nodiscard]] SpanPtr createSpan(std::string_view name) const noexcept {
+    return _impl ? createSpanImpl(name) : nullptr;
+  }
 
   // Whether tracing or metrics are enabled for this context.
   [[nodiscard]] bool enabled() const noexcept { return _impl != nullptr; }
 
   // Increment a counter by delta, with optional per-measurement labels. No-op if metrics disabled/failed.
   // The increments are summed in memory, per name and labels, until the next flush().
-  void counterAdd(std::string_view name, uint64_t delta = 1UL, MetricLabels labels = {}) const noexcept;
+  void counterAdd(std::string_view name, uint64_t delta = 1UL, MetricLabels labels = {}) const noexcept {
+    if (_impl) {
+      counterAddImpl(name, delta, labels);
+    }
+  }
 
   // Record a gauge value, with optional per-measurement labels. No-op if metrics disabled/failed.
   void gauge(std::string_view name, int64_t value, MetricLabels labels = {}) const noexcept;
@@ -105,13 +111,22 @@ class TelemetryContext {
   // to the exporter thread when exportInterval has passed since the last batch.
   // SingleHttpServer flushes its context at each maintenance tick, and HttpClient after each request: flush a context
   // of your own periodically. The destructor flushes too.
-  void flush() const noexcept;
+  void flush() const noexcept {
+    if (_impl) {
+      flushImpl();
+    }
+  }
 
   // Access underlying DogStatsD client, or nullptr if not enabled.
   // You can use it to emit custom DogStatsD metrics, buffered until the next flush().
   [[nodiscard]] DogStatsD* dogstatsdClient() const noexcept;
 
  private:
+  // Called with a non null _impl only: the default disabled context makes no call on the request path.
+  [[nodiscard]] SpanPtr createSpanImpl(std::string_view name) const noexcept;
+  void counterAddImpl(std::string_view name, uint64_t delta, MetricLabels labels) const noexcept;
+  void flushImpl() const noexcept;
+
   std::unique_ptr<TelemetryContextImpl> _impl;
 };
 
