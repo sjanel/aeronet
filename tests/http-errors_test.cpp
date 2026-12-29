@@ -576,6 +576,39 @@ TEST(ConnectionManagerErrors, EventLoopAddFailure) {
   EXPECT_TRUE(resp2.starts_with("HTTP/1.1 200")) << resp2;
 }
 
+// A connection closed by the request sent with it is never registered in the event loop: the failure of the next
+// registration does not reach it.
+TEST(ConnectionManagerErrors, ConnectionClosedByTheRequestSentWithItIsNotRegistered) {
+  test::EventLoopHookGuard guard;
+  test::QueueResetGuard epollAddGuard(test::g_epoll_ctl_add_actions);
+  test::TestServer localTs(HttpServerConfig{});
+  localTs.router().setPath(http::Method::GET, "/once", [](const HttpRequestView&) {
+    test::PushEpollCtlAddAction({-1, EIO});
+    return HttpResponse("once");
+  });
+
+  const test::ClientConnection client = test::SendWithConnection(localTs, SimpleGetRequest("/once", http::close));
+  EXPECT_TRUE(test::recvUntilClosed(client.fd(), 2s).ends_with("once"));
+  EXPECT_FALSE(test::g_epoll_ctl_add_actions.empty());
+}
+
+// The registration comes after the response to the request sent with the connection: its failure closes the connection.
+TEST(ConnectionManagerErrors, RegistrationFailureAfterTheFirstResponseClosesTheConnection) {
+  test::EventLoopHookGuard guard;
+  test::QueueResetGuard epollAddGuard(test::g_epoll_ctl_add_actions);
+  test::TestServer localTs(HttpServerConfig{});
+  localTs.router().setPath(http::Method::GET, "/kept", [](const HttpRequestView&) {
+    test::PushEpollCtlAddAction({-1, EIO});
+    return HttpResponse("kept");
+  });
+
+  const test::ClientConnection client = test::SendWithConnection(localTs, SimpleGetRequest("/kept", http::keepalive));
+  const test::ReceivedUntilEnd received = test::RecvUntilEnd(client.fd(), 2s);
+  EXPECT_TRUE(received.data.ends_with("kept")) << received.data;
+  EXPECT_EQ(received.end, test::ReceivedUntilEnd::End::Closed);
+  EXPECT_TRUE(test::g_epoll_ctl_add_actions.empty());
+}
+
 // Test sweepIdleConnections - isImmediateCloseRequested path
 // This exercises the sweep when a connection has requested immediate close
 TEST(ConnectionManagerErrors, SweepIdleConnectionsImmediateClose) {
@@ -2032,6 +2065,7 @@ TEST(HttpResponseDispatchErrors, FlushOutboundDisableWritableFailure) {
 
   const auto statsBefore = ts.server.stats();
   test::ClientConnection client(ts.port());
+  ts.waitForReceivedInput();  // registered: its interests are changed by epoll_ctl(MOD)
   test::sendAll(client.fd(), SimpleGetRequest("/disable-writable-fail", http::keepalive));
 
   const auto resp = test::recvUntilClosed(client.fd(), 2000ms);
@@ -2059,45 +2093,13 @@ TEST(HttpResponseDispatchErrors, FlushOutboundEnableWritableFailure) {
 
   const auto statsBefore = ts.server.stats();
   test::ClientConnection client(ts.port());
+  ts.waitForReceivedInput();  // registered: its interests are changed by epoll_ctl(MOD)
   const std::string pipelined =
       SimpleGetRequest("/enable-writable-1", http::keepalive) + SimpleGetRequest("/enable-writable-2", http::keepalive);
   test::sendAll(client.fd(), pipelined);
 
   EXPECT_TRUE(test::WaitForPeerClose(client.fd(), 2000ms));
   EXPECT_EQ(ts.server.stats().epollModFailures, statsBefore.epollModFailures + 1U);
-}
-
-// =============================================================================
-// Connection close after TLS handshake finalization
-// =============================================================================
-
-// Test epoll_ctl ADD failure during accept (SingleHttpServer::acceptNewConnections())
-// This exercises the code path where adding a new accepted connection to epoll fails.
-TEST(ConnectionManagerErrors, EpollCtlAddFailureDuringAccept) {
-  test::EventLoopHookGuard hookGuard;
-
-  HttpServerConfig cfg;
-  cfg.withPollInterval(std::chrono::milliseconds{5});
-  test::TestServer localTs(std::move(cfg));
-
-  localTs.router().setDefault([](const HttpRequestView&) { return HttpResponse("OK"); });
-
-  // Inject epoll_ctl ADD failure for the next accepted connection
-  test::PushEpollCtlAddAction(test::EpollCtlAction{-1, ENOMEM});
-
-  {
-    test::ClientConnection client(localTs.port());
-    // The connection should be rejected due to epoll_ctl ADD failure
-    test::sendAll(client.fd(), SimpleGetRequest("/epoll-add-fail"));
-    test::recvWithTimeout(client.fd(), 1000ms);
-    // May or may not get a response depending on timing
-  }
-
-  std::this_thread::sleep_for(50ms);
-
-  // Server should still work for subsequent connections
-  auto resp = test::simpleGet(localTs.port(), "/after-add-fail");
-  EXPECT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
 }
 
 // =============================================================================

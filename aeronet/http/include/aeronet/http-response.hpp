@@ -483,8 +483,10 @@ class HttpResponse final : public HttpMessageMutators<HttpResponse> {
   // So this instance must not be used anymore after this call.
   // The status line is always HTTP/1.1: 'version' is the one of the request, which decides the framing and the
   // Connection header of the response.
+  // Sets *pBodySize, if not null, to the size of the body to send (see HttpMessage::finalizeForHttp1()).
   HttpMessageData finalizeForHttp1(const char* cachedDateHeader, http::Version version, Options opts,
-                                   const ConcatenatedHeaders* pGlobalHeaders, std::size_t minCapturedBodySize);
+                                   const ConcatenatedHeaders* pGlobalHeaders, std::size_t minCapturedBodySize,
+                                   std::size_t* pBodySize = nullptr);
 };
 
 }  // namespace aeronet

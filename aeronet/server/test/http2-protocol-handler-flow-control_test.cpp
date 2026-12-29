@@ -109,13 +109,58 @@ TEST(Http2ProtocolHandler, ServiceUnavailableAtPendingLimitIsRecordedWithItsCors
 
   Http2ProtocolLoopback loop(router, 64UL * 1024UL, 1024U, 512U);
   http::StatusCode recordedStatus{};
-  loop.ctx.callbacks.metrics = [&recordedStatus](const RequestMetrics& metrics) { recordedStatus = metrics.status; };
+  std::size_t recordedBytesOut = 1;
+  loop.ctx.callbacks.metrics = [&](const RequestMetrics& metrics) {
+    recordedStatus = metrics.status;
+    recordedBytesOut = metrics.bytesOut;
+  };
   loop.connect();
   loop.request(1, MakeGetHeaders("/large", {{"origin", "https://allowed.example.com"}}));
 
   EXPECT_EQ(loop.status(1), "503");
   EXPECT_EQ(loop.responseField(1, "access-control-allow-origin"), "https://allowed.example.com");
   EXPECT_EQ(recordedStatus, http::StatusCodeServiceUnavailable);
+  EXPECT_EQ(recordedBytesOut, 0U);  // not the size of the response replaced
+}
+
+// A response is recorded when its handler returns: the metrics count its whole body, also the part that waits for the
+// credit of the client.
+TEST(Http2ProtocolHandler, MetricsCountTheBodyBytesWaitingForCredit) {
+  static constexpr uint32_t kWindowSize = 1000;
+  const std::string body = MakePatternedBody(6000);
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmpFile(tmpDir, body);
+  const std::string filePath = tmpFile.filePath().string();
+  Router router;
+  router.setPath(http::Method::GET, "/buffered", [&](const HttpRequestView& req) { return req.makeResponse(body); });
+  router.setPath(http::Method::GET, "/file",
+                 [&](const HttpRequestView&) { return HttpResponse(http::StatusCodeOK).file(File(filePath)); });
+  router.setPath(http::Method::GET, "/streamed",
+                 StreamingHandler{[&](const HttpRequestView&, HttpResponseWriter& writer) {
+                   writer.writeBody(body);
+                   writer.end();
+                 }});
+  router.setPath(http::Method::GET, "/streamed-file",
+                 StreamingHandler{[&](const HttpRequestView&, HttpResponseWriter& writer) {
+                   writer.file(File(filePath));
+                   writer.end();
+                 }});
+  for (const std::string_view target : {"/buffered", "/file", "/streamed", "/streamed-file"}) {
+    SCOPED_TRACE(target);
+    Http2ProtocolLoopback loop(router, 64U << 10U, Http2ProtocolLoopback::kDefaultBufferBytes, kWindowSize);
+    vector<std::size_t> recorded;
+    loop.ctx.callbacks.metrics = [&recorded](const RequestMetrics& metrics) { recorded.push_back(metrics.bytesOut); };
+    loop.connect();
+    loop.request(1, MakeGetHeaders(target));
+    EXPECT_EQ(loop.receivedData(1).size(), kWindowSize);
+    EXPECT_EQ(recorded, vector<std::size_t>{body.size()});
+
+    for (int round = 0; round < 64 && loop.receivedData(1).size() < body.size(); ++round) {
+      loop.roundTrip();
+    }
+    EXPECT_EQ(loop.receivedData(1), body);
+    EXPECT_EQ(recorded.size(), 1U);
+  }
 }
 
 // Responses to requests received together, which exceed the output limit of the connection only once added up, are all
@@ -215,7 +260,7 @@ TEST(Http2ProtocolHandler, StreamingHeadersOverConnectionLimitResetStream) {
   EXPECT_EQ(loop.lastStreamReset(), StreamReset(1U, ErrorCode::EnhanceYourCalm));
 }
 
-// The reset response is recorded as a 500, not as the status of its head.
+// The reset response is recorded as a 500, not as the status of its head, with the only body byte sent.
 TEST(Http2ProtocolHandler, StreamingResponseStopsRetainingAtPendingLimit) {
   Router router;
   router.setPath(http::Method::GET, "/stream-limit",
@@ -229,7 +274,11 @@ TEST(Http2ProtocolHandler, StreamingResponseStopsRetainingAtPendingLimit) {
   static constexpr std::size_t kConnectionLimit = 2048;
   Http2ProtocolLoopback loop(router, kConnectionLimit, 1024U, 1U);
   http::StatusCode recordedStatus{};
-  loop.ctx.callbacks.metrics = [&recordedStatus](const RequestMetrics& metrics) { recordedStatus = metrics.status; };
+  std::size_t recordedBytesOut = 0;
+  loop.ctx.callbacks.metrics = [&](const RequestMetrics& metrics) {
+    recordedStatus = metrics.status;
+    recordedBytesOut = metrics.bytesOut;
+  };
   loop.connect();
 
   loop.sendHeaders(1, MakeGetHeaders("/stream-limit"));
@@ -239,6 +288,8 @@ TEST(Http2ProtocolHandler, StreamingResponseStopsRetainingAtPendingLimit) {
   loop.pumpServerToClient();
   EXPECT_EQ(loop.lastStreamReset(), StreamReset(1U, ErrorCode::EnhanceYourCalm));
   EXPECT_EQ(recordedStatus, http::StatusCodeInternalServerError);
+  EXPECT_EQ(loop.receivedData(1).size(), 1U);
+  EXPECT_EQ(recordedBytesOut, 1U);
 }
 
 // A write above the credit of the client sends what the credit allows at once: only the rest waits for more, and counts
@@ -1148,6 +1199,8 @@ TEST(Http2ProtocolHandler, FilePayloadShortReadDuringFirstSendResetsStream) {
     });
 
     Http2ProtocolLoopback loop(router);
+    std::size_t recordedBytesOut = 1;
+    loop.ctx.callbacks.metrics = [&](const RequestMetrics& metrics) { recordedBytesOut = metrics.bytesOut; };
     loop.connect();
     loop.request(1, MakeGetHeaders("/shrinking"));
 
@@ -1155,6 +1208,7 @@ TEST(Http2ProtocolHandler, FilePayloadShortReadDuringFirstSendResetsStream) {
     EXPECT_EQ(loop.status(1), "200");
     EXPECT_FALSE(loop.clientHeaders.back().endStream);
     EXPECT_EQ(loop.receivedData(1).size(), shrunkSize);
+    EXPECT_EQ(recordedBytesOut, shrunkSize);
 
     // The client learns that the response is incomplete, instead of waiting for the end of the stream.
     EXPECT_EQ(loop.streamResets, (StreamResets{{1U, ErrorCode::InternalError}}));

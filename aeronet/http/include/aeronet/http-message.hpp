@@ -1345,8 +1345,9 @@ class HttpMessage {
   char* addContentTypeHeader(std::string_view contentType);
 #endif
 
-  void finalizeForHttp1(http::Version version, Options opts, const ConcatenatedHeaders* pGlobalHeaders,
-                        std::size_t minCapturedBodySize);
+  // Returns the size of the body to send, file included: without the chunk framing and the trailers, 0 for HEAD.
+  std::size_t finalizeForHttp1(http::Version version, Options opts, const ConcatenatedHeaders* pGlobalHeaders,
+                               std::size_t minCapturedBodySize);
 
   // Cold path of finalizeForHttp1() when trailers were added to an HTTP/1.0 message: drops them so the body keeps
   // its Content-Length (RFC 9112 §6.1, RFC 9110 §6.5.1).

@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -13,6 +14,7 @@
 #include "aeronet/router-update-proxy.hpp"
 #include "aeronet/router.hpp"
 #include "aeronet/single-http-server.hpp"
+#include "aeronet/test_util.hpp"
 
 namespace aeronet::test {
 
@@ -101,6 +103,11 @@ class EventLoopBlocker {
   std::atomic<bool> _inHandler{false};
   std::atomic<bool> _released{false};
 };
+
+// Opens a connection to 'server' and sends 'request' (possibly empty) on it while the event loop is blocked: the
+// request is served right after the accept, before the registration of the connection in the event loop. Adds a GET
+// /block route.
+[[nodiscard]] ClientConnection SendWithConnection(TestServer& server, std::string_view request);
 
 // Generic RAII scope guard for temporarily changing an HttpServerConfig field via
 // TestServer::postConfigUpdate(). Captures the previous value on construction and

@@ -127,8 +127,9 @@ struct ServerContext {
   // Returns the loader of the files that are not in the page cache, creating it if needed.
   [[nodiscard]] FileLoader& ensureFileLoader();
 
-  // Populates and invokes the metrics callback and the access log for a completed request (HTTP/1.x or HTTP/2).
-  void emitRequestMetrics(const HttpRequestView& request, http::StatusCode status);
+  // Populates and invokes the metrics callback and the access log for a completed request (HTTP/1.x or HTTP/2),
+  // answered with 'bodySize' body bytes (see RequestMetrics::bytesOut).
+  void emitRequestMetrics(const HttpRequestView& request, http::StatusCode status, std::size_t bodySize);
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   // Returns the poster making the event loop resume the coroutines of the connection 'connectionFd'.

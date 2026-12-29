@@ -209,9 +209,11 @@ TEST(Http2ProtocolHandler, ConnectIsRecordedOnceAnswered) {
     Http2ProtocolLoopback loop(router, WithTunnelBridge{});
     loop.connect();
     vector<std::string> recorded;
-    loop.ctx.callbacks.metrics = [&recorded](const RequestMetrics& metrics) {
+    std::size_t recordedBytesOut = 0;
+    loop.ctx.callbacks.metrics = [&](const RequestMetrics& metrics) {
       EXPECT_EQ(metrics.method, http::Method::CONNECT);
       recorded.push_back(std::string(metrics.path) + ' ' + std::to_string(metrics.status));
+      recordedBytesOut = metrics.bytesOut;
     };
     loop.tunnelBridge->resolveInBackground = testCase.resolveInBackground;
     loop.tunnelBridge->overloaded = testCase.overloaded;
@@ -223,6 +225,10 @@ TEST(Http2ProtocolHandler, ConnectIsRecordedOnceAnswered) {
       loop.handler.onTunnelResolved(1, testCase.upstreamFd);
     }
     EXPECT_EQ(recorded, vector<std::string>{std::string(testCase.expected)});
+    loop.roundTrip();
+    // The reason of a refusal, nothing for a tunnel.
+    EXPECT_EQ(recordedBytesOut, loop.receivedData(1).size());
+    EXPECT_EQ(recordedBytesOut == 0, testCase.expected.ends_with("200"));
 
     // Not recorded again when its stream ends.
     loop.client.sendRstStream(1, ErrorCode::Cancel);

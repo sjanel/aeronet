@@ -42,6 +42,7 @@
 #include "aeronet/router-config.hpp"
 #include "aeronet/server-stats.hpp"
 #include "aeronet/single-http-server.hpp"
+#include "aeronet/stall-tolerant-test-helpers.hpp"
 #include "aeronet/system-error.hpp"
 #include "aeronet/temp-file.hpp"
 #include "aeronet/test-tls-helper.hpp"
@@ -492,6 +493,38 @@ TEST(HttpTlsHandshakeCallback, EmitsFailureEventAndBucketsReasonOnHandshakeTimeo
     }
   }
   EXPECT_TRUE(found);
+}
+
+// handshakeTimeout starts at the accept, not before the handler served before it in the same event loop iteration.
+TEST(HttpTlsHandshakeTimeout, StartsAtTheAcceptBehindASlowHandler) {
+  test::RunStallTolerant([](std::chrono::milliseconds timeout) -> test::StallOutcome {
+    test::TlsTestServer server({}, [timeout](HttpServerConfig& cfg) { cfg.tls.handshakeTimeout = timeout; });
+    test::EventLoopBlocker blocker;
+    server.setDefault([timeout, block = blocker.handler()](const HttpRequestView& req) {
+      if (req.path() == "/block") {
+        return block(req);
+      }
+      std::this_thread::sleep_for(2 * timeout);
+      return HttpResponse("slow");
+    });
+    test::TlsClient blocking(server.port());
+    test::TlsClient slow(server.port());
+    if (!blocking.handshakeOk() || !slow.handshakeOk()) {
+      return {false, true, "handshake failed"};
+    }
+    blocking.writeAll(test::SimpleGetRequest("/block", "close"));
+    test::ClientConnection late;
+    std::chrono::steady_clock::time_point connectTp;
+    blocker.runWhileBlocked([&] {
+      slow.writeAll(test::SimpleGetRequest("/slow", "close"));
+      late = test::ClientConnection(server.port());
+      connectTp = std::chrono::steady_clock::now();
+    });
+    const bool served = slow.readAll().ends_with("slow");
+    const bool closed = test::WaitForPeerClose(late.fd(), timeout / 2);
+    const auto clientIdle = std::chrono::steady_clock::now() - (connectTp + 2 * timeout);
+    return {served && !closed, clientIdle > timeout * 4 / 5, closed ? "closed too early" : "not served"};
+  });
 }
 
 TEST(HttpTlsHandshakeCallback, BucketsReasonWhenSslNewFails) {

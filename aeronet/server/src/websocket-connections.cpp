@@ -75,7 +75,7 @@ Http1Pipeline::LoopAction Http1Pipeline::processWebSocketUpgrade(ConnectionIt cn
   // Recorded like any answered request (metrics, access log, span ended with 101), not left open for the life of the
   // WebSocket connection. The connection serves no more HTTP/1 requests: nothing of the upgrade request stays pending
   // (the chunks of its body would otherwise be kept, see ConnectionState::reclaimMemoryFromOversizedBuffers()).
-  endRequest(state, http::StatusCodeSwitchingProtocols);
+  endRequest(state, http::StatusCodeSwitchingProtocols, 0);
 
   // From now on, the WebSocket idle and close timeouts apply instead of keepAliveTimeout.
   ctx.maintenance.refreshWebSocketDeadline(cnxIt->fd(), state);

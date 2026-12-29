@@ -474,22 +474,21 @@ void SingleHttpServer::acceptNewConnections() {
   // kernel backlog and will be accepted on the next EPOLLIN on the listen socket.
   const auto maxAcceptBatch = _ctx.config.maxAcceptBatchSize;
   assert(maxAcceptBatch > 0);
-  for (decltype(_ctx.config.maxAcceptBatchSize) accepted = 0; accepted < maxAcceptBatch;) {
+  for (decltype(_ctx.config.maxAcceptBatchSize) accepted = 0; accepted < maxAcceptBatch; ++accepted) {
     sockaddr_storage peerAddress;
     Connection cnx(_listenSocket, peerAddress);
     if (!cnx) {
       // no more waiting connections
       break;
     }
-    _ctx.io.serveOrClose(cnx.fd(), [&] {
-      if (serveNewConnection(std::move(cnx), peerAddress)) {
-        ++accepted;
-      }
-    });
+    const NativeHandle cnxFd = cnx.fd();
+    _ctx.io.serveOrClose(cnxFd, [&] { serveNewConnection(std::move(cnx), peerAddress); });
+    // Once served: most connections closed by their first request (Connection: close) are never registered.
+    _ctx.io.serveOrClose(cnxFd, [&] { _ctx.io.registerAcceptedConnection(); });
   }
 }
 
-bool SingleHttpServer::serveNewConnection(Connection&& cnx, const sockaddr_storage& peerAddress) {
+void SingleHttpServer::serveNewConnection(Connection&& cnx, const sockaddr_storage& peerAddress) {
   internal::ConnectionStorage& connections = _ctx.connections;
   const HttpServerConfig& config = _ctx.config;
   const auto cnxFd = cnx.fd();
@@ -502,20 +501,16 @@ bool SingleHttpServer::serveNewConnection(Connection&& cnx, const sockaddr_stora
     _ctx.telemetry.counterAdd("aeronet.connections.errors.send_buffer_failed", 1UL);
   }
 
-  // Before its registration: if one of them throws, the closed socket is not left in the event loop (Windows).
   _ctx.maintenance.reserveDeadline();
   const ConnectionIt cnxIt = connections.emplace(std::move(cnx));
-
-  if (!_ctx.eventLoop.add(EventLoop::EventFd{cnxFd, EventIn | EventRdHup | EventEt})) [[unlikely]] {
-    _ctx.telemetry.counterAdd("aeronet.connections.errors.add_event_failed", 1UL);
-    _ctx.io.closeConnectionNow(cnxIt);
-    return false;
-  }
+  _ctx.io.deferRegistration(cnxFd);
 
   _ctx.telemetry.counterAdd("aeronet.connections.accepted", 1UL);
 
   ConnectionState& state = connections.connectionState(cnxIt);
 
+  // The timeouts of the connection start now: a handler may have blocked since the start of the event loop iteration.
+  state.lastActivity = std::chrono::steady_clock::now();
   state.initializeStateNewConnection(config, peerAddress, _ctx.compressionState, _ctx.sharedBuffers.response);
 
 #ifdef AERONET_LINUX
@@ -536,7 +531,7 @@ bool SingleHttpServer::serveNewConnection(Connection&& cnx, const sockaddr_stora
   if (_ctx.tls.hasContext()) {
     if (!_ctx.tls.startHandshake(state, cnxFd)) {
       _ctx.io.closeConnection(cnxIt);
-      return false;
+      return;
     }
   } else {
     state.transport = Transport(cnxFd);
@@ -564,7 +559,6 @@ bool SingleHttpServer::serveNewConnection(Connection&& cnx, const sockaddr_stora
   // Serve the input that came with the connection setup (TLS ClientHello, request, h2c preface...) without waiting
   // for its first readable event.
   completeOutOfBatchRead(cnxFd, handleReadableClient(cnxIt, true));
-  return true;
 }
 
 bool SingleHttpServer::finalizeTlsHandshakeIfReady([[maybe_unused]] NativeHandle fd, ConnectionState& state) {

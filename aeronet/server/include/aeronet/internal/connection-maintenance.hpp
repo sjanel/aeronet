@@ -37,7 +37,8 @@ class ConnectionMaintenance {
   // Restarts the keep-alive idle window from workEnd, once the input of the connection is served, and the idle times of
   // its HTTP/2 streams started meanwhile: the time spent by its handlers is not idle time.
   void restartKeepAliveIdleWindow(NativeHandle fd, std::chrono::steady_clock::time_point workEnd);
-  void restartKeepAliveIdleWindow(NativeHandle fd) { restartKeepAliveIdleWindow(fd, std::chrono::steady_clock::now()); }
+  // Same from now, without reading the clock for a connection that still waits for its first request: no handler ran.
+  void restartKeepAliveIdleWindow(NativeHandle fd);
 
   // Makes room for the deadline of a connection about to be accepted: arming it then never fails.
   void reserveDeadline();

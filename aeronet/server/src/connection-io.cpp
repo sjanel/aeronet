@@ -683,14 +683,33 @@ void ConnectionIo::flushFilePayload(ConnectionIt cnxIt, std::size_t& budget) {
 }
 
 // ============================================================================
-// Writable interest
+// Event loop interests
 // ============================================================================
+
+void ConnectionIo::registerAcceptedConnection() {
+  const NativeHandle fd = std::exchange(_unregisteredFd, kInvalidHandle);
+  if (fd == kInvalidHandle) {
+    return;
+  }
+  ServerContext& ctx = *_pCtx;
+  const auto cnxIt = ctx.connections.iterator(fd);
+  const ConnectionState& state = ctx.connections.connectionState(cnxIt);
+  const EventBmp writeInterest = state.waitingWritable ? EventOut : 0U;
+  if (!ctx.eventLoop.add(EventLoop::EventFd{fd, ReadInterest(state) | writeInterest})) [[unlikely]] {
+    closeConnectionNow(cnxIt);
+    ctx.telemetry.counterAdd("aeronet.connections.errors.add_event_failed", 1UL);
+  }
+}
+
+bool ConnectionIo::updateInterest(NativeHandle fd, EventBmp events) {
+  return fd == _unregisteredFd || _pCtx->eventLoop.mod(EventLoop::EventFd{fd, events});
+}
 
 bool ConnectionIo::enableWritableInterest(ConnectionIt cnxIt) {
   ServerContext& ctx = *_pCtx;
   ConnectionState& state = ctx.connections.connectionState(cnxIt);
   assert(!state.waitingWritable);
-  if (ctx.eventLoop.mod(EventLoop::EventFd{cnxIt->fd(), ReadInterest(state) | EventOut})) [[likely]] {
+  if (updateInterest(cnxIt->fd(), ReadInterest(state) | EventOut)) [[likely]] {
     state.waitingWritable = true;
     ++_nbWritableConnections;
     ++ctx.stats.deferredWriteEvents;
@@ -711,7 +730,7 @@ bool ConnectionIo::disableWritableInterest(ConnectionIt cnxIt) {
   ConnectionState& state = ctx.connections.connectionState(cnxIt);
   assert(state.waitingWritable);
   forgetWritableInterest(state);
-  if (ctx.eventLoop.mod(EventLoop::EventFd{cnxIt->fd(), ReadInterest(state)})) [[likely]] {
+  if (updateInterest(cnxIt->fd(), ReadInterest(state))) [[likely]] {
     return true;
   }
   ++ctx.stats.epollModFailures;
@@ -723,7 +742,7 @@ bool ConnectionIo::updateReadInterest(ConnectionIt cnxIt) {
   ServerContext& ctx = *_pCtx;
   const ConnectionState& state = ctx.connections.connectionState(cnxIt);
   const EventBmp writeInterest = state.waitingWritable ? EventOut : 0U;
-  if (ctx.eventLoop.mod(EventLoop::EventFd{cnxIt->fd(), ReadInterest(state) | writeInterest})) [[likely]] {
+  if (updateInterest(cnxIt->fd(), ReadInterest(state) | writeInterest)) [[likely]] {
     return true;
   }
   ++ctx.stats.epollModFailures;
@@ -966,7 +985,11 @@ void ConnectionIo::closeConnectionNow(ConnectionIt cnxIt) {
 void ConnectionIo::releaseConnection(ConnectionIt cnxIt) {
   ServerContext& ctx = *_pCtx;
   const auto fd = cnxIt->fd();
-  ctx.eventLoop.delBeforeClose(fd);
+  if (fd == _unregisteredFd) {
+    _unregisteredFd = kInvalidHandle;
+  } else {
+    ctx.eventLoop.delBeforeClose(fd);
+  }
   ConnectionState& state = ctx.connections.connectionState(cnxIt);
 #ifdef AERONET_ENABLE_WEBSOCKET
   // Not the other protocol handlers: the tunnels of an HTTP/2 connection are closed by TunnelManager::closeTunnelsOf().

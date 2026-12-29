@@ -122,6 +122,7 @@ class Http2WriterTransport final : public IWriterTransport {
         log::error("HTTP/2 streaming: failed to send data on stream {}: {}", _pStream->id(), ErrorCodeName(err));
         return false;
       }
+      _sentBodySize += part.size();
       // While the socket is full, the write is retried once as many bytes more wait, not for each write of the handler.
       if (_pConnection->pendingOutputSize() >= _unwrittenOutputSize + kMinWriteSize && !writeOutput()) {
         return false;
@@ -192,6 +193,9 @@ class Http2WriterTransport final : public IWriterTransport {
 
   /// Whether a file payload was extracted from the response (needs PendingFileSend handling).
   [[nodiscard]] bool hasPendingFile() const noexcept { return _pendingFile; }
+
+  /// The body bytes sent in DATA frames, without the pending ones nor the file.
+  [[nodiscard]] std::size_t sentBodySize() const noexcept { return _sentBodySize; }
 
   [[nodiscard]] bool overflowed() const noexcept { return _overflowed; }
 
@@ -302,6 +306,7 @@ class Http2WriterTransport final : public IWriterTransport {
   const RequestPipeline* _pPipeline;
   const Router::RoutingResult* _pRoutingResult;
   std::size_t _existingDeferredBytes;
+  std::size_t _sentBodySize{0};
   // The output left by the last write of writeOutput().
   std::size_t _unwrittenOutputSize{0};
   uint32_t _maxConnectionPendingBytes;

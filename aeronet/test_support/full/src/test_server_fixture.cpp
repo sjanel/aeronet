@@ -7,10 +7,13 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/http-constants.hpp"
+#include "aeronet/http-method.hpp"
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-server-config.hpp"
@@ -261,6 +264,20 @@ void EventLoopBlocker::runWhileBlocked(const std::function<void()>& sendWhileBlo
     std::this_thread::sleep_for(std::chrono::milliseconds{1});
   }
   _released.store(false);
+}
+
+ClientConnection SendWithConnection(TestServer& server, std::string_view request) {
+  EventLoopBlocker blocker;
+  server.router().setPath(http::Method::GET, "/block", blocker.handler());
+  ClientConnection blocking(server.port());
+  // Closing: it is never registered once its handler returned.
+  sendAll(blocking.fd(), SimpleGetRequest("/block", http::close));
+  ClientConnection cnx;
+  blocker.runWhileBlocked([&] {
+    cnx = ClientConnection(server.port());
+    sendAll(cnx.fd(), request);
+  });
+  return cnx;
 }
 
 }  // namespace aeronet::test

@@ -495,8 +495,8 @@ class SingleHttpServer {
 
   void acceptNewConnections();
 
-  // Registers a connection just accepted, then serves the input that came with it. Returns false if it failed.
-  bool serveNewConnection(Connection&& cnx, const sockaddr_storage& peerAddress);
+  // Sets up a connection just accepted, then serves the input that came with it.
+  void serveNewConnection(Connection&& cnx, const sockaddr_storage& peerAddress);
 
   CloseStatus handleWritableClient(ConnectionIt cnxIt);
 
