@@ -86,6 +86,16 @@ struct ConnectionState : public ConnectionInfo {
   // its TLS records on its own.
   [[nodiscard]] bool encryptsOutputInUserSpace() const noexcept;
 
+  // Tells whether the DATA frames of files can be written with sendfile(): the socket is plain, or encrypted by the
+  // kernel (kTLS). Only on Linux, the only system where it was measured to be faster.
+  [[nodiscard]] bool sendsFilesWithSendfile() const noexcept {
+#ifdef AERONET_LINUX
+    return transport && transport.supportsSendfile();
+#else
+    return false;
+#endif
+  }
+
   // Tells whether a flush of 'nbBytes' of output, written in several parts if 'severalParts' (like a response head then
   // its file), should be wrapped in TCP_CORK (see corkable): only when it most likely takes several writes, that it
   // coalesces into full TCP segments. A single write gains nothing from it, at the cost of two setsockopt syscalls.

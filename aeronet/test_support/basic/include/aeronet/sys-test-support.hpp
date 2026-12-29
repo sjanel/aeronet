@@ -1171,6 +1171,9 @@ namespace aeronet::test {
 inline KeyedActionQueue<int, IoAction> g_pread_actions;
 inline KeyedActionQueue<int, IoAction> g_sendfile_actions;            // keyed by out_fd (destination)
 inline KeyedActionQueue<std::string, IoAction> g_pread_path_actions;  // keyed by file path
+// Keyed by the path of the file sent, after g_sendfile_actions: without g_on_accept_install_actions, whose override of
+// accept4() hides the synchronization through the sockets from ThreadSanitizer.
+inline KeyedActionQueue<std::string, IoAction> g_sendfile_path_actions;
 #ifdef AERONET_LINUX
 // The reads limited to the page cache (preadv2(RWF_NOWAIT)), keyed by file path. WouldBlock: not in the page cache.
 inline KeyedActionQueue<std::string, IoAction> g_preadv2_path_actions;
@@ -1248,7 +1251,11 @@ extern "C" __attribute__((no_sanitize("address"))) ssize_t preadv2(int fd, const
 // NOLINTNEXTLINE
 extern "C" __attribute__((no_sanitize("address"))) ssize_t sendfile(int out_fd, int in_fd, off_t* offset,
                                                                     size_t count) {
-  if (auto act = aeronet::test::g_sendfile_actions.pop(out_fd)) {
+  auto act = aeronet::test::g_sendfile_actions.pop(out_fd);
+  if (!act) {
+    act = aeronet::test::PopPathAction(aeronet::test::g_sendfile_path_actions, in_fd);
+  }
+  if (act) {
     const ssize_t ret = aeronet::test::PlayIoAction(*act, count);
     // pretend we sent ret bytes by advancing offset if provided
     if (offset != nullptr && ret > 0) {

@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <initializer_list>
 #include <iterator>
 #include <limits>
@@ -1027,8 +1029,13 @@ struct SlowDownload {
     bool ended{false};
   };
 
-  explicit SlowDownload(uint16_t port, int receiveBufferSize = kReceiveBufferSize)
-      : h2(port, Http2Config{}.withInitialWindowSize(kWindowSize).withConnectionWindowSize(kWindowSize),
+  explicit SlowDownload(uint16_t port, int receiveBufferSize = kReceiveBufferSize,
+                        uint32_t maxFrameSize = Http2Config{}.maxFrameSize)
+      : h2(port,
+           Http2Config{}
+               .withInitialWindowSize(kWindowSize)
+               .withConnectionWindowSize(kWindowSize)
+               .withMaxFrameSize(maxFrameSize),
            receiveBufferSize) {
     test::setRecvTimeout(h2.cnx.fd(), std::chrono::seconds{2});
     h2.sink.onHeadersDecodedFn = [this](uint32_t streamId, const SvToSvMap& headers, bool endStream) {
@@ -1398,6 +1405,288 @@ TEST_F(Http2FileLoad, HalfClosedClientReceivesTheWholeFile) {
   }
   EXPECT_TRUE(download.responses[1].ended);
   EXPECT_TRUE(download.responses[1].body == std::string_view(content)) << download.responses[1].body.size();
+}
+
+namespace {
+
+// Downloads a file over h2c with a client accepting large DATA frames, like the Go ones: they are written with
+// sendfile().
+class Http2Sendfile : public ::testing::Test {
+ protected:
+  static constexpr uint32_t kMaxFrameSize = 1U << 20U;
+  // The largest DATA frame of a file.
+  static constexpr std::size_t kMaxFileFrameSize = 256UL << 10U;
+  static constexpr std::chrono::milliseconds kStreamIdleTimeout{100};
+
+  Http2Sendfile()
+      : content(MakePositionedContent(3UL << 20U)),
+        file(tmpDir, std::string_view(content)),
+        server(SlowDownloadServerConfig(Http2Config{}.withStreamIdleTimeout(kStreamIdleTimeout))) {
+    SetSlowDownloadRoutes(server, filePath());
+  }
+
+  struct Download : SlowDownload {
+    explicit Download(uint16_t port, uint32_t maxFrameSize = kMaxFrameSize)
+        : SlowDownload(port, kReceiveBufferSize, maxFrameSize) {
+      pause = {};
+      h2.sink.onDataFn = [this, onData = h2.sink.onDataFn](uint32_t streamId, std::span<const std::byte> data,
+                                                           bool endStream) {
+        frameSizes.push_back(data.size());
+        onData(streamId, data, endStream);
+      };
+      h2.sink.onStreamResetFn = [this](uint32_t streamId, ErrorCode errorCode) {
+        resets.emplace_back(streamId, errorCode);
+      };
+    }
+
+    // The sizes of the DATA frames received.
+    vector<std::size_t> frameSizes;
+    vector<std::pair<uint32_t, ErrorCode>> resets;
+  };
+
+  [[nodiscard]] std::string filePath() const { return file.filePath().string(); }
+
+  // Waits, without reading, until the server cannot write anymore: its output then stays as it is, most often in the
+  // middle of a frame, until the client reads.
+  void waitUntilTheServerIsBlocked(const Download& download) const {
+    static constexpr int kNbStableChecks = 3;
+    const NativeHandle fd = download.h2.cnx.fd();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    int64_t nbQueued = 0;
+    for (int nbStable = 0; nbStable < kNbStableChecks && std::chrono::steady_clock::now() < deadline;) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{10});
+      const int64_t nbQueuedNow = ReceiveQueueBytes(fd);
+      const bool isStable = server.server.stats().deferredWriteEvents != 0 && nbQueuedNow == nbQueued;
+      nbStable = isStable ? nbStable + 1 : 0;
+      nbQueued = nbQueuedNow;
+    }
+  }
+
+  void expectWholeFile(SlowDownload& download, uint32_t streamId = 1) const {
+    EXPECT_FALSE(download.goAwayReceived) << ErrorCodeName(download.goAwayErrorCode);
+    const SlowDownload::Response& response = download.responses[streamId];
+    EXPECT_EQ(response.status, "200");
+    EXPECT_TRUE(response.ended);
+    EXPECT_TRUE(response.body == std::string_view(content)) << response.body.size();
+  }
+
+  test::QueueResetGuard<decltype(test::g_sendfile_path_actions)> guard{test::g_sendfile_path_actions};
+  RawChars content;
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile file;
+  test::TestServer server;
+};
+
+}  // namespace
+
+TEST_F(Http2Sendfile, FileIsSentInLargeFrames) {
+  // The first calls are interrupted, then find the socket full: they are done again.
+  test::g_sendfile_path_actions.setActions(filePath(), {{-1, error::kInterrupted}, {-1, error::kWouldBlock}});
+  Download download(server.port());
+  download.h2.sendRequest(1, http::Method::GET, "/file", true);
+  download.readUntilEnded({1});
+
+  expectWholeFile(download);
+  EXPECT_EQ(test::g_sendfile_path_actions.size(filePath()), 0U);
+  // Not all of them have the largest size: the headers of the response count in what is queued at once.
+  EXPECT_EQ(std::ranges::max(download.frameSizes), kMaxFileFrameSize);
+  EXPECT_GE(std::ranges::count(download.frameSizes, kMaxFileFrameSize), 10);
+}
+
+// Smaller frames cost less read, then written together: those of the clients keeping the default maximum size, and the
+// end of a file, whose last byte is never sent with sendfile().
+TEST_F(Http2Sendfile, SmallFramesAreRead) {
+  static constexpr uint32_t kMinFrameSize = 128U << 10U;
+  for (const std::size_t fileSize : {(3UL * kMinFrameSize) + 1UL, kMinFrameSize + 1UL, kMinFrameSize + 0UL}) {
+    for (const uint32_t maxFrameSize : {kMinFrameSize - 1U, kMinFrameSize}) {
+      SCOPED_TRACE(fileSize);
+      SCOPED_TRACE(maxFrameSize);
+      std::filesystem::resize_file(filePath(), fileSize);
+      const bool usesSendfile = maxFrameSize == kMinFrameSize && fileSize > kMinFrameSize;
+      test::g_sendfile_path_actions.setActions(filePath(), {{-1, error::kInterrupted}});
+      Download download(server.port(), maxFrameSize);
+      download.h2.sendRequest(1, http::Method::GET, "/file", true);
+      download.readUntilEnded({1});
+
+      EXPECT_TRUE(download.responses[1].ended);
+      EXPECT_TRUE(download.responses[1].body == std::string_view(content).substr(0, fileSize));
+      EXPECT_EQ(test::g_sendfile_path_actions.size(filePath()), usesSendfile ? 0U : 1U);
+    }
+  }
+}
+
+// The frames being written end whole, whatever becomes of their stream: the next ones could not be read otherwise.
+TEST_F(Http2Sendfile, StreamResetWhileItsFramesWaitForTheSocket) {
+  Download download(server.port());
+  download.h2.sendRequest(1, http::Method::GET, "/file", true);
+  waitUntilTheServerIsBlocked(download);
+  download.h2.client.sendRstStream(1, ErrorCode::Cancel);
+  download.h2.writePending();
+  download.h2.sendRequest(3, http::Method::GET, "/file", true);
+  download.readUntilEnded({3});
+
+  expectWholeFile(download, 3);
+}
+
+TEST_F(Http2Sendfile, ParallelDownloads) {
+  Download download(server.port());
+  for (const uint32_t streamId : {1U, 3U, 5U}) {
+    download.h2.queueRequest(streamId, http::Method::GET, "/file", true);
+  }
+  download.h2.client.sendPing(PingFrame{});
+  download.h2.writePending();
+  download.readUntilEnded({1, 3, 5});
+
+  for (const uint32_t streamId : {1U, 3U, 5U}) {
+    SCOPED_TRACE(streamId);
+    expectWholeFile(download, streamId);
+  }
+  EXPECT_EQ(download.h2.nbPingAcks, 1);
+}
+
+TEST_F(Http2Sendfile, HalfClosedClientReceivesTheWholeFile) {
+  Download download(server.port());
+  download.h2.roundTrip();
+  download.h2.sendRequest(1, http::Method::GET, "/file", true);
+  ASSERT_TRUE(ShutdownWrite(download.h2.cnx.fd()));
+  while (!download.responses[1].ended && download.h2.receiveAtMost(256UL << 10U)) {
+  }
+  expectWholeFile(download);
+}
+
+// Writing to a connection reset by its client is an error of this connection only, not a SIGPIPE.
+TEST_F(Http2Sendfile, ConnectionResetWhileItsFramesAreWritten) {
+  for (int round = 0; round < 20; ++round) {
+    Download download(server.port());
+    download.h2.sendRequest(1, http::Method::GET, "/file", true);
+    ASSERT_TRUE(download.read(1 + (round % 5)));
+    ASSERT_TRUE(SetAbortiveClose(download.h2.cnx.fd()));
+  }
+  EXPECT_TRUE(test::simpleGet(server.port(), "/file").ends_with(std::string_view(content)));
+}
+
+// A file that became shorter resets its stream only, as long as the frames being written are within it.
+TEST_F(Http2Sendfile, TruncatedFileResetsItsStream) {
+  static constexpr std::size_t kNewSize = (2UL << 20U) + kMaxFileFrameSize + 1000U;
+  Download download(server.port());
+  download.h2.sendRequest(1, http::Method::GET, "/file", true);
+  waitUntilTheServerIsBlocked(download);
+  std::filesystem::resize_file(filePath(), kNewSize);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+  while (download.resets.empty() && std::chrono::steady_clock::now() < deadline && download.read(1)) {
+  }
+
+  EXPECT_EQ(download.resets, (vector<std::pair<uint32_t, ErrorCode>>{{1U, ErrorCode::InternalError}}));
+  EXPECT_TRUE(download.responses[1].body == std::string_view(content).substr(0, kNewSize));
+  download.h2.sendRequest(3, http::Method::GET, "/file", true);
+  download.readUntilEnded({3});
+  EXPECT_TRUE(download.responses[3].body == std::string_view(content).substr(0, kNewSize));
+}
+
+// Truncated while a frame is being written, the file only fails its stream: zeros complete the frame announced by its
+// header, and the stream is reset. The other responses of the connection are not affected.
+TEST_F(Http2Sendfile, FileTruncatedInTheMiddleOfAFrameResetsItsStream) {
+  const RawChars otherContent = MakePositionedContent(4UL << 20U);
+  const test::ScopedTempFile otherFile(tmpDir, std::string_view(otherContent));
+  server.router().setPath(http::Method::GET, "/other", [path = otherFile.filePath().string()](const HttpRequestView&) {
+    return HttpResponse(200).file(File(path));
+  });
+  for (const bool cancelled : {false, true}) {
+    SCOPED_TRACE(cancelled);
+    const test::ScopedTempFile shrinkingFile(tmpDir, std::string_view(content));
+    server.router().setPath(http::Method::GET, "/shrinking",
+                            [path = shrinkingFile.filePath().string()](const HttpRequestView&) {
+                              return HttpResponse(200).file(File(path));
+                            });
+    Download download(server.port());
+    download.h2.sendRequest(1, http::Method::GET, "/shrinking", true);
+    waitUntilTheServerIsBlocked(download);
+    std::filesystem::resize_file(shrinkingFile.filePath(), 0);
+    download.h2.sendRequest(3, http::Method::GET, "/other", true);
+    if (cancelled) {
+      // Its frames are still written: the client cannot read the next ones otherwise.
+      download.h2.client.sendRstStream(1, ErrorCode::Cancel);
+      download.h2.writePending();
+    }
+    download.readUntilEnded({3});
+    download.h2.roundTrip();
+
+    EXPECT_FALSE(download.goAwayReceived);
+    EXPECT_FALSE(download.responses[1].ended);
+    EXPECT_TRUE(download.responses[3].ended);
+    EXPECT_TRUE(download.responses[3].body == std::string_view(otherContent)) << download.responses[3].body.size();
+    if (!cancelled) {
+      EXPECT_EQ(download.resets, (vector<std::pair<uint32_t, ErrorCode>>{{1U, ErrorCode::InternalError}}));
+      // The start of the file, then at most a frame of zeros.
+      const std::string_view body = download.responses[1].body;
+      const std::size_t nbFileBytes =
+          static_cast<std::size_t>(std::ranges::mismatch(body, std::string_view(content)).in1 - body.begin());
+      EXPECT_GT(nbFileBytes, 0U);
+      EXPECT_LT(body.size() - nbFileBytes, kMaxFileFrameSize);
+      EXPECT_EQ(body.find_first_not_of('\0', nbFileBytes), std::string_view::npos);
+    }
+  }
+}
+
+// A failed read closes the connection. Zeros in place of the unread bytes of an unchanged file would corrupt a download
+// that its client resumes, as would anything else sent after them: the acknowledgement of a PING here.
+TEST_F(Http2Sendfile, SendfileErrorClosesTheConnection) {
+  Download download(server.port());
+  download.h2.sendRequest(1, http::Method::GET, "/file", true);
+  waitUntilTheServerIsBlocked(download);
+  test::g_sendfile_path_actions.setActions(filePath(), {{-1, EIO}});
+  download.h2.client.sendPing(PingFrame{});
+  download.h2.writePending();
+  while (download.read(1)) {
+  }
+  EXPECT_EQ(test::g_sendfile_path_actions.size(filePath()), 0U);
+  EXPECT_FALSE(download.responses[1].ended);
+  EXPECT_TRUE(download.resets.empty());
+  EXPECT_EQ(download.h2.nbPingAcks, 0);
+  EXPECT_TRUE(test::WaitForPeerClose(download.h2.cnx.fd(), std::chrono::milliseconds{2000}));
+
+  // The last frame, incomplete, only has bytes of the file.
+  ASSERT_GT(download.h2.inBuf.size(), FrameHeader::kSize);
+  const std::string_view lastBytes = std::string_view(download.h2.inBuf).substr(FrameHeader::kSize);
+  EXPECT_TRUE(std::string_view(content).substr(download.responses[1].body.size()).starts_with(lastBytes));
+
+  // The server goes on.
+  EXPECT_TRUE(test::simpleGet(server.port(), "/file").ends_with(std::string_view(content)));
+}
+
+// The bytes of a frame that waited for the socket may have left the page cache meanwhile: they are loaded in the
+// background, the event loop serving the other connections.
+TEST_F(Http2Sendfile, FrameEvictedWhileItWaitsForTheSocketIsLoadedInTheBackground) {
+  Download download(server.port());
+  download.h2.sendRequest(1, http::Method::GET, "/file", true);
+  waitUntilTheServerIsBlocked(download);
+  {
+    const test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> preadv2Guard{test::g_preadv2_path_actions};
+    const test::HeldPreads heldPreads;
+    test::g_preadv2_path_actions.push(filePath(), {-1, error::kWouldBlock});
+    // Only reads what already came: the server sends nothing more once it waits for the disk.
+    const auto readAvailable = [&download] {
+      while (ReceiveQueueBytes(download.h2.cnx.fd()) > 0) {
+        ASSERT_TRUE(download.read(1));
+      }
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    while (test::g_preadv2_path_actions.size(filePath()) != 0 && std::chrono::steady_clock::now() < deadline) {
+      ASSERT_NO_FATAL_FAILURE(readAvailable());
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    ASSERT_EQ(test::g_preadv2_path_actions.size(filePath()), 0U);
+    // Longer than streamIdleTimeout: the disk is late, not the client.
+    server.router().setPath(http::Method::GET, "/ping", [](const HttpRequestView&) { return HttpResponse("pong"); });
+    std::this_thread::sleep_for(kStreamIdleTimeout * 3);
+    EXPECT_TRUE(test::simpleGet(server.port(), "/ping").ends_with("pong"));
+    // The rest of the frame being written when the socket was full is not sent.
+    ASSERT_NO_FATAL_FAILURE(readAvailable());
+    EXPECT_FALSE(download.h2.inBuf.empty());
+  }
+  download.readUntilEnded({1});
+  expectWholeFile(download);
+  EXPECT_TRUE(download.resets.empty());
 }
 #endif
 
@@ -4585,6 +4874,38 @@ TEST(TlsHttp2Client, UploadGetsItsCreditWhileATlsRecordWaitsForTheSocket) {
     ASSERT_TRUE(uploaded.has_value());
     EXPECT_EQ(uploaded.value_or(test::TlsHttp2Client::Response{}).statusCode, 200);
     EXPECT_EQ(uploaded.value_or(test::TlsHttp2Client::Response{}).body, std::to_string(upload.size()));
+  }
+}
+
+TEST(TlsHttp2Client, FileInLargeFrames) {
+  // Written with sendfile() when the kernel encrypts the output (kTLS), read otherwise.
+  const RawChars content = MakePositionedContent(3UL << 20U);
+  test::ScopedTempDir tmpDir;
+  const test::ScopedTempFile file(tmpDir, std::string_view(content));
+  static constexpr uint32_t kWindowSize = 16U << 20U;
+  for (const auto ktlsMode : {TLSConfig::KtlsMode::Disabled, TLSConfig::KtlsMode::Opportunistic}) {
+    test::TlsHttp2TestServer server;
+    server.server.postConfigUpdate([ktlsMode](HttpServerConfig& cfg) { cfg.withTlsKtlsMode(ktlsMode); });
+    server.setDefault(
+        [path = file.filePath().string()](const HttpRequestView& req) { return req.makeResponse().file(File(path)); });
+    test::TlsHttp2Client client(server.port(), Http2Config{}
+                                                   .withInitialWindowSize(kWindowSize)
+                                                   .withConnectionWindowSize(kWindowSize)
+                                                   .withMaxFrameSize(1U << 20U));
+    ASSERT_TRUE(client.isConnected());
+
+    const auto response = client.get("/file");
+    EXPECT_EQ(response.statusCode, 200);
+    EXPECT_TRUE(response.body == std::string_view(content)) << response.body.size();
+#ifdef AERONET_LINUX
+    const auto stats = server.server.server.stats();
+    if (stats.ktlsSendEnabledConnections == 0) {
+      EXPECT_EQ(stats.ktlsSendBytes, 0U);
+    } else {
+      // The end of the file may be read.
+      EXPECT_GT(stats.ktlsSendBytes, content.size() - (128UL << 10U));
+    }
+#endif
   }
 }
 

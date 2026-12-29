@@ -9,6 +9,7 @@
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/http-message-data.hpp"
 #include "aeronet/sv-buffer.hpp"
+#include "aeronet/transport-result.hpp"
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 #include <coroutine>
@@ -76,13 +77,20 @@ class IProtocolHandler {
   /// Get pending output data to be written to the transport.
   [[nodiscard]] virtual std::span<const std::byte> getPendingOutput() const noexcept = 0;
 
-  /// Replace `fragments` with all ordered pending output views for gather writes.
-  virtual void getPendingOutputFragments(StringViewBuffer& fragments) const {
+  /// Replace `fragments` with the ordered pending output views for gather writes: all of them, or those before the
+  /// first region of a file in the output if any. Returns whether there is one, sent by sendFileRegion() right after
+  /// them (at once if there is none).
+  virtual bool getPendingOutputFragments(StringViewBuffer& fragments) const {
     fragments.clear();
     const auto pending = getPendingOutput();
     assert(!pending.empty());
     fragments.emplace_back(reinterpret_cast<const char*>(pending.data()), pending.size());
+    return false;
   }
+
+  /// Send a part of the region of a file at the start of the pending output (see getPendingOutputFragments()) to the
+  /// transport, like a write. Without error nor bytes sent, the handler waits for the disk (see onFileLoaded()).
+  virtual TransportResult sendFileRegion() { return {0, TransportHint::Error}; }
 
   /// Return the total pending output size.
   [[nodiscard]] virtual std::size_t pendingOutputSize() const noexcept { return getPendingOutput().size(); }

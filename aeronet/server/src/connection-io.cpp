@@ -414,7 +414,7 @@ bool ConnectionIo::flushOutbound(ConnectionIt cnxIt) {
   const NativeHandle fd = cnxIt->fd();
 
   // Cork the socket to coalesce the writes of the flush into fewer TCP segments.
-  const TcpCorkGuard corkGuard(state.flushNeedsCork() ? fd : kInvalidHandle);
+  TcpCorkGuard corkGuard(state.flushNeedsCork() ? fd : kInvalidHandle);
 
   // The HTTP/1 output, in order: the file being sent (if any), then the queued entries (each file being sent after the
   // head of its response).
@@ -450,10 +450,14 @@ bool ConnectionIo::flushOutbound(ConnectionIt cnxIt) {
     // next bytes this way.
     budget = std::max(budget, state.protocolHandler->pendingOutputSize());
     while (state.protocolHandler->hasPendingOutput()) {
-      state.protocolHandler->getPendingOutputFragments(fragments);
-      assert(!fragments.empty());
+      const bool hasFileRegion = state.protocolHandler->getPendingOutputFragments(fragments);
+      if (hasFileRegion && state.corkable) {
+        // The header of the DATA frame of a file, its payload and the next frame are written apart.
+        corkGuard.cork(fd);
+      }
 
-      const auto [written, want] = state.transportWrite(fragments);
+      const auto [written, want] =
+          fragments.empty() ? state.protocolHandler->sendFileRegion() : state.transportWrite(fragments);
       ctx.stats.totalBytesWrittenFlush += written;
       if (written != 0) {
         state.protocolHandler->onOutputWritten(written);
@@ -462,8 +466,13 @@ bool ConnectionIo::flushOutbound(ConnectionIt cnxIt) {
       }
       if (want == TransportHint::Error) [[unlikely]] {
         const auto savedErr = LastSystemError();
-        log::error("gather transportWrite failed fd # {} err={}", fd, savedErr);
+        log::error("{} failed fd # {} err={}", fragments.empty() ? "sendfile" : "gather transportWrite", fd, savedErr);
         state.protocolHandler->discardPendingOutput();
+        // The output may stop in the middle of a frame, on a socket that still works after a failed read of a file:
+        // what the handler sends until the connection closes would be read as the rest of this frame.
+        if (!ShutdownWrite(fd)) {
+          log::debug("shutdown of the write side failed for fd # {} err={}", fd, LastSystemError());
+        }
         state.requestDrainAndClose();
         break;
       }

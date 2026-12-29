@@ -34,6 +34,7 @@
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/router.hpp"
 #include "aeronet/sv-buffer.hpp"
+#include "aeronet/transport-result.hpp"
 #include "aeronet/tunnel-bridge.hpp"
 #include "aeronet/vector.hpp"
 
@@ -102,9 +103,14 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
     return _connection.getPendingOutput();
   }
 
-  void getPendingOutputFragments(StringViewBuffer& fragments) const override {
-    _connection.getPendingOutputFragments(fragments);
+  bool getPendingOutputFragments(StringViewBuffer& fragments) const override {
+    return _connection.getPendingOutputFragments(fragments) != 0;
   }
+
+  /// Sends the rest of the first queued file frame (see QueuedFileFrame) with sendfile(), once its bytes are in the
+  /// page cache. If the file became shorter meanwhile, zeros complete the frame and its stream is reset with
+  /// INTERNAL_ERROR: the other streams of the connection go on.
+  TransportResult sendFileRegion() override;
 
   [[nodiscard]] std::size_t pendingOutputSize() const noexcept override { return _connection.pendingOutputSize(); }
 
@@ -120,7 +126,7 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// of its response itself (see Http2WriterTransport), and they resume after it.
   void onOutputWritten(std::size_t bytesWritten) override;
 
-  /// Also stops waiting for the files being loaded, whose bytes could not be sent.
+  /// Also drops the rest of the responses, that nothing can send anymore, and stops waiting for the files being loaded.
   void discardPendingOutput() noexcept override;
 
   /// Ends every stream without another frame, as the connection fails: its transport closes, or its GOAWAY for a
@@ -266,6 +272,24 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   struct PendingFileSend {
     FilePayload filePayload;
     internal::FileLoadProgress loadProgress;
+    // The number of the next bytes found in the file and in the page cache at checkTime, an iteration of the event
+    // loop: they are not checked again for each file frame of this iteration.
+    std::size_t checkedSize{0};
+    std::chrono::steady_clock::time_point checkTime;
+  };
+
+  /// A DATA frame of a file in the output, written with sendfile() (see queueFileFrame()).
+  struct QueuedFileFrame {
+    using trivially_relocatable = amc::is_trivially_relocatable<FilePayload>::type;
+
+    // The bytes of the frame not written yet. The file is the one of the pending send of the stream, which gets it back
+    // once the frame is written, if the stream still exists: nothing else is sent on it meanwhile.
+    FilePayload filePayload;
+    internal::FileLoadProgress loadProgress;
+    // The iteration of the event loop when these bytes were known to be in the page cache: they may leave it while the
+    // frame waits for the socket.
+    std::chrono::steady_clock::time_point loadedTime;
+    uint32_t streamId;
   };
 
   /// In-memory body data (and trailers) waiting for flow-control credit.
@@ -503,6 +527,16 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   [[nodiscard]] ErrorCode sendPendingFileBody(Http2Stream& stream, PendingFileSend& fileSend, bool endStreamAfterBody,
                                               std::size_t maxBytes);
 
+  /// Queue the next bytes of the file of a pending send, at most 'maxSize' of the 'nbLoadedBytes' in the page cache, as
+  /// a DATA frame written with sendfile(), if it is large enough. The last byte of the file is left to a frame read as
+  /// the small ones, the only one that can end the stream (see Http2Connection::sendFileFrame()).
+  /// @return Whether the frame is queued: nothing else can be sent on the stream until it is written.
+  [[nodiscard]] bool queueFileFrame(Http2Stream& stream, PendingFileSend& fileSend, std::size_t nbLoadedBytes,
+                                    std::size_t maxSize);
+
+  /// Take the first queued file frame out, written whole or completed with zeros.
+  void releaseFileFrame() noexcept;
+
   /// Send the buffered body (then the trailers) of a pending streaming send as far as the flow-control windows allow.
   /// Returns true once all of it is sent.
   bool sendPendingStreamingBody(Http2Stream& stream, PendingStreamingSend& pending);
@@ -605,6 +639,9 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   // The streams with a pending send (see StreamState::hasPendingSend()), in the order in which the next flush serves
   // them.
   vector<uint32_t> _pendingSends;
+
+  // The file frames of the output not written whole, in their order.
+  vector<QueuedFileFrame> _queuedFileFrames;
 
   // Bytes owned by flow-control-deferred in-memory response bodies and trailers across all streams.
   std::size_t _deferredOutputBytes{0};

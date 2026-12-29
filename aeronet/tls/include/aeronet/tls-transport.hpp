@@ -3,12 +3,14 @@
 #include <openssl/ssl.h>
 #include <openssl/ssl3.h>
 
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
 #include <string_view>
 
+#include "aeronet/file.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/tls-ktls.hpp"
 #include "aeronet/transport-result.hpp"
@@ -61,6 +63,15 @@ class TlsTransport final : public TransportBackend<TlsTransport, TransportKind::
   /// encrypted one by one, which would make a record (and a syscall) of each of them - like the 9-byte header of each
   /// HTTP/2 frame.
   TransportResult write(std::span<const std::string_view> buffers);
+
+  /// Whether sendFile() can be used: only with kTLS send, the kernel encrypting the file.
+  [[nodiscard]] bool supportsSendfile() const noexcept { return isKtlsSendEnabled(); }
+
+  /// Zero-copy sendfile(2) of a file region, when supportsSendfile() is true.
+  TransportResult sendFile(const File& file, std::size_t& offset, std::size_t count) {
+    assert(isKtlsSendEnabled());
+    return socketSendFile(file, offset, count);
+  }
 
   [[nodiscard]] bool handshakeDone() const noexcept { return _handshakeDone; }
 

@@ -138,8 +138,8 @@ class File {
 
  private:
   friend struct ConnectionState;
-  // PlainTransport streams a file body straight to the socket via sendfile(2) and needs the raw fd.
-  friend class PlainTransport;
+  // The socket transports stream a file body straight to the socket via sendfile(2) and need the raw fd.
+  friend class SocketTransportState;
 
   // Returns the raw underlying file descriptor. Valid only when BaseFd is opened.
   // The caller does NOT take ownership of the descriptor; the File instance remains
