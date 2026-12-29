@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -161,12 +162,15 @@ class Http2Connection {
     return _outputBlockReadPos < _outputBlocks.size() || _outputWritePos < _outputBuffer.size();
   }
 
-  /// Get the first contiguous pending output fragment.
+  /// Get the first contiguous pending output fragment, which must not be the payload of a file frame (see
+  /// sendFileFrame()).
   /// @return View valid until the next operation that mutates output state
   [[nodiscard]] std::span<const std::byte> getPendingOutput() const noexcept;
 
-  /// Replace `fragments` with all ordered pending output views for gather writes.
-  void getPendingOutputFragments(StringViewBuffer& fragments) const;
+  /// Replace `fragments` with the ordered pending output views for gather writes: all of them, or those before the
+  /// payload of the first file frame (see sendFileFrame()) if any.
+  /// @return The number of bytes of this payload not written yet, to send right after the fragments, 0 if none.
+  std::size_t getPendingOutputFragments(StringViewBuffer& fragments) const;
 
   /// Get the total number of pending output bytes across all fragments.
   [[nodiscard]] std::size_t pendingOutputSize() const noexcept {
@@ -180,7 +184,8 @@ class Http2Connection {
   /// Notify that output was successfully written to the transport.
   /// @param bytesWritten Number of bytes written
   /// @param pChunkBufferPool Gets the buffers of the DATA written whole that it can reuse, if not null
-  void onOutputWritten(std::size_t bytesWritten, ChunkBufferPool* pChunkBufferPool = nullptr);
+  /// @return The number of these bytes that are payloads of file frames (see sendFileFrame())
+  std::size_t onOutputWritten(std::size_t bytesWritten, ChunkBufferPool* pChunkBufferPool = nullptr);
 
   /// Discard all queued output without changing protocol or flow-control state.
   void discardPendingOutput() noexcept;
@@ -285,6 +290,16 @@ class Http2Connection {
                                    bool endStream);
   [[nodiscard]] ErrorCode sendData(Http2Stream& stream, RawBytes&& owner, std::size_t dataOffset, std::size_t dataSize,
                                    bool endStream);
+
+  /// Send a DATA frame of `payloadSize` bytes (at most SETTINGS_MAX_FRAME_SIZE of the peer) that whoever writes the
+  /// output sends from a file (see getPendingOutputFragments()): they count in the pending output. It never ends the
+  /// stream, so that a frame whose file cannot be sent whole does not complete the response. The stream must be able to
+  /// send, and the credit of the peer cover the frame.
+  void sendFileFrame(Http2Stream& stream, uint32_t payloadSize);
+
+  /// Send zeros in place of the rest of the payload of the file frame at the start of the pending output, its header
+  /// being written: only the bytes announced by the header can follow it.
+  void fillFileFrame();
 
   /// The largest DATA payload that sendData() copies beside its frame header: one transport write then covers a batch
   /// of small responses. Larger bodies keep their owned allocation, gathered by the write without a copy.
@@ -400,6 +415,7 @@ class Http2Connection {
    public:
     enum class Kind : uint8_t {
       Data,     // DATA frames
+      File,     // a DATA frame whose payload is not known here (see sendFileFrame())
       Headers,  // a HEADERS frame and its CONTINUATION frames, that no other frame can separate (RFC 9113 §6.10)
       Control,  // whole control frames, sent ahead of the output queued before them (see sendLastFrameAhead())
     };
@@ -411,6 +427,9 @@ class Http2Connection {
 
     // A Control block of a copy of 'frame' (see also appendControlFrame()).
     OutputBlock(std::span<const std::byte> frame, std::size_t bufferOffset);
+
+    // A File block of a frame of 'payloadSize' bytes.
+    OutputBlock(uint32_t payloadSize, std::size_t bufferOffset, uint32_t streamId);
 
     [[nodiscard]] Kind kind() const noexcept { return _kind; }
 
@@ -444,6 +463,15 @@ class Http2Connection {
     [[nodiscard]] bool empty() const noexcept { return _remainingSize == 0; }
 
     [[nodiscard]] std::size_t remainingSize() const noexcept { return _remainingSize; }
+
+    // Send zeros in place of the payload of a File block not sent yet, its header being sent.
+    void fillFilePayload();
+
+    // Number of payload bytes not sent yet of a File block.
+    [[nodiscard]] std::size_t remainingFileSize() const noexcept {
+      assert(_kind == Kind::File);
+      return std::min(_remainingSize, _payloadSize);
+    }
 
     // Number of output buffer bytes sent before this block.
     [[nodiscard]] std::size_t bufferOffset() const noexcept { return _bufferOffset; }

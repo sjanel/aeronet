@@ -64,11 +64,13 @@
 #include "aeronet/simple-charconv.hpp"
 #include "aeronet/small-vector.hpp"
 #include "aeronet/supported-accept-encoding.hpp"
+#include "aeronet/sv-buffer.hpp"
 #include "aeronet/sv-to-sv-map.hpp"
 #include "aeronet/tchars.hpp"
 #include "aeronet/time-constants.hpp"
 #include "aeronet/timedef.hpp"
 #include "aeronet/tracing/tracer.hpp"
+#include "aeronet/transport-result.hpp"
 #include "aeronet/tunnel-bridge.hpp"
 #include "aeronet/uri-host.hpp"
 #include "http2-writer-transport.hpp"
@@ -839,7 +841,7 @@ Http2ProtocolHandler::SendResult Http2ProtocolHandler::sendFileBody(Http2Stream&
   // after file()): its last DATA frame ends the stream.
   static constexpr bool kEndStreamAfterBody = true;
   const std::size_t bodySize = filePayload.length;
-  PendingFileSend fileSend{.filePayload = std::move(filePayload), .loadProgress = {}};
+  PendingFileSend fileSend{.filePayload = std::move(filePayload), .loadProgress = {}, .checkTime = {}};
   const ErrorCode err = sendPendingFileBody(stream, fileSend, kEndStreamAfterBody, fileReadBudget(1));
   if (err != ErrorCode::NoError) [[unlikely]] {
     return {err, status, bodySize - fileSend.filePayload.length};
@@ -865,7 +867,8 @@ ErrorCode Http2ProtocolHandler::sendPendingFileBody(Http2Stream& stream, Pending
   FilePayload& pending = fileSend.filePayload;
   assert(pending.length != 0);
 
-  std::size_t nbLoadedBytes = 0;
+  std::size_t nbLoadedBytes =
+      fileSend.checkTime == _pCtx->connections.now ? std::min(fileSend.checkedSize, maxBytes) : 0;
   while (pending.length != 0 && maxBytes != 0) {
     const int32_t streamWin = stream.sendWindow();
     const int32_t connWin = _connection.connectionSendWindow();
@@ -880,7 +883,13 @@ ErrorCode Http2ProtocolHandler::sendPendingFileBody(Http2Stream& stream, Pending
       }
     }
 
+    assert(nbLoadedBytes <= std::min(maxBytes, pending.length));
+
     const std::size_t windowLimit = static_cast<std::size_t>(std::min(streamWin, connWin));
+    if (queueFileFrame(stream, fileSend, nbLoadedBytes, windowLimit)) {
+      break;  // resumed once the output is written
+    }
+
     const std::size_t chunkSize = std::min({windowLimit, kMaxReadSize, nbLoadedBytes});
 
     // All min() inputs are > 0.
@@ -921,9 +930,107 @@ ErrorCode Http2ProtocolHandler::sendPendingFileBody(Http2Stream& stream, Pending
     pending.length -= readCount;
     maxBytes -= readCount;
     nbLoadedBytes -= readCount;
+    fileSend.checkedSize -= std::min(fileSend.checkedSize, readCount);
   }
 
   return ErrorCode::NoError;
+}
+
+bool Http2ProtocolHandler::queueFileFrame(Http2Stream& stream, PendingFileSend& fileSend, std::size_t nbLoadedBytes,
+                                          std::size_t maxSize) {
+  // From this size, a DATA frame costs less CPU written with sendfile() than read, then written with the next ones: the
+  // smaller ones take too many system calls. Most clients keep the default maximum of 16 KiB, but not the Go ones
+  // (1 MiB), reverse proxies among them.
+  static constexpr std::size_t kMinFrameSize = 128UL << 10U;
+  // Larger frames would delay the ones of the other streams for no gain.
+  static constexpr std::size_t kMaxFrameSize = 256UL << 10U;
+
+  FilePayload& pending = fileSend.filePayload;
+  const std::size_t maxFrameSize = std::min<std::size_t>(_connection.peerSettings().maxFrameSize, kMaxFrameSize);
+  const std::size_t frameSize = std::min({maxSize, nbLoadedBytes, pending.length - 1U, maxFrameSize});
+  if (frameSize < kMinFrameSize || !_pConnectionState->sendsFilesWithSendfile()) {
+    return false;
+  }
+  const auto now = _pCtx->connections.now;
+  if (fileSend.checkTime != now || fileSend.checkedSize < frameSize) {
+    // A file already too short is read up to its end, without zeros (see sendFileRegion()).
+    std::byte lastByte;
+    if (pending.file.readAt(std::span<std::byte>(&lastByte, 1U), pending.offset + nbLoadedBytes - 1U) != 1U)
+        [[unlikely]] {
+      return false;
+    }
+    fileSend.checkedSize = nbLoadedBytes;
+    fileSend.checkTime = now;
+  }
+  _queuedFileFrames.reserve(_queuedFileFrames.size() + 1U);  // nothing throws once the frame is in the output
+  _connection.sendFileFrame(stream, static_cast<uint32_t>(frameSize));
+  _queuedFileFrames.push_back({
+      .filePayload =
+          {
+              .file = std::move(pending.file),
+              .offset = pending.offset,
+              .length = frameSize,
+          },
+      .loadProgress = {},
+      .loadedTime = now,
+      .streamId = stream.id(),
+  });
+  pending.offset += frameSize;
+  pending.length -= frameSize;
+  fileSend.checkedSize -= frameSize;
+  return true;
+}
+
+void Http2ProtocolHandler::releaseFileFrame() noexcept {
+  QueuedFileFrame& frame = _queuedFileFrames.front();
+  if (const auto it = _streams.find(frame.streamId); it != _streams.end()) {
+    PendingFileSend* pFileSend = it->second.fileSend();
+    assert(pFileSend != nullptr);
+    pFileSend->filePayload.file = std::move(frame.filePayload.file);
+  }
+  _queuedFileFrames.erase(_queuedFileFrames.begin());
+}
+
+TransportResult Http2ProtocolHandler::sendFileRegion() {
+  QueuedFileFrame& frame = _queuedFileFrames.front();
+  FilePayload& filePayload = frame.filePayload;
+  if (const auto now = _pCtx->connections.now; frame.loadedTime != now) {
+    if (_pCtx->loadedFileBytes(filePayload, frame.loadProgress, filePayload.length, _fd, frame.streamId) == 0) {
+      return {0, TransportHint::None};  // resumed by onFileLoaded()
+    }
+    frame.loadedTime = now;
+  }
+
+  std::size_t offset = filePayload.offset;
+  const TransportResult result = _pConnectionState->transport.sendFile(filePayload.file, offset, filePayload.length);
+#ifdef AERONET_ENABLE_OPENSSL
+  if (_pConnectionState->transport.isTls()) {
+    _pCtx->tls.metrics().ktlsSendBytes += static_cast<std::uint64_t>(result.bytesProcessed);
+  }
+#endif
+  // Not after a read error: zeros in place of the bytes of an unchanged file would corrupt a download that its client
+  // resumes from what it received. The validators of a file that changed prevent it.
+  std::byte byte;
+  if (result.want != TransportHint::Error ||
+      filePayload.file.readAt(std::span<std::byte>(&byte, 1U), filePayload.offset) != 0) {
+    return result;
+  }
+
+  log::error("HTTP/2 file became shorter than its response, stream {} reset at offset {}", frame.streamId,
+             filePayload.offset);
+  _connection.fillFileFrame();
+  const uint32_t streamId = frame.streamId;
+  releaseFileFrame();
+  // Unless the client reset it before.
+  if (const auto it = _streams.find(streamId); it != _streams.end()) {
+    releasePendingSend(streamId, it->second);
+    _streams.erase(it);
+    _connection.sendRstStream(streamId, ErrorCode::InternalError);
+  }
+  // Written now: no event may come to write them.
+  StringViewBuffer& fragments = _pCtx->sharedBuffers.sv;
+  _connection.getPendingOutputFragments(fragments);
+  return _pConnectionState->transportWrite(fragments);
 }
 
 bool Http2ProtocolHandler::outputBlocksInput() const noexcept {
@@ -937,7 +1044,17 @@ void Http2ProtocolHandler::onOutputWritten(std::size_t bytesWritten) {
   if (_connection.outputHoldsData()) {
     _lastDataWrite = _lastOutputWrite;
   }
-  _connection.onOutputWritten(bytesWritten, &_pCtx->sharedBuffers.chunkBuffers);
+  const std::size_t nbFileBytes = _connection.onOutputWritten(bytesWritten, &_pCtx->sharedBuffers.chunkBuffers);
+  if (nbFileBytes != 0) {
+    // A write ends with the payload of a file frame.
+    FilePayload& filePayload = _queuedFileFrames.front().filePayload;
+    assert(nbFileBytes <= filePayload.length);
+    filePayload.offset += nbFileBytes;
+    filePayload.length -= nbFileBytes;
+    if (filePayload.length == 0) {
+      releaseFileFrame();
+    }
+  }
   // A streaming handler writing the output while it runs uses its own stream, the credit of the connection and the
   // limits of its output, which the pending sends of the others would change: they resume at the end of processInput(),
   // in which it runs.
@@ -947,15 +1064,23 @@ void Http2ProtocolHandler::onOutputWritten(std::size_t bytesWritten) {
 }
 
 void Http2ProtocolHandler::discardPendingOutput() noexcept {
-  _connection.discardPendingOutput();
-  for (const uint32_t streamId : _pendingSends) {
-    if (PendingFileSend* pFileSend = _streams.find(streamId)->second.fileSend(); pFileSend != nullptr) {
-      pFileSend->loadProgress.loading = 0;
-    }
+  _queuedFileFrames.clear();
+  while (!_pendingSends.empty()) {
+    // Its stream may still receive the end of its request: it stays, waiting for nothing.
+    const auto it = _streams.find(_pendingSends.back());
+    releasePendingSend(it->first, it->second);
+    it->second.pending.reset();
+    it->second.deadline = {};
   }
+  // Last: it may own the bodies of these responses.
+  _connection.discardPendingOutput();
 }
 
 bool Http2ProtocolHandler::onFileLoaded(uint32_t streamId, std::size_t offset) {
+  if (!_queuedFileFrames.empty() && _queuedFileFrames.front().streamId == streamId &&
+      _queuedFileFrames.front().loadProgress.complete(offset)) {
+    return true;
+  }
   const auto it = _streams.find(streamId);
   if (it == _streams.end()) {
     return false;
@@ -1891,6 +2016,10 @@ bool Http2ProtocolHandler::onSweep(std::chrono::steady_clock::time_point now, bo
   // makes their clients open their next streams elsewhere.
   if (draining) {
     initiateGoAway(ErrorMsg::ServerDraining);
+  }
+  if (!_queuedFileFrames.empty() && _queuedFileFrames.front().loadProgress.loading != 0) {
+    // The output waits for the disk, not for the client.
+    _lastDataWrite = now;
   }
   for (auto it = _streams.begin(); it != _streams.end();) {
     StreamState& streamState = it->second;

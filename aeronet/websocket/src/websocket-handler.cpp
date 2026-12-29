@@ -444,7 +444,7 @@ void WebSocketHandler::onOutputWritten(std::size_t bytesWritten) {
 #endif
 }
 
-void WebSocketHandler::getPendingOutputFragments(StringViewBuffer& fragments) const {
+bool WebSocketHandler::getPendingOutputFragments(StringViewBuffer& fragments) const {
   fragments.clear();
   if (_outputOffset != _outputBuffer.size()) {
     fragments.emplace_back(reinterpret_cast<const char*>(_outputBuffer.data() + _outputOffset),
@@ -453,6 +453,7 @@ void WebSocketHandler::getPendingOutputFragments(StringViewBuffer& fragments) co
   if (!_unbufferedPayload.empty()) {
     fragments.emplace_back(reinterpret_cast<const char*>(_unbufferedPayload.data()), _unbufferedPayload.size());
   }
+  return false;
 }
 
 void WebSocketHandler::prepareOutputAppend() {

@@ -74,7 +74,7 @@ bool SetSendBufferSize(NativeHandle fd, int bytes) noexcept;
 // *Linux-only*: macOS TCP_NOPUSH does not flush on clear (unlike TCP_CORK),
 // causing data stalls when TCP_NODELAY is also set. writev already coalesces there.
 // No-op on macOS and Windows. Returns true on success.
-bool SetTcpCork(NativeHandle fd, bool enable) noexcept;
+[[nodiscard]] bool SetTcpCork(NativeHandle fd, bool enable) noexcept;
 
 // Retrieve the pending socket error (SO_ERROR).
 // Returns the error code (0 means no error, >0 is errno).

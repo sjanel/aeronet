@@ -264,8 +264,11 @@ TEST(HttpConnectHalfClosedTunnel, FailureOfTheEndedSideWritesItsLastBytes) {
       ASSERT_NO_FATAL_FAILURE(tunnel.waitUntilIdle());
       test::sendAll(otherFd, std::string(lateSize, 'x'), 5s);
       ASSERT_NO_FATAL_FAILURE(tunnel.waitUntilIdle());
-      // Not read anymore, nor reported at each poll by a level-triggered poller (Windows).
-      test::sendAll(otherFd, "y");
+      // Not read anymore, nor reported at each poll by a level-triggered poller (Windows). When the send buffer is full
+      // (64 KiB on Windows), late bytes that the server left unread already wait in its socket.
+      if (test::PollSocket(otherFd, EventOut, 0ms) != 0) {
+        test::sendAll(otherFd, "y");
+      }
       EXPECT_LT(tunnel.countPolls(200ms), kMaxIdlePolls);
 
       const test::ReceivedUntilEnd received = ReceiveUntilEnd(otherFd);

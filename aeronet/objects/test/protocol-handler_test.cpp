@@ -10,6 +10,7 @@
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/http-message-data.hpp"
 #include "aeronet/sv-buffer.hpp"
+#include "aeronet/transport-result.hpp"
 
 namespace aeronet {
 
@@ -55,9 +56,11 @@ TEST(ProtocolHandlerTest, DefaultFragmentsAreThePendingOutput) {
   EXPECT_EQ(handler.pendingOutputSize(), 4U);
   StringViewBuffer fragments;
   fragments.push_back("stale");
-  handler.getPendingOutputFragments(fragments);
+  EXPECT_FALSE(handler.getPendingOutputFragments(fragments));
   ASSERT_EQ(fragments.size(), 1U);
   EXPECT_EQ(*fragments.data(), "data");
+  // No file in its output.
+  EXPECT_EQ(handler.sendFileRegion().want, TransportHint::Error);
 
   // Without output referring to its input, releasing the input changes nothing.
   handler.releaseInput();

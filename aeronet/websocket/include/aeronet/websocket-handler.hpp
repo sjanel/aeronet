@@ -110,7 +110,7 @@ class WebSocketHandler final : public IProtocolHandler {
     return pending.empty() ? _unbufferedPayload : pending;
   }
 
-  void getPendingOutputFragments(StringViewBuffer& fragments) const override;
+  bool getPendingOutputFragments(StringViewBuffer& fragments) const override;
 
   [[nodiscard]] std::size_t pendingOutputSize() const noexcept override {
     return _outputBuffer.size() - _outputOffset + _unbufferedPayload.size();

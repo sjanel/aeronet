@@ -107,7 +107,7 @@ Each internal micro-benchmark is its own executable named `aeronet-bench-interna
 | ------ | ----- | ----------- |
 | `request-parse_bench` | HTTP server | HTTP/1.1 request parsing. |
 | `http_bench1-pipeline` | HTTP server | HTTP/1.1 requests pipelined on one connection, in batches of GET (with and without `TCP_NODELAY`) and of POST with a small body. |
-| `file-response_bench` | HTTP server | HTTP/1.1 file responses on one connection, read with their head or sent with `sendfile()` (`inlineFileThresholdBytes`), with and without `TCP_NODELAY`, and files of the static file handler, with and without its header cache, or revalidated (`304`). |
+| `file-response_bench` | HTTP server | HTTP/1.1 file responses on one connection, read with their head or sent with `sendfile()` (`inlineFileThresholdBytes`), with and without `TCP_NODELAY`, files over cleartext HTTP/2 by maximum frame size of the client, with the CPU time of the server, and files of the static file handler, with and without its header cache, or revalidated (`304`). |
 | `router_bench` | HTTP server | Route matching. |
 | `rate-limit_bench` | HTTP server | Rate limiting stores. |
 | `access-log_bench` | HTTP server | A line of the access log in both formats, with and without characters to escape. |

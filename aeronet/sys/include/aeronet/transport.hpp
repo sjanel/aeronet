@@ -50,6 +50,10 @@ class SocketTransportState {
   /// PlainTransport::writeBeforeMore()).
   [[nodiscard]] TransportResult socketWrite(std::span<const std::string_view> buffers, bool moreFollows = false) const;
 
+  /// Send a file region straight to the socket with sendfile(2), advancing 'offset' by the bytes sent. The end of the
+  /// file is an error: the region was within the file when its length was announced.
+  [[nodiscard]] TransportResult socketSendFile(const File& file, std::size_t& offset, std::size_t count) const;
+
   NativeHandle _fd{kInvalidHandle};
 };
 
@@ -78,7 +82,9 @@ class PlainTransport final : public SocketTransportState {
   TransportResult writeBeforeMore(std::span<const std::string_view> buffers) { return socketWrite(buffers, true); }
 
   /// Zero-copy sendfile(2) of a file region straight to the socket (no user-space copy, except on Windows).
-  TransportResult sendFile(const File& file, std::size_t& offset, std::size_t count);
+  TransportResult sendFile(const File& file, std::size_t& offset, std::size_t count) {
+    return socketSendFile(file, offset, count);
+  }
 
 #ifdef AERONET_LINUX
   /// Gather write of 'buffers' (at most ZeroCopyState::kMaxBuffers) with MSG_ZEROCOPY: the socket must have SO_ZEROCOPY

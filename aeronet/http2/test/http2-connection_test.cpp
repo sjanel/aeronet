@@ -1553,6 +1553,193 @@ TEST(Http2Connection, OwnedDataUsesGatherFragmentsAcrossPartialWrites) {
   EXPECT_FALSE(connection.hasPendingOutput());
 }
 
+namespace {
+
+// Appends the first 'nbBytes' pending bytes of the output of 'connection' to 'written', the payloads of its file frames
+// being taken from 'fileContent', whose written bytes are removed.
+void WriteOutput(Http2Connection& connection, std::size_t nbBytes, std::string_view& fileContent,
+                 std::string& written) {
+  StringViewBuffer fragments;
+  while (nbBytes != 0) {
+    const std::size_t filePayloadSize = connection.getPendingOutputFragments(fragments);
+    std::string next;
+    for (const std::string_view fragment : fragments) {
+      next += fragment;
+    }
+    const bool isFilePayload = next.empty();
+    if (isFilePayload) {
+      ASSERT_NE(filePayloadSize, 0U);
+      next = fileContent.substr(0, filePayloadSize);
+    }
+    next.resize(std::min(next.size(), nbBytes));
+    nbBytes -= next.size();
+    written += next;
+    const std::size_t nbFileBytes = connection.onOutputWritten(next.size());
+    EXPECT_EQ(nbFileBytes, isFilePayload ? next.size() : 0U);
+    fileContent.remove_prefix(nbFileBytes);
+  }
+}
+
+struct DataFrames {
+  explicit DataFrames(std::string_view output) {
+    for (auto bytes = std::as_bytes(std::span<const char>(output)); !bytes.empty();) {
+      const FrameHeader header = ParseFrameHeader(bytes);
+      const auto payload = bytes.subspan(FrameHeader::kSize, header.length());
+      if (header.type() == FrameType::Data) {
+        sizes.push_back(header.length());
+        body.append(reinterpret_cast<const char*>(payload.data()), payload.size());
+        endStream = header.hasFlag(FrameFlags::DataEndStream);
+      } else {
+        EXPECT_EQ(header.type(), FrameType::Ping);
+        pingPos = sizes.size();
+      }
+      bytes = bytes.subspan(FrameHeader::kSize + header.length());
+    }
+  }
+
+  vector<uint32_t> sizes;
+  std::string body;
+  // The number of DATA frames before the last PING frame.
+  std::size_t pingPos{0};
+  bool endStream{false};
+};
+
+// A connection whose peer accepts frames of 'maxFrameSize' bytes, and grants the credit of a few MiB.
+class Http2ConnectionFileFrame : public ::testing::Test {
+ protected:
+  static constexpr uint32_t kMaxFrameSize = 1U << 20U;
+
+  Http2ConnectionFileFrame() {
+    AdvanceToOpenAndDrainSettingsAck(connection);
+    RawBytes frames;
+    const SettingsEntry settings[]{{SettingsParameter::InitialWindowSize, 8U << 20U},
+                                   {SettingsParameter::MaxFrameSize, kMaxFrameSize}};
+    WriteSettingsFrame(frames, settings);
+    WriteWindowUpdateFrame(frames, 0, 8U << 20U);
+    FeedConnection(connection, frames);
+    EXPECT_EQ(connection.sendHeaders(1, http::StatusCodeOK, HeadersView{}, false), ErrorCode::NoError);
+    (void)DrainPendingOutput(connection);
+    for (std::size_t pos = 0; pos < content.size(); ++pos) {
+      content[pos] = static_cast<char>(1U + (pos % 251U));
+    }
+  }
+
+  void sendFileFrame(uint32_t payloadSize) { connection.sendFileFrame(*connection.getStream(1), payloadSize); }
+
+  std::string content = std::string(300000, '\0');
+  Http2Connection connection{Http2Config{}, true};
+};
+
+}  // namespace
+
+// The payload of a file frame is not known: the fragments end before it, wherever the previous write stopped.
+TEST_F(Http2ConnectionFileFrame, FragmentsEndBeforeTheFilePayload) {
+  static constexpr uint32_t kLength = 200000;
+  const int32_t creditBefore = connection.connectionSendWindow();
+  connection.sendPing(PingFrame{});
+  const std::size_t pingSize = connection.pendingOutputSize();
+  sendFileFrame(kLength);
+  connection.sendPing(PingFrame{});
+  EXPECT_EQ(connection.pendingOutputSize(), (2U * pingSize) + FrameHeader::kSize + kLength);
+  EXPECT_EQ(creditBefore - connection.connectionSendWindow(), static_cast<int32_t>(kLength));
+  EXPECT_TRUE(connection.outputHoldsData());
+
+  StringViewBuffer fragments;
+  EXPECT_EQ(connection.getPendingOutputFragments(fragments), kLength);
+  ASSERT_EQ(fragments.size(), 2U);
+  EXPECT_EQ(fragments.data()[0].size(), pingSize);
+  EXPECT_EQ(ParseFrameHeader(std::as_bytes(std::span<const char>(fragments.data()[1]))),
+            FrameHeader(kLength, FrameType::Data, FrameFlags::None, 1));
+
+  // A part of the frame header, then the rest of it, and a part of the payload.
+  EXPECT_EQ(connection.onOutputWritten(pingSize + 4U), 0U);
+  EXPECT_EQ(connection.getPendingOutputFragments(fragments), kLength);
+  ASSERT_EQ(fragments.size(), 1U);
+  EXPECT_EQ(fragments.data()[0].size(), FrameHeader::kSize - 4U);
+
+  EXPECT_EQ(connection.onOutputWritten(FrameHeader::kSize - 4U), 0U);
+  std::size_t remaining = kLength;
+  for (const std::size_t nbWritten : {std::size_t{0}, std::size_t{1}, std::size_t{kLength - 2U}}) {
+    EXPECT_EQ(connection.onOutputWritten(nbWritten), nbWritten);
+    remaining -= nbWritten;
+    EXPECT_EQ(connection.getPendingOutputFragments(fragments), remaining);
+    EXPECT_TRUE(fragments.empty());
+  }
+
+  // What follows it, without file.
+  EXPECT_EQ(connection.onOutputWritten(1U), 1U);
+  EXPECT_EQ(connection.getPendingOutputFragments(fragments), 0U);
+  EXPECT_EQ(connection.pendingOutputSize(), pingSize);
+  EXPECT_EQ(connection.onOutputWritten(pingSize), 0U);
+  EXPECT_FALSE(connection.hasPendingOutput());
+}
+
+// The file frames stay in order with the other ones, whatever the size of the writes. The control frames sent ahead of
+// the output go before a file frame or after it, not inside.
+TEST_F(Http2ConnectionFileFrame, StaysInOrderWithTheOtherFrames) {
+  for (const std::size_t writeSize : {7UL, 4096UL, 100000UL, 1UL << 20U}) {
+    SCOPED_TRACE(writeSize);
+    std::string fileBytes = content;
+    fileBytes.erase(100000, 50000);
+    std::string_view fileContent = fileBytes;
+    sendFileFrame(100000);
+    ASSERT_EQ(connection.sendData(1, std::as_bytes(std::span<const char>(content).subspan(100000, 50000)), false),
+              ErrorCode::NoError);
+    sendFileFrame(65536);
+    sendFileFrame(static_cast<uint32_t>(content.size() - 215536U));
+
+    // The acknowledgement of a PING is sent ahead.
+    RawBytes ping;
+    WritePingFrame(ping, PingFrame{});
+    std::string written;
+    WriteOutput(connection, 10, fileContent, written);
+    FeedConnection(connection, ping);
+    while (connection.hasPendingOutput()) {
+      WriteOutput(connection, std::min(writeSize, connection.pendingOutputSize()), fileContent, written);
+    }
+
+    const DataFrames frames(written);
+    EXPECT_TRUE(frames.body == content);
+    EXPECT_EQ(frames.sizes, (vector<uint32_t>{100000, 50000, 65536, static_cast<uint32_t>(content.size() - 215536U)}));
+    EXPECT_EQ(frames.pingPos, 1U);
+    EXPECT_FALSE(frames.endStream);
+  }
+}
+
+TEST_F(Http2ConnectionFileFrame, ForgottenWithTheDiscardedOutput) {
+  sendFileFrame(70000);
+  connection.discardPendingOutput();
+  EXPECT_FALSE(connection.hasPendingOutput());
+
+  sendFileFrame(80000);
+  StringViewBuffer fragments;
+  EXPECT_EQ(connection.getPendingOutputFragments(fragments), 80000U);
+}
+
+// Zeros take the place of the bytes that cannot be sent, wherever the write stopped: the next frames stay readable.
+TEST_F(Http2ConnectionFileFrame, FilledWithZeros) {
+  for (const std::size_t nbWritten : {0UL, 1UL, 99999UL}) {
+    SCOPED_TRACE(nbWritten);
+    std::string_view fileContent = content;
+    std::string written;
+    sendFileFrame(100000);
+    connection.sendPing(PingFrame{});
+    WriteOutput(connection, FrameHeader::kSize + nbWritten, fileContent, written);
+    const std::size_t pendingBefore = connection.pendingOutputSize();
+    connection.fillFileFrame();
+    EXPECT_EQ(connection.pendingOutputSize(), pendingBefore);
+    fileContent = {};
+    while (connection.hasPendingOutput()) {
+      WriteOutput(connection, std::min<std::size_t>(30000, connection.pendingOutputSize()), fileContent, written);
+    }
+
+    const DataFrames frames(written);
+    EXPECT_EQ(frames.sizes, vector<uint32_t>{100000});
+    EXPECT_TRUE(frames.body == content.substr(0, nbWritten) + std::string(100000 - nbWritten, '\0'));
+    EXPECT_EQ(frames.pingPos, 1U);
+  }
+}
+
 // An HttpMessageData owner can hold the data in its embedded payload (a captured body): the DATA frames gather their
 // payload from there, the owner (and its payload) being kept until written.
 TEST(Http2Connection, OwnedMessageDataSendsItsEmbeddedPayloadWithoutCopy) {

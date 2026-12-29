@@ -252,7 +252,7 @@ TransportResult SocketTransportState::socketWrite(std::span<const std::string_vi
   return result;
 }
 
-TransportResult PlainTransport::sendFile(const File& file, std::size_t& offset, std::size_t count) {
+TransportResult SocketTransportState::socketSendFile(const File& file, std::size_t& offset, std::size_t count) const {
   TransportResult ret{0, TransportHint::None};
   for (;;) {
     // Sendfile advances `offset` by the number of bytes sent (0 on error / would-block).

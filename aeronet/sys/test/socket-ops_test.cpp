@@ -16,6 +16,7 @@
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/close-native-handle.hpp"
 #include "aeronet/event.hpp"
+#include "aeronet/log-capture.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/sys-test-support.hpp"
 #include "aeronet/system-error.hpp"
@@ -619,6 +620,28 @@ TEST_F(SocketOpsTest, TcpCorkGuardCorksAndUncorks) {
   CloseSocket(fd);
 }
 
+TEST_F(SocketOpsTest, TcpCorkGuardCorksOnceAskedTo) {
+  NativeHandle fd = CreateTestSocket();
+  ASSERT_GE(fd, 0);
+
+  const auto isCorked = [fd] {
+    int val = 0;
+    socklen_t len = sizeof(val);  // NOLINT(misc-include-cleaner)
+    EXPECT_EQ(0, ::getsockopt(fd, IPPROTO_TCP, TCP_CORK, &val, &len));
+    return val != 0;
+  };
+  {
+    TcpCorkGuard guard(kInvalidHandle);
+    EXPECT_FALSE(isCorked());
+    guard.cork(fd);
+    guard.cork(fd);
+    EXPECT_TRUE(isCorked());
+  }
+  EXPECT_FALSE(isCorked());
+
+  CloseSocket(fd);
+}
+
 TEST_F(SocketOpsTest, IsConnectionStaleRetriesOnEintrThenQuiet) {
   test::g_recv_actions.reset();
   test::QueueResetGuard guard(test::g_recv_actions);
@@ -694,6 +717,27 @@ TEST_F(SocketOpsTest, TcpCorkGuardNoOpOnInvalidHandle) {
   // Should not crash or fail
   TcpCorkGuard guard(kInvalidHandle);
 }
+
+#ifdef AERONET_LINUX
+TEST_F(SocketOpsTest, TcpCorkGuardLogsItsFailures) {
+  // Not a TCP socket.
+  NativeHandle sockets[2];
+  ASSERT_EQ(0, ::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets));
+  const BaseFd endA(sockets[0]);
+  const BaseFd endB(sockets[1]);
+
+  std::string logs;
+  {
+    test::LogCapture capture;
+    {
+      TcpCorkGuard guard(endA.fd());
+    }
+    logs = capture.take();
+  }
+  EXPECT_TRUE(logs.contains("setsockopt(TCP_CORK, 1) failed")) << logs;
+  EXPECT_TRUE(logs.contains("setsockopt(TCP_CORK, 0) failed")) << logs;
+}
+#endif
 
 #endif  // AERONET_POSIX
 

@@ -166,6 +166,16 @@ Http2Connection::OutputBlock::OutputBlock(std::span<const std::byte> frame, std:
       _headerOffset(FrameHeader::kSize),
       _kind(Kind::Control) {}
 
+Http2Connection::OutputBlock::OutputBlock(uint32_t payloadSize, std::size_t bufferOffset, uint32_t streamId)
+    : _payloadSize(payloadSize),
+      _remainingSize(FrameHeader::kSize + payloadSize),
+      _bufferOffset(bufferOffset),
+      _maxFrameSize(payloadSize),
+      _kind(Kind::File) {
+  assert(payloadSize != 0);
+  WriteFrameHeader(_firstHeader, {payloadSize, FrameType::Data, FrameFlags::None, streamId});
+}
+
 Http2Connection::OutputBlock::OutputBlock(OutputBlock& block, uint32_t endFrameIndex)
     : _pPayload(block._pPayload + (static_cast<std::size_t>(block._frameIndex) * block._maxFrameSize)),
       // Frames of the maximum size: the block has others after them.
@@ -228,6 +238,7 @@ std::string_view Http2Connection::OutputBlock::firstFragment() const noexcept {
             FrameHeader::kSize - _headerOffset};
   }
 
+  assert(_kind != Kind::File);
   const std::size_t payloadSize = framePayloadSize(_frameIndex);
   assert(_framePayloadOffset < payloadSize);
   const std::size_t frameOffset = static_cast<std::size_t>(_frameIndex) * _maxFrameSize;
@@ -237,6 +248,9 @@ std::string_view Http2Connection::OutputBlock::firstFragment() const noexcept {
 
 uint32_t Http2Connection::OutputBlock::pendingFragmentCount() const noexcept {
   assert(!empty());
+  if (_kind == Kind::File) {
+    return static_cast<uint32_t>(_headerOffset != FrameHeader::kSize);
+  }
   // A frame header and a payload fragment per pending frame, minus the header of the current frame once written.
   uint32_t fragmentCount = static_cast<uint32_t>((frameCount() - _frameIndex) * 2U);
   fragmentCount -= static_cast<uint32_t>(_headerOffset == FrameHeader::kSize);
@@ -254,6 +268,9 @@ std::string_view* Http2Connection::OutputBlock::appendFragments(std::string_view
     if (headerOffset < FrameHeader::kSize) {
       *pFragments++ = std::string_view(reinterpret_cast<const char*>(frameHeader(frameIndex) + headerOffset),
                                        FrameHeader::kSize - headerOffset);
+    }
+    if (_kind == Kind::File) {
+      break;
     }
 
     // The payload of a pending frame is never fully written (the frame would be done).
@@ -311,6 +328,18 @@ bool Http2Connection::OutputBlock::copyPayload(std::size_t maxSize) noexcept {
     return false;
   }
   return true;
+}
+
+void Http2Connection::OutputBlock::fillFilePayload() {
+  assert(_kind == Kind::File && _headerOffset == FrameHeader::kSize);
+  RawBytes zeros(_remainingSize);
+  std::ranges::fill_n(zeros.data(), static_cast<std::ptrdiff_t>(_remainingSize), std::byte{0});
+  _pPayload = zeros.data();
+  _payloadSize = _remainingSize;
+  _maxFrameSize = static_cast<uint32_t>(_remainingSize);
+  _framePayloadOffset = 0;
+  _owner = OwnerOf(std::move(zeros));
+  _kind = Kind::Data;
 }
 
 void Http2Connection::OutputBlock::release(ChunkBufferPool* pChunkBufferPool) noexcept {
@@ -493,16 +522,26 @@ std::span<const std::byte> Http2Connection::getPendingOutput() const noexcept {
   return {_outputBuffer.data() + _outputWritePos, bufferEnd - _outputWritePos};
 }
 
-void Http2Connection::getPendingOutputFragments(StringViewBuffer& fragments) const {
+std::size_t Http2Connection::getPendingOutputFragments(StringViewBuffer& fragments) const {
   std::size_t bufferPos = _outputWritePos;
 
+  // The output ends before the payload of the first File block, if any.
+  std::size_t filePayloadSize = 0;
+  uint32_t endBlockIndex = _outputBlocks.size();
+  std::size_t bufferEnd = _outputBuffer.size();
+
   uint32_t fragmentCount = 0;
-  for (uint32_t blockIndex = _outputBlockReadPos; blockIndex < _outputBlocks.size(); ++blockIndex) {
+  for (uint32_t blockIndex = _outputBlockReadPos; blockIndex < endBlockIndex; ++blockIndex) {
     const OutputBlock& block = _outputBlocks[blockIndex];
     fragmentCount += static_cast<uint32_t>(bufferPos < block.bufferOffset()) + block.pendingFragmentCount();
     bufferPos = block.bufferOffset();
+    if (block.kind() == OutputBlock::Kind::File) {
+      filePayloadSize = block.remainingFileSize();
+      endBlockIndex = blockIndex + 1U;
+      bufferEnd = bufferPos;
+    }
   }
-  fragmentCount += static_cast<uint32_t>(bufferPos < _outputBuffer.size());
+  fragmentCount += static_cast<uint32_t>(bufferPos < bufferEnd);
 
   fragments.clear();
   fragments.reserve(fragmentCount);
@@ -512,7 +551,7 @@ void Http2Connection::getPendingOutputFragments(StringViewBuffer& fragments) con
   // The output buffer bytes before each block, the block, and the buffer bytes after the last one.
   const char* pBuffer = reinterpret_cast<const char*>(_outputBuffer.data());
   bufferPos = _outputWritePos;
-  for (uint32_t blockIndex = _outputBlockReadPos; blockIndex < _outputBlocks.size(); ++blockIndex) {
+  for (uint32_t blockIndex = _outputBlockReadPos; blockIndex < endBlockIndex; ++blockIndex) {
     const OutputBlock& block = _outputBlocks[blockIndex];
     if (bufferPos < block.bufferOffset()) {
       std::construct_at(pSv, pBuffer + bufferPos, block.bufferOffset() - bufferPos);
@@ -521,19 +560,21 @@ void Http2Connection::getPendingOutputFragments(StringViewBuffer& fragments) con
     }
     pSv = block.appendFragments(pSv);
   }
-  if (bufferPos < _outputBuffer.size()) {
-    std::construct_at(pSv, pBuffer + bufferPos, _outputBuffer.size() - bufferPos);
+  if (bufferPos < bufferEnd) {
+    std::construct_at(pSv, pBuffer + bufferPos, bufferEnd - bufferPos);
     ++pSv;
   }
   assert(pSv == fragments.data() + fragmentCount);
   fragments.setEnd(pSv);
+  return filePayloadSize;
 }
 
-void Http2Connection::onOutputWritten(std::size_t bytesWritten, ChunkBufferPool* pChunkBufferPool) {
+std::size_t Http2Connection::onOutputWritten(std::size_t bytesWritten, ChunkBufferPool* pChunkBufferPool) {
   assert(bytesWritten <= pendingOutputSize());
 
   _controlBlockIndex = kNoOutputBlock;
 
+  std::size_t nbFileBytes = 0;
   while (bytesWritten != 0 && _outputBlockReadPos < _outputBlocks.size()) {
     OutputBlock& block = _outputBlocks[_outputBlockReadPos];
     // The output buffer bytes before the block are sent first.
@@ -545,9 +586,13 @@ void Http2Connection::onOutputWritten(std::size_t bytesWritten, ChunkBufferPool*
     }
 
     const std::size_t consumed = std::min(bytesWritten, block.remainingSize());
+    const std::size_t fileSizeBefore = block.kind() == OutputBlock::Kind::File ? block.remainingFileSize() : 0;
     block.consume(consumed);
     _outputBlocksSize -= consumed;
     bytesWritten -= consumed;
+    if (block.kind() == OutputBlock::Kind::File) {
+      nbFileBytes += fileSizeBefore - block.remainingFileSize();
+    }
     if (block.empty()) {
       block.release(pChunkBufferPool);
       ++_outputBlockReadPos;
@@ -588,6 +633,7 @@ void Http2Connection::onOutputWritten(std::size_t bytesWritten, ChunkBufferPool*
     _outputWritePos = 0;
   }
   _outputHoldsData = _outputHoldsData && hasPendingOutput();
+  return nbFileBytes;
 }
 
 void Http2Connection::discardPendingOutput() noexcept {
@@ -1088,6 +1134,19 @@ ErrorCode Http2Connection::sendData(Http2Stream& stream, RawBytes&& owner, std::
   assert(dataSize <= owner.size() - dataOffset);
   const std::span<const std::byte> data(owner.data() + dataOffset, dataSize);
   return sendData(stream, OwnerOf(std::move(owner)), data, endStream);
+}
+
+void Http2Connection::sendFileFrame(Http2Stream& stream, uint32_t payloadSize) {
+  assert(payloadSize <= _peerSettings.maxFrameSize);
+  [[maybe_unused]] const ErrorCode err = prepareSendData(stream, payloadSize, false);
+  assert(err == ErrorCode::NoError);
+  const OutputBlock& block = _outputBlocks.emplace_back(payloadSize, _outputBuffer.size(), stream.id());
+  _outputBlocksSize += block.remainingSize();
+}
+
+void Http2Connection::fillFileFrame() {
+  assert(_outputBlockReadPos < _outputBlocks.size());
+  _outputBlocks[_outputBlockReadPos].fillFilePayload();
 }
 
 std::byte* Http2Connection::nextInlineDataPayload(std::size_t dataSize) {

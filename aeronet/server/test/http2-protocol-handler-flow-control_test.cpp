@@ -17,6 +17,7 @@
 #include "aeronet/chunk-buffer-pool.hpp"
 #include "aeronet/cors-policy.hpp"
 #include "aeronet/file.hpp"
+#include "aeronet/http-helpers.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/http-response-writer.hpp"
@@ -38,10 +39,16 @@
 #include "http2-protocol-loopback.hpp"
 
 #ifdef AERONET_LINUX
+#include <sys/socket.h>
+
 #include <thread>
 
+#include "aeronet/base-fd.hpp"
+#include "aeronet/endian.hpp"
 #include "aeronet/file-loader.hpp"
 #include "aeronet/system-error.hpp"
+#include "aeronet/transport-result.hpp"
+#include "aeronet/transport.hpp"
 
 #define AERONET_WANT_SENDFILE_PREAD_OVERRIDES
 #include "aeronet/sys-test-support.hpp"
@@ -1221,6 +1228,267 @@ TEST(Http2ProtocolHandler, FilePayloadShortReadDuringFirstSendResetsStream) {
 }
 
 #ifdef AERONET_LINUX
+namespace {
+
+// The server side of a connection whose client accepts large DATA frames: the frames of files are written with
+// sendfile() on a socket. The test writes the output, and gets it in 'output'.
+class SendfileLoopback {
+ public:
+  // The most bytes that sendfile() writes at once, about.
+  static constexpr int kSocketBufferSize = 64 << 10;
+
+  SendfileLoopback(Router& router, uint32_t streamCredit) : loop(router) {
+    int fds[2];
+    EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds), 0);
+    _serverEnd = BaseFd(fds[0]);
+    _clientEnd = BaseFd(fds[1]);
+    EXPECT_EQ(::setsockopt(fds[0], SOL_SOCKET, SO_SNDBUF, &kSocketBufferSize, sizeof(kSocketBufferSize)), 0);
+
+    loop.connect();
+    loop.state.transport = Transport(fds[0]);
+    RawBytes frames;
+    const SettingsEntry settings[]{{SettingsParameter::InitialWindowSize, streamCredit},
+                                   {SettingsParameter::MaxFrameSize, 1U << 20U}};
+    WriteSettingsFrame(frames, settings);
+    WriteWindowUpdateFrame(frames, 0, 1U << 30U);
+    loop.feedHandler(std::span<const std::byte>(frames.data(), frames.size()));
+    writeAll();
+    output.clear();
+  }
+
+  void request(uint32_t streamId, std::string_view path) {
+    loop.sendHeaders(streamId, MakeGetHeaders(path));
+    loop.pumpClientToServer();
+  }
+
+  // Writes the output up to the next region of a file, or a part of this region if it is next.
+  TransportResult writeOnce() {
+    StringViewBuffer fragments;
+    TransportResult result;
+    if (loop.handler.getPendingOutputFragments(fragments) && fragments.empty()) {
+      result = loop.handler.sendFileRegion();
+      ++nbFileWrites;
+      const std::size_t outputSize = output.size();
+      output.resize(outputSize + result.bytesProcessed);
+      if (result.bytesProcessed != 0) {
+        EXPECT_EQ(::recv(_clientEnd.fd(), output.data() + outputSize, result.bytesProcessed, 0),
+                  static_cast<ssize_t>(result.bytesProcessed));
+      }
+    } else {
+      for (const std::string_view fragment : fragments) {
+        output += fragment;
+        result.bytesProcessed += fragment.size();
+      }
+    }
+    if (result.bytesProcessed != 0) {
+      loop.handler.onOutputWritten(result.bytesProcessed);
+    }
+    return result;
+  }
+
+  void writeAll() {
+    while (loop.handler.hasPendingOutput()) {
+      ASSERT_NE(writeOnce().bytesProcessed, 0U);
+    }
+  }
+
+  // Writes the output up to the middle of the first file frame.
+  void writeUntilInsideAFileFrame() {
+    while (nbFileWrites == 0) {
+      ASSERT_NE(writeOnce().bytesProcessed, 0U);
+    }
+    ASSERT_TRUE(loop.handler.hasPendingOutput());
+  }
+
+  struct Response {
+    std::string body;
+    bool ended{false};
+    ErrorCode resetCode{ErrorCode::NoError};
+  };
+
+  // What the client received on a stream, all its frames being whole.
+  [[nodiscard]] Response response(uint32_t streamId) const {
+    Response ret;
+    for (auto bytes = std::as_bytes(std::span<const char>(output)); !bytes.empty();) {
+      const FrameHeader header = ParseFrameHeader(bytes);
+      EXPECT_LE(FrameHeader::kSize + header.length(), bytes.size());
+      const auto payload = bytes.subspan(FrameHeader::kSize, header.length());
+      if (header.streamId() == streamId && header.type() == FrameType::Data) {
+        EXPECT_FALSE(ret.ended);
+        ret.body.append(reinterpret_cast<const char*>(payload.data()), payload.size());
+        ret.ended = header.hasFlag(FrameFlags::DataEndStream);
+      } else if (header.streamId() == streamId && header.type() == FrameType::RstStream) {
+        ret.resetCode = static_cast<ErrorCode>(ReadBE<uint32_t>(payload.data()));
+      }
+      bytes = bytes.subspan(FrameHeader::kSize + header.length());
+    }
+    return ret;
+  }
+
+ private:
+  BaseFd _serverEnd;
+  BaseFd _clientEnd;
+
+ public:
+  Http2ProtocolLoopback loop;
+  std::string output;
+  std::size_t nbFileWrites{0};
+};
+
+}  // namespace
+
+// A slice of a longer file, whose frames written with sendfile() alternate with the ones read when the credit of the
+// client leaves room for small ones only: all in the same iteration of the event loop, and nothing beyond the slice.
+TEST(Http2ProtocolHandler, SliceSentWithSendfileAndReads) {
+  static constexpr std::size_t kSliceOffset = 1000;
+  static constexpr std::size_t kSliceSize = 700000;
+  static constexpr uint32_t kCredit = 300000;
+  const std::string content = MakePatternedBody(1UL << 20U);
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmpFile(tmpDir, content);
+  Router router;
+  router.setPath(http::Method::GET, "/slice", [path = tmpFile.filePath().string()](const HttpRequestView&) {
+    return HttpResponse(200).file(File(path), kSliceOffset, kSliceSize);
+  });
+  SendfileLoopback client(router, kCredit);
+  client.request(1, "/slice");
+  client.writeAll();
+  RawBytes credit;
+  WriteWindowUpdateFrame(credit, 1, kCredit);
+  while (client.loop.handler.connection().activeStreamCount() != 0) {
+    // Without feedHandler(), which starts another iteration.
+    (void)client.loop.handler.processInput(std::span<const std::byte>(credit.data(), credit.size()));
+    ASSERT_TRUE(client.loop.handler.hasPendingOutput());
+    client.writeAll();
+  }
+
+  const auto response = client.response(1);
+  EXPECT_TRUE(response.ended);
+  EXPECT_EQ(response.body.size(), kSliceSize);
+  EXPECT_TRUE(response.body == std::string_view(content).substr(kSliceOffset, kSliceSize));
+  EXPECT_NE(client.nbFileWrites, 0U);
+}
+
+// A file truncated in the middle of a frame: zeros complete the frame, and its stream is reset unless the client did
+// it.
+TEST(Http2ProtocolHandler, FileFrameOfATruncatedFileIsCompletedWithZeros) {
+  const std::string content = MakePatternedContent(1UL << 20U, 'a');
+  for (const bool cancelled : {false, true}) {
+    SCOPED_TRACE(cancelled);
+    test::ScopedTempDir tmpDir;
+    test::ScopedTempFile shrinking(tmpDir, content);
+    test::ScopedTempFile other(tmpDir, content);
+    Router router;
+    SetFileRoute(router, "/shrinking", shrinking.filePath().string());
+    SetFileRoute(router, "/other", other.filePath().string());
+    SendfileLoopback client(router, 8U << 20U);
+    client.request(1, "/shrinking");
+    client.request(3, "/other");
+    client.writeUntilInsideAFileFrame();
+    std::filesystem::resize_file(shrinking.filePath(), 10);
+    if (cancelled) {
+      RawBytes reset;
+      WriteRstStreamFrame(reset, 1, ErrorCode::Cancel);
+      client.loop.feedHandler(std::span<const std::byte>(reset.data(), reset.size()));
+    }
+    client.writeAll();
+
+    const auto response = client.response(1);
+    EXPECT_FALSE(response.ended);
+    EXPECT_EQ(response.resetCode, cancelled ? ErrorCode::NoError : ErrorCode::InternalError);
+    EXPECT_EQ(response.body.size(), 256UL << 10U);
+    const std::size_t nbFileBytes = response.body.find('\0');
+    ASSERT_NE(nbFileBytes, std::string::npos);
+    EXPECT_NE(nbFileBytes, 0U);
+    EXPECT_TRUE(content.starts_with(std::string_view(response.body).substr(0, nbFileBytes)));
+    EXPECT_EQ(response.body.find_first_not_of('\0', nbFileBytes), std::string::npos);
+
+    EXPECT_TRUE(client.response(3).ended);
+    EXPECT_TRUE(client.response(3).body == content);
+    EXPECT_EQ(client.loop.handler.connection().activeStreamCount(), 0U);
+  }
+}
+
+// The rest of a frame that waited for the socket is checked again: out of the page cache, it is loaded in the
+// background, a time which does not count in the idle timeout of the stream.
+TEST(Http2ProtocolHandler, FileFrameEvictedFromThePageCacheIsLoaded) {
+  const std::string content = MakePatternedContent(1UL << 20U, 'a');
+  test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> guard(test::g_preadv2_path_actions);
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile file(tmpDir, content);
+  Router router;
+  SetFileRoute(router, "/file", file.filePath().string());
+  SendfileLoopback client(router, 8U << 20U);
+  Http2ProtocolLoopback& loop = client.loop;
+  client.request(1, "/file");
+  client.writeUntilInsideAFileFrame();
+
+  loop.advanceTime(std::chrono::milliseconds{1});
+  test::g_preadv2_path_actions.push(file.filePath().string(), {-1, error::kWouldBlock});
+  const std::size_t outputSize = client.output.size();
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    const TransportResult result = client.writeOnce();
+    EXPECT_EQ(result.bytesProcessed, 0U);
+    EXPECT_EQ(result.want, TransportHint::None);
+  }
+  EXPECT_EQ(test::g_preadv2_path_actions.size(file.filePath().string()), 0U);
+
+  loop.advanceTime(loop.serverConfig.http2.streamIdleTimeout * 2);
+  EXPECT_TRUE(loop.handler.onSweep(loop.ctx.connections.now, false));
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), 1U);
+
+  vector<internal::FileLoader::Requester> requesters;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+  while (requesters.empty() && std::chrono::steady_clock::now() < deadline) {
+    loop.ctx.fileLoader->takeLoaded(requesters);
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+  }
+  ASSERT_EQ(requesters.size(), 1U);
+  EXPECT_FALSE(loop.handler.onFileLoaded(1, requesters.front().offset + 1U));
+  EXPECT_FALSE(loop.handler.onFileLoaded(3, requesters.front().offset));
+  EXPECT_EQ(client.output.size(), outputSize);
+  EXPECT_TRUE(loop.handler.onFileLoaded(requesters.front().streamId, requesters.front().offset));
+  client.writeAll();
+  EXPECT_TRUE(client.response(1).ended);
+  EXPECT_TRUE(client.response(1).body == content);
+}
+
+// Once a write failed, nothing more is sent, whatever the client still sends: its credit, the end of its request.
+TEST(Http2ProtocolHandler, NothingIsSentOnceTheOutputIsDiscarded) {
+  const std::string content = MakePatternedContent(1UL << 20U, 'a');
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile file(tmpDir, content);
+  Router router;
+  SetFileRoute(router, "/file", file.filePath().string());
+  router.setPath(http::Method::GET, "/memory",
+                 [&content](const HttpRequestView&) { return HttpResponse(200, content); });
+  // Answers a request before its body, which the client may still send.
+  router.setPath(http::Method::POST, "/refused", [](const HttpRequestView&) { return HttpResponse(200); })
+      .before([&content](HttpRequestView&) { return MiddlewareResult::ShortCircuit(HttpResponse(403, content)); });
+  SendfileLoopback client(router, 300000);
+  Http2ProtocolLoopback& loop = client.loop;
+  client.request(1, "/file");
+  client.request(3, "/memory");
+  loop.sendHeaders(5, MakeRequestHeaders("POST", "/refused", {{"expect", "100-continue"}}), false);
+  loop.pumpClientToServer();
+  client.writeUntilInsideAFileFrame();
+  loop.handler.discardPendingOutput();
+  EXPECT_FALSE(loop.handler.hasPendingOutput());
+
+  RawBytes frames;
+  WriteWindowUpdateFrame(frames, 1, 300000);
+  WriteWindowUpdateFrame(frames, 3, 300000);
+  WriteRstStreamFrame(frames, 3, ErrorCode::Cancel);
+  loop.feedHandler(std::span<const std::byte>(frames.data(), frames.size()));
+  RawChars trailers;
+  trailers.append(MakeHttp1HeaderLine("x-checksum", "abc"));
+  loop.sendHeaders(5, trailers);
+  loop.pumpClientToServer();
+  loop.advanceTime(loop.serverConfig.http2.streamIdleTimeout * 2);
+  EXPECT_FALSE(loop.handler.hasPendingOutput());
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), 2U);
+}
+
 // The streams waiting for the same file share its load, and do not take the output over its limit once it is loaded:
 // they resume once the output of the previous ones is written.
 TEST(Http2ProtocolHandler, FilesLoadedTogetherKeepTheOutputBounded) {
