@@ -369,6 +369,55 @@ TEST_P(ProtocolParity, MiddlewareMetricsMarkShortCircuits) {
             "/buffered pre global 0\n/buffered pre global 1 short-circuit\n/buffered post global 0\n");
 }
 
+// An exception ends the request middleware, the response being a 500, but not the response middleware.
+TEST_P(ProtocolParity, MiddlewareMetricsMarkExceptions) {
+  std::mutex mutex;
+  std::string recorded;  // a line per middleware call
+  ts.server.setMiddlewareMetricsCallback([&mutex, &recorded](const MiddlewareMetrics& metrics) {
+    const std::scoped_lock lock(mutex);
+    recorded.append(Format("{} {} {}{}{}\n", metrics.phase == MiddlewareMetrics::Phase::Pre ? "pre" : "post",
+                           metrics.isGlobal ? "global" : "route", metrics.index, metrics.threw ? " threw" : "",
+                           metrics.shortCircuited ? " short-circuit" : ""));
+  });
+  const auto accept = [](HttpRequestView&) { return MiddlewareResult::Continue(); };
+  const auto serve = [](const HttpRequestView&) { return HttpResponse("served"); };
+  ts.router().addRequestMiddleware([](HttpRequestView& req) {
+    if (req.hasHeader("x-fail")) {
+      throw 42;  // NOLINT(bugprone-std-exception-baseclass)
+    }
+    return MiddlewareResult::Continue();
+  });
+  ts.router().addRequestMiddleware(accept);
+  ts.router().addResponseMiddleware(TagResponse);
+  ts.router()
+      .setPath(http::Method::GET, "/before", serve)
+      .before([](HttpRequestView&) -> MiddlewareResult { throw std::runtime_error("boom"); })
+      .before(accept);
+  ts.router()
+      .setPath(http::Method::GET, "/after", serve)
+      .after([](const HttpRequestView&, HttpResponse&) { throw std::runtime_error("boom"); })
+      .after([](const HttpRequestView&, HttpResponse&) { throw 42; });  // NOLINT(bugprone-std-exception-baseclass)
+
+  const auto recordedBy = [&](std::string_view target, bool failsGlobally, http::StatusCode expectedStatus) {
+    const auto resp = send(http::Method::GET, target, [failsGlobally](auto& req) {
+      if (failsGlobally) {
+        req.headerAddLine("x-fail", "1");
+      }
+    });
+    EXPECT_EQ(resp.status(), expectedStatus);
+    EXPECT_EQ(resp.bodyInMemory(), expectedStatus == http::StatusCodeOK ? "served" : "");
+    EXPECT_EQ(resp.headerValueOrEmpty("x-post"), "1");
+    // The callback runs before the response is sent.
+    const std::scoped_lock lock(mutex);
+    return std::exchange(recorded, {});
+  };
+  EXPECT_EQ(recordedBy("/before", false, http::StatusCodeInternalServerError),
+            "pre global 0\npre global 1\npre route 0 threw\npost global 0\n");
+  EXPECT_EQ(recordedBy("/before", true, http::StatusCodeInternalServerError), "pre global 0 threw\npost global 0\n");
+  EXPECT_EQ(recordedBy("/after", false, http::StatusCodeOK),
+            "pre global 0\npre global 1\npost route 0 threw\npost route 1 threw\npost global 0\n");
+}
+
 // The logs of a request escape the text that its client controls: a percent-encoded line break cannot forge a line.
 TEST_P(ProtocolParity, LogsEscapeTheInputOfTheClient) {
   if (!test::LogCapture::kCapturesLogs) {
