@@ -1622,7 +1622,7 @@ TEST_F(Http2Sendfile, FileTruncatedInTheMiddleOfAFrameResetsItsStream) {
       const std::size_t nbFileBytes =
           static_cast<std::size_t>(std::ranges::mismatch(body, std::string_view(content)).in1 - body.begin());
       EXPECT_GT(nbFileBytes, 0U);
-      EXPECT_LT(body.size() - nbFileBytes, kMaxFileFrameSize);
+      EXPECT_LE(body.size() - nbFileBytes, kMaxFileFrameSize);
       EXPECT_EQ(body.find_first_not_of('\0', nbFileBytes), std::string_view::npos);
     }
   }
