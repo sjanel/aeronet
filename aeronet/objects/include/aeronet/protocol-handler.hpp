@@ -8,8 +8,10 @@
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/http-message-data.hpp"
+#include "aeronet/raw-chars.hpp"
 #include "aeronet/sv-buffer.hpp"
 #include "aeronet/transport-result.hpp"
+#include "aeronet/zerocopy-output.hpp"
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 #include <coroutine>
@@ -88,6 +90,22 @@ class IProtocolHandler {
     return false;
   }
 
+  /// Replace `fragments` with the start of the pending output, for a write with MSG_ZEROCOPY if it has a payload of at
+  /// least `minPayloadSize` bytes: this payload and the ones around it are read in place, and what is between them
+  /// (frame headers, small payloads) is moved to `copies`, as the handler reuses its memory once written. Too much
+  /// output before the large payload is to be written first, without MSG_ZEROCOPY (ZerocopyOutput::nbPayloads is 0).
+  /// The output ends before a payload that would take the memory to retain beyond `maxRetainedSize`, the first one
+  /// excepted, each one counting for at least `minPayloadSize`. By default, no output is worth it (its size is 0).
+  /// Once some of it is written with MSG_ZEROCOPY, onZerocopyOutputWritten() is called instead of onOutputWritten():
+  /// the handler hands the memory of these payloads over to its connection instead of freeing it, at most
+  /// ZerocopyOutput::nbPayloads times (see ConnectionState::retainZerocopyBuffer()).
+  virtual ZerocopyOutput getZerocopyOutput([[maybe_unused]] StringViewBuffer& fragments,
+                                           [[maybe_unused]] RawChars& copies,
+                                           [[maybe_unused]] std::size_t minPayloadSize,
+                                           [[maybe_unused]] std::size_t maxRetainedSize) const {
+    return {};
+  }
+
   /// Send a part of the region of a file at the start of the pending output (see getPendingOutputFragments()) to the
   /// transport, like a write. Without error nor bytes sent, the handler waits for the disk (see onFileLoaded()).
   virtual TransportResult sendFileRegion() { return {0, TransportHint::Error}; }
@@ -105,6 +123,9 @@ class IProtocolHandler {
   /// Notify the handler that output was successfully written.
   /// @param bytesWritten Number of bytes successfully written to transport
   virtual void onOutputWritten(std::size_t bytesWritten) = 0;
+
+  /// Same for the first bytes of getZerocopyOutput(), written with MSG_ZEROCOPY.
+  virtual void onZerocopyOutputWritten(std::size_t bytesWritten) { onOutputWritten(bytesWritten); }
 
   /// Called once the output that processInput() reported referring to its input (outputRefersToInput) was written as
   /// far as the transport accepted, before that input is modified or freed: the handler copies the part still unsent.

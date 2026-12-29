@@ -165,7 +165,7 @@ bool ProtocolDispatch::processSpecialProtocolHandler(ConnectionIt cnxIt) {
           // ones, whatever its output).
           const bool stoppedByOutput = handler.type() == ProtocolType::Http2 && handler.outputBlocksInput();
           if (hasAccumulatedOutput) {
-            ctx.io.flushOutbound(cnxIt);
+            ctx.io.flushServedOutput(cnxIt);
           }
           if (pState->stopReadingIfOutputBlocked()) {
             return true;
@@ -205,7 +205,7 @@ bool ProtocolDispatch::processSpecialProtocolHandler(ConnectionIt cnxIt) {
 
   // Batch-flush all accumulated output frames in a single transport write.
   if (hasAccumulatedOutput) {
-    ctx.io.flushOutbound(cnxIt);
+    ctx.io.flushServedOutput(cnxIt);
   }
 
   return pState->stopReadingIfOutputBlocked();

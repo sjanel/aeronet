@@ -43,6 +43,7 @@
 #include "aeronet/http-message-data.hpp"
 #include "aeronet/http-payload.hpp"
 #include "aeronet/http-server-config.hpp"
+#include "aeronet/internal/shared-buffers.hpp"
 #include "aeronet/output-queue.hpp"
 #include "aeronet/protocol-handler.hpp"
 #include "aeronet/raw-chars.hpp"
@@ -699,6 +700,8 @@ class QueueTransport final : public TransportBackend<QueueTransport> {
 TEST(ZerocopyBuffersTest, ReleasesBuffersAsTheirSendsComplete) {
   ZerocopyBuffers buffers;
   ZeroCopyState sends;
+  std::string released;
+  const auto recycle = [&released](const HttpMessageData& data) { released += data.firstBuffer().front(); };
 
   sends.seqHi = 1;
   buffers.retain(test::MakeMessageData(100, 'a'), sends.nextSeq());
@@ -707,34 +710,44 @@ TEST(ZerocopyBuffersTest, ReleasesBuffersAsTheirSendsComplete) {
   EXPECT_EQ(buffers.bytes(), 300U);
   EXPECT_EQ(buffers.size(), 2U);
 
-  buffers.releaseCompleted(sends);
+  buffers.releaseCompleted(sends, recycle);
   EXPECT_EQ(buffers.size(), 2U);
 
   sends.complete(0, 0);
-  buffers.releaseCompleted(sends);
+  buffers.releaseCompleted(sends, recycle);
   EXPECT_EQ(buffers.bytes(), 200U);
   EXPECT_EQ(buffers.size(), 1U);
 
   // Send 1 may still read the second buffer.
   sends.complete(2, 2);
-  buffers.releaseCompleted(sends);
+  buffers.releaseCompleted(sends, recycle);
   EXPECT_EQ(buffers.bytes(), 200U);
 
   sends.complete(1, 1);
-  buffers.releaseCompleted(sends);
+  buffers.releaseCompleted(sends, recycle);
   EXPECT_EQ(buffers.bytes(), 0U);
   EXPECT_TRUE(buffers.empty());
+  EXPECT_EQ(released, "ab");
 }
 
 TEST(ZerocopyBuffersTest, RetainedBuffersCountForAtLeastTheMinimumSize) {
   static constexpr std::size_t kMinBytes = 1000;
   ZerocopyBuffers buffers;
-  // Anything when nothing is retained: a single write may exceed the limit.
+  // Anything as long as less than the minimum is retained: a single write may exceed the limit.
   EXPECT_TRUE(buffers.canRetain(64, 64UL * 100, kMinBytes, 4000));
   EXPECT_TRUE(buffers.canRetain(1, 1UL << 20U, kMinBytes, 4000));
+  buffers.retain(test::MakeMessageData(kMinBytes - 1U, 'a'), 1);
+  EXPECT_TRUE(buffers.canRetain(1, 1UL << 20U, kMinBytes, 4000));
+  buffers.retain(test::MakeMessageData(1, 'a'), 1);
+  EXPECT_FALSE(buffers.canRetain(1, 1UL << 20U, kMinBytes, 4000));
+  buffers.clear();
 
   // A small buffer counts for kMinBytes.
   buffers.retain(test::MakeMessageData(100, 'a'), 1);
+  buffers.retain(test::MakeMessageData(900, 'a'), 1);
+  EXPECT_EQ(buffers.room(kMinBytes, 4000), 2000U);
+  buffers.clear();
+  buffers.retain(test::MakeMessageData(kMinBytes, 'a'), 1);
   EXPECT_TRUE(buffers.canRetain(1, 3000, kMinBytes, 4000));
   EXPECT_FALSE(buffers.canRetain(1, 3001, kMinBytes, 4000));
   // So do the small messages of a write.
@@ -742,12 +755,15 @@ TEST(ZerocopyBuffersTest, RetainedBuffersCountForAtLeastTheMinimumSize) {
   EXPECT_FALSE(buffers.canRetain(4, 400, kMinBytes, 4000));
   // Without minimum, only their sizes count.
   EXPECT_TRUE(buffers.canRetain(4, 400, 0, 4000));
-  EXPECT_FALSE(buffers.canRetain(4, 3901, 0, 4000));
+  EXPECT_FALSE(buffers.canRetain(4, 3001, 0, 4000));
 
   // A larger buffer counts for its size: 1000 + 2500 retained.
   buffers.retain(test::MakeMessageData(2500, 'b'), 2);
   EXPECT_TRUE(buffers.canRetain(1, 1000, kMinBytes, 4500));
   EXPECT_FALSE(buffers.canRetain(1, 1001, kMinBytes, 4500));
+  EXPECT_EQ(buffers.room(kMinBytes, 4500), 1000U);
+  EXPECT_EQ(buffers.room(0, 4500), 1000U);
+  EXPECT_EQ(buffers.room(kMinBytes, 3000), 0U);
 }
 
 #if AERONET_WANT_MALLOC_OVERRIDES
@@ -804,7 +820,7 @@ class ZerocopyConnection {
     test::PushSendmsgAction(fd(), IoAction{static_cast<int64_t>(size), 0});
     const std::string_view buffers[]{data.firstBuffer(), data.secondBuffer()};
     const auto [bytesSent, status] = state.transport.get<PlainTransport>()->writeZerocopy(buffers);
-    EXPECT_EQ(status, ZerocopySendStatus::Sent);
+    EXPECT_EQ(status, size == data.remainingSize() ? ZerocopySendStatus::Sent : ZerocopySendStatus::WouldBlock);
     EXPECT_EQ(bytesSent, size);
   }
 
@@ -821,7 +837,7 @@ class ZerocopyConnection {
         fd(), {.first = first, .last = last, .code = static_cast<uint8_t>(copied ? SO_EE_CODE_ZEROCOPY_COPIED : 0)});
     // Ends the poll when sends remain in flight.
     test::g_recvmsg_actions.setActions(fd(), {IoAction{-1, error::kWouldBlock}});
-    const auto completions = state.pollZerocopyCompletions();
+    const auto completions = state.pollZerocopyCompletions(sharedBuffers);
     test::g_recvmsg_actions.reset();
     return completions;
   }
@@ -829,6 +845,7 @@ class ZerocopyConnection {
   [[nodiscard]] int fd() const noexcept { return _fds[0].fd(); }
 
   ConnectionState state;
+  internal::SharedBuffers sharedBuffers;
 
  private:
   BaseFd _fds[2];
@@ -839,12 +856,13 @@ class ZerocopyConnection {
 TEST(ConnectionStateZerocopyTest, NoZerocopySendWithoutPlainTransport) {
   ConnectionState withoutTransport;
   EXPECT_FALSE(withoutTransport.hasZerocopySendsInFlight());
-  EXPECT_EQ(withoutTransport.pollZerocopyCompletions().nbSends, 0U);
+  internal::SharedBuffers sharedBuffers;
+  EXPECT_EQ(withoutTransport.pollZerocopyCompletions(sharedBuffers).nbSends, 0U);
 
   ConnectionState custom;
   custom.transport = std::make_unique<FakeTransport>(/*handshakeInitially=*/true);
   EXPECT_FALSE(custom.hasZerocopySendsInFlight());
-  EXPECT_EQ(custom.pollZerocopyCompletions().nbSends, 0U);
+  EXPECT_EQ(custom.pollZerocopyCompletions(sharedBuffers).nbSends, 0U);
 }
 
 TEST(ConnectionStateZerocopyTest, CompletionsReleaseRetainedBuffersProgressively) {
@@ -963,7 +981,7 @@ TEST(ConnectionStateZerocopyTest, GatheredZerocopyWriteRetainsTheWrittenEntries)
   EXPECT_EQ(gathered.size, 3 * kEntrySize);
   EXPECT_EQ(gathered.nbMessages, 3U);
   const auto [bytesSent, status] = state.transport.get<PlainTransport>()->writeZerocopy(buffers);
-  ASSERT_EQ(status, ZerocopySendStatus::Sent);
+  ASSERT_EQ(status, ZerocopySendStatus::WouldBlock);
   state.outputWritten(bytesSent, /*zerocopySent=*/true);
 
   // The kernel reads the 2 fully written buffers, and the one written in part, still queued, until the completion.
@@ -1051,7 +1069,7 @@ TEST(ConnectionStateZerocopyTest, ResetForgetsTheZerocopyState) {
   state.zerocopyStopOnCopy = true;
   state.queueOutput(test::MakeMessageData(10, 'b'));
   state.outQueueFrontZerocopySent = true;
-  state.zerocopyStallCheckQueuedBytes = 42;
+  state.zerocopyStallCheckAckedBytes = 42;
   state.zerocopyBuffers.retain(test::MakeMessageData(10, 'a'), 1);
 
   state.reset();
@@ -1059,7 +1077,7 @@ TEST(ConnectionStateZerocopyTest, ResetForgetsTheZerocopyState) {
   EXPECT_FALSE(state.zerocopyStopOnCopy);
   EXPECT_TRUE(state.outQueue.empty());
   EXPECT_FALSE(state.outQueueFrontZerocopySent);
-  EXPECT_EQ(state.zerocopyStallCheckQueuedBytes, ConnectionState::kNoZerocopyStallCheck);
+  EXPECT_EQ(state.zerocopyStallCheckAckedBytes, ConnectionState::kNoZerocopyStallCheck);
   EXPECT_TRUE(state.zerocopyBuffers.empty());
 }
 

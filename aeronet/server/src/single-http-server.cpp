@@ -651,7 +651,7 @@ SingleHttpServer::CloseStatus SingleHttpServer::handleReadableClient(ConnectionI
   // Opportunistically flush here; if still blocked on write, yield and wait for EPOLLOUT: the input is read once the
   // output drained, edge-triggered polling not reporting it again. HTTP/2 reads on up to its output high-water mark.
   if (pCnx->hasPendingOutputOrFile()) {
-    _ctx.io.flushOutbound(cnxIt);
+    _ctx.io.flushServedOutput(cnxIt);
     if (pCnx->outputBlocksInput()) {
       // The flush waits for the writable event (a failure to register it drops the output), for the end of this
       // iteration once it used its budget up, or for its file to be loaded.
@@ -809,7 +809,7 @@ SingleHttpServer::CloseStatus SingleHttpServer::handleReadableClient(ConnectionI
   _ctx.io.releaseServedInBuffer(*pCnx);
   // Try to flush again after reading new data, in case TLS needed the read to proceed with write
   if (pCnx->hasPendingOutput()) {
-    _ctx.io.flushOutbound(cnxIt);
+    _ctx.io.flushServedOutput(cnxIt);
   }
   return pCnx->canCloseConnectionForDrain() ? CloseStatus::Close : CloseStatus::Keep;
 }

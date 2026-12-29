@@ -353,16 +353,6 @@ bool SetAbortiveClose(NativeHandle fd) noexcept {
 #endif
 }
 
-#ifdef AERONET_LINUX
-int64_t SendQueueBytes(NativeHandle fd) noexcept {
-  int queuedBytes = 0;
-  if (::ioctl(fd, SIOCOUTQ, &queuedBytes) == -1) {
-    return -1;
-  }
-  return queuedBytes;
-}
-#endif
-
 int64_t ReceiveQueueBytes(NativeHandle fd) noexcept {
 #ifdef AERONET_WINDOWS
   u_long queuedBytes = 0;

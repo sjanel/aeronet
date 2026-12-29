@@ -543,6 +543,34 @@ TEST(ZerocopyMode, StalledZerocopySendsResetConnectionWithoutKeepAlive) {
   ExpectResetBeforeReading(ts.server, before.zerocopyResetConnections, fd, payload.size());
 }
 
+// Sending the body of the next request, byte by byte, does not tell that the client reads the previous response.
+TEST(ZerocopyMode, ActiveClientReadingNothingIsReset) {
+  ts.resetConfigAndPostUpdate([](HttpServerConfig& cfg) {
+    cfg.withZerocopyMode(ZerocopyMode::Enabled);
+    cfg.withZerocopyMinBytes(1U);
+    cfg.withKeepAliveTimeout(std::chrono::milliseconds{100});
+  });
+  const std::string payload(256UL << 10U, 'r');
+  RouterUpdateProxy router = ts.resetRouterAndGet();
+  // Copied: the test ends without receiving anything from the server, thus without synchronizing with its thread.
+  router.setPath(http::Method::GET, "/stalled",
+                 [payload](const HttpRequestView& req) { return req.makeResponse(payload); });
+  router.setPath(http::Method::POST, "/upload", [](const HttpRequestView& req) { return req.makeResponse("ok"); });
+
+  const auto before = ts.server.stats();
+  test::ClientConnection sock(ts.port(), 500ms, kMinimalReceiveBufferSize);
+  test::sendAll(sock.fd(),
+                "GET /stalled HTTP/1.1\r\nhost: h\r\n\r\n"
+                "POST /upload HTTP/1.1\r\nhost: h\r\ncontent-length: 100000\r\n\r\n");
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (ts.server.stats().zerocopyResetConnections == before.zerocopyResetConnections &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(20ms);
+    (void)::send(sock.fd(), "x", 1, MSG_NOSIGNAL);
+  }
+  EXPECT_EQ(ts.server.stats().zerocopyResetConnections - before.zerocopyResetConnections, 1U);
+}
+
 // The responses retained for zerocopy sends in flight are bounded by maxZerocopyPendingBytes: beyond it, they are
 // copied (and zerocopy resumes once completions release the retained ones).
 TEST(ZerocopyMode, RetainedBytesLimitFallsBackToCopy) {

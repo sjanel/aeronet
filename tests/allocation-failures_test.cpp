@@ -665,7 +665,7 @@ class Http2Exchange : public Exchange {
     }
   }
 
-  Http2Config _config;
+  Http2Config _config = Http2Config{}.withInitialWindowSize(16U << 20U).withConnectionWindowSize(16U << 20U);
   Http2Connection _client;
   http2::RecordingEventSink _sink;
   std::map<uint32_t, Answer> _answers;
@@ -687,6 +687,20 @@ TEST(AllocationFailuresTest, Http2Requests) {
                                                         });
                                                       },
                                               });
+}
+
+// The bodies read by the kernel are kept until their sends complete.
+TEST(AllocationFailuresTest, Http2ZerocopyResponses) {
+  const std::string body(kLargeBodySize, 'l');
+  SweepAllocationFailures(
+      SweepRouter(),
+      {
+          .newExchange =
+              [&](bool) {
+                return std::make_unique<Http2Exchange>(PathsAndBodies{{"/large", body}, {"/plain", "plain"}});
+              },
+          .configure = [](HttpServerConfig& config) { config.zerocopyMode = ZerocopyMode::Enabled; },
+      });
 }
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS

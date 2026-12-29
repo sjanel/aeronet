@@ -43,6 +43,10 @@ struct sockaddr_storage;
 
 namespace aeronet {
 
+namespace internal {
+struct SharedBuffers;
+}  // namespace internal
+
 struct HttpServerConfig;
 
 #ifdef AERONET_ENABLE_OPENSSL
@@ -130,6 +134,13 @@ struct ConnectionState : public ConnectionInfo {
     return plain != nullptr && plain->zerocopy().pendingCompletions();
   }
 
+  // Tells whether the output queued while the input is served is left to the writable event of the socket, awaited by
+  // an HTTP/2 connection with zerocopy sends in flight. HTTP/2 reads on meanwhile, and a send at each read would only
+  // fill the room left by the last acknowledgements, each one costing its notification.
+  [[nodiscard]] bool postponesServedOutput() const noexcept {
+    return waitingWritable && protocol == ProtocolType::Http2 && hasZerocopySendsInFlight();
+  }
+
   // Request to close after draining currently buffered writes (graceful half-close semantics).
   void requestDrainAndClose() {
     if (closeMode == CloseMode::None) {
@@ -196,9 +207,10 @@ struct ConnectionState : public ConnectionInfo {
   void reclaimMemoryFromOversizedBuffers();
 
 #ifdef AERONET_LINUX
-  /// Reads the completion notifications of the zerocopy sends, and releases the buffers no longer read by the kernel.
+  /// Reads the completion notifications of the zerocopy sends, and releases the buffers no longer read by the kernel
+  /// (see internal::SharedBuffers::recycle()).
   /// Once the kernel reports a copy, stops using MSG_ZEROCOPY if zerocopyStopOnCopy is set.
-  ZerocopyCompletions pollZerocopyCompletions() noexcept;
+  ZerocopyCompletions pollZerocopyCompletions(internal::SharedBuffers& sharedBuffers) noexcept;
 
   /// Retains 'data', written (in part) with MSG_ZEROCOPY, until the completion of the zerocopy sends issued so far:
   /// the kernel reads it until then. Freeing it earlier would let the kernel send whatever reuses its memory.
@@ -419,10 +431,9 @@ struct ConnectionState : public ConnectionInfo {
   AggregatedBodyStreamContext bodyStreamContext;
   // HTTP/1 output not written yet, sent after the file being sent (if any). The next member fills its tail padding.
   [[no_unique_address]] OutputQueue outQueue;
-  // Bytes of the socket send queue at the previous check that the zerocopy sends in flight progress, while the
-  // connection waits for their completion (see internal::ConnectionMaintenance::watchZerocopySends()).
-  // kNoZerocopyStallCheck if none.
-  uint32_t zerocopyStallCheckQueuedBytes{kNoZerocopyStallCheck};
+  // Bytes acknowledged by the client (modulo 2^31) at the previous check that the zerocopy sends in flight progress
+  // (see internal::ConnectionMaintenance::watchZerocopySends()). kNoZerocopyStallCheck if none.
+  uint32_t zerocopyStallCheckAckedBytes{kNoZerocopyStallCheck};
 #ifdef AERONET_LINUX
   // Written buffers still read by the kernel for zerocopy sends in flight.
   ZerocopyBuffers zerocopyBuffers;
@@ -458,7 +469,7 @@ struct ConnectionState : public ConnectionInfo {
   static constexpr uint32_t kInactiveRelativeMs = static_cast<uint32_t>(-1);
   static constexpr uint32_t kNoKeepAliveDeadlineIndex = static_cast<uint32_t>(-1);
 
-  /// Sentinel value for zerocopyStallCheckQueuedBytes when no stall check was made.
+  /// Sentinel value for zerocopyStallCheckAckedBytes when no stall check was made.
   static constexpr uint32_t kNoZerocopyStallCheck = static_cast<uint32_t>(-1);
 
   // Milliseconds since headerStartTp of last body read progress. kInactiveRelativeMs means inactive.

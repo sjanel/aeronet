@@ -16,19 +16,19 @@ enum class ZeroCopyEnableResult : std::uint8_t {
   Error,         // setsockopt failed
 };
 
-// Outcome of a send attempted with MSG_ZEROCOPY.
+// Outcome of sends attempted with MSG_ZEROCOPY.
 enum class ZerocopySendStatus : std::uint8_t {
-  Sent,        // Bytes were sent: the kernel may read their buffers until the completion of the send
-  WouldBlock,  // Socket send buffer full
-  Error,       // Fatal socket error
-  // Nothing was sent: the bytes can be sent without MSG_ZEROCOPY instead.
-  Interrupted,    // Interrupted by a signal
+  Sent,        // All the bytes were sent
+  WouldBlock,  // Socket send buffer full, the first bytes being possibly sent
+  Error,       // Fatal socket error, nothing being sent
+  // The bytes not sent, possibly after others, can be sent without MSG_ZEROCOPY instead.
+  Interrupted,    // Interrupted by a signal, or by an error after some bytes, that the next write reports
   NoBufferSpace,  // ENOBUFS: socket option memory (net.core.optmem_max) or locked memory (RLIMIT_MEMLOCK) exhausted
   NotSupported,   // The socket does not support MSG_ZEROCOPY
 };
 
 struct ZerocopySendResult {
-  std::size_t bytesSent{0};
+  std::size_t bytesSent{0};  // the kernel may read their buffers until the completion of their sends
   ZerocopySendStatus status{ZerocopySendStatus::Sent};
 };
 
@@ -71,12 +71,14 @@ struct ZeroCopyState {
     }
   }
 
-  // Maximum number of buffers of a send.
-  static constexpr std::size_t kMaxBuffers = 64;
+  // Maximum number of buffers given to send(): 2 MiB of HTTP/2 output with the default frames (a header and 16 KiB
+  // each), a send costing its notification whatever its size.
+  static constexpr std::size_t kMaxBuffers = 256;
 
 #ifdef AERONET_LINUX
-  // Sends 'buffers' in order with MSG_ZEROCOPY (non-blocking). At most kMaxBuffers buffers, not all empty (the empty
-  // ones are skipped).
+  // Sends 'buffers' in order with MSG_ZEROCOPY (non-blocking), in several sends of the kernel if they are much larger
+  // than the room of the socket, or than 2 MiB. At most kMaxBuffers buffers, not all empty (the empty ones are
+  // skipped).
   ZerocopySendResult send(NativeHandle fd, std::span<const std::string_view> buffers);
 
   // Reads the completion notifications available in the error queue of the socket (non-blocking), stopping once all
@@ -96,6 +98,9 @@ struct ZeroCopyState {
 
 /// Enable MSG_ZEROCOPY on a TCP socket: sets SO_ZEROCOPY, inherited by the sockets accepted from a listening socket.
 ZeroCopyEnableResult EnableZeroCopy(NativeHandle fd) noexcept;
+
+/// Number of bytes that the peer of a TCP socket acknowledged since its connection, or -1 on error (errno is set).
+[[nodiscard]] int64_t AckedBytes(NativeHandle fd) noexcept;
 
 #else
 // Non-Linux stubs - zerocopy is Linux-specific

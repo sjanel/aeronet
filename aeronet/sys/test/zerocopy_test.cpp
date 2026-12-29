@@ -5,10 +5,12 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -19,9 +21,11 @@
 
 #include "aeronet/base-fd.hpp"
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/socket-ops.hpp"
 #include "aeronet/sys-test-support.hpp"
 #include "aeronet/system-error.hpp"
 #include "aeronet/transport.hpp"
+#include "aeronet/vector.hpp"
 
 namespace aeronet {
 
@@ -250,10 +254,10 @@ TEST(ZeroCopySendTest, SuccessfulSendIsNumbered) {
   EXPECT_EQ(state.nextSeq(), 1U);
   EXPECT_TRUE(state.pendingCompletions());
 
-  // A partial send of a single buffer is a send too.
+  // A partial send of a single buffer is a send too: the socket is full.
   const std::string_view bodyOnly[]{{}, body};
   res = state.send(pair.fd(), bodyOnly);
-  EXPECT_EQ(res.status, ZerocopySendStatus::Sent);
+  EXPECT_EQ(res.status, ZerocopySendStatus::WouldBlock);
   EXPECT_EQ(res.bytesSent, body.size() / 2);
   EXPECT_EQ(state.nextSeq(), 2U);
 }
@@ -283,6 +287,62 @@ TEST(ZeroCopySendTest, FailedSendsAreNotNumbered) {
     EXPECT_EQ(state.nextSeq(), 0U);
     EXPECT_FALSE(state.pendingCompletions());
   }
+}
+
+// A send much larger than what the socket takes would count whole against the locked memory limit.
+TEST(ZeroCopySendTest, SendsAreCutToTheRoomOfTheSocket) {
+  static constexpr uint32_t kRoom = 300000;
+  static constexpr std::size_t kSendSize = kRoom + (128UL * 1024);
+  static constexpr IoAction kWhole{int64_t{1} << 30U, 0};
+  struct Case {
+    vector<IoAction> actions;
+    std::size_t bytesSent;
+    ZerocopySendStatus status;
+    uint32_t nbSends;
+  };
+  const std::string head(1000, 'H');
+  const std::string body(1UL << 20U, 'B');
+  const std::string tail(100, 'T');
+  const std::string_view buffers[]{head, body, tail};
+  const std::size_t size = head.size() + body.size() + tail.size();
+  for (const Case& testCase : {
+           Case{{kWhole, kWhole, kWhole}, size, ZerocopySendStatus::Sent, 3U},
+           Case{{kWhole, IoAction{1000, 0}}, kSendSize + 1000U, ZerocopySendStatus::WouldBlock, 2U},
+           Case{{kWhole, IoAction{-1, error::kWouldBlock}}, kSendSize, ZerocopySendStatus::WouldBlock, 1U},
+           Case{{kWhole, IoAction{-1, error::kNoBufferSpace}}, kSendSize, ZerocopySendStatus::NoBufferSpace, 1U},
+           // Reported by the next write: what was sent must be retained.
+           Case{{kWhole, IoAction{-1, error::kBrokenPipe}}, kSendSize, ZerocopySendStatus::Interrupted, 1U},
+       }) {
+    SocketPair pair;
+    test::g_sendmsg_actions.setActions(pair.fd(), testCase.actions);
+    IoActionGuard guard(test::g_sendmsg_actions);
+    const test::SendBufferRoomGuard roomGuard(kRoom);
+
+    ZeroCopyState state;
+    const auto res = state.send(pair.fd(), buffers);
+    EXPECT_EQ(res.status, testCase.status);
+    EXPECT_EQ(res.bytesSent, testCase.bytesSent);
+    EXPECT_EQ(state.nextSeq(), testCase.nbSends);
+  }
+}
+
+TEST(ZeroCopySendTest, SizeOfASendIsBounded) {
+  static constexpr std::size_t kMaxSendSize = (2UL << 20U) + (128UL * 1024);
+  static constexpr IoAction kWhole{int64_t{1} << 30U, 0};
+  const std::string body(2U * kMaxSendSize, 'B');
+  const std::string_view buffers[]{body};
+  // Whatever the room of the socket, or without knowing it: not a socket.
+  static constexpr int kNoSocket = 1 << 20;
+  IoActionGuard guard(test::g_sendmsg_actions);
+  test::SetSendmsgActions(kNoSocket, {kWhole, kWhole});
+  ZeroCopyState state;
+  EXPECT_EQ(state.send(kNoSocket, buffers).bytesSent, body.size());
+  EXPECT_EQ(state.nextSeq(), 2U);
+
+  const test::SendBufferRoomGuard roomGuard(64U << 20U);
+  test::SetSendmsgActions(kNoSocket, {kWhole, kWhole});
+  EXPECT_EQ(state.send(kNoSocket, buffers).bytesSent, body.size());
+  EXPECT_EQ(state.nextSeq(), 4U);
 }
 
 // ---------------------------------------------------------------------------
@@ -403,26 +463,40 @@ TEST(ZeroCopyPollTest, StopsOnErrorQueueReadFailure) {
 // Real kernel
 // ---------------------------------------------------------------------------
 
+namespace {
+
+// A TCP connection to a local listening socket with SO_ZEROCOPY.
+class ZeroCopyKernelTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    BaseFd listener(::socket(AF_INET, SOCK_STREAM, 0));
+    ASSERT_TRUE(listener);
+    if (EnableZeroCopy(listener.fd()) != ZeroCopyEnableResult::Enabled) {
+      GTEST_SKIP() << "SO_ZEROCOPY not supported by this kernel";
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ASSERT_EQ(::bind(listener.fd(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+    ASSERT_EQ(::listen(listener.fd(), 1), 0);
+    socklen_t addrLen = sizeof(addr);  // NOLINT(misc-include-cleaner)
+    ASSERT_EQ(::getsockname(listener.fd(), reinterpret_cast<sockaddr*>(&addr), &addrLen), 0);
+
+    client = BaseFd(::socket(AF_INET, SOCK_STREAM, 0));
+    ASSERT_EQ(::connect(client.fd(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+    accepted = BaseFd(::accept(listener.fd(), nullptr, nullptr));
+    ASSERT_TRUE(accepted);
+  }
+
+  BaseFd client;
+  BaseFd accepted;
+};
+
+}  // namespace
+
 // The server sets SO_ZEROCOPY on its listening socket only: the accepted sockets inherit it. Their sends to a loopback
 // peer are reported copied, through notifications whose control message carries the address of the offender.
-TEST(ZeroCopyKernelTest, AcceptedSocketInheritsZerocopyAndReportsLoopbackCopies) {
-  BaseFd listener(::socket(AF_INET, SOCK_STREAM, 0));
-  ASSERT_TRUE(listener);
-  if (EnableZeroCopy(listener.fd()) != ZeroCopyEnableResult::Enabled) {
-    GTEST_SKIP() << "SO_ZEROCOPY not supported by this kernel";
-  }
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  ASSERT_EQ(::bind(listener.fd(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
-  ASSERT_EQ(::listen(listener.fd(), 1), 0);
-  socklen_t addrLen = sizeof(addr);  // NOLINT(misc-include-cleaner)
-  ASSERT_EQ(::getsockname(listener.fd(), reinterpret_cast<sockaddr*>(&addr), &addrLen), 0);
-
-  BaseFd client(::socket(AF_INET, SOCK_STREAM, 0));
-  ASSERT_EQ(::connect(client.fd(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
-  BaseFd accepted(::accept(listener.fd(), nullptr, nullptr));
-  ASSERT_TRUE(accepted);
+TEST_F(ZeroCopyKernelTest, AcceptedSocketInheritsZerocopyAndReportsLoopbackCopies) {
   EXPECT_TRUE(IsZeroCopyEnabled(accepted.fd()));
 
   PlainTransport transport(accepted.fd());
@@ -457,6 +531,58 @@ TEST(ZeroCopyKernelTest, AcceptedSocketInheritsZerocopyAndReportsLoopbackCopies)
   EXPECT_EQ(completions.nbSends, 1U);
   // Data looped to a local socket is always copied.
   EXPECT_EQ(completions.nbCopiedSends, 1U);
+}
+
+// The bytes of buffers cut between several sends, by a socket taking only a part of them at once.
+TEST_F(ZeroCopyKernelTest, CutBuffersKeepTheirBytes) {
+  ASSERT_TRUE(SetNonBlocking(accepted.fd()));
+  std::string body(6UL << 20U, '\0');
+  for (std::size_t pos = 0; pos < body.size(); ++pos) {
+    body[pos] = static_cast<char>((pos * 31U) + (pos >> 13U));
+  }
+  static constexpr std::size_t kCuts[]{0, 1000, 700000, 700001, 3000000, 6UL << 20U};
+
+  PlainTransport transport(accepted.fd());
+  std::string received(body.size(), '\0');
+  std::size_t nbReceived = 0;
+  for (std::size_t nbSent = 0; nbReceived < body.size();) {
+    if (nbSent < body.size()) {
+      std::string_view buffers[std::size(kCuts) - 1U];
+      for (std::size_t idx = 0; idx < std::size(buffers); ++idx) {
+        const std::size_t begin = std::max(kCuts[idx], nbSent);
+        buffers[idx] = std::string_view(body).substr(begin, std::max(kCuts[idx + 1U], begin) - begin);
+      }
+      const auto [bytesSent, status] = transport.writeZerocopy(buffers);
+      if (status == ZerocopySendStatus::NoBufferSpace) {
+        GTEST_SKIP() << "locked memory exhausted";
+      }
+      ASSERT_EQ(status == ZerocopySendStatus::Sent, nbSent + bytesSent == body.size());
+      nbSent += bytesSent;
+      ASSERT_GT(nbSent, nbReceived);
+    }
+    const auto ret = ::recv(client.fd(), received.data() + nbReceived, received.size() - nbReceived, 0);
+    ASSERT_GT(ret, 0);
+    nbReceived += static_cast<std::size_t>(ret);
+    (void)transport.pollZerocopyCompletions();
+  }
+  EXPECT_TRUE(received == body);
+}
+
+TEST_F(ZeroCopyKernelTest, AckedBytesOnlyCountsWhatThePeerReceived) {
+  const int64_t nbBefore = AckedBytes(accepted.fd());
+  ASSERT_GE(nbBefore, 0);
+  const std::string data(1000, 'x');
+  const std::string_view buffers[]{data};
+  PlainTransport transport(accepted.fd());
+  ASSERT_EQ(transport.writeZerocopy(buffers).bytesSent, data.size());
+  for (int attempt = 0; attempt < 200 && AckedBytes(accepted.fd()) == nbBefore; ++attempt) {
+    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+  }
+  EXPECT_EQ(AckedBytes(accepted.fd()), nbBefore + 1000);
+  // What it sends does not count.
+  ASSERT_EQ(::send(client.fd(), data.data(), data.size(), 0), 1000);
+  EXPECT_EQ(AckedBytes(accepted.fd()), nbBefore + 1000);
+  EXPECT_EQ(AckedBytes(-1), -1);
 }
 
 #endif  // AERONET_LINUX

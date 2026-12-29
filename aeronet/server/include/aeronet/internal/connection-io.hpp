@@ -57,6 +57,10 @@ class ConnectionIo {
   // its client reads, which counts as activity (see ConnectionState::lastActivity).
   bool flushOutbound(ConnectionIt cnxIt);
 
+  // Same for the output queued while the input is served, unless it is postponed (see
+  // ConnectionState::postponesServedOutput()).
+  void flushServedOutput(ConnectionIt cnxIt);
+
   // The connection of the HTTP/1.1 request followed by other requests in its input buffer, while they are served
   // (nullptr otherwise): queueData() does not write their responses right away, but keeps them to write them
   // together, in a single write, once they are served. Responding to each pipelined request with its own write would
@@ -222,6 +226,13 @@ class ConnectionIo {
                                 const ConnectionState::GatheredOutput& output, bool sendfileFollows,
                                 bool& zerocopySent);
 
+#ifdef AERONET_LINUX
+  // Writes the start of the output of the protocol handler with MSG_ZEROCOPY if it has large payloads (see
+  // IProtocolHandler::getZerocopyOutput()), copying it instead when writeMessages() does: 'result' is set, and the
+  // handler was told of the bytes written. Returns false, nothing being written, if the output is not eligible.
+  bool writeHandlerOutputWithZerocopy(ConnectionIt cnxIt, TransportResult& result);
+#endif
+
   // Writes the first entries of the queued HTTP/1 output, gathered up to the head of the first file response (its file
   // is sent before what follows it). Always gathered, so that a write retried after it would block starts with the same
   // bytes, at least as many, as user-space TLS requires (OpenSSL keeps the record it could not write, and fails a retry
@@ -262,7 +273,8 @@ class ConnectionIo {
   static constexpr std::size_t kMaxBatchedOutputBytes = std::size_t{64} << 10U;
 
 #ifdef AERONET_LINUX
-  // A server stops using MSG_ZEROCOPY for this long after a send failed with ENOBUFS.
+  // A server stops using MSG_ZEROCOPY for this long after a send failed with ENOBUFS, or until one of its sends
+  // completes.
   static constexpr std::chrono::seconds kZerocopyNoBufferSpaceBackoff{1};
   // Buffers of the zerocopy sends of a reset connection are kept this long: the reset dropped the socket send queue,
   // but the packets already handed to the network device (queuing discipline, NIC ring) may still reference them.

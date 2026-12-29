@@ -37,6 +37,7 @@
 #include "aeronet/transport-result.hpp"
 #include "aeronet/tunnel-bridge.hpp"
 #include "aeronet/vector.hpp"
+#include "aeronet/zerocopy-output.hpp"
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 #include <coroutine>
@@ -107,6 +108,11 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
     return _connection.getPendingOutputFragments(fragments) != 0;
   }
 
+  ZerocopyOutput getZerocopyOutput(StringViewBuffer& fragments, RawChars& copies, std::size_t minPayloadSize,
+                                   std::size_t maxRetainedSize) const override {
+    return _connection.getZerocopyOutput(fragments, copies, minPayloadSize, maxRetainedSize);
+  }
+
   /// Sends the rest of the first queued file frame (see QueuedFileFrame) with sendfile(), once its bytes are in the
   /// page cache. If the file became shorter meanwhile, zeros complete the frame and its stream is reset with
   /// INTERNAL_ERROR: the other streams of the connection go on.
@@ -124,7 +130,9 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// DATA, of the responses waiting for the output or for their turn with the credit of the connection (see onSweep()).
   /// Resumes the pending sends once the output is written, except while a streaming handler runs: it writes the output
   /// of its response itself (see Http2WriterTransport), and they resume after it.
-  void onOutputWritten(std::size_t bytesWritten) override;
+  void onOutputWritten(std::size_t bytesWritten) override { outputWritten(bytesWritten, false); }
+
+  void onZerocopyOutputWritten(std::size_t bytesWritten) override { outputWritten(bytesWritten, true); }
 
   /// Also drops the rest of the responses, that nothing can send anymore, and stops waiting for the files being loaded.
   void discardPendingOutput() noexcept override;
@@ -145,6 +153,16 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// Restarts from workEnd the idle times (Http2Config::streamIdleTimeout) started since the last activity of the
   /// connection: its handlers, which ran until workEnd, may have blocked.
   void restartStreamIdleTimes(std::chrono::steady_clock::time_point workEnd) noexcept;
+
+  /// The time since when the client acknowledges none of the zerocopy sends in flight, as of this check: 'now' unless
+  /// 'stalled' tells that it acknowledged nothing since the previous one.
+  std::chrono::steady_clock::time_point zerocopyStallStart(std::chrono::steady_clock::time_point now,
+                                                           bool stalled) noexcept {
+    if (!stalled) {
+      _zerocopyStallStart = now;
+    }
+    return _zerocopyStallStart;
+  }
 
   /// An open stream, or the upstream of a tunnel writing the last bytes of its client after its stream closed. None
   /// once the connection failed (see onTransportClosing()): its output, waiting for its client, is bounded by
@@ -366,6 +384,17 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   using StreamsMap = FlatHashMap<uint32_t, StreamState>;
 
   void setupCallbacks() { _connection.setEventSink(this); }
+
+  /// See onOutputWritten(), 'zerocopySent' telling whether it was written with MSG_ZEROCOPY.
+  void outputWritten(std::size_t bytesWritten, bool zerocopySent);
+
+  /// Writes the output postponed while the input is served (see ConnectionState::postponesServedOutput()) as far as the
+  /// socket takes it, to make room for a request before refusing it. Returns false if there is none.
+  bool writePostponedOutput();
+
+  /// Gets the memory of the payloads written: retained by the connection of the handler while the kernel may still read
+  /// it, or kept for the next reads of files.
+  [[nodiscard]] OutputMemoryRecycler memoryRecycler() noexcept;
 
   void onHeadersDecoded(uint32_t streamId, DecodedHeaders& decodedHeaders, bool endStream) override;
 
@@ -650,6 +679,8 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   // onOutputWritten()).
   std::chrono::steady_clock::time_point _lastOutputWrite;
   std::chrono::steady_clock::time_point _lastDataWrite;
+  // See zerocopyStallStart().
+  std::chrono::steady_clock::time_point _zerocopyStallStart;
 
   ::aeronet::internal::ServerContext* _pCtx;
   // Connection owning this handler.
@@ -667,8 +698,9 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   // The stream of the last request received (see onHeadersDecoded()).
   uint32_t _lastRequestStreamId{0};
 
-  // Whether a streaming handler runs (see onOutputWritten()).
-  bool _streamingHandlerRuns{false};
+  // Whether the output is written while a request is served, by a streaming handler or writePostponedOutput() (see
+  // onOutputWritten()).
+  bool _writesWithinRequest{false};
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   // Async tasks of closed streams whose deferred work is still running: destroyed when it completes.

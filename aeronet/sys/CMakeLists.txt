@@ -4,6 +4,9 @@ aux_source_directory(src AERONET_SYS_SRC_LIST)
 if(NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     list(REMOVE_ITEM AERONET_SYS_SRC_LIST src/sigpipe-blocker.cpp)
     list(REMOVE_ITEM AERONET_SYS_SRC_LIST src/zerocopy.cpp)
+else()
+    # It includes linux/tcp.h, which conflicts with the netinet/tcp.h of other sources.
+    set_source_files_properties(src/zerocopy.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 endif()
 
 # The backend of EventLoop on Windows

@@ -45,6 +45,8 @@
 #include "aeronet/timedef.hpp"
 #include "aeronet/timestring.hpp"
 #include "aeronet/vector.hpp"
+#include "aeronet/zerocopy-output.hpp"
+#include "aeronet/zerocopy.hpp"
 
 namespace aeronet::http2 {
 
@@ -1940,6 +1942,11 @@ TEST(Http2Connection, WrittenChunkBuffersAreRecycled) {
 
   static constexpr std::size_t kDataSize = 20000;
   ChunkBufferPool pool;
+  const OutputMemoryRecycler recycler{[](void* pPool, HttpMessageData&& memory, bool zerocopySent) noexcept {
+                                        EXPECT_FALSE(zerocopySent);
+                                        static_cast<ChunkBufferPool*>(pPool)->recycle(RawBytes(memory.releaseBuffer()));
+                                      },
+                                      &pool};
   RawBytes chunk = pool.acquire();
   chunk.setSize(kDataSize);
   const std::byte* pChunk = chunk.data();
@@ -1949,14 +1956,327 @@ TEST(Http2Connection, WrittenChunkBuffersAreRecycled) {
   ASSERT_EQ(connection.sendData(1, std::move(other), 0, kDataSize, false), ErrorCode::NoError);
 
   const std::size_t outputSize = connection.pendingOutputSize();
-  connection.onOutputWritten((outputSize / 2U) - 1U, &pool);
+  connection.onOutputWritten((outputSize / 2U) - 1U, recycler);
   EXPECT_EQ(pool.nbSpareBuffers(), 0U);
-  connection.onOutputWritten(1U, &pool);
+  connection.onOutputWritten(1U, recycler);
   EXPECT_EQ(pool.nbSpareBuffers(), 1U);
-  connection.onOutputWritten(outputSize / 2U, &pool);
+  connection.onOutputWritten(outputSize / 2U, recycler);
   EXPECT_FALSE(connection.hasPendingOutput());
   EXPECT_EQ(pool.nbSpareBuffers(), 1U);
   EXPECT_EQ(pool.acquire().data(), pChunk);
+}
+
+// The output written with MSG_ZEROCOPY: the large payloads that it owns are read in place, what is between them is
+// copied.
+class Http2ConnectionZerocopy : public ::testing::Test {
+ protected:
+  static constexpr std::size_t kMinPayloadSize = 20000;
+  static constexpr std::string_view kHead = "head";
+  static constexpr std::size_t kNoRetainLimit = std::numeric_limits<std::size_t>::max();
+  static constexpr uint32_t kCredit = 64U << 20U;
+
+  // The memory given back by the connection, and whether zerocopy sends read it.
+  struct Recycled {
+    vector<HttpMessageData> memory;
+    vector<bool> zerocopySent;
+  };
+
+  Http2ConnectionZerocopy() {
+    AdvanceToOpenAndDrainSettingsAck(connection);
+    RawBytes updates;
+    WriteWindowUpdateFrame(updates, 0, kCredit);
+    for (const uint32_t streamId : {1U, 3U, 5U}) {
+      EXPECT_EQ(connection.sendHeaders(streamId, http::StatusCodeOK, HeadersView{}, false), ErrorCode::NoError);
+      WriteWindowUpdateFrame(updates, streamId, kCredit);
+    }
+    FeedConnection(connection, updates);
+    (void)DrainPendingOutput(connection);
+  }
+
+  // Sends 'size' bytes 'ch' owned by the output. Returns them.
+  std::string_view send(uint32_t streamId, std::size_t size, char ch) {
+    HttpMessageData owner(RawChars(kHead), HttpPayload(std::string(size, ch)));
+    const std::string_view payload = owner.secondBuffer();
+    EXPECT_EQ(connection.sendData(streamId, std::move(owner), std::as_bytes(std::span<const char>(payload)), false),
+              ErrorCode::NoError);
+    return payload;
+  }
+
+  ZerocopyOutput gather(std::size_t maxRetainedSize = kNoRetainLimit) {
+    return connection.getZerocopyOutput(fragments, copies, kMinPayloadSize, maxRetainedSize);
+  }
+
+  [[nodiscard]] std::string gathered() const {
+    std::string output;
+    for (const std::string_view fragment : fragments) {
+      output += fragment;
+    }
+    return output;
+  }
+
+  [[nodiscard]] std::string pendingOutput() const {
+    StringViewBuffer views;
+    connection.getPendingOutputFragments(views);
+    std::string output;
+    for (const std::string_view view : views) {
+      output += view;
+    }
+    return output;
+  }
+
+  // The number of gathered bytes in 'data'.
+  [[nodiscard]] std::size_t nbBytesIn(std::string_view data) const {
+    std::size_t nbBytes = 0;
+    for (const std::string_view fragment : fragments) {
+      const auto pos =
+          reinterpret_cast<std::uintptr_t>(fragment.data()) - reinterpret_cast<std::uintptr_t>(data.data());
+      nbBytes += pos < data.size() ? fragment.size() : 0U;
+    }
+    return nbBytes;
+  }
+
+  [[nodiscard]] OutputMemoryRecycler recycler() {
+    return {[](void* pRecycled, HttpMessageData&& memory, bool zerocopySent) noexcept {
+              Recycled& ret = *static_cast<Recycled*>(pRecycled);
+              ret.memory.push_back(std::move(memory));
+              ret.zerocopySent.push_back(zerocopySent);
+            },
+            &recycled};
+  }
+
+  Http2Connection connection{Http2Config{}, true};
+  StringViewBuffer fragments;
+  RawChars copies;
+  Recycled recycled;
+};
+
+TEST_F(Http2ConnectionZerocopy, SmallPayloadsAreCopiedBesideTheOtherOnes) {
+  RawBytes ping;
+  WritePingFrame(ping, PingFrame{});
+  FeedConnection(connection, ping);
+  const std::string_view first = send(1, 40000, 'a');
+  const std::string_view smallBody = send(3, 1500, 'b');
+  const std::string_view medium = send(3, 5000, 'e');
+  const std::string_view last = send(5, kMinPayloadSize, 'c');
+  // Beside its frame header.
+  (void)send(3, 100, 'd');
+
+  const ZerocopyOutput output = gather();
+  EXPECT_EQ(output.size, connection.pendingOutputSize());
+  EXPECT_EQ(output.nbPayloads, 3U);
+  // The medium one counts for the size of a large one.
+  EXPECT_EQ(output.retainedSize, 40000U + (2U * kMinPayloadSize) + (2U * kHead.size()));
+  EXPECT_TRUE(gathered() == pendingOutput());
+  EXPECT_EQ(nbBytesIn(first), first.size());
+  EXPECT_EQ(nbBytesIn(smallBody), 0U);
+  EXPECT_EQ(nbBytesIn(medium), medium.size());
+  EXPECT_EQ(nbBytesIn(last), last.size());
+  // Consecutive copies are a single fragment.
+  EXPECT_EQ(nbBytesIn(copies), copies.size());
+  EXPECT_EQ(first.size() + medium.size() + last.size() + copies.size(), output.size);
+
+  // The memory of the copied one is not retained.
+  connection.onOutputWritten(output.size, recycler(), true);
+  EXPECT_EQ(recycled.zerocopySent, (vector<bool>{true, false, true, true}));
+}
+
+// What cannot be sent with a large payload does not have it copied: it is written before.
+TEST_F(Http2ConnectionZerocopy, OutputBeforeALargePayloadIsWrittenApart) {
+  const auto expectWrittenApart = [this](std::size_t maxRetainedSize = kNoRetainLimit) {
+    const std::size_t sizeBefore = connection.pendingOutputSize();
+    (void)send(5, kMinPayloadSize, 'z');
+    ZerocopyOutput output = gather(maxRetainedSize);
+    EXPECT_EQ(output.size, sizeBefore);
+    EXPECT_EQ(output.nbPayloads, 0U);
+    EXPECT_TRUE(gathered() == pendingOutput().substr(0, output.size));
+
+    connection.onOutputWritten(sizeBefore, recycler());
+    output = gather(maxRetainedSize);
+    EXPECT_EQ(output.size, connection.pendingOutputSize());
+    EXPECT_EQ(output.nbPayloads, 1U);
+    (void)DrainPendingOutput(connection);
+  };
+
+  // Small payloads, in the output buffer or in blocks.
+  (void)send(1, 1000, 'a');
+  (void)send(3, 1000, 'b');
+  expectWrittenApart();
+  (void)send(1, 2000, 'a');
+  expectWrittenApart();
+
+  // A payload that its stream may free once it is written.
+  const std::string body(2U * kMinPayloadSize, 'c');
+  ASSERT_EQ(connection.sendData(1, HttpMessageData{}, std::as_bytes(std::span<const char>(body)), false),
+            ErrorCode::NoError);
+  expectWrittenApart();
+
+  // Many medium ones.
+  for (int idx = 0; idx < 10; ++idx) {
+    (void)send(1, 15000, 'd');
+  }
+  expectWrittenApart();
+
+  // A single one, with too much to retain.
+  (void)send(1, 5000, 'e');
+  expectWrittenApart(2U * kMinPayloadSize);
+}
+
+TEST_F(Http2ConnectionZerocopy, OutputWithoutLargePayloadOfItsOwnIsNotEligible) {
+  EXPECT_EQ(gather().size, 0U);
+
+  (void)send(1, kMinPayloadSize - 1U, 'a');
+  EXPECT_EQ(gather().size, 0U);
+  (void)DrainPendingOutput(connection);
+
+  // Its stream may free it once it is written.
+  const std::string body(2U * kMinPayloadSize, 'b');
+  ASSERT_EQ(connection.sendData(1, HttpMessageData{}, std::as_bytes(std::span<const char>(body)), false),
+            ErrorCode::NoError);
+  EXPECT_EQ(gather().size, 0U);
+  (void)DrainPendingOutput(connection);
+
+  // The output is written up to the file first.
+  connection.sendFileFrame(*connection.getStream(3), 10000);
+  (void)send(1, kMinPayloadSize, 'c');
+  EXPECT_EQ(gather().size, 0U);
+  connection.discardPendingOutput();
+
+  // Nor does a CONNECT tunnel, whose data is copied, retain memory while it waits for its client.
+  ASSERT_EQ(connection.sendData(1, std::as_bytes(std::span<const char>(body)), false), ErrorCode::NoError);
+  EXPECT_EQ(gather().size, 0U);
+  const std::string_view large = send(3, kMinPayloadSize, 'c');
+  EXPECT_EQ(gather().nbPayloads, 0U);
+  (void)DrainPendingOutput(connection);
+  (void)send(3, kMinPayloadSize, 'c');
+  ASSERT_EQ(connection.sendData(1, std::as_bytes(std::span<const char>(body)), false), ErrorCode::NoError);
+  EXPECT_EQ(gather().nbPayloads, 1U);
+  EXPECT_LT(gather().size, large.size() + body.size());
+  (void)DrainPendingOutput(connection);
+
+  // The end of a large one.
+  (void)send(1, kMinPayloadSize, 'd');
+  connection.onOutputWritten(1000);
+  EXPECT_EQ(gather().size, 0U);
+  EXPECT_EQ(DrainPendingOutput(connection).size(), (2U * FrameHeader::kSize) + kMinPayloadSize - 1000U);
+}
+
+TEST_F(Http2ConnectionZerocopy, OutputEndsBeforeWhatCannotBeSentWithIt) {
+  const auto expectFirstOnly = [this](std::size_t maxRetainedSize = kNoRetainLimit) {
+    const ZerocopyOutput output = gather(maxRetainedSize);
+    EXPECT_EQ(output.size, kMinPayloadSize + (2U * FrameHeader::kSize));
+    EXPECT_EQ(output.nbPayloads, 1U);
+    EXPECT_TRUE(gathered() == pendingOutput().substr(0, output.size));
+  };
+
+  // A payload beyond the memory to retain, not the first one.
+  (void)send(1, kMinPayloadSize, 'a');
+  (void)send(3, kMinPayloadSize, 'b');
+  EXPECT_EQ(gather(3U * kMinPayloadSize).nbPayloads, 2U);
+  expectFirstOnly(2U * kMinPayloadSize);
+  expectFirstOnly(0);
+  (void)DrainPendingOutput(connection);
+
+  // The frame of a file, written with its payload.
+  (void)send(1, kMinPayloadSize, 'a');
+  connection.sendFileFrame(*connection.getStream(3), 10000);
+  expectFirstOnly();
+  connection.discardPendingOutput();
+
+  // A payload too large to be copied.
+  (void)send(1, kMinPayloadSize, 'a');
+  (void)send(3, 3000, 'b');
+  const ZerocopyOutput output = gather();
+  EXPECT_EQ(output.nbPayloads, 1U);
+  EXPECT_TRUE(gathered() == pendingOutput().substr(0, output.size));
+  EXPECT_LT(output.size, kMinPayloadSize + 3000U);
+}
+
+// The frames of a payload before a control frame sent ahead of the next ones no longer own it: they are written before
+// them.
+TEST_F(Http2ConnectionZerocopy, FramesBeforeAControlFrameSentAheadAreCopied) {
+  const std::string_view body = send(1, 3U * 16384U, 'a');
+  RawBytes ping;
+  WritePingFrame(ping, PingFrame{});
+  FeedConnection(connection, ping);
+  ZerocopyOutput output = gather();
+  EXPECT_EQ(output.nbPayloads, 0U);
+  EXPECT_EQ(output.size, (2U * FrameHeader::kSize) + 16384U + sizeof(PingFrame::opaqueData));
+
+  connection.onOutputWritten(output.size, recycler());
+  EXPECT_TRUE(recycled.memory.empty());
+  output = gather();
+  EXPECT_EQ(output.nbPayloads, 1U);
+  EXPECT_EQ(output.size, connection.pendingOutputSize());
+  EXPECT_EQ(nbBytesIn(body), 2U * 16384U);
+  EXPECT_TRUE(gathered() == pendingOutput());
+}
+
+TEST_F(Http2ConnectionZerocopy, NumberOfBuffersIsBounded) {
+  static constexpr std::size_t kNbFrames = ZeroCopyState::kMaxBuffers;
+  const std::string_view body = send(1, kNbFrames * 16384U, 'a');
+  ZerocopyOutput output = gather();
+  // The header and the payload of each frame.
+  EXPECT_EQ(fragments.size(), ZeroCopyState::kMaxBuffers);
+  EXPECT_EQ(output.size, (kNbFrames / 2U) * (FrameHeader::kSize + 16384U));
+  EXPECT_TRUE(gathered() == pendingOutput().substr(0, output.size));
+
+  // The rest, from the middle of a frame.
+  connection.onOutputWritten(output.size - 5000U, recycler(), true);
+  output = gather();
+  EXPECT_EQ(fragments.begin()->data(), body.data() + ((kNbFrames / 2U) * 16384U) - 5000U);
+  EXPECT_TRUE(gathered() == pendingOutput().substr(0, output.size));
+}
+
+// The kernel may still read a payload sent with zerocopy, in part or not, once it is written.
+TEST_F(Http2ConnectionZerocopy, MemoryReadByZerocopySendsIsGivenBack) {
+  const std::string_view first = send(1, kMinPayloadSize, 'a');
+  const std::string_view second = send(3, kMinPayloadSize, 'b');
+  const std::string_view third = send(5, kMinPayloadSize, 'c');
+  const std::size_t payloadOutputSize = connection.pendingOutputSize() / 3U;
+  ASSERT_NE(gather().size, 0U);
+
+  connection.onOutputWritten(payloadOutputSize + 100U, recycler(), true);
+  ASSERT_EQ(recycled.memory.size(), 1U);
+  EXPECT_EQ(recycled.memory[0].secondBuffer().data(), first.data());
+  // The others are copied by the kernel.
+  connection.onOutputWritten(connection.pendingOutputSize(), recycler());
+  ASSERT_EQ(recycled.memory.size(), 3U);
+  EXPECT_EQ(recycled.memory[1].secondBuffer().data(), second.data());
+  EXPECT_EQ(recycled.memory[2].secondBuffer().data(), third.data());
+  EXPECT_EQ(recycled.zerocopySent, (vector<bool>{true, true, false}));
+}
+
+// Only the payload written in part is given back: behind others written whole, and even once a control frame is sent
+// ahead of its next frames.
+TEST_F(Http2ConnectionZerocopy, PayloadWrittenInPartIsGivenBackWhenDiscarded) {
+  static constexpr std::size_t kSize = 3U * 16384U;
+  for (const uint32_t nbWritten : {0U, 1U, 2U}) {
+    for (const bool sendPing : {false, true}) {
+      for (const bool zerocopySent : {false, true}) {
+        SCOPED_TRACE(nbWritten);
+        SCOPED_TRACE(sendPing);
+        SCOPED_TRACE(zerocopySent);
+        std::string_view payloads[3];
+        std::ranges::generate(payloads, [this] { return send(1, kSize, 'a'); });
+        (void)send(3, kMinPayloadSize, 'b');
+        connection.onOutputWritten((nbWritten * (kSize + (3U * FrameHeader::kSize))) + 100U, recycler(), zerocopySent);
+        ASSERT_EQ(recycled.memory.size(), nbWritten);
+        if (sendPing) {
+          RawBytes ping;
+          WritePingFrame(ping, PingFrame{});
+          FeedConnection(connection, ping);
+        }
+        connection.discardPendingOutput(recycler());
+        EXPECT_FALSE(connection.hasPendingOutput());
+        ASSERT_EQ(recycled.memory.size(), nbWritten + (zerocopySent ? 1U : 0U));
+        if (zerocopySent) {
+          EXPECT_TRUE(recycled.zerocopySent.back());
+          EXPECT_EQ(recycled.memory.back().secondBuffer().data(), payloads[nbWritten].data());
+        }
+        recycled = {};
+      }
+    }
+  }
 }
 
 // The payload of a small DATA frame may be written directly in the output.

@@ -142,11 +142,6 @@ bool ShutdownReadWrite(NativeHandle fd) noexcept;
 // Returns true on success, false on error (errno is set).
 bool SetAbortiveClose(NativeHandle fd) noexcept;
 
-#ifdef AERONET_LINUX
-// Bytes of the send queue of a TCP socket, not yet acknowledged by the peer (SIOCOUTQ), or -1 on error (errno is set).
-[[nodiscard]] int64_t SendQueueBytes(NativeHandle fd) noexcept;
-#endif
-
 // Bytes received on a socket and not read yet (FIONREAD), or -1 on error (errno is set).
 [[nodiscard]] int64_t ReceiveQueueBytes(NativeHandle fd) noexcept;
 

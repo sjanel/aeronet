@@ -191,8 +191,9 @@ class ConnectionMaintenance {
 
 #ifdef AERONET_LINUX
   // Handles the expired deadline of a connection whose zerocopy sends are in flight: an idle keep-alive connection is
-  // closed once they complete (like copied data the kernel keeps sending after close), and a connection whose sends
-  // made no progress during a whole keepAliveTimeout is reset. Returns true if the connection was closed.
+  // closed once they complete (like copied data the kernel keeps sending after close), and a connection whose client
+  // acknowledged nothing during a whole keepAliveTimeout, or Http2Config::streamIdleTimeout with HTTP/2 requests in
+  // progress, is reset, active or not. Returns true if the connection was closed.
   bool watchZerocopySends(ConnectionIt cnxIt);
 #endif
 

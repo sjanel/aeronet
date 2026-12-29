@@ -11,7 +11,6 @@
 
 #include "aeronet/amc-type-traits.hpp"
 #include "aeronet/chrono-lite.hpp"
-#include "aeronet/chunk-buffer-pool.hpp"
 #include "aeronet/compiler-config.hpp"
 #include "aeronet/concatenated-headers.hpp"
 #include "aeronet/hpack.hpp"
@@ -27,8 +26,10 @@
 #include "aeronet/http2-stream-table.hpp"
 #include "aeronet/http2-stream.hpp"
 #include "aeronet/raw-bytes.hpp"
+#include "aeronet/raw-chars.hpp"
 #include "aeronet/sv-buffer.hpp"
 #include "aeronet/vector.hpp"
+#include "aeronet/zerocopy-output.hpp"
 
 namespace aeronet::tracing {
 class TelemetryContext;
@@ -50,6 +51,14 @@ enum class ConnectionState : uint8_t {
   GoAwayReceived,
   /// Connection closed.
   Closed,
+};
+
+/// Gets the memory of a payload that a connection sent without copying it, once it is written whole or discarded,
+/// instead of freeing it.
+struct OutputMemoryRecycler {
+  /// `zerocopySent` tells that zerocopy sends read it: the kernel may still do.
+  void (*recycle)(void* pContext, HttpMessageData&& memory, bool zerocopySent) noexcept {nullptr};
+  void* pContext{nullptr};
 };
 
 /// HTTP/2 connection manager (RFC 9113).
@@ -170,7 +179,15 @@ class Http2Connection {
   /// Replace `fragments` with the ordered pending output views for gather writes: all of them, or those before the
   /// payload of the first file frame (see sendFileFrame()) if any.
   /// @return The number of bytes of this payload not written yet, to send right after the fragments, 0 if none.
-  std::size_t getPendingOutputFragments(StringViewBuffer& fragments) const;
+  std::size_t getPendingOutputFragments(StringViewBuffer& fragments) const {
+    return getPendingOutputFragments(fragments, _outputBlocks.size());
+  }
+
+  /// Same for the start of the pending output, to write with MSG_ZEROCOPY (see IProtocolHandler::getZerocopyOutput()).
+  /// Its large payload is one of at least `minPayloadSize` bytes, not sent yet, whose memory belongs to the output: the
+  /// part of a body sent before the rest gets flow-control credit is not one, its stream may free it once written.
+  ZerocopyOutput getZerocopyOutput(StringViewBuffer& fragments, RawChars& copies, std::size_t minPayloadSize,
+                                   std::size_t maxRetainedSize) const;
 
   /// Get the total number of pending output bytes across all fragments.
   [[nodiscard]] std::size_t pendingOutputSize() const noexcept {
@@ -183,12 +200,14 @@ class Http2Connection {
 
   /// Notify that output was successfully written to the transport.
   /// @param bytesWritten Number of bytes written
-  /// @param pChunkBufferPool Gets the buffers of the DATA written whole that it can reuse, if not null
+  /// @param recycler Gets the memory of the payloads written whole, freed without it
+  /// @param zerocopySent Whether they are the first bytes of getZerocopyOutput(), written with MSG_ZEROCOPY
   /// @return The number of these bytes that are payloads of file frames (see sendFileFrame())
-  std::size_t onOutputWritten(std::size_t bytesWritten, ChunkBufferPool* pChunkBufferPool = nullptr);
+  std::size_t onOutputWritten(std::size_t bytesWritten, OutputMemoryRecycler recycler = {}, bool zerocopySent = false);
 
-  /// Discard all queued output without changing protocol or flow-control state.
-  void discardPendingOutput() noexcept;
+  /// Discard all queued output without changing protocol or flow-control state. `recycler` gets the memory of a payload
+  /// that a zerocopy send wrote in part, if any.
+  void discardPendingOutput(OutputMemoryRecycler recycler = {}) noexcept;
 
   /// Halve the capacity of the output buffer when it is mostly unused and no output is pending (see
   /// RawBytes::shrink_to_fit()): it keeps the capacity of its largest batch of frames otherwise, small DATA payloads
@@ -267,7 +286,8 @@ class Http2Connection {
                                       bool endStream, const ConcatenatedHeaders* pGlobalHeaders = nullptr,
                                       std::string_view date = {});
 
-  /// Send DATA frame.
+  /// Send DATA frame. Its copy is never sent with MSG_ZEROCOPY (see getZerocopyOutput()): a CONNECT tunnel may wait for
+  /// its client without limit, not the memory pinned by a send.
   /// @param streamId Stream ID
   /// @param data Data to send
   /// @param endStream True to set END_STREAM flag
@@ -450,6 +470,35 @@ class Http2Connection {
       return reinterpret_cast<std::uintptr_t>(_pPayload) - reinterpret_cast<std::uintptr_t>(data.data()) < data.size();
     }
 
+    // Whether the block owns the memory of its payload.
+    [[nodiscard]] bool isOwner() const noexcept { return _owner.retainedSize() != 0; }
+
+    // Size of the memory that the block owns.
+    [[nodiscard]] std::size_t ownedSize() const noexcept { return _owner.retainedSize(); }
+
+    // Whether a zerocopy send reads the payload in place. The smaller ones are copied: retaining their memory costs
+    // more.
+    [[nodiscard]] bool isReadInPlace() const noexcept {
+      return _payloadSize >= kMinInPlacePayloadSize && _zerocopy != Zerocopy::Never && isOwner();
+    }
+
+    // Whether a zerocopy send is worth it for what is left of the payload, of at least 'minPayloadSize' bytes.
+    [[nodiscard]] bool isWorthZerocopy(std::size_t minPayloadSize) const noexcept {
+      return std::min(_payloadSize, _remainingSize) >= minPayloadSize && isReadInPlace();
+    }
+
+    // Whether a zerocopy send may have read the memory that the block owns.
+    [[nodiscard]] bool zerocopySent() const noexcept { return _zerocopy == Zerocopy::Sent; }
+
+    void setZerocopySent() noexcept {
+      if (isReadInPlace()) {
+        _zerocopy = Zerocopy::Sent;
+      }
+    }
+
+    // The payload is always copied by the zerocopy sends, none of them having sent it yet.
+    void forbidZerocopy() noexcept { _zerocopy = Zerocopy::Never; }
+
     // Own the memory of the payload from now on.
     void setOwner(HttpMessageData&& owner) noexcept { _owner = std::move(owner); }
 
@@ -490,13 +539,17 @@ class Http2Connection {
 
     void consume(std::size_t bytesWritten) noexcept;
 
-    // Release its memory, whose payload buffer goes to 'pChunkBufferPool' if not null.
-    void release(ChunkBufferPool* pChunkBufferPool) noexcept;
+    // Release its memory, the one of the payload going to 'recycler' if any.
+    void release(OutputMemoryRecycler recycler) noexcept;
 
     using trivially_relocatable = std::bool_constant<amc::is_trivially_relocatable_v<HttpMessageData> &&
                                                      amc::is_trivially_relocatable_v<RawBytes32>>;
 
    private:
+    enum class Zerocopy : uint8_t { Allowed, Sent, Never };
+
+    static constexpr std::size_t kMinInPlacePayloadSize = 4096;
+
     // See splitBefore().
     OutputBlock(OutputBlock& block, uint32_t endFrameIndex);
 
@@ -522,6 +575,7 @@ class Http2Connection {
     std::byte _firstHeader[FrameHeader::kSize]{};
     uint8_t _headerOffset{0};
     Kind _kind{Kind::Data};
+    Zerocopy _zerocopy{Zerocopy::Allowed};
   };
 
   // ============================
@@ -655,6 +709,10 @@ class Http2Connection {
   // Queue 'payload' (DATA or a header block, depending on 'kind'), owned by 'owner', after the output buffer bytes.
   void queueOutputBlock(HttpMessageData&& owner, std::span<const std::byte> payload, uint32_t streamId, bool endStream,
                         OutputBlock::Kind kind);
+
+  // See the public one. The output also ends before the block at 'endBlockIndex', _outputBlocks.size() for all of it.
+  std::size_t getPendingOutputFragments(StringViewBuffer& fragments,
+                                        vector<OutputBlock>::size_type endBlockIndex) const;
 
   static constexpr auto kNoOutputBlock = static_cast<vector<OutputBlock>::size_type>(-1);
 

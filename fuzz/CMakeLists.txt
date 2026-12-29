@@ -45,6 +45,10 @@ if(AERONET_ENABLE_HTTP_SERVER)
   aeronet_add_fuzz_test(multipart-form-data_fuzz server/multipart-form-data_fuzz.cpp LIBRARIES aeronet_server)
   aeronet_add_fuzz_test(static-file-range_fuzz server/static-file-range_fuzz.cpp
                         LIBRARIES aeronet_server aeronet_basic_test_support)
+  if(AERONET_ENABLE_HTTP2)
+    # The whole server, on simulated system calls.
+    aeronet_add_fuzz_test(zerocopy_fuzz server/zerocopy_fuzz.cpp server/simulated-kernel.cpp LIBRARIES aeronet_server)
+  endif()
 endif()
 
 if(AERONET_ENABLE_JWT)

@@ -42,7 +42,7 @@ void WarnOnLowLockedMemoryLimit() {
       memlock.rlim_cur < kMinRecommendedMemlock) {
     std::cout << "Warning: the locked memory limit (RLIMIT_MEMLOCK) is " << (memlock.rlim_cur >> 10U)
               << " KiB: the MSG_ZEROCOPY sends of a few connections at once fail with ENOBUFS (the server then copies "
-                 "for a second). Raise it, to 1 GiB for instance ('ulimit -l 1048576' with a hard limit allowing it, "
+                 "up to 1 s). Raise it, to 1 GiB for instance ('ulimit -l 1048576' with a hard limit allowing it, "
                  "set in /etc/security/limits.d/ or by LimitMEMLOCK= of systemd).\n";
   }
 }
