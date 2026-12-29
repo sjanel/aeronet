@@ -1319,13 +1319,14 @@ TEST_F(WebSocketTest, AcceptedUpgradeIsRecordedInTheRequestMetrics) {
   struct UpgradeRecord {
     http::StatusCode status;
     http::Method method;
+    std::size_t bytesOut;
   };
   std::mutex mutex;
   vector<UpgradeRecord> records;
   ts.server.setMetricsCallback([&mutex, &records](const RequestMetrics& metrics) {
     if (metrics.path == "/echo-metrics") {
       std::scoped_lock lock(mutex);
-      records.emplace_back(metrics.status, metrics.method);
+      records.emplace_back(metrics.status, metrics.method, metrics.bytesOut);
     }
   });
 
@@ -1341,6 +1342,7 @@ TEST_F(WebSocketTest, AcceptedUpgradeIsRecordedInTheRequestMetrics) {
   ASSERT_EQ(records.size(), 1U);
   EXPECT_EQ(records[0].status, http::StatusCodeSwitchingProtocols);
   EXPECT_EQ(records[0].method, http::Method::GET);
+  EXPECT_EQ(records[0].bytesOut, 0U);
 }
 
 // ============================================================================

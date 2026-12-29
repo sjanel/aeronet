@@ -247,7 +247,7 @@ void HttpResponse::writeReservedConnectionLine(bool isClose) {
 // So this instance must not be used anymore after this call.
 HttpMessageData HttpResponse::finalizeForHttp1(const char* cachedDateHeader, http::Version version, Options opts,
                                                const ConcatenatedHeaders* pGlobalHeaders,
-                                               std::size_t minCapturedBodySize) {
+                                               std::size_t minCapturedBodySize, std::size_t* pBodySize) {
   // The status line carries the highest minor version of HTTP/1 the server conforms to, also for an HTTP/1.0 request
   // (RFC 9110 §2.5 and §6.2). The request version still decides the framing and the persistence of the response.
   CopyFixed<http::HTTP11Sv>(_data.data());
@@ -259,7 +259,10 @@ HttpMessageData HttpResponse::finalizeForHttp1(const char* cachedDateHeader, htt
   // Write date header
   CopyCRLFDateHeader(cachedDateHeader, _data.data() + dateHeaderStartPos());
 
-  HttpMessage::finalizeForHttp1(version, opts, pGlobalHeaders, minCapturedBodySize);
+  const std::size_t bodySize = HttpMessage::finalizeForHttp1(version, opts, pGlobalHeaders, minCapturedBodySize);
+  if (pBodySize != nullptr) {
+    *pBodySize = bodySize;
+  }
 
   return releaseMessageData();
 }

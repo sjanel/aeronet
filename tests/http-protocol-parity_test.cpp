@@ -36,6 +36,7 @@
 #include "aeronet/log-capture.hpp"
 #include "aeronet/middleware.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/request-metrics.hpp"
 #include "aeronet/router-config.hpp"
 #include "aeronet/router.hpp"
 #include "aeronet/single-http-server.hpp"
@@ -793,6 +794,188 @@ TEST_P(ProtocolParity, StreamedResponseMetricsRecordTheStatusSent) {
   ts.server.setMetricsCallback({});
 }
 
+// The duration of the request metrics covers the handler, also when it runs in the event loop iteration that received
+// its request.
+TEST_P(ProtocolParity, MetricsDurationCoversTheHandler) {
+  // Both only used by the event loop thread until it stops.
+  std::chrono::nanoseconds handlerTime{0};
+  std::string recorded;  // a line per completed request: its path, and whether its duration covers its handler
+  ts.server.setMetricsCallback([&handlerTime, &recorded](const RequestMetrics& metrics) {
+    recorded.append(Format("{} {}\n", metrics.path, metrics.duration >= handlerTime ? "covered" : "too short"));
+  });
+  const auto work = [&handlerTime](std::chrono::steady_clock::time_point handlerStart) {
+    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    handlerTime = std::chrono::steady_clock::now() - handlerStart;
+  };
+
+  std::string expected = "/buffered covered\n/streamed covered\n";
+  ts.router().setPath(http::Method::GET, "/buffered", [work](const HttpRequestView&) {
+    work(std::chrono::steady_clock::now());
+    return HttpResponse("done");
+  });
+  ts.router().setPath(http::Method::GET, "/streamed", [work](const HttpRequestView&, HttpResponseWriter& writer) {
+    const auto handlerStart = std::chrono::steady_clock::now();
+    writer.writeBody("done");
+    work(handlerStart);
+    writer.end();
+  });
+  EXPECT_EQ(send(http::Method::GET, "/buffered").bodyInMemory(), "done");
+  EXPECT_EQ(send(http::Method::GET, "/streamed").bodyInMemory(), "done");
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  expected += "/async covered\n/resumed covered\n";
+  ts.router().setPath(http::Method::GET, "/async", [work](HttpRequestView&) -> RequestTask<HttpResponse> {
+    work(std::chrono::steady_clock::now());
+    co_return HttpResponse("done");
+  });
+  ts.router().setPath(http::Method::GET, "/resumed", [work](HttpRequestView& req) -> RequestTask<HttpResponse> {
+    const auto handlerStart = std::chrono::steady_clock::now();
+    co_await req.deferWork([] {});
+    work(handlerStart);
+    co_return HttpResponse("done");
+  });
+  EXPECT_EQ(send(http::Method::GET, "/async").bodyInMemory(), "done");
+  EXPECT_EQ(send(http::Method::GET, "/resumed").bodyInMemory(), "done");
+#endif
+
+  // The metrics are emitted once the response is queued: the client may read it before.
+  ts.stop();
+  EXPECT_EQ(recorded, expected);
+}
+
+// The bytesOut of the request metrics is the size of the body that the client receives, whatever the kind of the
+// response: without its head, its framing (chunks, DATA frames) nor its trailers.
+TEST_P(ProtocolParity, MetricsCountTheBodyBytesSent) {
+  static constexpr auto kGetHead = http::Method::GET | http::Method::HEAD;
+  static constexpr std::string_view kSmall = "small body";
+  // Written in several times, and sent with sendfile() over HTTP/1.1.
+  const std::string large(300UL << 10U, 'x');
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile smallFile(tmpDir, kSmall);
+  test::ScopedTempFile largeFile(tmpDir, large);
+
+  ts.router().setPath(kGetHead, "/small", [](const HttpRequestView&) { return HttpResponse(kSmall); });
+  ts.router().setPath(kGetHead, "/large", [large](const HttpRequestView&) { return HttpResponse(large); });
+  ts.router().setPath(kGetHead, "/trailers", [](const HttpRequestView&) {
+    HttpResponse resp(kSmall);
+    resp.trailerAddLine("x-trailer", "value");
+    return resp;
+  });
+  ts.router().setPath(kGetHead, "/empty", [](const HttpRequestView&) { return HttpResponse(http::StatusCodeOK); });
+  ts.router().setPath(kGetHead, "/no-content",
+                      [](const HttpRequestView&) { return HttpResponse(http::StatusCodeNoContent, kSmall); });
+  ts.router().setPath(kGetHead, "/small-file", [path = smallFile.filePath().string()](const HttpRequestView&) {
+    return HttpResponse(http::StatusCodeOK).file(File(path));
+  });
+  ts.router().setPath(kGetHead, "/large-file", [path = largeFile.filePath().string()](const HttpRequestView&) {
+    return HttpResponse(http::StatusCodeOK).file(File(path));
+  });
+  ts.router().setPath(kGetHead, "/file-slice", [path = largeFile.filePath().string()](const HttpRequestView&) {
+    return HttpResponse(http::StatusCodeOK).file(File(path), 1000, 2000);
+  });
+
+  ts.router().setPath(kGetHead, "/streamed", [](const HttpRequestView&, HttpResponseWriter& writer) {
+    writer.writeBody(kSmall);
+    writer.writeBody(kSmall);
+    writer.trailerAddLine("x-trailer", "value");
+    writer.end();
+  });
+  ts.router().setPath(kGetHead, "/streamed-large", [large](const HttpRequestView&, HttpResponseWriter& writer) {
+    writer.writeBody(large);
+    writer.writeBody(large);
+    writer.end();
+  });
+  ts.router().setPath(kGetHead, "/streamed-declared", [](const HttpRequestView&, HttpResponseWriter& writer) {
+    writer.contentLength(kSmall.size());
+    writer.writeBody(kSmall);
+    writer.end();
+  });
+  ts.router().setPath(kGetHead, "/streamed-not-modified", [](const HttpRequestView&, HttpResponseWriter& writer) {
+    writer.status(http::StatusCodeNotModified);
+    writer.writeBody(kSmall);
+    writer.end();
+  });
+  ts.router().setPath(kGetHead, "/streamed-file",
+                      [path = largeFile.filePath().string()](const HttpRequestView&, HttpResponseWriter& writer) {
+                        writer.file(File(path));
+                        writer.end();
+                      });
+  // Cut responses: only what precedes the failure is sent.
+  ts.router().setPath(http::Method::GET, "/streamed-short", [](const HttpRequestView&, HttpResponseWriter& writer) {
+    writer.contentLength(kSmall.size() + 1U);
+    writer.writeBody(kSmall);
+    writer.end();
+  });
+  ts.router().setPath(http::Method::GET, "/streamed-throws", [](const HttpRequestView&, HttpResponseWriter& writer) {
+    writer.writeBody(kSmall);
+    throw std::runtime_error("handler failure after the head");
+  });
+
+  struct Case {
+    std::string_view target;
+    std::size_t bodySize;
+  };
+  std::vector<Case> cases{
+      Case{"/small", kSmall.size()},
+      Case{"/large", large.size()},
+      Case{"/trailers", kSmall.size()},
+      Case{"/empty", 0},
+      Case{"/no-content", 0},
+      Case{"/small-file", kSmall.size()},
+      Case{"/large-file", large.size()},
+      Case{"/file-slice", 2000},
+      Case{"/streamed", 2U * kSmall.size()},
+      Case{"/streamed-large", 2U * large.size()},
+      Case{"/streamed-declared", kSmall.size()},
+      Case{"/streamed-not-modified", 0},
+      Case{"/streamed-file", large.size()},
+  };
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  ts.router().setPath(kGetHead, "/async",
+                      [](HttpRequestView&) -> RequestTask<HttpResponse> { co_return HttpResponse(kSmall); });
+  ts.router().setPath(kGetHead, "/async-resumed", [large](HttpRequestView& req) -> RequestTask<HttpResponse> {
+    co_await req.deferWork([] {});
+    co_return HttpResponse(large);
+  });
+  cases.emplace_back("/async", kSmall.size());
+  cases.emplace_back("/async-resumed", large.size());
+#endif
+
+  std::string recorded;  // a line per completed request, only used by the event loop thread until it stops
+  ts.server.setMetricsCallback([&recorded](const RequestMetrics& metrics) {
+    recorded.append(Format("{} {} {}\n", http::MethodToStr(metrics.method), metrics.path, metrics.bytesOut));
+  });
+
+  // The bodies are sent as they are: the client accepts no coding.
+  HttpClientConfig cfg;
+  cfg.withHttpVersion(GetParam()).withDecompression(false);
+  std::string expected;
+  {
+    HttpClient client(cfg);
+    for (const auto& [target, bodySize] : cases) {
+      SCOPED_TRACE(target);
+      const auto get = client.request(client.makeRequest(http::Method::GET, url(target)));
+      const auto head = client.request(client.makeRequest(http::Method::HEAD, url(target)));
+      ASSERT_TRUE(get.has_value() && head.has_value());
+      EXPECT_EQ(get->bodyInMemory().size(), bodySize);
+      expected += Format("GET {} {}\nHEAD {} 0\n", target, bodySize, target);
+    }
+    // Answered by the server.
+    const auto notAllowed = client.request(client.makeRequest(http::Method::POST, url("/small")));
+    ASSERT_TRUE(notAllowed.has_value());
+    EXPECT_EQ(notAllowed->bodyInMemory(), http::ReasonMethodNotAllowed);
+    expected += Format("POST /small {}\n", http::ReasonMethodNotAllowed.size());
+  }
+  // A client per failed request, as in StreamedBodyNotMatchingItsDeclaredLengthFails.
+  for (std::string_view target : {"/streamed-short", "/streamed-throws"}) {
+    EXPECT_FALSE(HttpClient(cfg).get(url(target))) << target;
+    expected += Format("GET {} {}\n", target, kSmall.size());
+  }
+
+  // The metrics are emitted once the response is queued: the client may read it before.
+  ts.stop();
+  EXPECT_EQ(recorded, expected);
+}
+
 // RFC 9110 §6.6.1: the Date of a response is the second of its generation, also after a slow handler, for a buffered
 // response and for the headers of a streamed one.
 TEST_P(ProtocolParity, DateIsTheSecondOfTheGenerationOfTheResponse) {
@@ -948,6 +1131,56 @@ TEST_P(ProtocolParity, IdentityVariantVariesOnAcceptEncoding) {
 #endif
 
 #if defined(AERONET_ENABLE_BROTLI) || defined(AERONET_ENABLE_ZLIB) || defined(AERONET_ENABLE_ZSTD)
+// The bytesOut of the request metrics is the size of a compressed body as sent, once its encoder ended.
+TEST_P(ProtocolParity, MetricsCountTheCompressedBodyBytesSent) {
+  static constexpr auto kGetHead = http::Method::GET | http::Method::HEAD;
+  const std::string payload(100000, 'a');
+  std::vector<std::string_view> targets{"/plain", "/direct", "/direct-trailers", "/streamed"};
+  ts.router().setPath(kGetHead, "/plain", [payload](const HttpRequestView&) { return HttpResponse(payload); });
+  ts.router().setPath(kGetHead, "/direct", [payload](const HttpRequestView& req) { return req.makeResponse(payload); });
+  ts.router().setPath(kGetHead, "/direct-trailers", [payload](const HttpRequestView& req) {
+    HttpResponse resp = req.makeResponse(payload);
+    resp.trailerAddLine("x-trailer", "value");
+    return resp;
+  });
+  ts.router().setPath(kGetHead, "/streamed", [payload](const HttpRequestView&, HttpResponseWriter& writer) {
+    writer.writeBody(payload);
+    writer.writeBody(payload);
+    writer.end();
+  });
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  ts.router().setPath(kGetHead, "/async", [payload](HttpRequestView& req) -> RequestTask<HttpResponse> {
+    co_return req.makeResponse(payload);
+  });
+  targets.push_back("/async");
+#endif
+
+  std::string recorded;  // a line per completed request, only used by the event loop thread until it stops
+  ts.server.setMetricsCallback([&recorded](const RequestMetrics& metrics) {
+    recorded.append(Format("{} {} {}\n", http::MethodToStr(metrics.method), metrics.path, metrics.bytesOut));
+  });
+
+  // Without automatic decompression, the client keeps the body as received.
+  HttpClientConfig cfg;
+  cfg.withHttpVersion(GetParam()).withDecompression(false).withDefaultAcceptEncoding("gzip");
+  HttpClient client(std::move(cfg));
+  std::string expected;
+  for (std::string_view target : targets) {
+    SCOPED_TRACE(target);
+    const auto get = client.request(client.makeRequest(http::Method::GET, url(target)));
+    const auto head = client.request(client.makeRequest(http::Method::HEAD, url(target)));
+    ASSERT_TRUE(get.has_value() && head.has_value());
+    EXPECT_EQ(get->headerValueOrEmpty(http::ContentEncoding), "gzip");
+    EXPECT_GT(get->bodyInMemory().size(), 0U);
+    EXPECT_LT(get->bodyInMemory().size(), payload.size());
+    expected += Format("GET {} {}\nHEAD {} 0\n", target, get->bodyInMemory().size(), target);
+  }
+
+  // The metrics are emitted once the response is queued: the client may read it before.
+  ts.stop();
+  EXPECT_EQ(recorded, expected);
+}
+
 // brotli and zstd write their output in bursts larger than the room given for one write of the handler: brotli (from
 // quality 4) once per metablock, spanning many input blocks, zstd once per block. A streaming or directly compressed
 // body of a few MiB of incompressible data used to fail: brotli stopped reading its input after about 1.5 MiB of 64 KiB

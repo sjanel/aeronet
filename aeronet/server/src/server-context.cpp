@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "aeronet/adaptive-poll-timeout.hpp"
+#include "aeronet/chrono-lite.hpp"
 #include "aeronet/file-load-progress.hpp"
 #include "aeronet/file-loader.hpp"
 #include "aeronet/file-payload.hpp"
@@ -151,7 +152,7 @@ void ServerContext::bindComponents() noexcept {
 #endif
 }
 
-void ServerContext::emitRequestMetrics(const HttpRequestView& request, http::StatusCode status) {
+void ServerContext::emitRequestMetrics(const HttpRequestView& request, http::StatusCode status, std::size_t bodySize) {
   std::string_view clientIp = "-";
 
   if (config.accessLog.useForwardedFor) {
@@ -181,9 +182,9 @@ void ServerContext::emitRequestMetrics(const HttpRequestView& request, http::Sta
       request.headerValueOrEmpty("user-agent"),
       // A request answered before its body is received only holds its Content-Length: none of it was read.
       IsSvSizeOnlyView(request._body) ? 0 : request._body.size(),
-      0,
-      // The request sent with a connection starts at its accept, after the start of the event loop iteration.
-      std::max(connections.now - request.reqStart(), std::chrono::steady_clock::duration::zero()),
+      bodySize,
+      // Not from connections.now, read before the handlers run by this iteration of the event loop.
+      std::chrono::steady_clock::now() - request.reqStart(),
   };
 
   if (accessLog) {

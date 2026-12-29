@@ -96,7 +96,7 @@ class Http1WriterTransport final : public IWriterTransport {
 
     if (!queue(_ctx.connections.iterator(_fd),
                response.finalizeForHttp1(_ctx.dateHeader.current(), request.version(), opts, nullptr,
-                                         _ctx.config.minCapturedBodySize))) {
+                                         _ctx.config.minCapturedBodySize, &_bodySize))) {
       log::error("Http1WriterTransport: failed to enqueue headers fd # {} err={} msg={}", _fd, LastSystemError(),
                  SystemErrorMessage(LastSystemError()));
       return false;
@@ -107,6 +107,7 @@ class Http1WriterTransport final : public IWriterTransport {
   bool emitData(std::string_view data) override {
     assert(!data.empty());
 
+    _bodySize += data.size();
     if (!_chunked) {
       return enqueue({&data, 1U});
     }
@@ -139,6 +140,9 @@ class Http1WriterTransport final : public IWriterTransport {
   // Whether the head of the response announced the close of the connection after it.
   [[nodiscard]] bool closeAnnounced() const noexcept { return _closeAnnounced; }
 
+  // The body bytes of the response handed over to the connection so far, file included, without the chunk framing.
+  [[nodiscard]] std::size_t bodySize() const noexcept { return _bodySize; }
+
  private:
   bool enqueue(std::span<const std::string_view> buffers) {
     auto cnxIt = _ctx.connections.iterator(_fd);
@@ -167,6 +171,7 @@ class Http1WriterTransport final : public IWriterTransport {
   }
 
   internal::ServerContext& _ctx;
+  std::size_t _bodySize{0};
   NativeHandle _fd;
   bool _closeAnnounced{false};
   bool _chunked{false};

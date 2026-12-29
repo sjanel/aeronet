@@ -19,8 +19,8 @@ struct RequestMetrics {
   std::string_view clientIp;
   std::string_view userAgent;
   std::size_t bytesIn{0};
-  std::size_t bytesOut{0};
-  std::chrono::nanoseconds duration{0};
+  std::size_t bytesOut{0};  // body of the response as sent (compressed), without head, framing nor trailers
+  std::chrono::nanoseconds duration{0};  // from the read of the request head to its response, handler included
 };
 
 }  // namespace aeronet

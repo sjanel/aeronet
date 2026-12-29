@@ -65,9 +65,9 @@ class Http1Pipeline {
   // The connection will be closed after draining buffered writes.
   void emitSimpleError(ConnectionIt cnxIt, http::StatusCode statusCode, std::string_view body = {});
 
-  // End the HTTP/1.1 request of the connection answered with 'status': emit its metrics (if observed), then end it
-  // (see ConnectionState::endHttp1Request()).
-  void endRequest(ConnectionState& state, http::StatusCode status);
+  // End the HTTP/1.1 request of the connection answered with 'status' and 'bodySize' body bytes (see
+  // RequestMetrics::bytesOut): emit its metrics (if observed), then end it (see ConnectionState::endHttp1Request()).
+  void endRequest(ConnectionState& state, http::StatusCode status, std::size_t bodySize);
 
   // Answers the request whose head is still being received after a read when the empty lines preceding it exceed
   // maxHeaderBytes (431: the parsing of a head rejects it itself) or its headerReadTimeout elapsed (408). Returns true

@@ -131,7 +131,7 @@ void TunnelManager::establishHttp1Tunnel(ConnectionIt cnxIt, NativeHandle upstre
   // A 2xx response to CONNECT has no content: the tunneled bytes directly follow its head (RFC 9110 §9.3.6).
   _ctx.io.queueData(cnxIt,
                     HttpMessageData(BuildTunnelEstablished(_ctx.config.globalHeaders, _ctx.dateHeader.current())));
-  _ctx.http1.endRequest(state, http::StatusCodeOK);
+  _ctx.http1.endRequest(state, http::StatusCodeOK, 0);
 
   // Enter tunneling mode: link client -> upstream (upstream -> client is set by registerUpstream).
   state.peerFd = upstreamFd;

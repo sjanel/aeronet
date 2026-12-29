@@ -1100,8 +1100,10 @@ TEST_F(HttpConnectDefaultConfig, EstablishedTunnelIsReportedToMetrics) {
   AllowConnectHost(ts, "localhost");
   std::atomic<int> status{0};
   std::atomic<http::Method> method{http::Method::GET};
+  std::atomic<std::size_t> bytesOut{1};
   ts.server.setMetricsCallback([&](const RequestMetrics& metrics) {
     method.store(metrics.method);
+    bytesOut.store(metrics.bytesOut);
     status.store(metrics.status);
   });
 
@@ -1111,6 +1113,7 @@ TEST_F(HttpConnectDefaultConfig, EstablishedTunnelIsReportedToMetrics) {
   ASSERT_TRUE(head.starts_with("HTTP/1.1 200")) << head;
   EXPECT_EQ(status.load(), http::StatusCodeOK);
   EXPECT_EQ(method.load(), http::Method::CONNECT);
+  EXPECT_EQ(bytesOut.load(), 0U);
 }
 
 TEST_F(HttpConnectDefaultConfig, DnsFailureReturns502) {

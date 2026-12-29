@@ -487,9 +487,16 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// The most bytes of their file that each of 'nbFileSends' file sends may read now (see the definition).
   [[nodiscard]] std::size_t fileReadBudget(std::size_t nbFileSends) const noexcept;
 
+  /// What was sent of a response.
+  struct SendResult {
+    ErrorCode err;
+    http::StatusCode status;
+    std::size_t bodySize;  ///< The body bytes sent or deferred, or the ones sent before the error
+  };
+
   /// Send the file body of a response whose HEADERS were just sent on 'stream', as far as the flow-control windows and
   /// the read-ahead budget allow: its first DATA frames are written with the HEADERS. The rest is deferred.
-  [[nodiscard]] ErrorCode sendFileBody(Http2Stream& stream, FilePayload filePayload);
+  [[nodiscard]] SendResult sendFileBody(Http2Stream& stream, http::StatusCode status, FilePayload filePayload);
 
   /// Read and send up to 'maxBytes' of the file of a response, as far as the flow-control windows allow, and as its
   /// bytes are in the page cache: the missing ones are loaded in the background (see onFileLoaded()).
@@ -510,9 +517,9 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// Call the streaming handler of the route of a request.
   void handleStreamingRequest(StreamRequestPtr& request, const Router::RoutingResult& routingResult);
 
-  /// Complete the request of a streaming response that cannot be sent whole as a 500, and reset its stream, so that the
-  /// client knows that the response is incomplete.
-  void resetIncompleteStreamingResponse(StreamRequestPtr& request, ErrorCode errorCode);
+  /// Complete the request of a streaming response that cannot be sent whole as a 500, with the body bytes already sent,
+  /// and reset its stream, so that the client knows that the response is incomplete.
+  void resetIncompleteStreamingResponse(StreamRequestPtr& request, ErrorCode errorCode, std::size_t sentBodySize);
 
   /// Route a completed request and answer it through the request pipeline (see RequestPipeline).
   void dispatchRequest(StreamRequestPtr& request);
@@ -556,23 +563,18 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
 
   /// Emit metrics, account the request in the server statistics and end its trace span. Called once for each request
   /// answered, except the ones refused before their head is valid (501 and 400, not recorded over HTTP/1.1 either).
-  void onRequestCompleted(HttpRequestView& request, http::StatusCode status);
-
-  /// What sendResponse() sent.
-  struct SendResult {
-    ErrorCode err;
-    http::StatusCode status;
-  };
+  /// 'bodySize' is the size of the body of the response (see RequestMetrics::bytesOut).
+  void onRequestCompleted(HttpRequestView& request, http::StatusCode status, std::size_t bodySize);
 
   /// Send an HTTP response on the stream of its request, or a 503 instead when it exceeds the pending-output limits
   /// (see responseExceedsPendingLimits()), to which the CORS policy of its route applies if not null.
-  /// @return The status sent, and the error of a file payload whose first read failed.
+  /// @return The status and the body sent, and the error of a file payload whose first read failed.
   [[nodiscard]] SendResult sendResponse(Http2Stream& stream, HttpRequestView& request, HttpResponse&& response,
                                         const CorsPolicy* pCorsPolicy);
 
   /// Send a response built in memory by the server, which cannot fail (only reading a file payload can).
-  /// @return The status sent: the one of the response, or 503 (see sendResponse()).
-  http::StatusCode sendInMemoryResponse(Http2Stream& stream, HttpRequestView& request, HttpResponse&& response);
+  /// @return The status sent, the one of the response or 503 (see sendResponse()), and its body.
+  SendResult sendInMemoryResponse(Http2Stream& stream, HttpRequestView& request, HttpResponse&& response);
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   /// Start the async handler of a request. Its response is already sent if it completed synchronously, otherwise it

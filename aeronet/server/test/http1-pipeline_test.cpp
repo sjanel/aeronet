@@ -9,7 +9,9 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #include "aeronet/char-hexadecimal-converter.hpp"
 #include "aeronet/chrono-lite.hpp"
@@ -208,6 +210,40 @@ TEST(Http1PipelineTest, ErrorsAreRecordedInTheRequestMetrics) {
   }
 }
 
+// The body bytes of an error, none for HEAD, and of the responses to an HTTP/1.0 client: a streamed body delimited by
+// the close of the connection, and one whose trailers are dropped.
+TEST(Http1PipelineTest, MetricsCountTheBodyBytesOfErrorsAndHttp10Responses) {
+  static constexpr struct {
+    std::string_view request;
+    std::string_view body;
+  } kCases[]{
+      {"GET /error HTTP/1.1\r\nHost: x\r\nContent-Length: 1x\r\n\r\n", "Invalid Content-Length"},
+      {"HEAD /error HTTP/1.1\r\nHost: x\r\nContent-Length: 1x\r\n\r\n", ""},
+      {"GET /streamed HTTP/1.0\r\n\r\n", "streamed"},
+      {"GET /trailers HTTP/1.0\r\n\r\n", "with trailers"},
+  };
+  for (const auto& [request, body] : kCases) {
+    SCOPED_TRACE(request);
+    Router router;
+    router.setPath(http::Method::GET, "/streamed", [](const HttpRequestView&, HttpResponseWriter& writer) {
+      writer.writeBody("stream");
+      writer.writeBody("ed");
+      writer.end();
+    });
+    router.setPath(http::Method::GET, "/trailers", [](const HttpRequestView&) {
+      HttpResponse resp("with trailers");
+      resp.trailerAddLine("x-trailer", "value");
+      return resp;
+    });
+    test::ConnectionLoopback loop(HttpServerConfig{}, std::move(router));
+    std::vector<std::size_t> recorded;
+    loop.ctx.callbacks.metrics = [&recorded](const RequestMetrics& metrics) { recorded.push_back(metrics.bytesOut); };
+    loop.feed(request);
+    EXPECT_TRUE(loop.takeOutput().ends_with(Format("\r\n\r\n{}", body)));
+    EXPECT_EQ(recorded, std::vector<std::size_t>{body.size()});
+  }
+}
+
 // The request view then holds the previous request.
 TEST(Http1PipelineTest, RejectedHeadsAreNotRecordedInTheRequestMetrics) {
   for (const std::string_view head : {"GET  HTTP/1.1\r\nHost: x\r\n\r\n", "GET / HTTP/1.1\r\n\r\n", "GET\n"}) {
@@ -236,6 +272,26 @@ TEST(Http1PipelineTest, BodyReadTimeoutIsRecordedWithItsRequest) {
   loop.ctx.maintenance.sweepIdleConnections();
   EXPECT_TRUE(loop.takeOutput().contains("HTTP/1.1 408"));
   EXPECT_EQ(recorded, "GET /first 200 agent= in=0 reused=0\nPOST /stalled 408 agent=ua in=0 reused=1\n");
+}
+
+// Counted from the read of the request: with the wait for the requests pipelined before it.
+TEST(Http1PipelineTest, MetricsDurationOfAPipelinedRequestCoversTheHandlersBeforeIt) {
+  std::chrono::nanoseconds slowTime{0};
+  Router router;
+  router.setPath(http::Method::GET, "/slow", [&slowTime](const HttpRequestView&) {
+    const auto handlerStart = std::chrono::steady_clock::now();
+    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    slowTime = std::chrono::steady_clock::now() - handlerStart;
+    return HttpResponse("slow");
+  });
+  router.setPath(http::Method::GET, "/next", [](const HttpRequestView&) { return HttpResponse("next"); });
+  test::ConnectionLoopback loop(HttpServerConfig{}, std::move(router));
+  std::string recorded;
+  loop.ctx.callbacks.metrics = [&slowTime, &recorded](const RequestMetrics& metrics) {
+    recorded.append(Format("{} {}\n", metrics.path, metrics.duration >= slowTime ? "covered" : "too short"));
+  };
+  loop.feed("GET /slow HTTP/1.1\r\nHost: x\r\n\r\nGET /next HTTP/1.1\r\nHost: x\r\n\r\n");
+  EXPECT_EQ(recorded, "/slow covered\n/next covered\n");
 }
 
 // The written data are borrowed: only the bytes that the socket does not take at once are copied.

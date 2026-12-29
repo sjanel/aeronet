@@ -713,8 +713,8 @@ TEST(HttpBasic, AccessLogWriterFile) {
 
   ts.postConfigUpdate([](HttpServerConfig& cfg) { cfg.accessLog.sink = AccessLogConfig::Sink::None; });
 
-  EXPECT_TRUE(logFileContent.contains(R"(GET /my-path HTTP/1.1" 200 0 )"));
-  EXPECT_TRUE(logFileContent.contains(R"(GET /other/path HTTP/1.1" 200 0 )"));
+  EXPECT_TRUE(logFileContent.contains(R"(GET /my-path HTTP/1.1" 200 2 )"));
+  EXPECT_TRUE(logFileContent.contains(R"(GET /other/path HTTP/1.1" 200 2 )"));
 }
 
 TEST(HttpKeepAlive, MultipleSequentialRequests) {

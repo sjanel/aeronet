@@ -672,7 +672,7 @@ Http1Pipeline::LoopAction Http1Pipeline::serveStreamingRequest(ConnectionIt cnxI
 
   // The timers of the next request start with its first bytes, or right away for a request pipelined behind this one.
   ctx.maintenance.endRequestTimers(state);
-  endRequest(state, incomplete ? http::StatusCodeInternalServerError : writer.status());
+  endRequest(state, incomplete ? http::StatusCodeInternalServerError : writer.status(), transport.bodySize());
 
   // A close-delimited body (HTTP/1.0 without Content-Length) ends with the connection, announced by its head.
   // A drain or a stop that began after the head was sent, announcing a persistent connection, closes it too. So does an
@@ -712,9 +712,9 @@ bool Http1Pipeline::serverKeepsAlive(const HttpRequestView& request) const {
          ctx.lifecycle.isRunning();
 }
 
-void Http1Pipeline::endRequest(ConnectionState& state, http::StatusCode status) {
+void Http1Pipeline::endRequest(ConnectionState& state, http::StatusCode status, std::size_t bodySize) {
   if (_pCtx->callbacks.metrics || _pCtx->accessLog) {
-    _pCtx->emitRequestMetrics(state.request, status);
+    _pCtx->emitRequestMetrics(state.request, status, bodySize);
   }
   state.endHttp1Request(status);
 }
@@ -782,7 +782,7 @@ void Http1Pipeline::emitSimpleError(ConnectionIt cnxIt, http::StatusCode statusC
     // Timed out between two reads of its body: its head may have moved since it was parsed.
     state.request.resumeHeadWaitingForBody(state.inBuffer);
   }
-  endRequest(state, statusCode);
+  endRequest(state, statusCode, isHeadMethod ? 0 : body.size());
 }
 
 void Http1Pipeline::emitHttpsRedirect(ConnectionIt cnxIt) {
@@ -818,7 +818,7 @@ void Http1Pipeline::emitHttpsRedirect(ConnectionIt cnxIt) {
                                                 &ctx.config.globalHeaders, ctx.config.minCapturedBodySize));
 
   state.requestDrainAndClose();
-  endRequest(state, statusCode);
+  endRequest(state, statusCode, 0);
 }
 
 bool Http1Pipeline::handleExpectHeader(ConnectionIt cnxIt, std::string_view expectHeader, const CorsPolicy* pCorsPolicy,
@@ -996,8 +996,9 @@ void Http1Pipeline::finalizeAndSendResponse(ConnectionIt cnxIt, HttpResponse&& r
     opts.setHeadMethod();
   }
 
+  std::size_t bodySize;
   ctx.io.queueData(cnxIt, resp.finalizeForHttp1(ctx.dateHeader.current(), request.version(), opts,
-                                                &ctx.config.globalHeaders, ctx.config.minCapturedBodySize));
+                                                &ctx.config.globalHeaders, ctx.config.minCapturedBodySize, &bodySize));
 
   if (!keepAlive) {
     // Always request drain+close for non-keep-alive connections. The actual close only triggers once the output is
@@ -1006,7 +1007,7 @@ void Http1Pipeline::finalizeAndSendResponse(ConnectionIt cnxIt, HttpResponse&& r
     state.requestDrainAndClose();
   }
   // End the span after response is finalized
-  endRequest(state, respStatusCode);
+  endRequest(state, respStatusCode, bodySize);
 }
 
 }  // namespace aeronet::internal

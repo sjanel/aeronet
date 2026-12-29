@@ -444,35 +444,44 @@ TEST(Http2ProtocolHandler, StreamingHandlerFileIsSentWithItsHeaders) {
 }
 
 // A file that shrinks after the size of its response was announced cannot complete it: its stream is reset (a response
-// shorter than its content-length is malformed, RFC 9113 §8.1.1), recorded as a 500, and the connection keeps serving.
+// shorter than its content-length is malformed, RFC 9113 §8.1.1), recorded as a 500 with the body bytes sent before,
+// and the connection keeps serving.
 TEST(Http2ProtocolHandler, StreamingHandlerFileTruncatedAfterItsSizeWasReadResetsTheStream) {
-  test::ScopedTempDir tmpDir;
-  test::ScopedTempFile tmpFile(tmpDir, std::string(4096, 'T'));
+  for (const std::size_t truncatedSize : {std::size_t{0}, std::size_t{1000}}) {
+    SCOPED_TRACE(truncatedSize);
+    test::ScopedTempDir tmpDir;
+    test::ScopedTempFile tmpFile(tmpDir, std::string(4096, 'T'));
 
-  Router router;
-  const std::filesystem::path& filePath = tmpFile.filePath();
-  router.setPath(http::Method::GET, "/truncated",
-                 StreamingHandler{[&filePath](const HttpRequestView&, HttpResponseWriter& writer) {
-                   writer.file(File(filePath.string()), "text/plain");
-                   std::filesystem::resize_file(filePath, 0);
-                   writer.end();
-                 }});
-  router.setPath(http::Method::GET, "/ping", [](const HttpRequestView&) { return HttpResponse("pong"); });
+    Router router;
+    const std::filesystem::path& filePath = tmpFile.filePath();
+    router.setPath(http::Method::GET, "/truncated",
+                   StreamingHandler{[&filePath, truncatedSize](const HttpRequestView&, HttpResponseWriter& writer) {
+                     writer.file(File(filePath.string()), "text/plain");
+                     std::filesystem::resize_file(filePath, truncatedSize);
+                     writer.end();
+                   }});
+    router.setPath(http::Method::GET, "/ping", [](const HttpRequestView&) { return HttpResponse("pong"); });
 
-  Http2ProtocolLoopback loop(router);
-  http::StatusCode recordedStatus{};
-  loop.ctx.callbacks.metrics = [&recordedStatus](const RequestMetrics& metrics) { recordedStatus = metrics.status; };
-  loop.connect();
+    Http2ProtocolLoopback loop(router);
+    http::StatusCode recordedStatus{};
+    std::size_t recordedBytesOut = 1;
+    loop.ctx.callbacks.metrics = [&](const RequestMetrics& metrics) {
+      recordedStatus = metrics.status;
+      recordedBytesOut = metrics.bytesOut;
+    };
+    loop.connect();
 
-  loop.request(1, MakeGetHeaders("/truncated"));
-  EXPECT_EQ(loop.streamResets, (StreamResets{{1U, ErrorCode::InternalError}}));
-  EXPECT_TRUE(loop.receivedData(1).empty());
-  EXPECT_EQ(recordedStatus, http::StatusCodeInternalServerError);
+    loop.request(1, MakeGetHeaders("/truncated"));
+    EXPECT_EQ(loop.streamResets, (StreamResets{{1U, ErrorCode::InternalError}}));
+    EXPECT_EQ(loop.receivedData(1).size(), truncatedSize);
+    EXPECT_EQ(recordedStatus, http::StatusCodeInternalServerError);
+    EXPECT_EQ(recordedBytesOut, truncatedSize);
 
-  loop.request(3, MakeGetHeaders("/ping"));
-  EXPECT_EQ(loop.receivedData(3), "pong");
-  EXPECT_EQ(recordedStatus, http::StatusCodeOK);
-  EXPECT_EQ(loop.handler.connection().activeStreamCount(), 0U);
+    loop.request(3, MakeGetHeaders("/ping"));
+    EXPECT_EQ(loop.receivedData(3), "pong");
+    EXPECT_EQ(recordedStatus, http::StatusCodeOK);
+    EXPECT_EQ(loop.handler.connection().activeStreamCount(), 0U);
+  }
 }
 
 // A HEAD request of a file, an empty file and an empty slice of a file have no DATA to carry END_STREAM: the HEADERS

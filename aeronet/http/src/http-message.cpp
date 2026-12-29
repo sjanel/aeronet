@@ -1614,8 +1614,8 @@ char* HttpMessage::finalizeChunkedTrailersForHttp1(std::size_t bodySz, std::size
   return pHeadersInsert;
 }
 
-void HttpMessage::finalizeForHttp1(http::Version version, Options opts, const ConcatenatedHeaders* pGlobalHeaders,
-                                   std::size_t minCapturedBodySize) {
+std::size_t HttpMessage::finalizeForHttp1(http::Version version, Options opts,
+                                          const ConcatenatedHeaders* pGlobalHeaders, std::size_t minCapturedBodySize) {
   assert(_opts.sendContentLengthHeader());  // This method is called in HTTP/1.x where Content-Length header is expected
   const bool isHttp10 = version == http::HTTP_1_0;
   if (isHttp10 && _opts._trailerLen != 0) [[unlikely]] {
@@ -1777,6 +1777,8 @@ void HttpMessage::finalizeForHttp1(http::Version version, Options opts, const Co
   }
 
   assert(!_opts.hasEmbeddedPayload() || !getHttpPayload()->isSizeOnly());
+
+  return isHeadMethod ? 0 : bodySz;
 }
 
 void HttpMessage::HeadGrowthManager::extractPayloadAndGrow(HttpMessage& message, int64_t maxHeadGrowth,
