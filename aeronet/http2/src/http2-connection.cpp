@@ -12,7 +12,6 @@
 #include <utility>
 
 #include "aeronet/chrono-lite.hpp"
-#include "aeronet/chunk-buffer-pool.hpp"
 #include "aeronet/compiler-config.hpp"
 #include "aeronet/concatenated-headers.hpp"
 #include "aeronet/endian.hpp"
@@ -39,6 +38,8 @@
 #include "aeronet/timedef.hpp"
 #include "aeronet/tracing/tracer.hpp"
 #include "aeronet/vector.hpp"
+#include "aeronet/zerocopy-output.hpp"
+#include "aeronet/zerocopy.hpp"
 #include "http2-frame-type-str.hpp"
 
 #ifndef NDEBUG
@@ -342,9 +343,9 @@ void Http2Connection::OutputBlock::fillFilePayload() {
   _kind = Kind::Data;
 }
 
-void Http2Connection::OutputBlock::release(ChunkBufferPool* pChunkBufferPool) noexcept {
-  if (pChunkBufferPool != nullptr) {
-    pChunkBufferPool->recycle(RawBytes(_owner.releaseBuffer()));
+void Http2Connection::OutputBlock::release(OutputMemoryRecycler recycler) noexcept {
+  if (recycler.recycle != nullptr && isOwner()) {
+    recycler.recycle(recycler.pContext, std::move(_owner), zerocopySent());
   }
   _owner = {};
   _continuationHeaders = {};
@@ -522,13 +523,14 @@ std::span<const std::byte> Http2Connection::getPendingOutput() const noexcept {
   return {_outputBuffer.data() + _outputWritePos, bufferEnd - _outputWritePos};
 }
 
-std::size_t Http2Connection::getPendingOutputFragments(StringViewBuffer& fragments) const {
+std::size_t Http2Connection::getPendingOutputFragments(StringViewBuffer& fragments,
+                                                       vector<OutputBlock>::size_type endBlockIndex) const {
   std::size_t bufferPos = _outputWritePos;
 
   // The output ends before the payload of the first File block, if any.
   std::size_t filePayloadSize = 0;
-  uint32_t endBlockIndex = _outputBlocks.size();
-  std::size_t bufferEnd = _outputBuffer.size();
+  std::size_t bufferEnd =
+      endBlockIndex == _outputBlocks.size() ? _outputBuffer.size() : _outputBlocks[endBlockIndex].bufferOffset();
 
   uint32_t fragmentCount = 0;
   for (uint32_t blockIndex = _outputBlockReadPos; blockIndex < endBlockIndex; ++blockIndex) {
@@ -569,7 +571,115 @@ std::size_t Http2Connection::getPendingOutputFragments(StringViewBuffer& fragmen
   return filePayloadSize;
 }
 
-std::size_t Http2Connection::onOutputWritten(std::size_t bytesWritten, ChunkBufferPool* pChunkBufferPool) {
+ZerocopyOutput Http2Connection::getZerocopyOutput(StringViewBuffer& fragments, RawChars& copies,
+                                                  std::size_t minPayloadSize, std::size_t maxRetainedSize) const {
+  // What is not read in place: the frame headers of about 1 MiB of default frames, those of the responses, and the
+  // small payloads and control frames between the other ones.
+  static constexpr std::size_t kMaxCopiedSize = 2048;
+  // Smaller fragments are copied: each one read in place takes a fragment of a packet, and pins a page.
+  static constexpr std::size_t kMinInPlaceSize = 256;
+  // More output before the large payload is written first: copying it costs less.
+  static constexpr std::size_t kMaxSizeBefore = 128UL * 1024;
+
+  // Look for the first large payload, a send being only worth it with one.
+  std::size_t sizeBefore = 0;
+  std::size_t copiedSizeBefore = 0;
+  std::size_t bufferPos = _outputWritePos;
+  auto largeBlockIndex = _outputBlockReadPos;
+  for (;; ++largeBlockIndex) {
+    if (largeBlockIndex == _outputBlocks.size()) {
+      return {};
+    }
+    const OutputBlock& block = _outputBlocks[largeBlockIndex];
+    if (block.kind() == OutputBlock::Kind::File) {
+      return {};  // the output is written up to it first
+    }
+    sizeBefore += block.bufferOffset() - bufferPos;
+    copiedSizeBefore += block.bufferOffset() - bufferPos;
+    bufferPos = block.bufferOffset();
+    if (block.isWorthZerocopy(minPayloadSize)) {
+      break;
+    }
+    sizeBefore += block.remainingSize();
+    if (sizeBefore <= kMaxSizeBefore && !block.isReadInPlace()) {
+      copiedSizeBefore += block.remainingSize();
+    }
+  }
+
+  // Some room is left for the frame headers.
+  if (copiedSizeBefore > kMaxCopiedSize / 2U || sizeBefore > kMaxSizeBefore) {
+    getPendingOutputFragments(fragments, largeBlockIndex);
+    return {.size = sizeBefore};
+  }
+
+  getPendingOutputFragments(fragments);
+  copies = RawChars(kMaxCopiedSize);
+
+  ZerocopyOutput output;
+  // The pending fragments are replaced by those to send, never more numerous.
+  const std::string_view* pNext = fragments.data();
+  std::string_view* pEnd = fragments.data();
+
+  // Adds the next pending fragment to those to send. Returns false, the output ending before it, if there is no room.
+  const auto addNext = [&](bool inPlace) {
+    std::string_view fragment = *pNext++;
+    if (!inPlace || fragment.size() < kMinInPlaceSize) {
+      if (fragment.size() > copies.availableCapacity()) {
+        return false;
+      }
+      copies.unchecked_append(fragment);
+      fragment = std::string_view(copies.end() - fragment.size(), fragment.size());
+    }
+    if (pEnd != fragments.data() && pEnd[-1].data() + pEnd[-1].size() == fragment.data()) {
+      pEnd[-1] = std::string_view(pEnd[-1].data(), pEnd[-1].size() + fragment.size());
+    } else if (pEnd != fragments.data() + ZeroCopyState::kMaxBuffers) {
+      *pEnd++ = fragment;
+    } else {
+      return false;
+    }
+    output.size += fragment.size();
+    return true;
+  };
+
+  bool hasRoom = true;
+  bufferPos = _outputWritePos;
+  auto blockIndex = _outputBlockReadPos;
+  for (; hasRoom && blockIndex != _outputBlocks.size(); ++blockIndex) {
+    const OutputBlock& block = _outputBlocks[blockIndex];
+    if (block.kind() == OutputBlock::Kind::File) {
+      break;  // its header is written with its payload
+    }
+    const bool inPlace = block.isReadInPlace();
+    if (inPlace) {
+      const std::size_t retainedSize = std::max(block.ownedSize(), minPayloadSize);
+      if (output.nbPayloads != 0 && output.retainedSize + retainedSize > maxRetainedSize) {
+        if (blockIndex > largeBlockIndex) {
+          break;
+        }
+        // Too much to retain with the large payload.
+        getPendingOutputFragments(fragments, largeBlockIndex);
+        return {.size = sizeBefore};
+      }
+      ++output.nbPayloads;
+      output.retainedSize += retainedSize;
+    }
+    if (bufferPos != block.bufferOffset()) {
+      bufferPos = block.bufferOffset();
+      hasRoom = addNext(false);
+    }
+    for (uint32_t nbFragments = block.pendingFragmentCount(); hasRoom && nbFragments != 0; --nbFragments) {
+      hasRoom = addNext(inPlace);
+    }
+  }
+  if (hasRoom && blockIndex == _outputBlocks.size() && bufferPos != _outputBuffer.size()) {
+    (void)addNext(false);
+  }
+  fragments.setEnd(pEnd);
+  return output;
+}
+
+std::size_t Http2Connection::onOutputWritten(std::size_t bytesWritten, OutputMemoryRecycler recycler,
+                                             bool zerocopySent) {
   assert(bytesWritten <= pendingOutputSize());
 
   _controlBlockIndex = kNoOutputBlock;
@@ -588,13 +698,16 @@ std::size_t Http2Connection::onOutputWritten(std::size_t bytesWritten, ChunkBuff
     const std::size_t consumed = std::min(bytesWritten, block.remainingSize());
     const std::size_t fileSizeBefore = block.kind() == OutputBlock::Kind::File ? block.remainingFileSize() : 0;
     block.consume(consumed);
+    if (zerocopySent) {
+      block.setZerocopySent();
+    }
     _outputBlocksSize -= consumed;
     bytesWritten -= consumed;
     if (block.kind() == OutputBlock::Kind::File) {
       nbFileBytes += fileSizeBefore - block.remainingFileSize();
     }
     if (block.empty()) {
-      block.release(pChunkBufferPool);
+      block.release(recycler);
       ++_outputBlockReadPos;
     }
   }
@@ -636,7 +749,14 @@ std::size_t Http2Connection::onOutputWritten(std::size_t bytesWritten, ChunkBuff
   return nbFileBytes;
 }
 
-void Http2Connection::discardPendingOutput() noexcept {
+void Http2Connection::discardPendingOutput(OutputMemoryRecycler recycler) noexcept {
+  // Of the blocks not written whole, only the memory of the first one may have been read, unless it was given to the
+  // next one (see OutputBlock::splitBefore()). The blocks before them, written whole, already gave theirs back.
+  const auto it = std::find_if(_outputBlocks.begin() + static_cast<std::ptrdiff_t>(_outputBlockReadPos),
+                               _outputBlocks.end(), [](const OutputBlock& block) { return block.zerocopySent(); });
+  if (it != _outputBlocks.end()) {
+    it->release(recycler);
+  }
   _outputBlocks.clear();
   _outputBlocksSize = 0;
   _outputBlockReadPos = 0;
@@ -1106,6 +1226,7 @@ ErrorCode Http2Connection::sendData(Http2Stream& stream, std::span<const std::by
     RawBytes copy(data);
     const std::span<const std::byte> copiedData(copy.data(), copy.size());
     queueDataBlock(OwnerOf(std::move(copy)), copiedData, stream.id(), endStream);
+    _outputBlocks.back().forbidZerocopy();
   }
   return ErrorCode::NoError;
 }

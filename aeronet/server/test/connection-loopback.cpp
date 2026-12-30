@@ -161,7 +161,7 @@ internal::CloseStatus ConnectionLoopback::readAndServe() {
   ConnectionState* pState = &state();
 
   if (pState->hasPendingOutputOrFile()) {
-    ctx.io.flushOutbound(connections.iterator(_fd));
+    ctx.io.flushServedOutput(connections.iterator(_fd));
     if (pState->outputBlocksInput()) {
       pState->inputBlockedByOutput = true;
       return internal::CloseStatus::Keep;
@@ -221,7 +221,7 @@ internal::CloseStatus ConnectionLoopback::readAndServe() {
   pState = &state();
   ctx.io.releaseServedInBuffer(*pState);
   if (pState->hasPendingOutput()) {
-    ctx.io.flushOutbound(connections.iterator(_fd));
+    ctx.io.flushServedOutput(connections.iterator(_fd));
   }
   return pState->canCloseConnectionForDrain() ? internal::CloseStatus::Close : internal::CloseStatus::Keep;
 }

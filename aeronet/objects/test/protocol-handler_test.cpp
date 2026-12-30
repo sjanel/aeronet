@@ -9,6 +9,7 @@
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/http-message-data.hpp"
+#include "aeronet/raw-chars.hpp"
 #include "aeronet/sv-buffer.hpp"
 #include "aeronet/transport-result.hpp"
 
@@ -65,6 +66,17 @@ TEST(ProtocolHandlerTest, DefaultFragmentsAreThePendingOutput) {
   // Without output referring to its input, releasing the input changes nothing.
   handler.releaseInput();
   EXPECT_EQ(handler.pendingOutputSize(), 4U);
+}
+
+// By default, no output is written with MSG_ZEROCOPY: its memory is reused once written.
+TEST(ProtocolHandlerTest, DefaultOutputIsNotWrittenWithZerocopy) {
+  StringOutputHandler handler;
+  handler.output = std::string(100000, 'a');
+  StringViewBuffer fragments;
+  RawChars copies;
+  EXPECT_EQ(handler.getZerocopyOutput(fragments, copies, 1, 1U << 20U).size, 0U);
+  handler.onZerocopyOutputWritten(99999);
+  EXPECT_EQ(handler.pendingOutputSize(), 1U);
 }
 
 TEST(ProtocolHandlerTest, DefaultDiscardWritesOffThePendingOutput) {

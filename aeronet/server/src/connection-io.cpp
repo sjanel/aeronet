@@ -34,6 +34,7 @@
 #include "aeronet/transport-result.hpp"
 #include "aeronet/transport.hpp"
 #include "aeronet/vector.hpp"
+#include "aeronet/zerocopy-output.hpp"
 #include "aeronet/zerocopy.hpp"
 #include "tunnel-manager.hpp"
 
@@ -51,7 +52,8 @@ namespace aeronet::internal {
 namespace {
 
 // Maximum number of buffers gathered in a write of the HTTP/1 output (up to 2 per message: its head and its payload).
-constexpr std::size_t kMaxGatheredBuffers = ZeroCopyState::kMaxBuffers;
+constexpr std::size_t kMaxGatheredBuffers = 64;
+static_assert(kMaxGatheredBuffers <= ZeroCopyState::kMaxBuffers);
 
 // The events of a connection watched besides its writability: not its input while the tunnel of its HTTP/1.1 CONNECT
 // request is pending, nothing being read until it is established (see TunnelManager::setHttp1TunnelPending()), nor the
@@ -141,7 +143,7 @@ TransportResult ConnectionIo::writeMessages(ConnectionIt cnxIt, std::span<const 
   if (state.zerocopyEnabled && output.size >= config.zerocopyMinBytes && ctx.connections.now >= _zerocopy.retryTime) {
     // A buffer written with MSG_ZEROCOPY is retained until the completion of its sends. The retained buffers of a
     // connection are bounded by maxZerocopyPendingBytes, each counting for at least zerocopyMinBytes, a single larger
-    // write being allowed when nothing is retained.
+    // write being allowed while less than that is retained.
     if (!state.zerocopyBuffers.canRetain(output.nbMessages, output.retainedSize, config.zerocopyMinBytes,
                                          config.maxZerocopyPendingBytes)) {
       ++ctx.stats.zerocopyRetainLimitFallbacks;
@@ -152,22 +154,27 @@ TransportResult ConnectionIo::writeMessages(ConnectionIt cnxIt, std::span<const 
       // Written, the buffers must be kept: retained, or queued for the rest of a partial write (see queueUnwritten()),
       // then taken over if the connection is reset (see releaseConnection()).
       state.zerocopyBuffers.ensureRoomFor(output.nbMessages);
-      state.outQueue.ensureRoomWhenEmpty();
+      if (state.protocolHandler == nullptr) {
+        state.outQueue.ensureRoomWhenEmpty();
+      }
 
       ReserveExponential(_zerocopy.resetBuffers, _zerocopy.resetBuffers.size() + ctx.connections.size());
 
+      const std::uint32_t firstSeq = plain->zerocopy().nextSeq();
       const auto [bytesSent, status] = plain->writeZerocopy(buffers);
+      if (bytesSent != 0) {
+        zerocopySent = true;
+        ctx.stats.zerocopySends += plain->zerocopy().nextSeq() - firstSeq;
+        ctx.stats.zerocopyBytes += bytesSent;
+        // Watched until their completion, even when keep-alive does not apply (see
+        // ConnectionMaintenance::watchZerocopySends()).
+        ctx.maintenance.armDeadlineIfUnset(state, cnxIt->fd(), ctx.connections.now + config.keepAliveTimeout);
+      }
       switch (status) {
         case ZerocopySendStatus::Sent:
-          zerocopySent = true;
-          ++ctx.stats.zerocopySends;
-          ctx.stats.zerocopyBytes += bytesSent;
-          // Watched until their completion, even when keep-alive does not apply (see
-          // ConnectionMaintenance::watchZerocopySends()).
-          ctx.maintenance.armDeadlineIfUnset(state, cnxIt->fd(), ctx.connections.now + config.keepAliveTimeout);
           return {bytesSent, TransportHint::None};
         case ZerocopySendStatus::WouldBlock:
-          return {0, TransportHint::WriteReady};
+          return {bytesSent, TransportHint::WriteReady};
         case ZerocopySendStatus::Error:
           return {0, TransportHint::Error};
         case ZerocopySendStatus::NoBufferSpace:
@@ -179,14 +186,16 @@ TransportResult ConnectionIo::writeMessages(ConnectionIt cnxIt, std::span<const 
             _zerocopy.noBufferSpaceLogged = true;
             log::warn(
                 "MSG_ZEROCOPY send failed with ENOBUFS (RLIMIT_MEMLOCK or net.core.optmem_max too low?): copying for "
-                "{} "
-                "ms",
+                "{} ms, or until other sends complete",
                 std::chrono::duration_cast<std::chrono::milliseconds>(kZerocopyNoBufferSpaceBackoff).count());
           }
           break;
         default:
-          // Nothing was sent (out of buffer space, interrupted, not supported): copy instead.
+          // Interrupted, or not supported: copy instead.
           break;
+      }
+      if (bytesSent != 0) {
+        return {bytesSent, TransportHint::None};  // the next write copies the rest
       }
     }
   }
@@ -195,8 +204,47 @@ TransportResult ConnectionIo::writeMessages(ConnectionIt cnxIt, std::span<const 
 }
 
 #ifdef AERONET_LINUX
+bool ConnectionIo::writeHandlerOutputWithZerocopy(ConnectionIt cnxIt, TransportResult& result) {
+  ServerContext& ctx = *_pCtx;
+  ConnectionState& state = ctx.connections.connectionState(cnxIt);
+  IProtocolHandler& handler = *state.protocolHandler;
+  const std::size_t minBytes = ctx.config.zerocopyMinBytes;
+  if (handler.pendingOutputSize() < minBytes || ctx.connections.now < _zerocopy.retryTime) {
+    return false;
+  }
+  StringViewBuffer& fragments = ctx.sharedBuffers.sv;
+  RawChars copies;
+  // The copies are retained too, counting for 'minBytes'.
+  const std::size_t room = state.zerocopyBuffers.room(minBytes, ctx.config.maxZerocopyPendingBytes);
+  const ZerocopyOutput output = handler.getZerocopyOutput(fragments, copies, minBytes, room - std::min(room, minBytes));
+  if (output.size == 0) {
+    return false;
+  }
+
+  bool zerocopySent = false;
+  if (output.nbPayloads == 0) {
+    result = WriteBuffers(state, fragments);
+  } else {
+    result = writeMessages(cnxIt, fragments, {output.size, output.retainedSize + copies.size(), output.nbPayloads + 1U},
+                           false, zerocopySent);
+  }
+  if (!zerocopySent) {
+    if (result.bytesProcessed != 0) {
+      handler.onOutputWritten(result.bytesProcessed);
+    }
+    return true;
+  }
+  state.retainZerocopyBuffer(HttpMessageData(std::move(copies)));
+  handler.onZerocopyOutputWritten(result.bytesProcessed);
+  return true;
+}
+
 ZerocopyCompletions ConnectionIo::pollZerocopyCompletions(ConnectionState& state) {
-  const ZerocopyCompletions completions = state.pollZerocopyCompletions();
+  const ZerocopyCompletions completions = state.pollZerocopyCompletions(_pCtx->sharedBuffers);
+  if (completions.nbSends != 0) {
+    // Memory for other sends was given back.
+    _zerocopy.retryTime = {};
+  }
   _pCtx->stats.zerocopyCompletedSends += completions.nbSends;
   _pCtx->stats.zerocopyCopiedSends += completions.nbCopiedSends;
   return completions;
@@ -450,20 +498,28 @@ bool ConnectionIo::flushOutbound(ConnectionIt cnxIt) {
     // next bytes this way.
     budget = std::max(budget, state.protocolHandler->pendingOutputSize());
     while (state.protocolHandler->hasPendingOutput()) {
-      const bool hasFileRegion = state.protocolHandler->getPendingOutputFragments(fragments);
-      if (hasFileRegion && state.corkable) {
-        // The header of the DATA frame of a file, its payload and the next frame are written apart.
-        corkGuard.cork(fd);
-      }
+      TransportResult result;
+#ifdef AERONET_LINUX
+      const bool isWritten = state.zerocopyEnabled && writeHandlerOutputWithZerocopy(cnxIt, result);
+#else
+      static constexpr bool isWritten = false;
+#endif
+      if (!isWritten) {
+        const bool hasFileRegion = state.protocolHandler->getPendingOutputFragments(fragments);
+        if (hasFileRegion && state.corkable) {
+          // The header of the DATA frame of a file, its payload and the next frame are written apart.
+          corkGuard.cork(fd);
+        }
 
-      const auto [written, want] =
-          fragments.empty() ? state.protocolHandler->sendFileRegion() : state.transportWrite(fragments);
-      ctx.stats.totalBytesWrittenFlush += written;
-      if (written != 0) {
-        state.protocolHandler->onOutputWritten(written);
-        // Not the output of a WebSocket: its idle timeout watches the messages of the peer.
-        httpOutputWritten |= state.protocol != ProtocolType::WebSocket;
+        result = fragments.empty() ? state.protocolHandler->sendFileRegion() : state.transportWrite(fragments);
+        if (result.bytesProcessed != 0) {
+          state.protocolHandler->onOutputWritten(result.bytesProcessed);
+        }
       }
+      const auto [written, want] = result;
+      ctx.stats.totalBytesWrittenFlush += written;
+      // Not the output of a WebSocket: its idle timeout watches the messages of the peer.
+      httpOutputWritten |= written != 0 && state.protocol != ProtocolType::WebSocket;
       if (want == TransportHint::Error) [[unlikely]] {
         const auto savedErr = LastSystemError();
         log::error("{} failed fd # {} err={}", fragments.empty() ? "sendfile" : "gather transportWrite", fd, savedErr);
@@ -517,6 +573,12 @@ bool ConnectionIo::flushOutbound(ConnectionIt cnxIt) {
 
   resumeInputIfOutputDrained(fd, state);
   return httpOutputWritten;
+}
+
+void ConnectionIo::flushServedOutput(ConnectionIt cnxIt) {
+  if (!_pCtx->connections.connectionState(cnxIt).postponesServedOutput()) {
+    flushOutbound(cnxIt);
+  }
 }
 
 void ConnectionIo::resumeInputIfOutputDrained(NativeHandle fd, ConnectionState& state) {
@@ -1022,6 +1084,10 @@ void ConnectionIo::releaseConnection(ConnectionIt cnxIt) {
     // read: the connection may be closed out of the event loop (server stop), where the cached time is not updated.
     const auto releaseTime = std::chrono::steady_clock::now() + kZerocopyResetGracePeriod;
     state.retainZerocopySentFront();
+    if (state.protocolHandler != nullptr) {
+      // Same for a payload of its output written in part.
+      state.protocolHandler->discardPendingOutput();
+    }
     _zerocopy.resetBuffers.emplace_back(std::move(state.zerocopyBuffers), releaseTime);
     ++ctx.stats.zerocopyResetConnections;
     ctx.telemetry.counterAdd("aeronet.connections.aborted_with_zerocopy_in_flight");

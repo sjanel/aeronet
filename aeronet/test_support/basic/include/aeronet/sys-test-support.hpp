@@ -65,7 +65,8 @@
 #endif
 
 #ifdef AERONET_LINUX
-#include <linux/errqueue.h>  // IWYU pragma: keep (struct sock_extended_err, SO_EE_ORIGIN_ZEROCOPY)
+#include <linux/errqueue.h>   // IWYU pragma: keep (struct sock_extended_err, SO_EE_ORIGIN_ZEROCOPY)
+#include <linux/sock_diag.h>  // IWYU pragma: keep (SK_MEMINFO_SNDBUF)
 #endif
 
 #ifdef __GLIBC__
@@ -1162,6 +1163,29 @@ inline void SetSendmsgActions(int fd, std::initializer_list<IoAction> actions) {
 inline void PushSendmsgAction(int fd, IoAction action) { g_sendmsg_actions.push(fd, action); }
 #endif  // AERONET_POSIX
 
+#ifdef AERONET_LINUX
+// The free bytes of the send buffer of any socket, as getsockopt(SO_MEMINFO) reports them to this thread. Negative: the
+// real ones.
+inline thread_local int64_t g_send_buffer_room = -1;
+
+struct SendBufferRoomGuard {
+  explicit SendBufferRoomGuard(uint32_t room) noexcept : previous(std::exchange(g_send_buffer_room, room)) {}
+
+  SendBufferRoomGuard(const SendBufferRoomGuard&) = delete;
+  SendBufferRoomGuard(SendBufferRoomGuard&&) = delete;
+  SendBufferRoomGuard& operator=(const SendBufferRoomGuard&) = delete;
+  SendBufferRoomGuard& operator=(SendBufferRoomGuard&&) = delete;
+
+  ~SendBufferRoomGuard() { g_send_buffer_room = previous; }
+
+  int64_t previous;
+};
+
+// The bytes acknowledged by the peer of any socket, as getsockopt(TCP_INFO) reports them to this thread. Negative: the
+// real ones.
+inline thread_local int64_t g_acked_bytes = -1;
+#endif
+
 }  // namespace aeronet::test
 
 #ifdef AERONET_WANT_SENDFILE_PREAD_OVERRIDES
@@ -1398,6 +1422,31 @@ extern "C" __attribute__((no_sanitize("address"))) int socket(int domain, int ty
   static const auto real = aeronet::test::ResolveNext<int (*)(int, int, int)>("socket");
   return real(domain, type, protocol);
 }
+
+#ifdef AERONET_LINUX
+// NOLINTNEXTLINE(readability-inconsistent-declaration-parameter-name)
+extern "C" __attribute__((no_sanitize("address"))) int getsockopt(int sockfd, int level, int optname, void* optval,
+                                                                  // NOLINTNEXTLINE(misc-include-cleaner)
+                                                                  socklen_t* optlen) {
+  if (level == SOL_SOCKET && optname == SO_MEMINFO && aeronet::test::g_send_buffer_room >= 0) {
+    // Its queue is made of a byte.
+    auto* pMemInfo = static_cast<uint32_t*>(optval);
+    pMemInfo[SK_MEMINFO_SNDBUF] = static_cast<uint32_t>(aeronet::test::g_send_buffer_room) + 1U;
+    pMemInfo[SK_MEMINFO_WMEM_QUEUED] = 1U;
+    return 0;
+  }
+  // As netinet/tcp.h and linux/tcp.h conflict: TCP_INFO, and the offset of tcpi_bytes_acked.
+  static constexpr int kTcpInfo = 11;
+  static constexpr std::size_t kAckedBytesOffset = 120;
+  if (level == IPPROTO_TCP && optname == kTcpInfo && aeronet::test::g_acked_bytes >= 0) {
+    std::memcpy(static_cast<char*>(optval) + kAckedBytesOffset, &aeronet::test::g_acked_bytes,
+                sizeof(aeronet::test::g_acked_bytes));
+    return 0;
+  }
+  static const auto real = aeronet::test::ResolveNext<int (*)(int, int, int, void*, socklen_t*)>("getsockopt");
+  return real(sockfd, level, optname, optval, optlen);
+}
+#endif
 
 extern "C" __attribute__((no_sanitize("address"))) int setsockopt(int sockfd, int level, int optname,
                                                                   // NOLINTNEXTLINE(misc-include-cleaner)

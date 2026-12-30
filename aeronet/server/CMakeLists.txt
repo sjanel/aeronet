@@ -270,6 +270,9 @@ if(AERONET_BUILD_TESTS)
         target_link_libraries(connection-storage_test PUBLIC aeronet_tls)
         target_link_libraries(keep-alive-deadline-queue_test PUBLIC aeronet_tls)
     endif()
+    if(AERONET_ENABLE_HTTP2)
+        target_link_libraries(connection-storage_test PUBLIC aeronet_http2)
+    endif()
 endif()
 
 AeronetAddUnitTest(

@@ -106,7 +106,7 @@ struct HttpServerConfig {
   // Note that this setting only applies to HTTP/1.1 responses that use transfer encoding (ignored in HTTP/2).
   bool addTrailerHeader{true};
 
-  // Linux MSG_ZEROCOPY mode for the large writes of plain HTTP/1.1 responses (see ZerocopyMode).
+  // Linux MSG_ZEROCOPY mode for the large writes of the responses of plain connections (see ZerocopyMode).
   // Default: Opportunistic (enabled for non-loopback connections when supported by the kernel, until the kernel reports
   // that it copies the data anyway).
   ZerocopyMode zerocopyMode{ZerocopyMode::Opportunistic};
@@ -234,9 +234,10 @@ struct HttpServerConfig {
   // Upper bound (bytes) for the response buffers of a connection retained until the completion of their Linux
   // MSG_ZEROCOPY sends (the peer acknowledged them), each retained buffer counting for at least 'zerocopyMinBytes'. A
   // write that would retain more is copied instead: zerocopy resumes once completions release retained buffers. A
-  // single larger payload still uses zerocopy when nothing is retained.
-  // Default: 4 MiB per connection.
-  uint32_t maxZerocopyPendingBytes{4U << 20U};  // 4 MiB
+  // single larger payload still uses zerocopy while less than 'zerocopyMinBytes' is retained.
+  // Default: 8 MiB per connection, twice the largest socket send buffer of Linux by default (net.ipv4.tcp_wmem): with
+  // less, a connection sending several large payloads at once copies most of them, into that buffer.
+  uint32_t maxZerocopyPendingBytes{8U << 20U};  // 8 MiB
 
   // ===========================================
   // Event loop polling / responsiveness tuning

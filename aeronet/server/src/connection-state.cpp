@@ -20,6 +20,7 @@
 #include "aeronet/http-message-data.hpp"
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/http-server-config.hpp"
+#include "aeronet/internal/shared-buffers.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/protocol-handler.hpp"
@@ -290,7 +291,7 @@ void ConnectionState::reset() {
   // takes them over when resetting it (see internal::ConnectionIo::releaseConnection()).
   clearAndRelease(zerocopyBuffers);
 #endif
-  zerocopyStallCheckQueuedBytes = kNoZerocopyStallCheck;
+  zerocopyStallCheckAckedBytes = kNoZerocopyStallCheck;
   // no need to clear request, it's built from scratch from initTrySetHead
   bodyStreamContext = {};
   transport.reset();
@@ -443,16 +444,16 @@ void ConnectionState::reclaimMemoryFromOversizedBuffers() {
   // outQueue: released once empty, as the common case does not use it.
   outQueue.shrink_to_fit();
 #ifdef AERONET_LINUX
-  // zerocopyBuffers: holds one entry per written buffer still read by the kernel. The first entry of outQueue needs the
-  // room kept for it (see retainZerocopySentFront()).
-  if (!outQueueFrontZerocopySent) {
+  // zerocopyBuffers: holds one entry per written buffer still read by the kernel. An output written in part needs the
+  // room kept for it (see retainZerocopySentFront(), and IProtocolHandler::getZerocopyOutput()).
+  if (!hasZerocopySendsInFlight()) {
     zerocopyBuffers.shrink_to_fit();
   }
 #endif
 }
 
 #ifdef AERONET_LINUX
-ZerocopyCompletions ConnectionState::pollZerocopyCompletions() noexcept {
+ZerocopyCompletions ConnectionState::pollZerocopyCompletions(internal::SharedBuffers& sharedBuffers) noexcept {
   PlainTransport* plain = transport.get<PlainTransport>();
   if (plain == nullptr || !plain->zerocopy().pendingCompletions()) {
     return {};
@@ -463,9 +464,12 @@ ZerocopyCompletions ConnectionState::pollZerocopyCompletions() noexcept {
     // would only add the cost of pinning the pages and of the notifications.
     zerocopyEnabled = false;
   }
-  zerocopyBuffers.releaseCompleted(plain->zerocopy());
+  zerocopyBuffers.releaseCompleted(plain->zerocopy(), [&sharedBuffers](HttpMessageData&& output) noexcept {
+    sharedBuffers.recycle(std::move(output));
+  });
   if (!plain->zerocopy().pendingCompletions()) {
     outQueueFrontZerocopySent = false;
+    zerocopyStallCheckAckedBytes = kNoZerocopyStallCheck;
   }
   return completions;
 }

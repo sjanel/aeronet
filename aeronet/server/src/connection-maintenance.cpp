@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstdint>
 #include <string_view>
+#include <utility>
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/compiler-config.hpp"
@@ -18,9 +19,9 @@
 #include "aeronet/native-handle.hpp"
 #include "aeronet/path-handler-entry.hpp"
 #include "aeronet/protocol-handler.hpp"
-#include "aeronet/socket-ops.hpp"
 #include "aeronet/system-error.hpp"
 #include "aeronet/timedef.hpp"
+#include "aeronet/zerocopy.hpp"
 
 #ifdef AERONET_ENABLE_HTTP2
 #include "aeronet/http2-protocol-handler.hpp"
@@ -113,10 +114,10 @@ void ConnectionMaintenance::refreshKeepAliveDeadline(ConnectionIt cnxIt) {
     return;
   }
 #endif
-  // An armed deadline is never later than lastActivity + keepAliveTimeout: lastActivity only moves forward, and a
-  // configuration update rebuilds the queue. Keep it: closeExpiredKeepAliveConnections() re-arms it from lastActivity
-  // when it fires, so that an active connection costs one heap update per keepAliveTimeout (or per TLS
-  // idleBufferReleaseDelay) instead of one per event.
+  // An armed deadline is never later than lastActivity + keepAliveTimeout, except when it watches zerocopy sends (see
+  // watchZerocopySends()): lastActivity only moves forward, and a configuration update rebuilds the queue. Keep it:
+  // closeExpiredKeepAliveConnections() re-arms it from lastActivity when it fires, so that an active connection costs
+  // one heap update per keepAliveTimeout (or per TLS idleBufferReleaseDelay) instead of one per event.
   if (!KeepAliveDeadlineQueue::contains(state)) {
     _deadlines.upsert(state, cnxIt->fd(), state.lastActivity + IdleCheckDelay(config, state));
   }
@@ -284,13 +285,51 @@ bool ConnectionMaintenance::watchZerocopySends(ConnectionIt cnxIt) {
   const NativeHandle fd = cnxIt->fd();
   const auto now = ctx.connections.now;
 
+  // Its buffers and their locked memory cannot be retained forever: a client acknowledging nothing during a whole
+  // period does not read anymore. The activity of the connection does not count, a client may send without reading.
+  const int64_t ackedBytes = AckedBytes(fd);
+  if (ackedBytes < 0) [[unlikely]] {
+    log::error("getsockopt(TCP_INFO) failed for fd # {} err={}", fd, LastSystemError());
+  }
+  // Never the sentinel value.
+  const uint32_t acked = static_cast<uint32_t>(ackedBytes) & (ConnectionState::kNoZerocopyStallCheck >> 1U);
+  bool stalled = std::exchange(state.zerocopyStallCheckAckedBytes, acked) == acked;
+#ifdef AERONET_ENABLE_HTTP2
+  const bool isHttp2 = state.protocol == ProtocolType::Http2;
+  const bool hasRequestsInProgress = isHttp2 && state.protocolHandler->hasRequestsInProgress();
+  if (isHttp2) {
+    // As in checkExpiredDeadline(), a client with requests in progress may stop reading for longer than
+    // keepAliveTimeout: as long as a stream may wait for it.
+    const auto stallStart =
+        static_cast<http2::Http2ProtocolHandler&>(*state.protocolHandler).zerocopyStallStart(now, stalled);
+    stalled = stalled && (!hasRequestsInProgress || now >= DeadlineAfter(stallStart, config.http2.streamIdleTimeout));
+  }
+#else
+  static constexpr bool hasRequestsInProgress = false;
+#endif
+  if (stalled) {
+    log::debug("fd # {}: zerocopy sends without progress, resetting the connection", fd);
+    // Closed gracefully instead by releaseConnection() if its sends completed meanwhile.
+    ctx.io.closeConnection(cnxIt);
+    ctx.telemetry.counterAdd("aeronet.connections.closed_for_zerocopy_stall");
+    return true;
+  }
+  // A whole period for the next check, whatever the last activity.
+  _deadlines.upsert(state, fd, now + config.keepAliveTimeout);
+
   // The completions are read on EPOLLERR: the sends were in flight at the last event of the connection.
-  const auto activityExpiry = state.lastActivity + config.keepAliveTimeout;
-  if (activityExpiry > now) {
-    // Active meanwhile: a new observation period starts.
-    state.zerocopyStallCheckQueuedBytes = ConnectionState::kNoZerocopyStallCheck;
-    _deadlines.upsert(state, fd, activityExpiry);
+  if (hasRequestsInProgress || state.lastActivity + config.keepAliveTimeout > now) {
     return false;
+  }
+
+  if (state.protocolHandler != nullptr) {
+    // As in checkExpiredDeadline(), a client still reading is kept.
+    if (state.hasPendingOutput() && ctx.io.flushOutbound(cnxIt)) {
+      return false;
+    }
+    state.protocolHandler->onKeepAliveTimeout();
+    state.requestDrainAndClose();
+    ctx.io.flushOutbound(cnxIt);
   }
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
@@ -305,24 +344,6 @@ bool ConnectionMaintenance::watchZerocopySends(ConnectionIt cnxIt) {
     // close.
     state.requestDrainAndClose();
   }
-
-  // The send queue only shrinks when the peer acknowledges data (or grows when the output progresses): no change during
-  // a whole period means that the peer does not read anymore. Its buffers cannot be retained forever: reset the
-  // connection (closed gracefully instead by releaseConnection() if its sends completed meanwhile).
-  const int64_t queuedBytes = SendQueueBytes(fd);
-  if (queuedBytes < 0) [[unlikely]] {
-    log::error("ioctl(SIOCOUTQ) failed for fd # {} err={}", fd, LastSystemError());
-  }
-  const auto queued =
-      static_cast<uint32_t>(std::clamp<int64_t>(queuedBytes, 0, int64_t{ConnectionState::kNoZerocopyStallCheck} - 1));
-  if (queuedBytes < 0 || queued == state.zerocopyStallCheckQueuedBytes) {
-    log::debug("fd # {}: zerocopy sends without progress during keepAliveTimeout, resetting the connection", fd);
-    ctx.io.closeConnection(cnxIt);
-    ctx.telemetry.counterAdd("aeronet.connections.closed_for_zerocopy_stall");
-    return true;
-  }
-  state.zerocopyStallCheckQueuedBytes = queued;
-  _deadlines.upsert(state, fd, now + config.keepAliveTimeout);
   return false;
 }
 #endif
@@ -334,6 +355,8 @@ void ConnectionMaintenance::rebuildKeepAliveDeadlines() {
     if (!IsValid(connections, cnxIt)) {
       continue;
     }
+    // The next check may come sooner than a whole period after the previous one.
+    connections.connectionState(cnxIt).zerocopyStallCheckAckedBytes = ConnectionState::kNoZerocopyStallCheck;
     refreshKeepAliveDeadline(cnxIt);
   }
 }

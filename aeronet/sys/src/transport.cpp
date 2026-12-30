@@ -216,8 +216,7 @@ TransportResult SocketTransportState::socketWrite(std::span<const std::string_vi
   std::size_t bufIdx = 0;  // next buffer to consider
   const int flags = moreFollows ? kSendMoreFlags : kSendFlags;
 
-  // Kernel-copy scatter I/O: HTTP/2 releases accepted fragments immediately, which is earlier than a MSG_ZEROCOPY
-  // completion.
+  // The kernel copies the buffers, released right after the write (see PlainTransport::writeZerocopy() otherwise).
   while (bufIdx < buffers.size()) {
     // Build a batch of at most kMaxGatherBuffers non empty buffers.
     std::size_t nbIoVecs = 0;

@@ -21,6 +21,10 @@
 #include <utility>
 #include <vector>
 
+#ifdef AERONET_LINUX
+#include <sys/socket.h>
+#endif
+
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/compression-config.hpp"
 #include "aeronet/cors-policy.hpp"
@@ -60,6 +64,7 @@
 #include "aeronet/test_server_fixture.hpp"
 #include "aeronet/test_util.hpp"
 #include "aeronet/vector.hpp"
+#include "aeronet/zerocopy-mode.hpp"
 
 #ifdef AERONET_LINUX
 #include "aeronet/system-error.hpp"
@@ -1407,6 +1412,157 @@ TEST_F(Http2FileLoad, HalfClosedClientReceivesTheWholeFile) {
   EXPECT_TRUE(download.responses[1].body == std::string_view(content)) << download.responses[1].body.size();
 }
 
+#ifdef AERONET_LINUX
+namespace {
+
+// Large responses sent with MSG_ZEROCOPY over h2c, the socket taking them in several parts. The kernel copies them once
+// they reach a local client: their memory is retained until then.
+class Http2Zerocopy : public ::testing::Test {
+ protected:
+  static constexpr std::size_t kBodySize = std::size_t{1} << 20U;
+  static constexpr std::chrono::milliseconds kKeepAliveTimeout{100};
+
+  Http2Zerocopy()
+      : content(MakePositionedContent(kBodySize)),
+        file(tmpDir, std::string_view(content)),
+        server(SlowDownloadServerConfig(Http2Config{}).withZerocopyMode(ZerocopyMode::Enabled)) {
+    SetSlowDownloadRoutes(server, file.filePath().string());
+    // Each response has its own bytes: those of another one cannot go unnoticed.
+    server.router().setPath(http::Method::GET, "/body/{id}", [](const HttpRequestView& req) {
+      return HttpResponse(http::StatusCodeOK).body(std::string(kBodySize, req.pathParamValueOrEmpty("id").front()));
+    });
+    server.router().setPath(http::Method::GET, "/{size}/{id}", [](const HttpRequestView& req) {
+      const auto size = std::stoul(std::string(req.pathParamValueOrEmpty("size")));
+      return HttpResponse(http::StatusCodeOK).body(std::string(size, req.pathParamValueOrEmpty("id").front()));
+    });
+  }
+
+  static void ExpectBody(SlowDownload& download, uint32_t streamId, char ch, std::size_t size = kBodySize) {
+    const SlowDownload::Response& response = download.responses[streamId];
+    EXPECT_EQ(response.status, "200");
+    EXPECT_TRUE(response.ended);
+    EXPECT_TRUE(response.body == std::string(size, ch)) << "stream " << streamId << ' ' << response.body.size();
+  }
+
+  RawChars content;
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile file;
+  test::TestServer server;
+};
+
+}  // namespace
+
+TEST_F(Http2Zerocopy, ParallelResponsesKeepTheirBytes) {
+  SlowDownload download(server.port());
+  download.pause = {};
+  for (const auto& [streamId, path] : {std::pair{1U, "/body/a"}, {3U, "/body/b"}, {5U, "/file"}, {7U, "/body/c"}}) {
+    download.h2.queueRequest(streamId, http::Method::GET, path, true);
+  }
+  download.h2.client.sendPing(PingFrame{});
+  download.h2.writePending();
+  // Reset in the middle of its body: what the kernel still reads of it is kept.
+  ASSERT_TRUE(download.read(2));
+  download.h2.client.sendRstStream(3, ErrorCode::Cancel);
+  download.h2.sendRequest(9, http::Method::GET, "/body/d", true);
+  download.readUntilEnded({1, 5, 7, 9});
+
+  EXPECT_FALSE(download.goAwayReceived) << ErrorCodeName(download.goAwayErrorCode);
+  ExpectBody(download, 1, 'a');
+  EXPECT_TRUE(download.responses[5].body == std::string_view(content));
+  ExpectBody(download, 7, 'c');
+  ExpectBody(download, 9, 'd');
+  EXPECT_EQ(download.responses[3].body.find_first_not_of('b'), std::string::npos);
+  EXPECT_GT(server.server.stats().zerocopySends, 0U);
+}
+
+// Smaller responses around the large ones: read in place, copied beside them, or written before them.
+TEST_F(Http2Zerocopy, ResponsesOfAllSizesKeepTheirBytes) {
+  static constexpr std::size_t kSizes[]{10000, kBodySize, 100, 3000, kBodySize, 200000, 3000, 5000, 50, kBodySize};
+  static constexpr uint32_t kNbResponses = std::size(kSizes);
+  const auto streamIdOf = [](uint32_t idx) { return (2U * idx) + 1U; };
+  const auto charOf = [](uint32_t idx) { return static_cast<char>('a' + idx); };
+
+  SlowDownload download(server.port());
+  download.pause = {};
+  for (uint32_t idx = 0; idx < kNbResponses; ++idx) {
+    download.h2.queueRequest(streamIdOf(idx), http::Method::GET, "/" + std::to_string(kSizes[idx]) + "/" + charOf(idx),
+                             true);
+  }
+  download.h2.writePending();
+  for (uint32_t idx = 0; idx < kNbResponses; ++idx) {
+    download.readUntilEnded({streamIdOf(idx)});
+    ExpectBody(download, streamIdOf(idx), charOf(idx), kSizes[idx]);
+  }
+  EXPECT_FALSE(download.goAwayReceived) << ErrorCodeName(download.goAwayErrorCode);
+  EXPECT_GT(server.server.stats().zerocopyBytes, 2U * kBodySize);
+}
+
+// The keep-alive timeout does not apply to a connection with a request in progress, like with copied responses.
+TEST_F(Http2Zerocopy, RequestInProgressOutlivesTheKeepAliveTimeout) {
+  server.postConfigUpdate([](HttpServerConfig& cfg) { cfg.withKeepAliveTimeout(kKeepAliveTimeout); });
+  SlowDownload download(server.port());
+  download.pause = {};
+  download.h2.queueRequest(1, http::Method::POST, "/upload", false);
+  download.h2.sendRequest(3, http::Method::GET, "/body/a", true);
+  // Nothing is read meanwhile.
+  download.waitForTheSocketToFill();
+  std::this_thread::sleep_for(4 * kKeepAliveTimeout);
+  download.readUntilEnded({3});
+  ExpectBody(download, 3, 'a');
+  EXPECT_EQ(server.server.stats().zerocopyResetConnections, 0U);
+
+  // The connection closes once it is idle.
+  ASSERT_EQ(download.h2.client.sendData(1, std::as_bytes(std::span<const char>("data", 4U)), true), ErrorCode::NoError);
+  download.h2.writePending();
+  while (download.read(1)) {
+  }
+  EXPECT_EQ(download.responses[1].body, "4");
+  EXPECT_TRUE(download.goAwayReceived);
+}
+
+// Once its responses are written, a client reading nothing cannot make the server keep their memory forever.
+TEST_F(Http2Zerocopy, IdleConnectionWhoseSendsDoNotProgressIsReset) {
+  server.postConfigUpdate(
+      [](HttpServerConfig& cfg) { cfg.withKeepAliveTimeout(kKeepAliveTimeout).withSocketSendBufferBytes(4U << 20U); });
+  SlowDownload download(server.port());
+  download.h2.sendRequest(1, http::Method::GET, "/body/a", true);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+  while (server.server.stats().zerocopyResetConnections == 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+  }
+  EXPECT_EQ(server.server.stats().zerocopyResetConnections, 1U);
+}
+
+// Even if it keeps sending.
+TEST_F(Http2Zerocopy, ClientSendingPingsWithoutReadingIsReset) {
+  server.postConfigUpdate([](HttpServerConfig& cfg) { cfg.withKeepAliveTimeout(kKeepAliveTimeout); });
+  SlowDownload download(server.port());
+  download.h2.sendRequest(1, http::Method::GET, "/body/a", true);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+  while (server.server.stats().zerocopyResetConnections == 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(kKeepAliveTimeout / 5);
+    download.h2.client.sendPing(PingFrame{});
+    // Fails once the connection is reset.
+    const std::span<const std::byte> ping = download.h2.client.getPendingOutput();
+    (void)::send(download.h2.cnx.fd(), ping.data(), ping.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+    download.h2.client.onOutputWritten(ping.size());
+  }
+  EXPECT_EQ(server.server.stats().zerocopyResetConnections, 1U);
+}
+
+TEST_F(Http2Zerocopy, ConnectionResetWhileItsResponsesAreWritten) {
+  for (int round = 0; round < 20; ++round) {
+    SlowDownload download(server.port());
+    download.pause = {};
+    download.h2.queueRequest(1, http::Method::GET, "/body/a", true);
+    download.h2.sendRequest(3, http::Method::GET, "/body/b", true);
+    ASSERT_TRUE(download.read(1 + (round % 5)));
+    ASSERT_TRUE(SetAbortiveClose(download.h2.cnx.fd()));
+  }
+  EXPECT_TRUE(test::simpleGet(server.port(), "/file").ends_with(std::string_view(content)));
+}
+#endif
+
 namespace {
 
 // Downloads a file over h2c with a client accepting large DATA frames, like the Go ones: they are written with
@@ -1926,6 +2082,13 @@ TEST(Http2Core, UploadGetsItsCreditAheadOfTheOutputOfAnotherStream) {
     ASSERT_EQ(client.sendData(3, std::as_bytes(std::span<const char>(piece)), nbSent == kUploadSize),
               ErrorCode::NoError);
     download.h2.writePending();
+    if (nbSent == Http2Config{}.initialWindowSize) {
+      // The server reads all of it, a part per iteration, before the client goes on: what the client would receive
+      // meanwhile depends on the speed of the server.
+      for (std::size_t nbRead = 0; nbRead < nbSent; nbRead += HttpServerConfig{}.maxPerEventReadBytes) {
+        server.waitForReceivedInput();
+      }
+    }
   }
   // What the kernel buffers held, and 2 DATA frames at most.
   EXPECT_GT(nbReceivedBeforeCredit, 0U);

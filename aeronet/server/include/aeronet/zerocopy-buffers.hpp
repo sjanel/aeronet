@@ -32,10 +32,12 @@ class ZerocopyBuffers {
     _buffers.emplace_back(std::move(data), seqEnd, size);
   }
 
-  // Releases the buffers whose sends completed.
-  void releaseCompleted(const ZeroCopyState& sends) noexcept {
+  // Releases the buffers whose sends completed, given to 'recycle' first.
+  template <class Recycle>
+  void releaseCompleted(const ZeroCopyState& sends, const Recycle& recycle) noexcept {
     auto it = _buffers.begin();
     while (it != _buffers.end() && sends.completedBefore(it->seqEnd)) {
+      recycle(std::move(it->data));
       ++it;
     }
     _buffers.erase(_buffers.begin(), it);
@@ -55,19 +57,22 @@ class ZerocopyBuffers {
   }
 
   // Tells whether 'nbBuffers' more buffers, of 'size' bytes in total, can be retained within 'maxBytes'. Anything can
-  // when nothing is retained. Otherwise each buffer counts for at least 'minBytes' (the size of the smallest zerocopy
-  // write): this bounds the number of retained buffers (by maxBytes / minBytes, plus those of a single write) whatever
-  // their sizes, the small messages of a gathered write being retained as well.
+  // while less than 'minBytes' (the size of the smallest zerocopy write) is retained: a single larger write, sent in
+  // several times behind small messages or with copied frame headers. Otherwise each buffer counts for at least
+  // 'minBytes': this bounds the number of retained buffers (by maxBytes / minBytes, plus those of a single write)
+  // whatever their sizes, the small messages of a gathered write being retained as well.
   [[nodiscard]] bool canRetain(std::size_t nbBuffers, std::size_t size, std::size_t minBytes,
                                std::size_t maxBytes) const noexcept {
-    if (_buffers.empty()) {
-      return true;
-    }
-    std::size_t total = std::max(size, nbBuffers * minBytes);
+    return bytes() < minBytes || std::max(size, nbBuffers * minBytes) <= room(minBytes, maxBytes);
+  }
+
+  // What is left of 'maxBytes', each retained buffer counting for at least 'minBytes' (see canRetain()).
+  [[nodiscard]] std::size_t room(std::size_t minBytes, std::size_t maxBytes) const noexcept {
+    std::size_t total = 0;
     for (const Entry& entry : _buffers) {
       total += std::max<std::size_t>(entry.size, minBytes);
     }
-    return total <= maxBytes;
+    return maxBytes - std::min(total, maxBytes);
   }
 
   [[nodiscard]] std::size_t size() const noexcept { return _buffers.size(); }

@@ -1,5 +1,6 @@
 #include "aeronet/zerocopy.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cerrno>
 #include <cstddef>
@@ -10,6 +11,8 @@
 
 // Ensure timespec is defined before including linux/errqueue.h
 #include <linux/errqueue.h>
+#include <linux/sock_diag.h>
+#include <linux/tcp.h>  // not netinet/tcp.h, whose tcp_info has no tcpi_bytes_acked
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/uio.h>  // NOLINT(misc-include-cleaner) used by iovec
@@ -24,6 +27,41 @@ namespace {
 [[nodiscard]] bool IsRecvErr(const cmsghdr& cmsg) noexcept {
   return (cmsg.cmsg_level == SOL_IP && cmsg.cmsg_type == IP_RECVERR) ||
          (cmsg.cmsg_level == SOL_IPV6 && cmsg.cmsg_type == IPV6_RECVERR);
+}
+
+// The size of the next send. The kernel counts the whole message against the locked memory limit, until the completion
+// of what the socket took of it: a message much larger than its room would exhaust this limit for nothing.
+std::size_t NextSendSize(NativeHandle fd, std::size_t size) noexcept {
+  // Sent beyond the room of the socket: it is full once it does not take all of it.
+  static constexpr std::size_t kMargin = 128UL * 1024;
+  // A send counts whole until its last byte is acknowledged. Half of the largest send buffer by default (tcp_wmem).
+  static constexpr std::uint32_t kMaxRoom = 2U << 20U;
+
+  if (size <= kMargin) {
+    return size;
+  }
+  std::uint32_t room = kMaxRoom;
+  std::uint32_t memInfo[SK_MEMINFO_VARS]{};
+  socklen_t len = sizeof(memInfo);
+  // NOLINTNEXTLINE(misc-include-cleaner)
+  if (::getsockopt(fd, SOL_SOCKET, SO_MEMINFO, memInfo, &len) == 0) {
+    const std::uint32_t capacity = memInfo[SK_MEMINFO_SNDBUF];
+    room = std::min(room, capacity - std::min(capacity, memInfo[SK_MEMINFO_WMEM_QUEUED]));
+  }
+  return std::min(size, room + kMargin);
+}
+
+ZerocopySendStatus StatusOfError(int err) noexcept {
+  if (err == error::kWouldBlock) {
+    return ZerocopySendStatus::WouldBlock;
+  }
+  if (err == error::kInterrupted) {
+    return ZerocopySendStatus::Interrupted;
+  }
+  if (err == error::kNoBufferSpace) {
+    return ZerocopySendStatus::NoBufferSpace;
+  }
+  return error::IsNotSupported(err) ? ZerocopySendStatus::NotSupported : ZerocopySendStatus::Error;
 }
 
 }  // namespace
@@ -42,44 +80,72 @@ ZeroCopyEnableResult EnableZeroCopy(NativeHandle fd) noexcept {
   return ZeroCopyEnableResult::Enabled;
 }
 
+int64_t AckedBytes(NativeHandle fd) noexcept {
+  tcp_info info{};
+  socklen_t len = sizeof(info);
+  return ::getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len) == 0 ? static_cast<int64_t>(info.tcpi_bytes_acked) : -1;
+}
+
 ZerocopySendResult ZeroCopyState::send(NativeHandle fd, std::span<const std::string_view> buffers) {
   assert(buffers.size() <= kMaxBuffers);
 
   iovec iov[kMaxBuffers];  // NOLINT(misc-include-cleaner) it's in sys/uio.h (included)
+  iovec* pEnd = iov;
+  std::size_t remaining = 0;
+  for (const std::string_view buffer : buffers) {
+    if (!buffer.empty()) {
+      *pEnd++ = {const_cast<char*>(buffer.data()), buffer.size()};
+      remaining += buffer.size();
+    }
+  }
+  assert(remaining != 0);
 
   msghdr msg{};
   msg.msg_iov = iov;
 
-  for (const std::string_view buffer : buffers) {
-    if (!buffer.empty()) {
-      iov[msg.msg_iovlen++] = {const_cast<char*>(buffer.data()), buffer.size()};
+  ZerocopySendResult result;
+  for (;;) {
+    // The next buffers, the last one being cut if needed.
+    const std::size_t sendSize = NextSendSize(fd, remaining);
+    iovec* pLast = msg.msg_iov;
+    std::size_t size = pLast->iov_len;
+    while (size < sendSize) {
+      size += (++pLast)->iov_len;
     }
-  }
-  assert(msg.msg_iovlen != 0);
+    const std::size_t cutSize = size - sendSize;
+    pLast->iov_len -= cutSize;
+    msg.msg_iovlen = static_cast<decltype(msg.msg_iovlen)>(pLast + 1 - msg.msg_iov);
 
-  const auto nbWritten = ::sendmsg(fd, &msg, MSG_ZEROCOPY | MSG_NOSIGNAL);
-  if (nbWritten > 0) {
+    const auto nbWritten = ::sendmsg(fd, &msg, MSG_ZEROCOPY | MSG_NOSIGNAL);
+    if (nbWritten < 0) {
+      result.status = StatusOfError(LastSystemError());
+      if (result.status == ZerocopySendStatus::Error && result.bytesSent != 0) {
+        result.status = ZerocopySendStatus::Interrupted;
+      }
+      return result;
+    }
+    // A send of a non-empty message never returns 0.
+    assert(nbWritten != 0);
+
     // The kernel numbered this send. A send that fails gives its sequence number back.
     ++seqHi;
-    return {static_cast<std::size_t>(nbWritten), ZerocopySendStatus::Sent};
+    const auto bytesSent = static_cast<std::size_t>(nbWritten);
+    result.bytesSent += bytesSent;
+    if (bytesSent != sendSize) {
+      result.status = ZerocopySendStatus::WouldBlock;
+      return result;
+    }
+    remaining -= sendSize;
+    if (remaining == 0) {
+      return result;
+    }
+    msg.msg_iov = pLast;
+    if (cutSize == 0) {
+      ++msg.msg_iov;
+    } else {
+      *pLast = {static_cast<char*>(pLast->iov_base) + pLast->iov_len, cutSize};
+    }
   }
-  // A send of a non-empty buffer never returns 0.
-  assert(nbWritten == -1);
-
-  const int err = LastSystemError();
-  if (err == error::kWouldBlock) {
-    return {0, ZerocopySendStatus::WouldBlock};
-  }
-  if (err == error::kInterrupted) {
-    return {0, ZerocopySendStatus::Interrupted};
-  }
-  if (err == error::kNoBufferSpace) {
-    return {0, ZerocopySendStatus::NoBufferSpace};
-  }
-  if (error::IsNotSupported(err)) {
-    return {0, ZerocopySendStatus::NotSupported};
-  }
-  return {0, ZerocopySendStatus::Error};
 }
 
 ZerocopyCompletions ZeroCopyState::pollCompletions(NativeHandle fd) noexcept {

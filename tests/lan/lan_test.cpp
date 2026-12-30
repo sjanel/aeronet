@@ -284,9 +284,9 @@ void FailOrSkip(const std::string& why, bool fail) {
 // Whether the server sent with MSG_ZEROCOPY between 'before' and 'after'. Otherwise, reports why, failing or skipping
 // the test, whose caller then returns. An exhausted locked memory (ENOBUFS) skips it unless
 // AERONET_LAN_REQUIRE_ZEROCOPY is set: the processes of the user share it, the tests that ctest runs in parallel for
-// instance. A fallback copies for a second, which may cover the next tests: without zerocopy sends, any ENOBUFS since
-// the start of the server counts. 'strict' also skips a test whose sends failed once with ENOBUFS, when the copies
-// would fail its expectations.
+// instance. A fallback copies for up to a second, which may cover the next tests: without zerocopy sends, any ENOBUFS
+// since the start of the server counts. 'strict' also skips a test whose sends failed once with ENOBUFS, when the
+// copies would fail its expectations.
 bool ZerocopyUsed(const Stats& before, const Stats& after, bool strict = false) {
   const uint64_t nbSends = Delta(before, after, "zerocopySends");
   const bool noBufferSpace = nbSends == 0 ? after["zerocopyNoBufferSpaceFallbacks"] != 0
@@ -854,6 +854,32 @@ TEST_P(LanHttp2Test, ResponsesAndUploadsKeepTheirBytes) {
             "");
   const std::string body = MakePayload(kSize + 3, 24);
   EXPECT_EQ(Exchange(client, http::Method::POST, Target().url("/lan/digest", tls), body), Digest(body));
+}
+
+// Bodies within the flow control windows: their frames are sent from their memory (h2c only).
+TEST_F(LanTest, Http2ZerocopyBodiesKeepTheirBytes) {
+  ASSERT_NO_FATAL_FAILURE(Configure("zerocopyMode=enabled&zerocopyMinBytes=65536"));
+  HttpClient client(ClientConfig(HttpVersionMode::Http2));
+  const Stats before = Stats::Fetch();
+  static constexpr std::size_t kSize = kMiB / 2;
+  for (uint64_t seed = 31; seed < 39; ++seed) {
+    ASSERT_EQ(PayloadError(Exchange(client, http::Method::GET,
+                                    Target().url(Format("/lan/bytes?size={}&seed={}", kSize, seed), false)),
+                           kSize, seed),
+              "");
+  }
+  const Stats after = WaitForZerocopyCompletions(before);
+  PrintZerocopyCounters("8 HTTP/2 responses of 512 KiB", before, after);
+  if (!ZerocopyUsed(before, after)) {
+    return;
+  }
+  const uint64_t nbSends = Delta(before, after, "zerocopySends");
+  const uint64_t nbCopied = Delta(before, after, "zerocopyCopiedSends");
+  EXPECT_GE(nbSends, 8U);
+  EXPECT_EQ(Delta(before, after, "zerocopyCompletedSends"), nbSends);
+  if (Target().remote() && nbCopied != 0) {
+    FailOrSkip(CopiedMessage(nbCopied, nbSends), Target().requireZerocopy());
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(Transport, LanHttp2Test, ::testing::Values(false, true),

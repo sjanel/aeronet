@@ -1,10 +1,12 @@
 #pragma once
 
+#include "aeronet/http-message-data.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/sv-buffer.hpp"
 
 #ifdef AERONET_ENABLE_HTTP2
 #include "aeronet/chunk-buffer-pool.hpp"
+#include "aeronet/raw-bytes.hpp"
 #endif
 
 namespace aeronet::internal {
@@ -19,6 +21,13 @@ struct SharedBuffers {
     sv.shrink_to_fit();
 #ifdef AERONET_ENABLE_HTTP2
     chunkBuffers.releaseUnused();
+#endif
+  }
+
+  // Keeps the buffer of an output that nothing reads anymore for the next reads of files, if it can hold them.
+  void recycle([[maybe_unused]] HttpMessageData&& output) noexcept {
+#ifdef AERONET_ENABLE_HTTP2
+    chunkBuffers.recycle(RawBytes(output.releaseBuffer()));
 #endif
   }
 

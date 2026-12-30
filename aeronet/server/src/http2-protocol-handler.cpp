@@ -188,7 +188,8 @@ void Http2ProtocolHandler::onHeadersDecoded(uint32_t streamId, DecodedHeaders& d
   }
   _lastRequestStreamId = streamId;
 
-  const bool outboundAtLimit = retainedOutboundBytes() >= _pCtx->config.maxOutboundBufferBytes;
+  const auto isOutboundAtLimit = [this] { return retainedOutboundBytes() >= _pCtx->config.maxOutboundBufferBytes; };
+  const bool outboundAtLimit = isOutboundAtLimit() && (!writePostponedOutput() || isOutboundAtLimit());
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   // A stream closed while its deferred work runs frees its slot in the connection, but its thread, its coroutine frame
   // and its request live until the work completes: without this, opening then resetting streams would not be bounded.
@@ -1038,13 +1039,39 @@ bool Http2ProtocolHandler::outputBlocksInput() const noexcept {
   return _connection.pendingOutputSize() >= _pCtx->config.maxOutboundBufferBytes;
 }
 
-void Http2ProtocolHandler::onOutputWritten(std::size_t bytesWritten) {
+OutputMemoryRecycler Http2ProtocolHandler::memoryRecycler() noexcept {
+  const auto recycle = [](void* pContext, HttpMessageData&& memory, [[maybe_unused]] bool zerocopySent) noexcept {
+    Http2ProtocolHandler& handler = *static_cast<Http2ProtocolHandler*>(pContext);
+#ifdef AERONET_LINUX
+    if (zerocopySent && handler._pConnectionState->hasZerocopySendsInFlight()) {
+      // Never fails: the send made room for it.
+      handler._pConnectionState->retainZerocopyBuffer(std::move(memory));
+      return;
+    }
+#endif
+    handler._pCtx->sharedBuffers.recycle(std::move(memory));
+  };
+  return {.recycle = recycle, .pContext = this};
+}
+
+bool Http2ProtocolHandler::writePostponedOutput() {
+  if (!_pConnectionState->postponesServedOutput()) {
+    return false;
+  }
+  // The pending sends resume later: they erase streams, that the caller may iterate (see onSweep()).
+  _writesWithinRequest = true;
+  _pCtx->io.flushOutbound(_pCtx->connections.iterator(_fd));
+  _writesWithinRequest = false;
+  return true;
+}
+
+void Http2ProtocolHandler::outputWritten(std::size_t bytesWritten, bool zerocopySent) {
   assert(bytesWritten != 0);
   _lastOutputWrite = cachedNow();
   if (_connection.outputHoldsData()) {
     _lastDataWrite = _lastOutputWrite;
   }
-  const std::size_t nbFileBytes = _connection.onOutputWritten(bytesWritten, &_pCtx->sharedBuffers.chunkBuffers);
+  const std::size_t nbFileBytes = _connection.onOutputWritten(bytesWritten, memoryRecycler(), zerocopySent);
   if (nbFileBytes != 0) {
     // A write ends with the payload of a file frame.
     FilePayload& filePayload = _queuedFileFrames.front().filePayload;
@@ -1058,7 +1085,7 @@ void Http2ProtocolHandler::onOutputWritten(std::size_t bytesWritten) {
   // A streaming handler writing the output while it runs uses its own stream, the credit of the connection and the
   // limits of its output, which the pending sends of the others would change: they resume at the end of processInput(),
   // in which it runs.
-  if (!_pendingSends.empty() && !_connection.hasPendingOutput() && !_streamingHandlerRuns) {
+  if (!_pendingSends.empty() && !_connection.hasPendingOutput() && !_writesWithinRequest) {
     flushPendingSends();
   }
 }
@@ -1073,7 +1100,7 @@ void Http2ProtocolHandler::discardPendingOutput() noexcept {
     it->second.deadline = {};
   }
   // Last: it may own the bodies of these responses.
-  _connection.discardPendingOutput();
+  _connection.discardPendingOutput(memoryRecycler());
 }
 
 bool Http2ProtocolHandler::onFileLoaded(uint32_t streamId, std::size_t offset) {
@@ -1248,9 +1275,9 @@ void Http2ProtocolHandler::handleStreamingRequest(StreamRequestPtr& request,
   // Negotiate compression has been done in onHeadersDecoded.
   HttpResponseWriter writer(transport, req, _pCtx->config, _pCtx->compressionState);
 
-  _streamingHandlerRuns = true;
+  _writesWithinRequest = true;
   const bool completed = RequestPipeline::CallStreamingHandler(req, routingResult, writer);
-  _streamingHandlerRuns = false;
+  _writesWithinRequest = false;
   if (transport.sendInterrupted()) [[unlikely]] {
     // Fails the connection (see ProtocolDispatch::processSpecialProtocolHandler()): it cannot be answered, nor reset.
     throw std::runtime_error("HTTP/2 frame of a streamed response interrupted by an exception");
@@ -1706,7 +1733,8 @@ Http2ProtocolHandler::SendResult Http2ProtocolHandler::sendResponse(Http2Stream&
                                                                     HttpResponse&& response,
                                                                     const CorsPolicy* pCorsPolicy) {
   const bool isHeadMethod = request.method() == http::Method::HEAD;
-  if (responseExceedsPendingLimits(stream, response, isHeadMethod)) {
+  if (responseExceedsPendingLimits(stream, response, isHeadMethod) &&
+      (!writePostponedOutput() || responseExceedsPendingLimits(stream, response, isHeadMethod))) {
     log::warn(
         "Rejecting HTTP/2 response on stream {} at pending-output limit: response={} retained={} "
         "connection-limit={} stream-limit={}",
