@@ -457,6 +457,12 @@ TEST(UpgradeHandshake, TlsFailures) {
     EXPECT_EQ(result.error(), HttpClientErrc::timeout);
   }
 }
+#else
+TEST(UpgradeHandshake, HttpsWithoutOpenSslThrows) {
+  HttpClient client;
+  EXPECT_THROW((void)client.get("https://127.0.0.1:1/"), std::logic_error);
+  EXPECT_THROW((void)client.upgrade(client.makeUpgradeRequest("https://127.0.0.1:1/", "tcp")), std::logic_error);
+}
 #endif
 
 #ifdef AERONET_LINUX

@@ -445,19 +445,9 @@ EventBmp HttpClient::waitExchangeEvents(NativeHandle fd, EventBmp interest, Stea
 
 std::expected<HttpClient::ActiveConnection, HttpClientErrc> HttpClient::connectNew(const HttpRequest& req,
                                                                                    AddressSpace minAddressSpace) {
-  // For https, build (and thereby validate) the shared TLS context up front -- before spending a connect on
-  // it. A misconfiguration (bad cipher list, unusable cert/key, ...) is a hard setup error: it throws an
-  // HttpClientException deterministically here, independently of whether the origin is even reachable.
-  // The context is built once (lazily, on the first https request) and reused; this is a no-op on every
-  // subsequent connect.
+  // Before spending a connect: a TLS misconfiguration throws whether the origin is reachable or not.
+  ensureTlsReady(req);
   const bool isTls = req.isTlsRequest();
-  if (isTls) {
-#ifdef AERONET_ENABLE_OPENSSL
-    tlsContext();
-#else
-    throw std::logic_error("https requested but aeronet was built without OpenSSL support");
-#endif
-  }
 
   // With a forward proxy configured, connect to the proxy instead of the origin (the origin is reached
   // through it -- via CONNECT for https, absolute-form requests for http). Otherwise connect straight to the
@@ -512,9 +502,8 @@ std::expected<HttpClient::ActiveConnection, HttpClientErrc> HttpClient::connectN
   }
 #ifdef AERONET_ENABLE_OPENSSL
   if (isTls) {
-    // The context is already built above; makeTransport only wraps the freshly connected fd.
-    // Copied again: the proxy tunnel uses the scratch buffer.
-    conn.transport = tlsContext().makeTransport(fd, hostInScratch(req).data(), _config.tlsVerifyPeer);
+    // The host is copied again: the proxy tunnel uses the scratch buffer.
+    conn.transport = _tls.makeTransport(fd, hostInScratch(req).data(), _config.tlsVerifyPeer);
   } else
 #endif
   {
@@ -724,16 +713,18 @@ HttpClientErrc HttpClient::ensureProtocolHandler(ActiveConnection& conn) const {
   return HttpClientErrc::noError;
 }
 
+void HttpClient::ensureTlsReady(const HttpRequest& req) {
+  if (!req.isTlsRequest()) {
+    return;
+  }
 #ifdef AERONET_ENABLE_OPENSSL
-internal::HttpClientTlsContext& HttpClient::tlsContext() {
   if (_tls.empty()) {
-    // Build (and validate) the SSL_CTX once, on the first https request. A bad TLS configuration throws
-    // HttpClientException here rather than at construction, so a plain-http client never pays for it.
     _tls = internal::HttpClientTlsContext(_config);
   }
-  return _tls;
-}
+#else
+  throw std::logic_error("https requested but aeronet was built without OpenSSL support");
 #endif
+}
 
 double HttpClient::nextJitterUnit() noexcept {
   // xorshift64* step; map the top 53 bits to a double in [0, 1). Quality is irrelevant here -- this only

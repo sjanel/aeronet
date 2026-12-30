@@ -59,14 +59,7 @@ void UpgradeHandshake::CheckRequest(const HttpRequest& request) {
 
 void UpgradeHandshake::start(HttpClient& client, std::string_view extraLines) {
   reset();
-  if (_request.isTlsRequest()) {
-#ifdef AERONET_ENABLE_OPENSSL
-    // Built (and validated) once, before spending a connect on it: an invalid configuration throws here.
-    client.tlsContext();
-#else
-    throw std::logic_error("https requested but aeronet was built without OpenSSL support");
-#endif
-  }
+  client.ensureTlsReady(_request);
   const HttpClientConfig& config = client.config();
   _parser.reset(false, false, true);  // a 101 ends the response, the bytes after its head belong to the new protocol
   // See CheckRequest(), and WebSocketClient::addConnection(), which refuses any body.
@@ -156,7 +149,7 @@ void UpgradeHandshake::startSession(HttpClient& client) {
   if (_request.isTlsRequest()) {
     const HttpClientConfig& config = client.config();
     // Offering http/1.1 only through ALPN: a server preferring h2 would select it otherwise.
-    _transport = client.tlsContext().makeTransport(_cnx.fd(), _request.hostCStr().c_str(), config.tlsVerifyPeer, true);
+    _transport = client._tls.makeTransport(_cnx.fd(), _request.hostCStr().c_str(), config.tlsVerifyPeer, true);
     _deadline = DeadlineAfter(SteadyClock::now(), config.connectTimeout);
     _phase = Phase::TlsHandshake;
     return;

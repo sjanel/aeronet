@@ -153,7 +153,6 @@ Goals: reduce duplicated code, split oversized multi-responsibility functions, a
 
 ### Low priority
 
-- **`client`**: centralize the OpenSSL `#ifdef` guard in `HttpClient::ensureTlsReady()`; extract `ConfigureAlpn()` and `ConfigureTrustStore()` in `http-client-tls-context.cpp`; outline the idle-drain loop in `Http2ClientEngine::prepareForReuse()`.
 - **`websocket` / `html`**: extract `#ifdef AERONET_ENABLE_ZLIB` from `WebSocketHandler::sendData()` into `trySendCompressed()`; extract `ParseOrThrow()` in `html-parent-node.cpp`.
 
 ## Tests and CI
