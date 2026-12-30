@@ -61,6 +61,9 @@ class ZlibDecoder {
     return &_ctx;
   }
 
+  // The context of the last makeContext().
+  ZlibDecoderContext* context() noexcept { return &_ctx; }
+
   void setVariant(ZlibVariant variant) { _variant = variant; }
 
  private:

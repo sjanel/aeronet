@@ -335,6 +335,8 @@ A connection failure, an HTTP/2 request refused by the server (see [Connections]
 
 When a codec is compiled in (zlib, zstd, or brotli), the client advertises the codings it can decode in `Accept-Encoding` and decodes compressed responses transparently, `x-gzip` as `gzip` and ignoring the empty elements of a `Content-Encoding` list, as the server does for requests. `withDefaultAcceptEncoding("identity")` disables the advertisement, and `withDecompression(false)` the decoding.
 
+Over HTTP/1.1, a body of a single coding is decoded while the rest of it is received, instead of once received whole, when it comes fast enough for the decoding to matter (about 270 Mb/s): the response is returned earlier, with the same content or error. Tests: `ResponseParserDecompress.DecodesAheadOfTheEndOfTheBody`, `ResponseParserDecompress.DecodingAheadGivesTheSameResult` and `ResponseParserDecompress.SlowBodyIsNotDecodedAhead` in [http1-response-parser_test.cpp](../../aeronet/client/test/http1-response-parser_test.cpp), `HttpClientRawServerTest.BodyIsDecodedWhileItsEndIsAwaited` in [http-client-core_test.cpp](../../aeronet/client/test/http-client-core_test.cpp).
+
 ### Decoded bodies
 
 A decoded body tells how it was received, for instance to account for the bytes that went over the network. Its `Content-Encoding` header is replaced by two headers, whose names are `http::OriginalEncodingHeaderName` and `http::OriginalEncodedLengthHeaderName` (`<aeronet/http-constants.hpp>`):

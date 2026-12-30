@@ -165,6 +165,13 @@ class ClientConnection::Http11ResponseReader {
     return _status;
   }
 
+  // Decode a piece of the body received so far, before waiting for its next bytes until `deadline`. Returns whether it
+  // took some time: they may be there.
+  bool decodeAhead(SteadyClock::time_point deadline) {
+    const auto now = SteadyClock::now();
+    return now < deadline && _parser.decodeAhead(_client.responseBuffer(), _resp, now);
+  }
+
   // The status returned by the last parse(), NeedMore before the first.
   [[nodiscard]] Status status() const noexcept { return _status; }
 
@@ -573,6 +580,9 @@ HttpClientResult ClientConnection::exchangeForHttp11(HttpClient& client, Transpo
         if (writer.writeFailed()) {
           // No complete response came before the failure of the write, nor will on a broken connection.
           return closedFailure(HttpClientErrc::writeError);
+        }
+        if (reader.decodeAhead(ioDeadline)) {
+          continue;  // read first: the end of the response may have come in time, whatever the time is now
         }
         if (!client.waitExchangeIo(fd, InterestFor(transportRes.want), ioDeadline)) {
           return std::unexpected(HttpClientErrc::timeout);

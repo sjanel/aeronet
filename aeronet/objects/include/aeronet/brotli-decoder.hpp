@@ -51,6 +51,9 @@ class BrotliDecoder {
     return &_ctx;
   }
 
+  // The context of the last makeContext().
+  BrotliDecoderContext* context() noexcept { return &_ctx; }
+
  private:
   BrotliDecoderContext _ctx;
 };

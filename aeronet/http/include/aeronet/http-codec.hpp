@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <span>
 #include <string_view>
 
@@ -38,6 +39,16 @@ namespace aeronet {
 // All decoders / encoders use custom allocators (BufferCache or BrotliScratch) to reuse memory across sessions.
 
 struct DecompressionState {
+  // The decoded size that a body coded with 'encoding' declares at its 'start', 0 if unknown: only zstd declares one.
+  static uint64_t DeclaredSize(Encoding encoding, std::string_view start) noexcept;
+
+  // Starts a body decoded piece by piece with decompressChunk(). 'encoding' is a coding compiled in, not none.
+  void startBody(Encoding encoding);
+
+  // Decodes the next piece of the body started with 'encoding' (see decompressChunk() of the decoder contexts).
+  bool decompressChunk(Encoding encoding, std::string_view chunk, bool finalChunk, std::size_t maxDecompressedBytes,
+                       uint32_t decoderChunkSize, RawChars& out);
+
 #ifdef AERONET_ENABLE_BROTLI
   BrotliDecoder brotliDecoder;
 #endif

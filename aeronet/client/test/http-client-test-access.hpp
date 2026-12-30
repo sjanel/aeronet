@@ -39,9 +39,12 @@ class HttpClientTest {
 
     return std::ranges::any_of(buffers, [address](const RawChars* buf) {
       const auto begin = reinterpret_cast<std::uintptr_t>(buf->data());
-      return address >= begin && address < begin + buf->size();
+      return address >= begin && address < begin + buf->capacity();
     });
   }
+
+  // Capacity of the buffer that receives the decoded bodies.
+  static std::size_t DecodeBufferCapacity(const HttpClient& client) { return client._codec.decompressOut.capacity(); }
 
   // Capacity of the buffer that receives the HTTP/1.1 responses.
   static std::size_t ResponseBufferCapacity(const HttpClient& client) { return client._responseBuffer.capacity(); }

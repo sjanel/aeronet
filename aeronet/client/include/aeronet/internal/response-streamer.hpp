@@ -98,7 +98,6 @@ class ResponseStreamer {
   HttpClientCodec* _pCodec{nullptr};
   std::string_view _bufferedBody;   // see setBufferedBody()
   RawChars32 _bufferedContentType;  // raw Content-Type value of the response received whole
-  void* _decoder{nullptr};          // context of the decoder of _coding
   std::size_t _compressedBytes{0};  // body bytes received so far, before decoding
   std::size_t _decodedBytes{0};
   HttpClientErrc _error{HttpClientErrc::noError};

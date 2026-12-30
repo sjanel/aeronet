@@ -1736,6 +1736,9 @@ TEST(HttpClientHttp2TransportTest, DataOnAResponseWithoutContentIsAMalformedResp
 // A buffered body that cannot be decoded fails the exchange but not the connection, its stream being complete. An empty
 // one has nothing to decode.
 TEST(HttpClientHttp2TransportTest, BufferedCodedBodyIsDecodedOrRejected) {
+  if (test::SupportedEncodings().empty()) {
+    GTEST_SKIP() << "no codec compiled in";
+  }
   struct Case {
     std::string_view coding;
     std::string body;
@@ -2502,11 +2505,12 @@ TEST(HttpClientHttp2E2ETest, TransparentResponseDecompression) {
   auto resp = client.get(Url("/big")).value();
   EXPECT_EQ(resp.status(), 200);
   EXPECT_EQ(resp.bodyInMemory(), MakeLargeBody());
-  EXPECT_TRUE(resp.hasBodyCaptured());
   EXPECT_TRUE(resp.headerValueOrEmpty(http::ContentEncoding).empty());
   if (test::SupportedEncodings().empty()) {
-    EXPECT_FALSE(resp.headerValue(http::OriginalEncodingHeaderName));  // sent as is
+    EXPECT_FALSE(resp.hasBodyCaptured());  // sent as is, received in the response itself
+    EXPECT_FALSE(resp.headerValue(http::OriginalEncodingHeaderName));
   } else {
+    EXPECT_TRUE(resp.hasBodyCaptured());  // the decoded body, transferred
     // The coding chosen by the server, and the size of the body it sent.
     EXPECT_FALSE(resp.headerValueOrEmpty(http::OriginalEncodingHeaderName).empty());
     EXPECT_FALSE(resp.headerValueOrEmpty(http::OriginalEncodedLengthHeaderName).empty());
@@ -2588,14 +2592,15 @@ TEST(HttpClientHttp2E2ETest, IdentityCodingInstallsTheReceivedBody) {
   auto resp = client.get(Url("/identity-coding")).value();
   EXPECT_EQ(resp.status(), 200);
   EXPECT_EQ(resp.bodyInMemory(), std::string(kCodedBodySize, 'i'));
-  EXPECT_TRUE(resp.hasBodyCaptured());  // the receive buffer allocation, transferred
 
   if (test::SupportedEncodings().empty()) {
+    EXPECT_FALSE(resp.hasBodyCaptured());  // decompression is disabled: received in the response itself
     EXPECT_EQ(resp.headerValueOrEmpty(http::ContentEncoding), http::identity);
     EXPECT_FALSE(resp.headerValue(http::OriginalEncodingHeaderName));
     return;
   }
 
+  EXPECT_TRUE(resp.hasBodyCaptured());  // the receive buffer allocation, transferred
   EXPECT_TRUE(resp.headerValueOrEmpty(http::ContentEncoding).empty());
   EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodingHeaderName), http::identity);
   EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodedLengthHeaderName), std::to_string(kCodedBodySize));

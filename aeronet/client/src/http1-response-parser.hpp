@@ -11,6 +11,7 @@
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/response-body-sink.hpp"
+#include "aeronet/timedef.hpp"
 #include "buffered-body.hpp"
 
 namespace aeronet {
@@ -55,6 +56,11 @@ class Http1ResponseParser {
 
   // Install (or clear) the decompression context used by subsequent parse() calls.
   void setDecodeContext(const DecodeContext& decodeContext) noexcept { _decode = decodeContext; }
+
+  // After NeedMore, before waiting for the next bytes: decode the coded body received so far (see BodyPredecoder).
+  // `buffer` and `resp` are the ones given to parse(), `now` the current time. Returns whether it took the time of a
+  // decoding.
+  bool decodeAhead(std::string_view buffer, const HttpResponse& resp, SteadyClock::time_point now);
 
   // Prepare for a new response. headRequest suppresses body parsing (HEAD has no body). streamHead is for a response
   // going to a sink: parse() then returns HeadComplete once the head of a final response announcing a body is parsed,
@@ -221,6 +227,7 @@ class Http1ResponseParser {
   std::size_t _bodyRemaining{0};   // bytes remaining for Length framing / current chunk
   std::size_t _discardedBytes{0};  // bytes of the parsed chunks of a buffered body erased from the receive buffer
   DecodeContext _decode{};
+  internal::BodyPredecoder _predecoder;
   http::StatusCode _statusCode{0};
   Framing _framing{Framing::None};
   State _state{State::StatusLine};
