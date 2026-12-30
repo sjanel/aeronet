@@ -5,7 +5,9 @@
 // same prebuilt response, so that the client is the bottleneck. The CPU time is the one of the client. The requests
 // have an inline body of state.range(0) bytes (0: a GET), or a captured one, and a small response. The responses are
 // the ones of a GET, with a body of state.range(0) bytes, in chunks of state.range(1) bytes for the chunked ones.
-// 'FreshClient' makes each request with a new client, whose buffers are empty.
+// 'FreshClient' makes each request with a new client, whose buffers are empty. 'Cookie' adds a cookie of the jar to
+// each request, 'NoReuse' the "close" option, on a new connection each time. 'Verb' calls get() or post(), which build
+// the request, and 'Headers' sends a request with 10 more headers.
 
 #include <benchmark/benchmark.h>
 #include <netinet/in.h>
@@ -23,17 +25,20 @@
 #include <utility>
 
 #include "aeronet/base-fd.hpp"
+#include "aeronet/http-client-config.hpp"
 #include "aeronet/http-client.hpp"
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request.hpp"
 #include "aeronet/http-response.hpp"
+#include "aeronet/lower-ascii-key.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/response-body-sink.hpp"
 
 namespace {
 
 using aeronet::HttpClient;
+using aeronet::HttpClientConfig;
 using aeronet::HttpRequest;
 
 constexpr std::string_view kHeadStart =
@@ -160,13 +165,34 @@ HttpRequest MakeBenchRequest(HttpClient& client, const std::string& url, std::si
   return client.makeRequest(aeronet::http::Method::POST, url, std::string_view(body));
 }
 
+// Sends 'req' until the end of the benchmark.
+void SendRequests(benchmark::State& state, HttpClient& client, const HttpRequest& req, bool reused) {
+  for ([[maybe_unused]] auto iter : state) {
+    auto result = reused ? client.request(req) : client.request(HttpRequest(req));
+    if (!result) {
+      state.SkipWithError("request failed");
+      break;
+    }
+    benchmark::DoNotOptimize(result->bodyInMemory().data());
+  }
+  state.SetItemsProcessed(state.iterations());
+}
+
 void RunRequests(benchmark::State& state, BodyKind bodyKind, bool reused) {
   const auto bodySize = static_cast<std::size_t>(state.range(0));
   CountingServer server(bodySize);
   HttpClient client;
-  const HttpRequest req = MakeBenchRequest(client, server.url(), bodySize, bodyKind);
+  SendRequests(state, client, MakeBenchRequest(client, server.url(), bodySize, bodyKind), reused);
+}
+
+void RunVerbs(benchmark::State& state) {
+  const auto bodySize = static_cast<std::size_t>(state.range(0));
+  CountingServer server(bodySize);
+  const std::string url = server.url();
+  const std::string body(bodySize, 'x');
+  HttpClient client;
   for ([[maybe_unused]] auto iter : state) {
-    auto result = reused ? client.request(req) : client.request(HttpRequest(req));
+    auto result = bodySize == 0 ? client.get(url) : client.post(url, body);
     if (!result) {
       state.SkipWithError("request failed");
       break;
@@ -271,9 +297,61 @@ void BM_ReusedRequest(benchmark::State& state) { RunRequests(state, BodyKind::In
 void BM_ReusedCapturedRequest(benchmark::State& state) { RunRequests(state, BodyKind::Captured, true); }
 void BM_MovedRequest(benchmark::State& state) { RunRequests(state, BodyKind::Inline, false); }
 
+void BM_CookieRequest(benchmark::State& state) {
+  const auto bodySize = static_cast<std::size_t>(state.range(0));
+  CountingServer server(bodySize, LengthResponse(2), false);
+  const std::string url = server.url();
+  HttpClient client(HttpClientConfig{}.withCookies(10));
+  if (!client.cookieJar().setCookie(url, "session=0123456789abcdef0123456789abcdef; Path=/")) {
+    state.SkipWithError("cookie refused");
+    return;
+  }
+  SendRequests(state, client, MakeBenchRequest(client, url, bodySize, BodyKind::Inline), true);
+}
+
+void BM_NoReuseRequest(benchmark::State& state) {
+  const auto bodySize = static_cast<std::size_t>(state.range(0));
+  CountingServer server(bodySize, LengthResponse(2), false);
+  HttpClientConfig config;
+  config.keepAlive = false;
+  HttpClient client(std::move(config));
+  SendRequests(state, client, MakeBenchRequest(client, server.url(), bodySize, BodyKind::Inline), true);
+}
+
+void BM_HeadersRequest(benchmark::State& state) {
+  const auto bodySize = static_cast<std::size_t>(state.range(0));
+  CountingServer server(bodySize);
+  HttpClient client;
+  HttpRequest req = MakeBenchRequest(client, server.url(), bodySize, BodyKind::Inline);
+  for (char ch = '0'; ch <= '9'; ++ch) {
+    const char name[]{'x', '-', 'h', 'e', 'a', 'd', 'e', 'r', '-', ch};
+    req.headerAddLine(aeronet::LowerAsciiKey{std::string_view(name, sizeof(name))}, "some header value of usual size");
+  }
+  SendRequests(state, client, req, true);
+}
+
 BENCHMARK(BM_ReusedRequest)->Arg(0)->Arg(1UL << 10U)->Arg(1UL << 16U)->Arg(1UL << 20U)->UseRealTime();
 BENCHMARK(BM_ReusedCapturedRequest)->Arg(1UL << 16U)->Arg(1UL << 20U)->UseRealTime();
 BENCHMARK(BM_MovedRequest)->Arg(0)->Arg(1UL << 20U)->UseRealTime();
+BENCHMARK(BM_CookieRequest)
+    ->Arg(0)
+    ->Arg(1UL << 10U)
+    ->Arg(1UL << 12U)
+    ->Arg(1UL << 14U)
+    ->Arg(1UL << 16U)
+    ->Arg(1UL << 20U)
+    ->UseRealTime();
+BENCHMARK(BM_NoReuseRequest)->Arg(0)->Arg(1UL << 16U)->Arg(1UL << 20U)->UseRealTime();
+BENCHMARK(RunVerbs)
+    ->Name("BM_Verb")
+    ->Arg(0)
+    ->Arg(1UL << 10U)
+    ->Arg(1UL << 12U)
+    ->Arg(1UL << 14U)
+    ->Arg(1UL << 16U)
+    ->Arg(1UL << 20U)
+    ->UseRealTime();
+BENCHMARK(BM_HeadersRequest)->Arg(0)->Arg(1UL << 10U)->UseRealTime();
 BENCHMARK(BM_Response)->Arg(1UL << 15U)->Arg(1UL << 17U)->Arg(1UL << 20U)->Arg(1UL << 23U)->UseRealTime();
 BENCHMARK(BM_ChunkedResponse)
     ->Args({64, 64})

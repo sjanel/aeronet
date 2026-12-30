@@ -136,6 +136,7 @@ class ScriptedHttp11Transport final : public TransportBackend<ScriptedHttp11Tran
 
   TransportResult write(std::string_view data) {
     _written.append(data);
+    _pLastSingleWrite = data.data();
     ++_singleWriteCalls;
     return {data.size(), TransportHint::None};
   }
@@ -165,12 +166,15 @@ class ScriptedHttp11Transport final : public TransportBackend<ScriptedHttp11Tran
 
   [[nodiscard]] std::string_view written() const noexcept { return _written; }
   [[nodiscard]] std::size_t singleWriteCalls() const noexcept { return _singleWriteCalls; }
+  // The bytes given to the last write of a single buffer, nullptr without any.
+  [[nodiscard]] const char* lastSingleWriteData() const noexcept { return _pLastSingleWrite; }
 
  private:
   WriteMode _writeMode;
   std::string _written;
   std::size_t _responseOffset{0};
   std::size_t _singleWriteCalls{0};
+  const char* _pLastSingleWrite{nullptr};
 };
 
 // Reflects a handful of request headers back so a test can observe exactly what the request builder put
@@ -666,24 +670,34 @@ TEST_F(HttpClientE2ETest, Http11ExpectContinueHeadWriteErrorLeavesRequestUnsent)
   EXPECT_FALSE(requestSent);
 }
 
-// With keep-alive disabled, 'Connection: close' is spliced as the last header line of the wire head: an inlined body
-// follows the blank line in the same buffer, a captured one is written after it, straight from the request.
+// With keep-alive disabled, 'Connection: close' is spliced as the last header line of the wire head, followed by the
+// body: copied with the head when it is inline and small, else written straight from the request.
 TEST_F(HttpClientE2ETest, Http11KeepAliveOffSplicesConnectionCloseBeforeBody) {
   static constexpr std::string_view kCloseThenBlankLine = "\r\nconnection: close\r\n\r\n";
   HttpClientConfig cfg;
   cfg.keepAlive = false;
   HttpClient client(cfg);
 
-  for (const bool captured : {false, true}) {
-    const std::string payload(captured ? 128U : 5U, 'p');
+  struct BodyCase {
+    std::size_t size;
+    bool captured;
+    bool copied;
+  };
+  for (const BodyCase& bodyCase :
+       {BodyCase{.size = 5, .captured = false, .copied = true},
+        BodyCase{.size = HttpClientTest::kMaxCopiedBodySize, .captured = false, .copied = true},
+        BodyCase{.size = HttpClientTest::kMaxCopiedBodySize + 1, .captured = false, .copied = false},
+        BodyCase{.size = 128, .captured = true, .copied = false}}) {
+    SCOPED_TRACE(bodyCase.size);
+    const std::string payload(bodyCase.size, 'p');
     auto req = client.makeRequest(http::Method::POST, Url("/echo"));
-    if (captured) {
+    if (bodyCase.captured) {
       req.body(std::string(payload), "text/plain");
     } else {
       req.body(std::string_view(payload), "text/plain");
     }
-    ASSERT_EQ(req.hasBodyCaptured(), captured);
-    ASSERT_EQ(req.hasBodyInlined(), !captured);
+    ASSERT_EQ(req.hasBodyCaptured(), bodyCase.captured);
+    ASSERT_EQ(req.hasBodyInlined(), !bodyCase.captured);
     ScriptedHttp11Transport transport(ScriptedHttp11Transport::WriteMode::SplitAfterHead);
     test::ClientConnection socket(ts.port());
     internal::ClientConnection connection(internal::ClientConnection::Type::Http11);
@@ -698,6 +712,7 @@ TEST_F(HttpClientE2ETest, Http11KeepAliveOffSplicesConnectionCloseBeforeBody) {
     EXPECT_TRUE(written.starts_with("POST /echo HTTP/1.1\r\n")) << written;
     EXPECT_TRUE(written.ends_with(std::string(kCloseThenBlankLine) + payload)) << written;
     EXPECT_EQ(test::countOccurrences(written, "connection:"), 1) << written;
+    EXPECT_EQ(transport.lastSingleWriteData(), bodyCase.copied ? nullptr : req.bodyInMemory().data());
     EXPECT_FALSE(req.hasHeader(http::Connection));
   }
 }
@@ -772,6 +787,29 @@ TEST_F(HttpClientE2ETest, PostEchoesBody) {
   EXPECT_EQ(resp.status(), 200);
   EXPECT_EQ(resp.bodyInMemory(), "payload-data");
   EXPECT_EQ(resp.headerValueOrEmpty(http::ContentType), "application/test");
+}
+
+// post() and put() send a large body from the buffer of the caller, also to the target of a redirect.
+TEST_F(HttpClientE2ETest, PostAndPutViewLargeBodies) {
+  HttpClient client;
+  static constexpr std::size_t kMaxCopied = HttpClientTest::kMaxCopiedBodySize;
+  const RawChars payload = test::MakeRandomPayload(256UL * 1024UL);
+  for (const std::size_t size :
+       {std::size_t{0}, kMaxCopied, kMaxCopied + 1U, static_cast<std::size_t>(payload.size())}) {
+    SCOPED_TRACE(size);
+    const std::string_view body = std::string_view(payload).substr(0, size);
+    const HttpRequest req = HttpClientTest::MakeViewingRequest(client, body);
+    EXPECT_EQ(req.bodyInMemory(), body);
+    EXPECT_EQ(req.bodyInMemory().data() == body.data(), size > kMaxCopied);
+
+    const auto posted = client.post(Url("/echo"), body, "application/test").value();
+    EXPECT_EQ(posted.status(), http::StatusCodeOK);
+    EXPECT_EQ(posted.bodyInMemory(), body);
+    EXPECT_EQ(client.put(Url("/put"), body).value().bodyInMemory(), body);
+    const auto redirected = client.post(Url("/method-redirect?status=307"), body).value();
+    EXPECT_EQ(redirected.headerValueOrEmpty("x-method"), "POST");
+    EXPECT_EQ(redirected.bodyInMemory(), body);
+  }
 }
 
 TEST_F(HttpClientE2ETest, HeadHasNoBody) {
@@ -4210,17 +4248,24 @@ TEST_F(HttpClientE2ETest, BodyLargerThanTheServerAcceptsIsRejectedWith413) {
 // RFC 9110 §10.1.1: the body of a request with 'Expect: 100-continue' is sent once the server answered 100 (Continue),
 // without waiting for expectContinueTimeout. The connection stays reusable.
 TEST_F(HttpClientE2ETest, ExpectContinueSendsTheBodyAfter100Continue) {
-  enum class Body : uint8_t { Inlined, Captured, WithTrailers };
+  enum class Body : uint8_t { Inlined, LargeInlined, Captured, WithTrailers };
   for (const bool keepAlive : {true, false}) {
     HttpClientConfig cfg;
     cfg.keepAlive = keepAlive;
     cfg.expectContinueTimeout = std::chrono::seconds{20};
     cfg.withDefaultAcceptEncoding("identity");  // the echoed body, a repeated byte, would exceed maxExpansionRatio
     HttpClient client(cfg);
-    for (const Body bodyKind : {Body::Inlined, Body::Captured, Body::WithTrailers}) {
-      const std::string body(bodyKind == Body::Captured ? 64UL * 1024UL : 5UL, 'e');
+    for (const Body bodyKind : {Body::Inlined, Body::LargeInlined, Body::Captured, Body::WithTrailers}) {
+      const bool isLarge = bodyKind == Body::LargeInlined || bodyKind == Body::Captured;
+      const std::string body(isLarge ? 64UL * 1024UL : 5UL, 'e');
       auto req = client.makeRequest(http::Method::POST, Url("/echo"));
-      req.headerAddLine(http::Expect, http::h100_continue).body(std::string_view(body), "text/plain");
+      req.headerAddLine(http::Expect, http::h100_continue);
+      if (bodyKind == Body::Captured) {
+        req.body(std::string(body), "text/plain");
+      } else {
+        req.body(std::string_view(body), "text/plain");
+      }
+      ASSERT_EQ(req.hasBodyCaptured(), bodyKind == Body::Captured);
       if (bodyKind == Body::WithTrailers) {
         req.trailerAddLine("x-checksum", "abc");
       }
