@@ -496,8 +496,7 @@ class Http2MaintenanceBench {
     const auto cnxIt = _ctx.connections.emplace(std::move(cnx));
     const NativeHandle fd = cnxIt->fd();
     ::aeronet::ConnectionState& state = _ctx.connections.connectionState(cnxIt);
-    state.initializeStateNewConnection(_ctx.config, sockaddr_storage{}, _ctx.compressionState,
-                                       _ctx.sharedBuffers.response);
+    state.initializeStateNewConnection(_ctx.config, sockaddr_storage{});
     state.lastActivity = _ctx.connections.now;
     _ctx.maintenance.refreshKeepAliveDeadline(cnxIt);
     _ctx.dispatch.installHttp2Handler(fd, state, false);

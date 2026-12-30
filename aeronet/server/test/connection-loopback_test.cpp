@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <memory>
 #include <span>
@@ -10,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "aeronet/chrono-lite.hpp"
 #include "aeronet/connection-state.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request-view.hpp"
@@ -19,11 +21,15 @@
 #include "aeronet/router.hpp"
 #include "test-server-context.hpp"
 
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+#include "aeronet/async-handler-state.hpp"
+#include "aeronet/request-task.hpp"
+#endif
+
 #ifdef AERONET_LINUX
 #include <cstdint>
 #include <thread>
 
-#include "aeronet/chrono-lite.hpp"
 #include "aeronet/file-load-progress.hpp"
 #include "aeronet/file-loader.hpp"
 #include "aeronet/file-payload.hpp"
@@ -123,6 +129,74 @@ TEST(ConnectionLoopbackTest, ServesARequestAndKeepsTheConnection) {
   EXPECT_TRUE(loop.takeOutput().empty());
   loop.feed("GET /echo HTTP/1.1\r\nHost: h\r\n\r\n");  // dropped
   EXPECT_TRUE(loop.takeOutput().empty());
+}
+
+// An idle connection holds no request: it is lent the last one released by the event loop for each of its requests.
+TEST(ConnectionLoopbackTest, RequestIsLentUntilItIsServed) {
+  std::vector<const HttpRequestView*> requests;
+  Router router;
+  router.setDefault([&requests](const HttpRequestView& req) {
+    requests.push_back(&req);
+    return HttpResponse(req.headerValueOrEmpty("x-id"));
+  });
+  ConnectionLoopback loop(HttpServerConfig(), std::move(router));
+  EXPECT_EQ(loop.state().pRequest, nullptr);
+  for (const std::string_view input : {
+           "GET / HTTP/1.1\r\nHost: h\r\nX-Id: 1\r\n\r\n",                                         // whole
+           "POST / HTTP/1.1\r\nHost: h\r\nX-Id: 2\r\nContent-Length: 5\r\n\r\nabcde",              // fixed length body
+           "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n",  // chunked body
+       }) {
+    // Kept from the first bytes of the request to its last one, whatever the read ending there.
+    for (std::size_t firstRead = 1; firstRead < input.size(); ++firstRead) {
+      loop.feed(input.substr(0, firstRead));
+      EXPECT_NE(loop.state().pRequest, nullptr) << firstRead;
+      EXPECT_TRUE(loop.takeOutput().empty());
+      loop.feed(input.substr(firstRead));
+      EXPECT_EQ(loop.state().pRequest, nullptr) << firstRead;
+      EXPECT_TRUE(loop.takeOutput().starts_with("HTTP/1.1 200 \r\n"));
+    }
+  }
+  ASSERT_FALSE(requests.empty());
+  EXPECT_TRUE(std::ranges::all_of(requests, [&requests](const auto* pReq) { return pReq == requests.front(); }));
+}
+
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+TEST(ConnectionLoopbackTest, RequestIsKeptByItsAsyncHandler) {
+  Router router;
+  router.setPath(http::Method::POST, "/async", [](HttpRequestView& req) -> RequestTask<HttpResponse> {
+    const std::string_view body = co_await req.bodyAwaitable();
+    co_return HttpResponse(body);
+  });
+  ConnectionLoopback loop(HttpServerConfig(), std::move(router));
+  loop.feed("POST /async HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nab");
+  EXPECT_NE(loop.state().pRequest, nullptr);
+  loop.feed("cde");
+  EXPECT_TRUE(loop.takeOutput().ends_with("\r\n\r\nabcde"));
+  EXPECT_EQ(loop.state().pRequest, nullptr);
+
+  // An abandoned handler still uses the request until its deferred work completes, even without input left (the request
+  // of a connection that failed is erased).
+  ConnectionState& state = loop.state();
+  loop.ctx.io.lendRequest(state);
+  AsyncHandlerState& async = state.ensureAsyncState(loop.ctx.connections.asyncHandlerStatePool());
+  async.active = true;
+  loop.ctx.io.releaseServedInBuffer(state);
+  EXPECT_NE(state.pRequest, nullptr);
+  async.active = false;
+  loop.ctx.io.releaseServedInBuffer(state);
+  EXPECT_EQ(state.pRequest, nullptr);
+}
+#endif
+
+// Nothing was received: no request was lent to the connection.
+TEST(ConnectionLoopbackTest, TimeoutOfTheFirstRequestIsAnsweredWithoutRequest) {
+  HttpServerConfig config;
+  config.withHeaderReadTimeout(std::chrono::milliseconds{100});
+  ConnectionLoopback loop(std::move(config), EchoRouter());
+  loop.ctx.connections.now += std::chrono::seconds{1};
+  loop.ctx.maintenance.sweepIdleConnections();
+  EXPECT_TRUE(loop.takeOutput().starts_with("HTTP/1.1 408 "));
+  EXPECT_TRUE(loop.closed());
 }
 
 TEST(ConnectionLoopbackTest, ReadsDoNotChangeTheResponses) {

@@ -120,7 +120,7 @@ bool Http1Pipeline::dispatchAsyncHandler(ConnectionIt cnxIt, const Router::Routi
                                          bool isChunked, bool found100Continue, std::size_t consumedBytes) {
   ServerContext& ctx = *_pCtx;
   ConnectionState& state = ctx.connections.connectionState(cnxIt);
-  HttpRequestView& request = state.request;
+  HttpRequestView& request = state.request();
   const CorsPolicy* pCorsPolicy = routingResult.corsPolicy();
   const std::span<const ResponseMiddleware> responseMiddleware = routingResult.postMiddlewareRange();
   auto [handler, pThreadPool] = ctx.asyncRoute(request, routingResult);
@@ -179,7 +179,7 @@ void Http1Pipeline::resumeAsyncHandler(ConnectionIt cnxIt) {
     state.pendingRequest.continueExpected = false;
     queue100Continue(cnxIt);
   } else if (RawChars& sharedBody = _pCtx->sharedBuffers.decompressedBody;
-             state.request._body.data() == sharedBody.data() && !sharedBody.empty()) {
+             state.request()._body.data() == sharedBody.data() && !sharedBody.empty()) {
     // Suspended with its decompressed body at the start of the shared buffer, followed by its updated Content-Length
     // (hence not empty, even for an empty body), that the next compressed request of any connection would overwrite.
     // Its connection takes the buffer over: the bytes do not move, so the views of the handler stay valid, even if its
@@ -215,7 +215,7 @@ bool Http1Pipeline::finishAsyncBody(ConnectionIt cnxIt, AsyncHandlerState& async
   // The request is modified below: never while deferred work may read it.
   assert(!async.task.isAwaitingCallback());
   ConnectionState& state = _pCtx->connections.connectionState(cnxIt);
-  HttpRequestView& request = state.request;
+  HttpRequestView& request = state.request();
   if (!async.isChunked) {
     // The request starts the input buffer, where its body is received.
     const std::size_t headSize = request.headSpanSize();
@@ -285,7 +285,7 @@ void Http1Pipeline::handleAsyncBodyProgress(ConnectionIt cnxIt) {
 void Http1Pipeline::onAsyncHandlerCompleted(ConnectionIt cnxIt) {
   ConnectionState& state = _pCtx->connections.connectionState(cnxIt);
   AsyncHandlerState& async = state.asyncHandlerState();
-  async.pendingResponse = async.task.takeResponse(state.request);
+  async.pendingResponse = async.task.takeResponse(state.request());
   if (async.bodyReceived) {
     tryFlushPendingAsyncResponse(cnxIt);
   } else if (state.pendingRequest.continueExpected) {
@@ -307,7 +307,7 @@ void Http1Pipeline::tryFlushPendingAsyncResponse(ConnectionIt cnxIt, bool close)
   async.task.await.needsBody = false;
 
   const CorsPolicy* pCorsPolicy =
-      async.task.applyResponseMiddleware(ctx.requestPipeline(), state.request, async.pendingResponse);
+      async.task.applyResponseMiddleware(ctx.requestPipeline(), state.request(), async.pendingResponse);
   finalizeAndSendResponse(cnxIt, std::move(async.pendingResponse), pCorsPolicy, close);
   state.inBuffer.erase_front(async.consumedBytes);
   async.clear();

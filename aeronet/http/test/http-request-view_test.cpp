@@ -183,13 +183,6 @@ class HttpRequestViewTest : public ::testing::Test {
 
   static const char* BufferOf(const HttpResponse& resp) { return resp.headersFlatView().data(); }
 
-  void rehash(uint32_t capacity) { req._headers.rehash(capacity); }
-
-  void shrinkAndMaybeClear() { req.shrinkAndMaybeClear(); }
-
-#ifdef AERONET_ENABLE_HTTP2
-  static constexpr std::size_t kMaxKeptBuckets = 64;
-
   // Gives a value that a new request does not have to each field of 'req', then resets it, and checks that it is a new
   // one again, whose maps have kept their buckets or not.
   void checkReset(uint32_t nbMapEntries, bool keepsBuckets) {
@@ -209,9 +202,14 @@ class HttpRequestViewTest : public ::testing::Test {
       }
     }
     static constexpr std::string_view kText = "text";
-    req._pPath = req._pAuthority = req._pScheme = req._pDecodedQueryParams = kText.data();
-    req._pathLength = req._authorityLength = req._schemeLength = req._decodedQueryParamsLength =
-        static_cast<uint32_t>(kText.size());
+    req._pPath = req._pAuthority = req._pDecodedQueryParams = kText.data();
+    req._pathLength = req._authorityLength = req._decodedQueryParamsLength = static_cast<uint32_t>(kText.size());
+#ifdef AERONET_ENABLE_HTTP2
+    req._pScheme = kText.data();
+    req._schemeLength = static_cast<uint32_t>(kText.size());
+    req._streamId = 1;
+    req._doNotSendContentLengthHeader = true;
+#endif
     req._pGlobalHeaders = &globalHeaders;
     req._pRecycledBuffer = &recycledBuffer;
     req._body = req._activeStreamingChunk = kText;
@@ -222,20 +220,19 @@ class HttpRequestViewTest : public ::testing::Test {
     req._reqStart = std::chrono::steady_clock::now();
     req._headSpanSize = 1;
     req._traceSpan = MakeFakeSpan();
-    req._streamId = 1;
     req._method = http::Method::POST;
     req._version = http::HTTP_1_0;
     req._bodyAccessMode = HttpRequestView::BodyAccessMode::Aggregated;
     req._responsePossibleEncoding = Encoding::gzip;
     req._framingFields = 1;
-    req._headPinned = req._addTrailerHeader = req._addVaryAcceptEncoding = req._doNotSendContentLengthHeader = true;
+    req._headPinned = req._addTrailerHeader = req._addVaryAcceptEncoding = true;
     req._connectionPersists = false;
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
     AsyncAwaitState asyncAwait;
     req._pAsyncAwait = &asyncAwait;
 #endif
 
-    req.reset(kMaxKeptBuckets);
+    req.reset();
 
     const HttpRequestView newRequest;
     for (const auto pMap : maps) {
@@ -244,7 +241,6 @@ class HttpRequestViewTest : public ::testing::Test {
     }
     EXPECT_EQ(req._pPath, newRequest._pPath);
     EXPECT_EQ(req._pAuthority, newRequest._pAuthority);
-    EXPECT_EQ(req._pScheme, newRequest._pScheme);
     EXPECT_EQ(req._pDecodedQueryParams, newRequest._pDecodedQueryParams);
     EXPECT_EQ(req._pGlobalHeaders, newRequest._pGlobalHeaders);
     EXPECT_EQ(req._pRecycledBuffer, newRequest._pRecycledBuffer);
@@ -260,8 +256,6 @@ class HttpRequestViewTest : public ::testing::Test {
     EXPECT_EQ(req._traceSpan, newRequest._traceSpan);
     EXPECT_EQ(req._pathLength, newRequest._pathLength);
     EXPECT_EQ(req._authorityLength, newRequest._authorityLength);
-    EXPECT_EQ(req._streamId, newRequest._streamId);
-    EXPECT_EQ(req._schemeLength, newRequest._schemeLength);
     EXPECT_EQ(req._decodedQueryParamsLength, newRequest._decodedQueryParamsLength);
     EXPECT_EQ(req._method, newRequest._method);
     EXPECT_EQ(req._version, newRequest._version);
@@ -272,12 +266,16 @@ class HttpRequestViewTest : public ::testing::Test {
     EXPECT_EQ(req._addTrailerHeader, newRequest._addTrailerHeader);
     EXPECT_EQ(req._addVaryAcceptEncoding, newRequest._addVaryAcceptEncoding);
     EXPECT_EQ(req._connectionPersists, newRequest._connectionPersists);
+#ifdef AERONET_ENABLE_HTTP2
+    EXPECT_EQ(req._pScheme, newRequest._pScheme);
+    EXPECT_EQ(req._streamId, newRequest._streamId);
+    EXPECT_EQ(req._schemeLength, newRequest._schemeLength);
     EXPECT_EQ(req._doNotSendContentLengthHeader, newRequest._doNotSendContentLengthHeader);
+#endif
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
     EXPECT_EQ(req._pAsyncAwait, newRequest._pAsyncAwait);
 #endif
   }
-#endif
 
   // Appends 'bytes' to the bytes received so far (modified by their parsing) in a new buffer, as when the connection
   // buffer grows. The previous buffer is kept until the next call, overwritten: views not moved to the new buffer read
@@ -1858,43 +1856,19 @@ TEST_F(HttpRequestViewTest, ContentEncodingValueIsLowerCased) {
   });
 }
 
-TEST_F(HttpRequestViewTest, ShrinkToFit) {
-  auto raw = BuildRaw("GET", "/p", "HTTP/1.1",
-                      "X-Test: Value\r\n"
-                      "Cookie:  cookie1 \r\n"
-                      "X-Spaces:    abc \t  \r\n"
-                      "Cookie:\r\n"
-                      "Cookie:cookie2\r\n"
-                      "Cookie:cookie3\r\n"
-                      "X-Spaces:    de \t  \r\n"
-                      "content-length: 0\r\n"
-                      "X-Spaces:fgh \t  \r\n"
-                      "Cookie: cookie4\r\n");
-
-  rehash(1000);
-
-  const auto originalLoadfactor = req.headers().load_factor();
-  ASSERT_LT(originalLoadfactor, 0.25F);
-
-  auto st = reqSet(std::move(raw));
-  ASSERT_EQ(st, http::StatusCodeOK);
-
-  shrinkAndMaybeClear();
-
-  EXPECT_TRUE(req.headers().empty());
-}
-
-#ifdef AERONET_ENABLE_HTTP2
-// The requests of the HTTP/2 streams are recycled.
+// The requests are recycled by the server.
 TEST_F(HttpRequestViewTest, ResetMakesANewRequest) {
   checkReset(3, /*keepsBuckets=*/true);
-  checkReset(30, /*keepsBuckets=*/true);
-  checkReset(3, /*keepsBuckets=*/true);
+  // Around the sizes where the maps grow: a client sending many fields must not make each request allocate them again.
+  for (const uint32_t nbFields : {30U, 36U, 37U, 50U, 144U, 3U}) {
+    SCOPED_TRACE(nbFields);
+    checkReset(nbFields, /*keepsBuckets=*/true);
+  }
   // Too large to be kept.
+  checkReset(145, /*keepsBuckets=*/false);
   checkReset(500, /*keepsBuckets=*/false);
   checkReset(3, /*keepsBuckets=*/true);
 }
-#endif
 
 TEST_F(HttpRequestViewTest, MergeConsecutiveHeadersWithSpaces) {
   auto st = reqSet(BuildRaw("GET", "/p", "HTTP/1.1",

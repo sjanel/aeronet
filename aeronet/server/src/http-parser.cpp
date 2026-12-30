@@ -88,7 +88,7 @@ AERONET_ALWAYS_INLINE Http1Pipeline::BodyDecodeStatus Http1Pipeline::decodeFixed
                                                                                            std::size_t& consumedBytes,
                                                                                            bool deferBody) {
   ConnectionState& state = _pCtx->connections.connectionState(cnxIt);
-  HttpRequestView& request = state.request;
+  HttpRequestView& request = state.request();
   // Fixed-length (non-chunked) requests never carry trailers (RFC 7230 section 4.1.2), and the trailers of a previous
   // chunked request on this (keep-alive) connection were forgotten when it ended.
   assert(state.pendingRequest.trailerLen == 0);
@@ -126,7 +126,7 @@ Http1Pipeline::BodyDecodeStatus Http1Pipeline::decodeChunkedBody(ConnectionIt cn
                                                                  std::size_t maxBodyBytes, std::size_t& consumedBytes,
                                                                  bool deferBody) {
   ConnectionState& state = _pCtx->connections.connectionState(cnxIt);
-  HttpRequestView& request = state.request;
+  HttpRequestView& request = state.request();
   ConnectionState::ChunkedBodyProgress& progress = state.pendingRequest.chunkedBody;
   RawChars& bodyAndTrailers = state.bodyAndTrailersBuffer;
 
@@ -238,7 +238,7 @@ Http1Pipeline::BodyDecodeStatus Http1Pipeline::decodeChunkedBody(ConnectionIt cn
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 bool Http1Pipeline::finishDeferredChunkedBody(ConnectionIt cnxIt) {
   ConnectionState& state = _pCtx->connections.connectionState(cnxIt);
-  const HttpRequestView& request = state.request;
+  const HttpRequestView& request = state.request();
   const std::size_t compressedSize = state.pendingRequest.chunkedBody.bodySize;
   StringViewBuffer& compressedChunks = _pCtx->sharedBuffers.sv;
   compressedChunks.clear();
@@ -256,7 +256,7 @@ Http1Pipeline::BodyDecodeStatus Http1Pipeline::finishChunkedBody(ConnectionIt cn
                                                                  std::span<const std::string_view> compressedChunks,
                                                                  std::size_t compressedSize) {
   ConnectionState& state = _pCtx->connections.connectionState(cnxIt);
-  HttpRequestView& request = state.request;
+  HttpRequestView& request = state.request();
   RawChars& bodyAndTrailers = state.bodyAndTrailersBuffer;
 
   if (!compressedChunks.empty()) {

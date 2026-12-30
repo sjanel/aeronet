@@ -155,7 +155,6 @@ namespace {
 // The state of a request served in several passes, none of its fields left to its default value.
 ConnectionState::PendingHttp1Request AllPendingHttp1Request() {
   return {
-      .chunkedBody = {.pos = 40, .bodySize = 5},
       .trailerLen = 12,
       .headParseState = ConnectionState::HeadParseState::WaitingForBody,
       .expectationAnswered = true,
@@ -163,6 +162,7 @@ ConnectionState::PendingHttp1Request AllPendingHttp1Request() {
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
       .continueExpected = true,
 #endif
+      .chunkedBody = {.pos = 40, .bodySize = 5},
   };
 }
 
@@ -531,77 +531,81 @@ TEST(AsyncHandlerStateTest, ReclaimShrinksTheHeadBufferOnceNoHandlerUsesIt) {
 
 TEST(ConnectionStateBridgeTest, InstallAggregatedBodyBridgeMakesBodyAvailable) {
   ConnectionState state;
+  state.pRequest = std::make_unique<ConnectionState::Http1Request>();
 
   // Populate the request's body (as if it were fully buffered)
   const std::string payload = "aggregated-body-content";
   // Before installing bridge, body access bridge should be null
-  EXPECT_FALSE(state.request.isBodyReady());
+  EXPECT_FALSE(state.request().isBodyReady());
 
-  // Install bridge which wires request to state.bodyStreamContext
+  // Install bridge which wires request to its body context
   state.installAggregatedBodyBridge();
 
-  // Provide the buffered body via the public ConnectionState context the bridge will reference
-  state.bodyStreamContext.body = payload;
-  state.bodyStreamContext.offset = 0;
+  // Provide the buffered body via the context the bridge will reference
+  state.pRequest->bodyContext.body = payload;
+  state.pRequest->bodyContext.offset = 0;
 
   // After installing and populating the context, isBodyReady() should return true
-  EXPECT_TRUE(state.request.isBodyReady());
+  EXPECT_TRUE(state.request().isBodyReady());
   // The aggregate accessor should return the full body
-  EXPECT_EQ(state.request.body(), payload);
+  EXPECT_EQ(state.request().body(), payload);
   // cannot call readBody() after body() on the same request (mutually exclusive modes)
-  EXPECT_THROW((void)state.request.readBody(10), std::logic_error);
+  EXPECT_THROW((void)state.request().readBody(10), std::logic_error);
 }
 
 TEST(ConnectionStateBridgeTest, InstallAggregatedBodyBridgeIdempotent) {
   ConnectionState state;
+  state.pRequest = std::make_unique<ConnectionState::Http1Request>();
 
   // Calling installAggregatedBodyBridge twice should be safe (idempotent) and
   // should not crash or change outward behavior.
   state.installAggregatedBodyBridge();
 
   const std::string payload1 = "first-body";
-  state.bodyStreamContext.body = payload1;
-  state.bodyStreamContext.offset = 0;
-  EXPECT_TRUE(state.request.isBodyReady());
-  EXPECT_EQ(state.request.body(), payload1);
+  state.pRequest->bodyContext.body = payload1;
+  state.pRequest->bodyContext.offset = 0;
+  EXPECT_TRUE(state.request().isBodyReady());
+  EXPECT_EQ(state.request().body(), payload1);
 
   // Modify buffer and call install again; behavior should remain stable.
   const std::string payload2 = "second-body";
-  state.bodyStreamContext.body = payload2;
+  state.pRequest->bodyContext.body = payload2;
   state.installAggregatedBodyBridge();
-  EXPECT_TRUE(state.request.isBodyReady());
-  EXPECT_EQ(state.request.body(), payload2);
+  EXPECT_TRUE(state.request().isBodyReady());
+  EXPECT_EQ(state.request().body(), payload2);
 }
 
 TEST(ConnectionStateBridgeTest, AggregatedBridgeReadOffsetPastEndHandled) {
   ConnectionState state;
+  state.pRequest = std::make_unique<ConnectionState::Http1Request>();
   state.installAggregatedBodyBridge();
 
   // Provide an empty body so offset (0) is already past/equal to size (0).
-  state.bodyStreamContext.body = std::string_view();
-  state.bodyStreamContext.offset = 0;
+  state.pRequest->bodyContext.body = std::string_view();
+  state.pRequest->bodyContext.offset = 0;
 
   // readBody should see offset >= body.size() and return empty without crashing.
-  auto chunk = state.request.readBody(4);
+  auto chunk = state.request().readBody(4);
   EXPECT_TRUE(chunk.empty());
 }
 
 TEST(ConnectionStateBridgeTest, AggregatedBridgeReadWithZeroMaxBytesReturnsEmpty) {
   ConnectionState state;
+  state.pRequest = std::make_unique<ConnectionState::Http1Request>();
 
-  // Install the aggregated bridge (this wires request to state.bodyStreamContext)
+  // Install the aggregated bridge (this wires request to its body context)
   state.installAggregatedBodyBridge();
 
-  // Provide the buffered body via the public ConnectionState context the bridge will reference
+  // Provide the buffered body via the context the bridge will reference
   const std::string payload = "aggregated-body-content";
-  state.bodyStreamContext.body = payload;
-  state.bodyStreamContext.offset = 0;
+  state.pRequest->bodyContext.body = payload;
+  state.pRequest->bodyContext.offset = 0;
 
   // Reading with maxBytes == 0 should return empty without advancing the offset
-  auto chunk = state.request.readBody(0);
+  auto chunk = state.request().readBody(0);
   EXPECT_TRUE(chunk.empty());
   // After the zero-length read, subsequent reads with non-zero should still return data
-  auto chunk2 = state.request.readBody(8);
+  auto chunk2 = state.request().readBody(8);
   EXPECT_FALSE(chunk2.empty());
 }
 
@@ -1107,10 +1111,8 @@ TEST(ConnectionStateZerocopyTest, PolicyFollowsModeAndPeerAddress) {
        }) {
     HttpServerConfig config;
     config.withZerocopyMode(testCase.mode);
-    CompressionState compressionState(config.compression);
-    RawChars recycledBuffer;
     ConnectionState state;
-    state.initializeStateNewConnection(config, testCase.peer, compressionState, recycledBuffer);
+    state.initializeStateNewConnection(config, testCase.peer);
     EXPECT_EQ(state.zerocopyEnabled, testCase.enabled) << static_cast<int>(testCase.mode);
     EXPECT_EQ(state.zerocopyStopOnCopy, testCase.stopOnCopy) << static_cast<int>(testCase.mode);
   }

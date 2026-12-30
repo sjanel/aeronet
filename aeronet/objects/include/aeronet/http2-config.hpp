@@ -191,13 +191,12 @@ struct Http2Config {
   /// Default: true.
   bool sendContentLengthHeader{true};
 
-  /// Server only: number of request objects a connection keeps from its finished streams for its next ones, which reuse
-  /// them along with the capacity of their header maps and buffers (up to 16 KiB each) instead of allocating them. A
-  /// request is released as soon as it is answered, so more are only needed by connections receiving the bodies of
-  /// that many requests (or running that many suspended async handlers) at the same time; each one kept costs some
-  /// memory to the connection while idle. 0 disables the recycling.
-  /// Default: 8.
-  uint8_t maxRecycledRequests{8};
+  /// Server only: number of request objects an event loop keeps from the finished streams of its connections for the
+  /// next ones, which reuse them along with the capacity of their header maps and buffers (up to 16 KiB each) instead
+  /// of allocating them. A request is released as soon as it is answered, so more are only needed by event loops
+  /// receiving the bodies of that many requests (or running that many suspended async handlers) at the same time. The
+  /// idle connections keep none. 0 disables the recycling. Default: 64.
+  uint8_t maxRecycledRequests{64};
 
   /// SETTINGS_HEADER_TABLE_SIZE (0x1): Maximum size of the HPACK dynamic table of the decoder, enforced on the size
   /// updates of the peer. Also caps the table of the encoder, whatever the peer advertises.

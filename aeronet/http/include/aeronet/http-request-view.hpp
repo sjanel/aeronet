@@ -53,8 +53,10 @@
 namespace aeronet {
 
 namespace internal {
+class ConnectionIo;
 class ConnectionStorage;
 class Http1Pipeline;
+struct Http2StreamRequest;
 struct ServerContext;
 }  // namespace internal
 
@@ -746,10 +748,12 @@ class HttpRequestView {
   friend struct test::HttpRequestViewTestAccess;
   friend struct ConnectionState;
   friend class internal::ConnectionStorage;
+  friend class internal::ConnectionIo;
   friend class internal::Http1Pipeline;
   friend struct internal::ServerContext;
 #ifdef AERONET_ENABLE_HTTP2
   friend class http2::Http2ProtocolHandler;
+  friend struct internal::Http2StreamRequest;
 #endif
   friend class HttpCodec;
   friend class RequestPipeline;
@@ -791,7 +795,9 @@ class HttpRequestView {
   // connection option, and sent the keep-alive one or speaks HTTP/1.1, persistent by default (RFC 9112 §9.3).
   [[nodiscard]] bool clientKeepsAliveForHttp1() const;
 
-  void init(const HttpServerConfig& config, CompressionState& compressionState, RawChars* pRecycledBuffer);
+  // Sets what a new request takes from its server and its connection.
+  void init(const HttpServerConfig& config, CompressionState& compressionState, RawChars* pRecycledBuffer,
+            const ConnectionInfo& connectionInfo);
 
   // Progress of the parsing of the head of an HTTP/1 request received in several reads, kept by its connection between
   // them (see ConnectionState::PendingHttp1Request). The parsing modifies the head in place (decoded request-target,
@@ -842,8 +848,6 @@ class HttpRequestView {
   // Lets readBody() / hasMoreBody() stream the fully received body through ctx (no-op if a bridge is already
   // installed). ctx must stay at the same address while the request is handled.
   void installAggregatedBodyBridge(AggregatedBodyContext& ctx) noexcept;
-
-  void shrinkAndMaybeClear();
 
   void end(http::StatusCode respStatusCode) noexcept;
 
@@ -906,11 +910,13 @@ class HttpRequestView {
     }
   }
 
-#ifdef AERONET_ENABLE_HTTP2
+  // Maps with more buckets, grown for a large request, are released by reset(). It is a size that they take (12, 48,
+  // 192, 384...), reached by 37 to 144 fields.
+  static constexpr std::size_t kMaxKeptMapBuckets = 192;
+
   // Makes it a new request again, in place: as default-constructed, but its maps keep their memory, up to
-  // 'maxKeptBuckets' buckets each.
-  void reset(std::size_t maxKeptBuckets) noexcept;
-#endif
+  // kMaxKeptMapBuckets buckets each.
+  void reset() noexcept;
 
   // Resets the state derived from the body and the routing of the request, set again for each attempt to serve it.
   // Inlined: it is part of the parsing of every request head.

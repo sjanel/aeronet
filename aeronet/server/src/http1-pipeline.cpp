@@ -209,7 +209,8 @@ bool Http1Pipeline::serveRequests(ConnectionIt cnxIt) {
     // The handler completed: serve the requests pipelined behind it.
   }
 #endif
-  HttpRequestView& request = state.request;
+  ctx.io.lendRequest(state);
+  HttpRequestView& request = state.request();
   // A small request can have a large response: once the responses written by this call reach the fairness budget, the
   // next pipelined requests are served after the other ready connections. The read budget alone would let a client
   // pipelining such requests keep the event loop on its connection until it sent a whole budget of requests.
@@ -385,7 +386,7 @@ bool Http1Pipeline::serveRequests(ConnectionIt cnxIt) {
 AERONET_ALWAYS_INLINE Http1Pipeline::LoopAction Http1Pipeline::readHead(ConnectionIt cnxIt, ConnectionState& state,
                                                                         std::span<char> input, bool& isChunked) {
   ServerContext& ctx = *_pCtx;
-  HttpRequestView& request = state.request;
+  HttpRequestView& request = state.request();
 
   // The head of a request whose body is received in several reads is parsed once, and the request counted once.
   HttpRequestView::HeadParseState& headParseState = state.pendingRequest.headParseState;
@@ -499,7 +500,7 @@ AERONET_ALWAYS_INLINE bool Http1Pipeline::applyRouteLimits(ConnectionIt cnxIt, C
   // other. Cleartext HTTP/2 is only available with prior knowledge (Http2Config::enableH2c).
 
   // Per-route request head size limit (already clamped against the global one, see Router::clampConfigs())
-  if (state.request.headSpanSize() > routingResult.pathConfig().maxHeaderBytes) {
+  if (state.request().headSpanSize() > routingResult.pathConfig().maxHeaderBytes) {
     emitSimpleError(cnxIt, http::StatusCodeRequestHeaderFieldsTooLarge, {});
     return false;
   }
@@ -509,7 +510,7 @@ AERONET_ALWAYS_INLINE bool Http1Pipeline::applyRouteLimits(ConnectionIt cnxIt, C
 AERONET_ALWAYS_INLINE bool Http1Pipeline::answerBeforeHandler(ConnectionIt cnxIt, ConnectionState& state,
                                                               const Router::RoutingResult& routingResult,
                                                               bool bodyReady) {
-  HttpRequestView& request = state.request;
+  HttpRequestView& request = state.request();
 
   const bool isStreaming = routingResult.streamingHandler() != nullptr;
   // Each response is constructed in place from its call: assigning an optional HttpResponse would move and destroy one
@@ -541,7 +542,7 @@ AERONET_ALWAYS_INLINE Http1Pipeline::LoopAction Http1Pipeline::callHandlers(Conn
   if (answerBeforeHandler(cnxIt, state, routingResult, bodyReady)) {
     return LoopAction::Continue;
   }
-  HttpRequestView& request = state.request;
+  HttpRequestView& request = state.request();
 #ifdef AERONET_ENABLE_WEBSOCKET
   // A WebSocket upgrade goes through the request middleware (see answerBeforeHandler()) and the origin checks, like a
   // request.
@@ -593,7 +594,7 @@ bool Http1Pipeline::handleIncompleteBody(ConnectionIt cnxIt, ConnectionState& st
 bool Http1Pipeline::answerBeforeBody(ConnectionIt cnxIt, ConnectionState& state,
                                      const Router::RoutingResult& routingResult) {
   // A CONNECT request is not routed: its tunnel is established once its body is received.
-  if (state.request.method() != http::Method::CONNECT) {
+  if (state.request().method() != http::Method::CONNECT) {
     // Its client may send its body anyway, not waiting for 100 Continue any longer (RFC 9110 §10.1.1): a response sent
     // before it closes the connection (see CloseIfBodyPending()).
     static constexpr bool kBodyReady = false;
@@ -613,7 +614,7 @@ void Http1Pipeline::queue100Continue(ConnectionIt cnxIt) {
 }
 
 bool Http1Pipeline::acceptChunkedTransferEncoding(ConnectionIt cnxIt, std::string_view transferEncoding) {
-  const HttpRequestView& request = _pCtx->connections.connectionState(cnxIt).request;
+  const HttpRequestView& request = _pCtx->connections.connectionState(cnxIt).request();
   if (request.version() == http::HTTP_1_0) {
     emitSimpleError(cnxIt, http::StatusCodeBadRequest, "Transfer-Encoding not allowed in HTTP/1.0");
     return false;
@@ -637,7 +638,7 @@ bool Http1Pipeline::acceptChunkedTransferEncoding(ConnectionIt cnxIt, std::strin
 
 void Http1Pipeline::sendResponse(ConnectionIt cnxIt, HttpResponse&& resp, const Router::RoutingResult& routingResult,
                                  bool streaming, bool close) {
-  _pCtx->requestPipeline().applyResponseMiddleware(_pCtx->connections.connectionState(cnxIt).request, resp,
+  _pCtx->requestPipeline().applyResponseMiddleware(_pCtx->connections.connectionState(cnxIt).request(), resp,
                                                    routingResult.postMiddlewareRange(), streaming);
   finalizeAndSendResponse(cnxIt, std::move(resp), routingResult.corsPolicy(), close);
 }
@@ -647,7 +648,7 @@ Http1Pipeline::LoopAction Http1Pipeline::serveStreamingRequest(ConnectionIt cnxI
   static constexpr bool kStreaming = true;
   ServerContext& ctx = *_pCtx;
   ConnectionState& state = ctx.connections.connectionState(cnxIt);
-  HttpRequestView& request = state.request;
+  HttpRequestView& request = state.request();
 
   // Its writes are written as the handler makes them, even when input follows the request (a request pipelined behind
   // it, or an empty line after its body): batched (see ConnectionIo::batchOutputOf()), they would wait for the end of
@@ -690,7 +691,7 @@ Http1Pipeline::LoopAction Http1Pipeline::serveStreamingRequest(ConnectionIt cnxI
 bool Http1Pipeline::maybeDecompressRequestBody(ConnectionIt cnxIt, bool usePerConnectionBodyStorage) {
   ServerContext& ctx = *_pCtx;
   ConnectionState& state = ctx.connections.connectionState(cnxIt);
-  HttpRequestView& request = state.request;
+  HttpRequestView& request = state.request();
 
   RawChars& decompressedBuffer =
       usePerConnectionBodyStorage ? state.bodyAndTrailersBuffer : ctx.sharedBuffers.decompressedBody;
@@ -714,7 +715,7 @@ bool Http1Pipeline::serverKeepsAlive(const HttpRequestView& request) const {
 
 void Http1Pipeline::endRequest(ConnectionState& state, http::StatusCode status, std::size_t bodySize) {
   if (_pCtx->callbacks.metrics || _pCtx->accessLog) {
-    _pCtx->emitRequestMetrics(state.request, status, bodySize);
+    _pCtx->emitRequestMetrics(state.request(), status, bodySize);
   }
   state.endHttp1Request(status);
 }
@@ -747,9 +748,10 @@ bool Http1Pipeline::rejectIncompleteHead(ConnectionIt cnxIt) {
 
 void Http1Pipeline::emitSimpleError(ConnectionIt cnxIt, http::StatusCode statusCode, std::string_view body) {
   ServerContext& ctx = *_pCtx;
-  // The response to a HEAD request has no content (RFC 9110 §9.3.2). The method of a request whose request line is not
-  // parsed yet is the one of the previous request, if any: the errors answering such a request have no body anyway.
-  const bool isHeadMethod = ctx.connections.connectionState(cnxIt).request.method() == http::Method::HEAD;
+  // The response to a HEAD request has no content (RFC 9110 §9.3.2). There is no request yet if none of its bytes were
+  // received before its timeout.
+  const auto& pRequest = ctx.connections.connectionState(cnxIt).pRequest;
+  const bool isHeadMethod = pRequest != nullptr && pRequest->view.method() == http::Method::HEAD;
   ctx.io.queueData(cnxIt, HttpMessageData(BuildSimpleError(statusCode, ctx.config.globalHeaders, body,
                                                            ctx.dateHeader.current(), isHeadMethod)));
 
@@ -780,7 +782,7 @@ void Http1Pipeline::emitSimpleError(ConnectionIt cnxIt, http::StatusCode statusC
   }
   if (state.pendingRequest.headParseState == HttpRequestView::HeadParseState::WaitingForBody) {
     // Timed out between two reads of its body: its head may have moved since it was parsed.
-    state.request.resumeHeadWaitingForBody(state.inBuffer);
+    state.request().resumeHeadWaitingForBody(state.inBuffer);
   }
   endRequest(state, statusCode, isHeadMethod ? 0 : body.size());
 }
@@ -788,7 +790,7 @@ void Http1Pipeline::emitSimpleError(ConnectionIt cnxIt, http::StatusCode statusC
 void Http1Pipeline::emitHttpsRedirect(ConnectionIt cnxIt) {
   ServerContext& ctx = *_pCtx;
   ConnectionState& state = ctx.connections.connectionState(cnxIt);
-  HttpRequestView& request = state.request;
+  HttpRequestView& request = state.request();
 
   // Build the absolute https:// target into a scratch buffer, re-encoding the (decoded) path and query so the
   // result is always a valid URL / header value. HttpResponse::location() copies it out, so the scratch buffer
@@ -823,7 +825,7 @@ void Http1Pipeline::emitHttpsRedirect(ConnectionIt cnxIt) {
 
 bool Http1Pipeline::handleExpectHeader(ConnectionIt cnxIt, std::string_view expectHeader, const CorsPolicy* pCorsPolicy,
                                        bool& found100Continue) {
-  const HttpRequestView& request = _pCtx->connections.connectionState(cnxIt).request;
+  const HttpRequestView& request = _pCtx->connections.connectionState(cnxIt).request();
   // Parse comma-separated tokens (trim OWS). Case-insensitive comparison for 100-continue.
   for (std::size_t pos = 0; pos < expectHeader.size();) {
     const auto commaPos = expectHeader.find(',', pos);
@@ -856,7 +858,7 @@ bool Http1Pipeline::handleCustomExpectationToken(ConnectionIt cnxIt, std::string
     emitSimpleError(cnxIt, http::StatusCodeExpectationFailed, {});
     return true;
   }
-  HttpRequestView& request = ctx.connections.connectionState(cnxIt).request;
+  HttpRequestView& request = ctx.connections.connectionState(cnxIt).request();
   try {
     ExpectationResult expectationResult = ctx.callbacks.expectation(request, token);
     switch (expectationResult.kind) {
@@ -897,7 +899,7 @@ bool Http1Pipeline::emitInterimResponse(ConnectionIt cnxIt, http::StatusCode sta
   }
   ServerContext& ctx = *_pCtx;
   // An HTTP/1.0 client cannot receive a 1xx response (RFC 9110 §15.2): the request goes on without it.
-  if (ctx.connections.connectionState(cnxIt).request.version() == http::HTTP_1_0) {
+  if (ctx.connections.connectionState(cnxIt).request().version() == http::HTTP_1_0) {
     return true;
   }
 
@@ -928,7 +930,7 @@ Http1Pipeline::LoopAction Http1Pipeline::processSpecialMethods(ConnectionIt& cnx
                                                                const CorsPolicy* pCorsPolicy, bool bodyReady) {
   ServerContext& ctx = *_pCtx;
   ConnectionState& state = ctx.connections.connectionState(cnxIt);
-  HttpRequestView& request = state.request;
+  HttpRequestView& request = state.request();
 
   // CONNECT requires protocol-specific handling (TCP tunnel setup)
   if (request.method() == http::Method::CONNECT) {
@@ -970,7 +972,7 @@ void Http1Pipeline::finalizeAndSendResponse(ConnectionIt cnxIt, HttpResponse&& r
                                             bool close) {
   ServerContext& ctx = *_pCtx;
   ConnectionState& state = ctx.connections.connectionState(cnxIt);
-  HttpRequestView& request = state.request;
+  HttpRequestView& request = state.request();
   if (pCorsPolicy != nullptr) {
     (void)pCorsPolicy->applyToResponse(request, resp);
   }

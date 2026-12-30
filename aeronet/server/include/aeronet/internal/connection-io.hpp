@@ -14,6 +14,7 @@
 #include "aeronet/event.hpp"
 #include "aeronet/http-message-data.hpp"
 #include "aeronet/internal/connection-storage.hpp"
+#include "aeronet/internal/recycled-objects.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/transport-result.hpp"
@@ -128,9 +129,13 @@ class ConnectionIo {
     }
   }
 
+  // Gives the connection a request to parse its HTTP/1 input, unless it has a pending one: the last one released, still
+  // in the CPU caches.
+  void lendRequest(ConnectionState& state);
+
   // Once the input of a connection is entirely served, its input buffer is not needed until its next read: the larger
   // of it and the input buffer of the event loop becomes the latter, the other is freed. An idle connection holds no
-  // input buffer, and its large body buffer is halved. A connection with pending input keeps its buffers.
+  // input buffer and no request, and its large body buffer is halved. A connection with pending input keeps them.
   void releaseServedInBuffer(ConnectionState& state) noexcept {
     // Pending input (a partial request or frame, a request held by an async handler or waiting for its CONNECT
     // target...) is kept where it is, along with the views pointing to it. Nothing points to an empty buffer.
@@ -152,6 +157,10 @@ class ConnectionIo {
     if (state.bodyAndTrailersBuffer.capacity() > ConnectionState::kMaxIdleBufferCapacity) {
       state.bodyAndTrailersBuffer.clear();
       state.bodyAndTrailersBuffer.shrink_to_fit();
+    }
+
+    if (state.pRequest != nullptr) {
+      releaseRequest(state);
     }
   }
 
@@ -300,6 +309,11 @@ class ConnectionIo {
   };
 #endif
 
+  static constexpr std::size_t kMaxRecycledRequests = 64;
+
+  // Takes the request of a connection back, unless its async handler still uses it.
+  void releaseRequest(ConnectionState& state) noexcept;
+
   ServerContext* _pCtx;
   // See batchOutputOf().
   ConnectionState* _pOutputBatch{nullptr};
@@ -310,6 +324,9 @@ class ConnectionIo {
   // Input buffer of the event loop, lent to the reads of the connections that have no pending input (see
   // lendInBuffer()).
   RawChars _lentInBuffer;
+  // The requests not lent to a connection (see lendRequest()), at most kMaxRecycledRequests: more are only allocated
+  // while that many connections have a pending request (its body being received, or its async handler running).
+  RecycledObjects<ConnectionState::Http1Request> _requests;
 #ifdef AERONET_LINUX
   ZerocopyRuntime _zerocopy;
 #endif

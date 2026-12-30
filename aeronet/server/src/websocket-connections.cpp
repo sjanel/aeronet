@@ -21,7 +21,7 @@ namespace aeronet::internal {
 Http1Pipeline::LoopAction Http1Pipeline::processWebSocketUpgrade(ConnectionIt cnxIt,
                                                                  const Router::RoutingResult& routingResult) {
   static constexpr bool kStreaming = false;
-  const HttpRequestView& request = _pCtx->connections.connectionState(cnxIt).request;
+  const HttpRequestView& request = _pCtx->connections.connectionState(cnxIt).request();
   if (RequestPipeline::IsOriginDenied(request, routingResult)) {
     sendResponse(cnxIt, RequestPipeline::MakeOriginDenial(request), routingResult, kStreaming);
     return LoopAction::Continue;

@@ -5,7 +5,7 @@ if(NOT AERONET_ENABLE_ASYNC_HANDLERS)
 endif()
 
 if(NOT AERONET_ENABLE_HTTP2)
-    list(REMOVE_ITEM AERONET_SERVER_SRC_LIST src/http2-protocol-handler.cpp)
+    list(REMOVE_ITEM AERONET_SERVER_SRC_LIST src/http2-protocol-handler.cpp src/http2-stream-request.cpp)
 endif()
 
 if(NOT AERONET_ENABLE_OPENSSL)
@@ -156,6 +156,8 @@ if(AERONET_ENABLE_HTTP2 AND AERONET_BUILD_TESTS)
     # The h2c prior knowledge of the connections served in memory (test/connection-loopback.hpp).
     AeronetAddUnitTest(protocol-dispatch_test test/protocol-dispatch_test.cpp LIBRARIES aeronet_protocol_loopback)
 endif()
+
+AeronetAddUnitTest(recycled-objects_test test/recycled-objects_test.cpp LIBRARIES aeronet_tech)
 
 AeronetAddUnitTest(
     http-parser_test

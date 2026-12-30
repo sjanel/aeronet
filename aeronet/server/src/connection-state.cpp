@@ -49,9 +49,8 @@
 
 namespace aeronet {
 
-void ConnectionState::initializeStateNewConnection(const HttpServerConfig& config, const sockaddr_storage& peerAddress,
-                                                   CompressionState& compressionState, RawChars& recycledBuffer) {
-  request.init(config, compressionState, &recycledBuffer);
+void ConnectionState::initializeStateNewConnection([[maybe_unused]] const HttpServerConfig& config,
+                                                   const sockaddr_storage& peerAddress) {
   const bool isIpAddress = peerAddress.ss_family == AF_INET || peerAddress.ss_family == AF_INET6;
   if (isIpAddress) {
     clientAddressLength =
@@ -215,8 +214,6 @@ ConnectionState::FileResult ConnectionState::transportFile(NativeHandle clientFd
   return res;
 }
 
-void ConnectionState::installAggregatedBodyBridge() { request.installAggregatedBodyBridge(bodyStreamContext); }
-
 #ifdef AERONET_ENABLE_OPENSSL
 bool ConnectionState::finalizeAndEmitTlsHandshakeIfNeeded(NativeHandle fd, const TlsHandshakeCallback& cb,
                                                           TlsMetricsInternal& metrics, const TLSConfig& cfg) {
@@ -280,7 +277,7 @@ void ConnectionState::reset() {
     buffer.shrink_to_fit();
   };
 
-  request.shrinkAndMaybeClear();
+  pRequest.reset();
 
   // Its first entry is not read by the kernel anymore either (see below).
   clearAndRelease(outQueue);
@@ -292,8 +289,6 @@ void ConnectionState::reset() {
   clearAndRelease(zerocopyBuffers);
 #endif
   zerocopyStallCheckAckedBytes = kNoZerocopyStallCheck;
-  // no need to clear request, it's built from scratch from initTrySetHead
-  bodyStreamContext = {};
   transport.reset();
   lastActivity = {};
   headerStartTp = {};
@@ -419,8 +414,7 @@ void ConnectionState::reclaimMemoryFromOversizedBuffers() {
   // The inBuffer also holds the CONNECT request whose tunnel is pending, answered (and logged) from its views once the
   // resolution of its target and the connection to it complete: it must not move either.
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
-  const bool shrinkAndClearBodyTrailersAndInBufferBuffers =
-      !asyncState || (!asyncState->active && !asyncState->task.coroutine.valid());
+  const bool shrinkAndClearBodyTrailersAndInBufferBuffers = !isRequestUsedByAsyncHandler();
 #else
   constexpr bool shrinkAndClearBodyTrailersAndInBufferBuffers = true;
 #endif

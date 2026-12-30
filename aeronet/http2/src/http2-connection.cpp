@@ -337,7 +337,8 @@ void Http2Connection::OutputBlock::release(OutputMemoryRecycler recycler) noexce
 // Constructor / Destructor
 // ============================
 
-Http2Connection::Http2Connection(const Http2Config& config, bool isServer, tracing::TelemetryContext* telemetryContext)
+Http2Connection::Http2Connection(const Http2Config& config, bool isServer, tracing::TelemetryContext* telemetryContext,
+                                 DecodedHeaders* pDecodedHeaders)
     : _localSettings(config),
       _connectionSendWindow(static_cast<int32_t>(kDefaultInitialWindowSize)),
       _connectionRecvWindow(static_cast<int32_t>(config.connectionWindowSize)),
@@ -350,7 +351,7 @@ Http2Connection::Http2Connection(const Http2Config& config, bool isServer, traci
       // headerTableSize is applied on the acknowledgement.
       _hpackDecoder(std::max(config.headerTableSize, kDefaultHeaderTableSize), config.maxHeaderListSize,
                     config.mergeUnknownRequestHeaders,
-                    isServer ? HpackDecoder::Messages::Requests : HpackDecoder::Messages::Responses),
+                    isServer ? HpackDecoder::Messages::Requests : HpackDecoder::Messages::Responses, pDecodedHeaders),
       _pTelemetryContext(telemetryContext != nullptr && telemetryContext->enabled() ? telemetryContext : nullptr),
       _isServer(isServer) {
   assert(config.connectionWindowSize >= kDefaultInitialWindowSize);  // checked by Http2Config::validate()

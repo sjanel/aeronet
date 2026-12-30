@@ -307,15 +307,13 @@ class WebSocketHandler final : public IProtocolHandler {
   /// Tells whether _unbufferedPayload is a part of the processed input (not of _compressBuffer).
   [[nodiscard]] bool unbufferedPayloadInInput() const noexcept;
 
-  WebSocketConfig _config;
-  WebSocketCallbacks _callbacks;
+  // The fields that each message reads or writes come first, up to the onMessage callback.
 #ifdef AERONET_ENABLE_ZLIB
   std::unique_ptr<DeflateContext> _deflateContext;  // Compression context (null if not negotiated)
 #endif
-  std::chrono::steady_clock::time_point _closeInitiatedAt;  // Time when our Close frame was queued
-  std::chrono::steady_clock::time_point _idlePingSentAt;    // Time of the last Ping sent by checkTimeouts()
-  RawBytes _outputBuffer;                                   // Pending output data
-  std::size_t _outputOffset{0};                             // Bytes of _outputBuffer already written
+  std::chrono::steady_clock::time_point _idlePingSentAt;  // Time of the last Ping sent by checkTimeouts()
+  RawBytes _outputBuffer;                                 // Pending output data
+  std::size_t _outputOffset{0};                           // Bytes of _outputBuffer already written
   // Input being processed by processInput() (empty outside of it).
   std::span<const std::byte> _input;
   // Payload of the last queued frame, sent from where it is, after _outputBuffer, which holds its header: in the
@@ -323,16 +321,19 @@ class WebSocketHandler final : public IProtocolHandler {
   // _compressBuffer (a large compressed message), copied before this buffer is written again. Copied to _outputBuffer
   // before anything else is queued.
   std::span<const std::byte> _unbufferedPayload;
-  MessageState _message;  // Current message being assembled
 #ifdef AERONET_ENABLE_ZLIB
   RawBytes _compressBuffer;  // Output of the compression / decompression (may hold _unbufferedPayload)
 #endif
-  // Masking keys of the frames sent on the client side, allocated with the first one (none on the server side).
-  std::unique_ptr<MaskingKeys> _maskingKeys;
+  MessageState _message;  // Current message being assembled
   CloseState _closeState{CloseState::Open};
   bool _messageCompressed{false};  // True if current message was received with RSV1 set
   bool _inputPaused{false};        // processInput() stops after the current frame (pauseInput())
   End _end{End::None};
+  WebSocketConfig _config;
+  WebSocketCallbacks _callbacks;
+  std::chrono::steady_clock::time_point _closeInitiatedAt;  // Time when our Close frame was queued
+  // Masking keys of the frames sent on the client side, allocated with the first one (none on the server side).
+  std::unique_ptr<MaskingKeys> _maskingKeys;
 };
 
 /// Create a WebSocket handler for server-side use.

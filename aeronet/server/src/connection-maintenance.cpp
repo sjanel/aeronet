@@ -434,7 +434,7 @@ void ConnectionMaintenance::trackRequestDeadline(ConnectionState& state,
   // timeout (PathEntryConfig::kMaxRequestTimeout, to which longer ones are capped) may not fit in 32 bits: capped to
   // about 49.7 days.
   const std::chrono::milliseconds deadline =
-      std::chrono::duration_cast<std::chrono::milliseconds>(state.request.reqStart() - state.headerStartTp) +
+      std::chrono::duration_cast<std::chrono::milliseconds>(state.request().reqStart() - state.headerStartTp) +
       std::min(requestTimeout, PathEntryConfig::kMaxRequestTimeout);
   state.requestDeadlineMs = static_cast<uint32_t>(
       std::clamp<std::chrono::milliseconds::rep>(deadline.count(), 0, ConnectionState::kInactiveRelativeMs - 1));

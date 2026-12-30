@@ -1203,6 +1203,30 @@ TEST(HpackDecoder, StaticTableFieldsAreNotCopied) {
   const_cast<char*>(pathValue.data())[0] = '/';  // writable
 }
 
+// The decoders of the connections of a server share their decoded headers, each one keeping its dynamic table.
+TEST(HpackDecoder, DecodersSharingTheirDecodedHeaders) {
+  DecodedHeaders decodedHeaders;
+  static constexpr uint32_t kNoLimit = std::numeric_limits<uint32_t>::max();
+  HpackDecoder decoders[]{
+      HpackDecoder(4096, kNoLimit, true, HpackDecoder::Messages::Requests, &decodedHeaders),
+      HpackDecoder(4096, kNoLimit, true, HpackDecoder::Messages::Requests, &decodedHeaders),
+  };
+  HpackEncoder encoders[]{HpackEncoder(4096, 4096), HpackEncoder(4096, 4096)};
+  for (int round = 0; round < 3; ++round) {
+    for (std::size_t idx = 0; idx < std::size(decoders); ++idx) {
+      // Indexed in the table of its connection by the first round, and referenced by the next ones.
+      const std::string value = "value-of-connection-" + std::to_string(idx);
+      RawBytes block;
+      encoders[idx].encode(block, "x-connection", value);
+      const auto result = decoders[idx].decode(block);
+      ASSERT_TRUE(result.isSuccess());
+      EXPECT_EQ(&result.decodedHeaders, &decodedHeaders);
+      ASSERT_EQ(decodedHeaders.headers.size(), 1U);
+      EXPECT_EQ(decodedHeaders.headers.find("x-connection")->second, value);
+    }
+  }
+}
+
 TEST(HpackDecoder, TakenOverHeadersOutliveTheNextDecodes) {
   HpackEncoder encoder(4096, 4096);
   auto decoder = CreateHpackDecoder();

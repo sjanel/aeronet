@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -33,8 +34,6 @@
 #endif
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
-#include <cassert>
-
 #include "aeronet/async-handler-state.hpp"
 #include "aeronet/object-pool.hpp"
 #endif
@@ -56,8 +55,7 @@ class TlsContext;
 // The state of a connection of the server. The part read by its requests (TLS information, client address) is its
 // ConnectionInfo base.
 struct ConnectionState : public ConnectionInfo {
-  void initializeStateNewConnection(const HttpServerConfig& config, const sockaddr_storage& peerAddress,
-                                    CompressionState& compressionState, RawChars& recycledBuffer);
+  void initializeStateNewConnection(const HttpServerConfig& config, const sockaddr_storage& peerAddress);
 
   [[nodiscard]] bool isDrainCloseRequested() const noexcept { return closeMode == CloseMode::DrainThenClose; }
   [[nodiscard]] bool isAnyCloseRequested() const noexcept { return closeMode != CloseMode::None; }
@@ -187,7 +185,7 @@ struct ConnectionState : public ConnectionInfo {
                            std::size_t maxBytes = std::numeric_limits<std::size_t>::max());
 
   // Helper to set up request body streaming bridges for aggregated body reading.
-  void installAggregatedBodyBridge();
+  void installAggregatedBodyBridge() const { request().installAggregatedBodyBridge(pRequest->bodyContext); }
 
 #ifdef AERONET_ENABLE_OPENSSL
   // Finalize TLS handshake (if this transport is TLS) and emit the handshake event.
@@ -251,7 +249,18 @@ struct ConnectionState : public ConnectionInfo {
   /// queued entries, the file being sent and the output of the protocol handler), then requests a drain close.
   void clearBuffers();
 
-  using AggregatedBodyStreamContext = HttpRequestView::AggregatedBodyContext;
+  // The HTTP/1 request being received or served.
+  struct Http1Request {
+    HttpRequestView view;
+    // Read position of its body (see installAggregatedBodyBridge()).
+    HttpRequestView::AggregatedBodyContext bodyContext;
+  };
+
+  // The current HTTP/1 request (see pRequest).
+  [[nodiscard]] HttpRequestView& request() const noexcept {
+    assert(pRequest != nullptr);
+    return pRequest->view;
+  }
 
   // Progress of the decoding of the chunked body of the HTTP/1 request at the head of inBuffer, kept between the reads
   // of that body: each one decodes the chunks received since the previous one only, instead of the whole body again.
@@ -275,7 +284,6 @@ struct ConnectionState : public ConnectionInfo {
   struct PendingHttp1Request {
     bool operator==(const PendingHttp1Request&) const noexcept = default;
 
-    ChunkedBodyProgress chunkedBody;
     // Length of its trailer headers, at the end of bodyAndTrailersBuffer (0 if none).
     uint32_t trailerLen{0};
     HeadParseState headParseState{HeadParseState::None};
@@ -289,6 +297,7 @@ struct ConnectionState : public ConnectionInfo {
     // body, so that a handler answering from the head alone does not make the client send it (RFC 9110 §10.1.1).
     bool continueExpected{false};
 #endif
+    ChunkedBodyProgress chunkedBody;
   };
 
   // Tells whether the decoding of the chunked body of the current request started: the chunks decoded so far are kept
@@ -298,7 +307,9 @@ struct ConnectionState : public ConnectionInfo {
   // Ends the HTTP/1 request at the head of inBuffer, answered with 'status': ends its span, then resets its pending
   // state.
   void endHttp1Request(http::StatusCode status) noexcept {
-    request.end(status);
+    if (pRequest != nullptr) {
+      pRequest->view.end(status);
+    }
     pendingRequest = {};
   }
 
@@ -317,6 +328,12 @@ struct ConnectionState : public ConnectionInfo {
     return *pAsyncHandlerState;
   }
 
+  // Tells whether the async handler of the HTTP/1 request runs, or was abandoned while its deferred work still does:
+  // they use the request, and the buffers holding it.
+  [[nodiscard]] bool isRequestUsedByAsyncHandler() const noexcept {
+    return asyncState && (asyncState->active || asyncState->task.coroutine.valid());
+  }
+
   // Tells whether deferred work (deferWork()) is still running for a coroutine of this connection: its frame and its
   // request must then be kept until the work completes, even if the connection is closed.
   [[nodiscard]] bool hasAsyncWorkInFlight() const noexcept {
@@ -327,6 +344,18 @@ struct ConnectionState : public ConnectionInfo {
   /// Allocate async state on first use from the bound pool and return it.
   AsyncHandlerState& ensureAsyncState(AsyncHandlerStatePool& asyncStatePool);
 #endif
+
+  /// Capacity above which a buffer whose content is not needed anymore is halved instead of kept as is for the next
+  /// requests: a large upload does not leave all its memory with an idle connection (see
+  /// internal::ConnectionIo::releaseServedInBuffer()), or with the cached state of a closed one (see reset()).
+  static constexpr std::size_t kMaxIdleBufferCapacity = 64UL * 1024UL;
+
+  /// Sentinel value for bodyLastActivityMs / requestDeadlineMs indicating no active timestamp.
+  static constexpr uint32_t kInactiveRelativeMs = static_cast<uint32_t>(-1);
+  static constexpr uint32_t kNoKeepAliveDeadlineIndex = static_cast<uint32_t>(-1);
+
+  /// Sentinel value for zerocopyStallCheckAckedBytes when no stall check was made.
+  static constexpr uint32_t kNoZerocopyStallCheck = static_cast<uint32_t>(-1);
 
   // Connection close lifecycle: a drain close may linger before the close (see isLingering()).
   enum class CloseMode : uint8_t { None, DrainThenClose, Linger };
@@ -419,26 +448,30 @@ struct ConnectionState : public ConnectionInfo {
   TlsHandshakeObserver tlsHandshakeObserver;
 #endif
 
-  // accumulated input raw data
-  RawChars inBuffer;
+  // The fields that each request reads or writes follow: at thousands of connections, each cache line is a miss. The
+  // ones of the other uses of a connection come last.
+
   // decoded body + optional trailer headers (RFC 7230 §4.1.2)
   RawChars bodyAndTrailersBuffer;
-  // Buffer used for tunneling raw bytes when peer is not writable, or for send file buffer (they are both mutually
-  // exclusive).
-  RawChars tunnelOrFileBuffer;
-  // per-connection request object reused across dispatches
-  HttpRequestView request;
-  AggregatedBodyStreamContext bodyStreamContext;
-  // HTTP/1 output not written yet, sent after the file being sent (if any). The next member fills its tail padding.
-  [[no_unique_address]] OutputQueue outQueue;
-  // Bytes acknowledged by the client (modulo 2^31) at the previous check that the zerocopy sends in flight progress
-  // (see internal::ConnectionMaintenance::watchZerocopySends()). kNoZerocopyStallCheck if none.
-  uint32_t zerocopyStallCheckAckedBytes{kNoZerocopyStallCheck};
-#ifdef AERONET_LINUX
-  // Written buffers still read by the kernel for zerocopy sends in flight.
-  ZerocopyBuffers zerocopyBuffers;
+  // accumulated input raw data
+  RawChars inBuffer;
+  // Lent by the event loop while the connection has HTTP/1 input to serve, nullptr otherwise (see
+  // internal::ConnectionIo::lendRequest()).
+  std::unique_ptr<Http1Request> pRequest;
+  // Protocol handler for upgraded connections (WebSocket, HTTP/2).
+  // nullptr when using default HTTP/1.1 processing (most connections).
+  // When set, the server routes data through this handler instead of HTTP parsing.
+  std::unique_ptr<IProtocolHandler> protocolHandler;
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  // Async handler state is pooled by ConnectionStorage to avoid per-connection inline bloat. Declared after the
+  // request, that its coroutine frame may use until destroyed.
+  PoolPtr<AsyncHandlerState> asyncState;
 #endif
   Transport transport;  // set after accept (plain or TLS)
+  // HTTP/1 output not written yet, sent after the file being sent (if any). The next member fills its tail padding.
+  [[no_unique_address]] OutputQueue outQueue;
+  // Intrusive index in the server keep-alive deadline heap. kNoKeepAliveDeadlineIndex means unscheduled.
+  uint32_t keepAliveDeadlineIndex{kNoKeepAliveDeadlineIndex};
   // Time of the last event of the connection (of the end of its handlers if they blocked), or of the last write of its
   // output (the client reading it), WebSocket frames excluded.
   std::chrono::steady_clock::time_point lastActivity;
@@ -448,39 +481,33 @@ struct ConnectionState : public ConnectionInfo {
   // Kept alive for the full request lifecycle as the reference point for bodyLastActivityMs / requestDeadlineMs.
   // Epoch means inactive (no request in progress).
   std::chrono::steady_clock::time_point headerStartTp;
-
-  PendingHttp1Request pendingRequest;
-
   // Tunnel support: when a connection is acting as a tunnel endpoint, peerFd holds the
   // file descriptor of the other side (upstream or client).
   NativeHandle peerFd{kInvalidHandle};
+  // Milliseconds since headerStartTp of per-route handler deadline. kInactiveRelativeMs means inactive.
+  uint32_t requestDeadlineMs{kInactiveRelativeMs};
+  PendingHttp1Request pendingRequest;
+
+  // Milliseconds since headerStartTp of last body read progress. kInactiveRelativeMs means inactive.
+  uint32_t bodyLastActivityMs{kInactiveRelativeMs};
+  // Bytes acknowledged by the client (modulo 2^31) at the previous check that the zerocopy sends in flight progress
+  // (see internal::ConnectionMaintenance::watchZerocopySends()). kNoZerocopyStallCheck if none.
+  uint32_t zerocopyStallCheckAckedBytes{kNoZerocopyStallCheck};
 #ifdef AERONET_ENABLE_HTTP2
   // HTTP/2 CONNECT tunnel: when non-zero, this upstream connection is paired with a specific
   // HTTP/2 stream on the peer (HTTP/2 client) connection. Zero for HTTP/1.1 tunnels.
   uint32_t peerStreamId{0};
 #endif
-
-  /// Capacity above which a buffer whose content is not needed anymore is halved instead of kept as is for the next
-  /// requests: a large upload does not leave all its memory with an idle connection (see
-  /// internal::ConnectionIo::releaseServedInBuffer()), or with the cached state of a closed one (see reset()).
-  static constexpr std::size_t kMaxIdleBufferCapacity = 64UL * 1024UL;
-
-  /// Sentinel value for bodyLastActivityMs / requestDeadlineMs indicating no active timestamp.
-  static constexpr uint32_t kInactiveRelativeMs = static_cast<uint32_t>(-1);
-  static constexpr uint32_t kNoKeepAliveDeadlineIndex = static_cast<uint32_t>(-1);
-
-  /// Sentinel value for zerocopyStallCheckAckedBytes when no stall check was made.
-  static constexpr uint32_t kNoZerocopyStallCheck = static_cast<uint32_t>(-1);
-
-  // Milliseconds since headerStartTp of last body read progress. kInactiveRelativeMs means inactive.
-  uint32_t bodyLastActivityMs{kInactiveRelativeMs};
-  // Milliseconds since headerStartTp of per-route handler deadline. kInactiveRelativeMs means inactive.
-  uint32_t requestDeadlineMs{kInactiveRelativeMs};
-  // Intrusive index in the server keep-alive deadline heap. kNoKeepAliveDeadlineIndex means unscheduled.
-  uint32_t keepAliveDeadlineIndex{kNoKeepAliveDeadlineIndex};
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   uint32_t generation{0};
 #endif
+#ifdef AERONET_LINUX
+  // Written buffers still read by the kernel for zerocopy sends in flight.
+  ZerocopyBuffers zerocopyBuffers;
+#endif
+  // Buffer used for tunneling raw bytes when peer is not writable, or for send file buffer (they are both mutually
+  // exclusive).
+  RawChars tunnelOrFileBuffer;
 
 #ifdef AERONET_ENABLE_OPENSSL
   // Keep the TLS context alive for as long as this connection's SSL/handshake may reference callback user pointers
@@ -494,16 +521,6 @@ struct ConnectionState : public ConnectionInfo {
   };
 
   FileSendState fileSend;
-
-  // Protocol handler for upgraded connections (WebSocket, HTTP/2).
-  // nullptr when using default HTTP/1.1 processing (most connections).
-  // When set, the server routes data through this handler instead of HTTP parsing.
-  std::unique_ptr<IProtocolHandler> protocolHandler;
-
-#ifdef AERONET_ENABLE_ASYNC_HANDLERS
-  // Async handler state is pooled by ConnectionStorage to avoid per-connection inline bloat.
-  PoolPtr<AsyncHandlerState> asyncState;
-#endif
 };
 
 }  // namespace aeronet
