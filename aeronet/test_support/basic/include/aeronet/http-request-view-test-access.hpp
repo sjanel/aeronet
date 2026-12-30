@@ -96,9 +96,8 @@ struct HttpRequestViewTestAccess {
     request.resumeHeadWaitingForBody(inBuffer);
   }
 
-  // What the server does with the request of a connection once it is answered (see HttpRequestView::
-  // shrinkAndMaybeClear()).
-  static void ShrinkAndMaybeClear(HttpRequestView& request) { request.shrinkAndMaybeClear(); }
+  // What the server does with a request once it is answered, before recycling it.
+  static void Reset(HttpRequestView& request) { request.reset(); }
 
   // The head parsed into 'request'.
   [[nodiscard]] static HeadSnapshot Snapshot(const HttpRequestView& request) {

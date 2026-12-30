@@ -91,7 +91,7 @@ namespace aeronet::http2 {
 Http2ProtocolHandler::Http2ProtocolHandler(::aeronet::internal::ServerContext& ctx,
                                            ::aeronet::ConnectionState& connectionState, NativeHandle fd,
                                            std::unique_ptr<ITunnelBridge> tunnelBridge)
-    : _connection(ctx.config.http2, true, &ctx.telemetry),
+    : _connection(ctx.config.http2, true, &ctx.telemetry, &ctx.http2DecodedHeaders),
       _pCtx(&ctx),
       _pConnectionState(&connectionState),
       _tunnelBridge(std::move(tunnelBridge)),
@@ -100,34 +100,6 @@ Http2ProtocolHandler::Http2ProtocolHandler(::aeronet::internal::ServerContext& c
 }
 
 Http2ProtocolHandler::~Http2ProtocolHandler() = default;
-
-namespace {
-
-// Largest buffer, and map, that a recycled request keeps: the ones that grew larger (for a large body or header block)
-// are released, so that the requests kept by an idle connection stay small.
-constexpr std::size_t kMaxRecycledBufferBytes = 16UL << 10U;  // 16 KiB
-constexpr std::size_t kMaxRecycledMapBuckets = 64;
-
-}  // namespace
-
-Http2ProtocolHandler::StreamRequest::~StreamRequest() = default;
-
-void Http2ProtocolHandler::StreamRequest::clear() noexcept {
-  request.reset(kMaxRecycledMapBuckets);
-  if (bodyBuffer.capacity() <= kMaxRecycledBufferBytes) {
-    bodyBuffer.clear();
-  } else {
-    bodyBuffer = {};
-  }
-  declaredBodyLength = kUnknownBodyLength;
-  if (storage.capacity() <= kMaxRecycledBufferBytes) {
-    storage.clear();
-  } else {
-    storage.reset();
-  }
-  bodyContext = {};
-  requestMiddlewareRan = false;
-}
 
 Http2ProtocolHandler::Http2ProtocolHandler(Http2ProtocolHandler&&) noexcept = default;
 Http2ProtocolHandler& Http2ProtocolHandler::operator=(Http2ProtocolHandler&&) noexcept = default;
@@ -210,12 +182,11 @@ void Http2ProtocolHandler::onHeadersDecoded(uint32_t streamId, DecodedHeaders& d
   }
 
   // Most requests are answered before this function returns: only the ones that wait for something join _streams.
-  StreamRequestPtr request = acquireRequest();
+  StreamRequestPtr request = _pCtx->http2Requests.acquire(_pCtx->config.http2.maxRecycledRequests);
   StreamRequest& streamReq = *request;
   HttpRequestView& req = streamReq.request;
 
-  req.init(_pCtx->config, _pCtx->compressionState, nullptr);
-  req._pConnectionInfo = _pConnectionState;
+  req.init(_pCtx->config, _pCtx->compressionState, nullptr, *_pConnectionState);
   req._addTrailerHeader = false;  // no trailer header in HTTP/2
   req._streamId = streamId;
   req._version = http::HTTP_2_0;
@@ -781,24 +752,11 @@ void Http2ProtocolHandler::retainSentBody(PendingStreamingSend& pending) noexcep
   _connection.retainUntilWritten(std::move(pending.storage), std::as_bytes(sentBody));
 }
 
-Http2ProtocolHandler::StreamRequestPtr Http2ProtocolHandler::acquireRequest() {
-  if (_recycledRequests.empty()) {
-    return std::make_unique<StreamRequest>();
-  }
-  return _recycledRequests.pop_back_val();
-}
-
 void Http2ProtocolHandler::recycleRequest(StreamRequestPtr& pRequest) {
-  if (!pRequest) {
-    return;
+  if (pRequest) {
+    pRequest->clear();
+    _pCtx->http2Requests.recycle(std::move(pRequest), _pCtx->config.http2.maxRecycledRequests);
   }
-  // The limit may have been lowered by a configuration update: the requests kept beyond it are reused first.
-  if (_recycledRequests.size() >= _pCtx->config.http2.maxRecycledRequests) {
-    pRequest.reset();
-    return;
-  }
-  pRequest->clear();
-  _recycledRequests.push_back(std::move(pRequest));
 }
 
 Http2Stream& Http2ProtocolHandler::streamOf(const HttpRequestView& request) {

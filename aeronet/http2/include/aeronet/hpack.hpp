@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string_view>
 
@@ -253,8 +254,10 @@ class HpackDecoder {
   /// A connection-specific field (RFC 9113 §8.2.2) fails the decoding of Messages::Requests with
   /// ConnectionSpecificField. In Messages::Responses, it sets DecodedHeaders::hasConnectionSpecificField: the client
   /// reports the response as malformed itself, the failure of a stream being its own to tell.
+  /// The decoded headers are written to pDecodedHeaders, that the decoders of a thread can share, or to the ones of
+  /// this decoder if null, allocated by the first decode().
   HpackDecoder(uint32_t maxDynamicTableSize, uint32_t maxHeaderListSize, bool mergeAllowedForUnknownRequestHeaders,
-               Messages messages = Messages::Requests) noexcept;
+               Messages messages = Messages::Requests, DecodedHeaders* pDecodedHeaders = nullptr) noexcept;
 
   /// Decode result for a single header block.
   struct DecodeResult {
@@ -296,7 +299,8 @@ class HpackDecoder {
   };
 
   /// Decode a complete header block.
-  /// The decoded headers are valid until the next decode() call, unless they were taken over (see DecodedHeaders).
+  /// The decoded headers are valid until the next decode() call (of any decoder sharing them), unless they were taken
+  /// over (see DecodedHeaders).
   ///
   /// @param data The compressed header block
   /// @return DecodeResult indicating success or failure with the decoded headers
@@ -409,7 +413,9 @@ class HpackDecoder {
 
   HpackDynamicTable _dynamicTable;
 
-  DecodedHeaders _decodedHeaders;
+  // The shared decoded headers, or _ownDecodedHeaders.
+  DecodedHeaders* _pDecodedHeaders;
+  std::unique_ptr<DecodedHeaders> _ownDecodedHeaders;
   vector<DeferredJoin> _deferredJoins;
   uint32_t _maxHeaderListSize;
   uint32_t _dynamicTableSizeLimit;

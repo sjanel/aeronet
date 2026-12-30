@@ -40,6 +40,12 @@
 #include "aeronet/tls-handshake-callback.hpp"
 #endif
 
+#ifdef AERONET_ENABLE_HTTP2
+#include "aeronet/hpack.hpp"
+#include "aeronet/internal/http2-stream-request.hpp"
+#include "aeronet/internal/recycled-objects.hpp"
+#endif
+
 #if defined(AERONET_ENABLE_WEBSOCKET) && defined(AERONET_ENABLE_ZLIB)
 #include "aeronet/websocket-shared-deflate-streams.hpp"
 #endif
@@ -185,6 +191,12 @@ struct ServerContext {
 #endif
   ConnectionStorage connections;
   SharedBuffers sharedBuffers;
+#ifdef AERONET_ENABLE_HTTP2
+  // Requests of the closed HTTP/2 streams, reused by the next ones of any connection.
+  RecycledObjects<Http2StreamRequest> http2Requests;
+  // The last header block decoded, whichever its HTTP/2 connection.
+  http2::DecodedHeaders http2DecodedHeaders;
+#endif
   // Structured access log writer - one per event-loop thread.
   AccessLogWriter accessLog;
   // CONNECT tunnels: created by the first CONNECT request of a run, and destroyed when the event loop stops (always

@@ -511,7 +511,7 @@ void SingleHttpServer::serveNewConnection(Connection&& cnx, const sockaddr_stora
 
   // The timeouts of the connection start now: a handler may have blocked since the start of the event loop iteration.
   state.lastActivity = std::chrono::steady_clock::now();
-  state.initializeStateNewConnection(config, peerAddress, _ctx.compressionState, _ctx.sharedBuffers.response);
+  state.initializeStateNewConnection(config, peerAddress);
 
 #ifdef AERONET_LINUX
   // Inherited from the listener (see syncListenerTcpNoDelay()): no setsockopt() per connection.

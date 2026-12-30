@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -1053,8 +1054,10 @@ void DecodedHeaders::clear() noexcept {
 }
 
 HpackDecoder::HpackDecoder(uint32_t maxDynamicTableSize, uint32_t maxHeaderListSize,
-                           bool mergeAllowedForUnknownRequestHeaders, Messages messages) noexcept
+                           bool mergeAllowedForUnknownRequestHeaders, Messages messages,
+                           DecodedHeaders* pDecodedHeaders) noexcept
     : _dynamicTable(maxDynamicTableSize),
+      _pDecodedHeaders(pDecodedHeaders),
       _maxHeaderListSize(maxHeaderListSize),
       _dynamicTableSizeLimit(maxDynamicTableSize),
       _mergeAllowedForUnknownRequestHeaders(mergeAllowedForUnknownRequestHeaders),
@@ -1070,12 +1073,16 @@ void HpackDecoder::setMaxDynamicTableSize(uint32_t maxSize) {
 }
 
 HpackDecoder::DecodeResult HpackDecoder::decode(std::span<const std::byte> data) {
-  _decodedHeaders.clear();
+  if (_pDecodedHeaders == nullptr) [[unlikely]] {
+    _ownDecodedHeaders = std::make_unique<DecodedHeaders>();
+    _pDecodedHeaders = _ownDecodedHeaders.get();
+  }
+  _pDecodedHeaders->clear();
   _deferredJoins.clear();
 
   std::size_t pos = 0;
 
-  DecodeResult res{_decodedHeaders, 0UL};
+  DecodeResult res{*_pDecodedHeaders, 0UL};
 
   auto recordFieldError = [&res](DecodeResult::Error err) {
     if (res.error == DecodeResult::Error::None) {
@@ -1086,7 +1093,7 @@ HpackDecoder::DecodeResult HpackDecoder::decode(std::span<const std::byte> data)
   bool seenRegularHeader = false;
 
   // A refused block leaves the storage no larger than it found it (see releaseGrownStorage()).
-  const DecodedHeaders::Storage::size_type storageCapacity = _decodedHeaders.storage.capacity();
+  const DecodedHeaders::Storage::size_type storageCapacity = _pDecodedHeaders->storage.capacity();
 
   // Add a field to the size of the header list. Returns whether the list is within its limit: the fields beyond it are
   // not stored, the block being refused, as storing them could take far more memory than the block itself, each of its
@@ -1233,7 +1240,7 @@ HpackDecoder::TableSizeUpdate HpackDecoder::applyTableSizeUpdate(std::span<const
 void HpackDecoder::reclaimSkippedStrings(std::string_view name, Source nameSource, const DecodedString& value) {
   // The dynamic table holds its own copy of the strings: those of the next fields take their place instead of piling
   // up. The name was decoded right before the value, unless the value needed a new block of the storage.
-  DecodedHeaders::Storage& storage = _decodedHeaders.storage;
+  DecodedHeaders::Storage& storage = _pDecodedHeaders->storage;
   if (nameSource == Source::Storage &&
       (value.source != Source::Storage || value.str.data() == name.data() + name.size())) {
     // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage)
@@ -1247,9 +1254,9 @@ void HpackDecoder::reclaimSkippedStrings(std::string_view name, Source nameSourc
 void HpackDecoder::releaseGrownStorage(DecodedHeaders::Storage::size_type initialCapacity) {
   // The longest Huffman string of a field beyond the limit (8/5 of its encoded size once decoded) may have made the
   // storage grow: its fields being refused, it is released rather than kept for the next blocks.
-  if (_decodedHeaders.storage.capacity() > initialCapacity) {
-    _decodedHeaders.clear();
-    _decodedHeaders.storage = DecodedHeaders::Storage(DecodedHeaders::kStorageInitialCapacity);
+  if (_pDecodedHeaders->storage.capacity() > initialCapacity) {
+    _pDecodedHeaders->clear();
+    _pDecodedHeaders->storage = DecodedHeaders::Storage(DecodedHeaders::kStorageInitialCapacity);
   }
 }
 
@@ -1283,7 +1290,7 @@ HpackDecoder::DecodedString HpackDecoder::decodeString(std::span<const std::byte
 std::string_view HpackDecoder::decodeHuffman(std::span<const std::byte> data) {
   // At most one symbol per kHuffmanMinBits bits, plus the one that a malformed string may end with (see DecodeHuffman).
   const auto maxLen = ((data.size() * 8U) / kHuffmanMinBits) + 1U;
-  DecodedHeaders::Storage& storage = _decodedHeaders.storage;
+  DecodedHeaders::Storage& storage = _pDecodedHeaders->storage;
   char* const buf = storage.allocateAndDefaultConstruct(maxLen);
   const char* const end = DecodeHuffman(data, buf);
   if (end == nullptr) {
@@ -1319,7 +1326,7 @@ std::string_view HpackDecoder::stableString(std::string_view str, Source source)
   if (source != Source::Transient) {
     return str;
   }
-  char* pStr = _decodedHeaders.storage.allocateAndDefaultConstruct(str.size());
+  char* pStr = _pDecodedHeaders->storage.allocateAndDefaultConstruct(str.size());
   Copy(str, pStr);
   return {pStr, str.size()};
 }
@@ -1389,7 +1396,7 @@ HpackDecoder::DecodeResult::Error HpackDecoder::storeField(std::string_view name
     if (_messages == Messages::Requests) {
       return DecodeResult::Error::ConnectionSpecificField;
     }
-    _decodedHeaders.hasConnectionSpecificField = true;
+    _pDecodedHeaders->hasConnectionSpecificField = true;
     isStoredAsReceived = false;
   }
 
@@ -1400,7 +1407,7 @@ HpackDecoder::DecodeResult::Error HpackDecoder::storeField(std::string_view name
     // value.
     valueSource = Source::Transient;
     isStoredAsReceived = false;
-    _decodedHeaders.hasContentEncoding = true;
+    _pDecodedHeaders->hasContentEncoding = true;
   }
   // The name is hashed where it is, before its copy to the storage: a load from bytes that were just copied waits for
   // them. The fields of a response are not looked up by name.
@@ -1449,7 +1456,7 @@ HpackDecoder::DecodeResult::Error HpackDecoder::storeTaggedField(const IndexedFi
     nameHash = staticName.hash;
     recordedField = staticName.recordedField;
   } else {
-    char* pName = _decodedHeaders.storage.allocateAndDefaultConstruct(name.size() + value.size());
+    char* pName = _pDecodedHeaders->storage.allocateAndDefaultConstruct(name.size() + value.size());
     char* pValue = Append(name, pName);
     Copy(value, pValue);
     storedName = {pName, name.size()};
@@ -1467,7 +1474,7 @@ HpackDecoder::DecodeResult::Error HpackDecoder::storePseudoHeader(PseudoHeader p
   if (seenRegularHeader) {
     return DecodeResult::Error::PseudoHeaderFieldAfterRegularField;
   }
-  if (_decodedHeaders.hasPseudoHeader(pseudoHeader)) {
+  if (_pDecodedHeaders->hasPseudoHeader(pseudoHeader)) {
     return DecodeResult::Error::DuplicatePseudoHeaderField;
   }
   if (checkValue && !IsValidHTTP2HeaderValue(value)) {
@@ -1478,9 +1485,9 @@ HpackDecoder::DecodeResult::Error HpackDecoder::storePseudoHeader(PseudoHeader p
     valueSource = Source::Transient;
   }
   const auto pseudoHeaderIdx = static_cast<std::size_t>(pseudoHeader);
-  _decodedHeaders.pseudoHeaders[pseudoHeaderIdx] = stableString(value, valueSource);
-  _decodedHeaders.pseudoHeadersMask |= DecodedHeaders::PseudoHeaderBit(pseudoHeader);
-  _decodedHeaders.namesAndValuesSize += kPseudoHeaderNames[pseudoHeaderIdx].size() + value.size();
+  _pDecodedHeaders->pseudoHeaders[pseudoHeaderIdx] = stableString(value, valueSource);
+  _pDecodedHeaders->pseudoHeadersMask |= DecodedHeaders::PseudoHeaderBit(pseudoHeader);
+  _pDecodedHeaders->namesAndValuesSize += kPseudoHeaderNames[pseudoHeaderIdx].size() + value.size();
   return DecodeResult::Error::None;
 }
 
@@ -1489,29 +1496,29 @@ HpackDecoder::DecodeResult::Error HpackDecoder::storeStableField(std::string_vie
   if (_messages == Messages::Responses) {
     return storeFieldLine(name, value, recordedField);
   }
-  const auto [it, inserted] = _decodedHeaders.headers.try_emplace_hashed(nameHash, name, value);
+  const auto [it, inserted] = _pDecodedHeaders->headers.try_emplace_hashed(nameHash, name, value);
   if (inserted) [[likely]] {
-    _decodedHeaders.recordedFields[recordedField] = value;
+    _pDecodedHeaders->recordedFields[recordedField] = value;
   } else {
     const DecodeResult::Error err = mergeRepeatedField(it, value);
     if (err != DecodeResult::Error::None) {
       return err;
     }
   }
-  _decodedHeaders.namesAndValuesSize += name.size() + value.size();
+  _pDecodedHeaders->namesAndValuesSize += name.size() + value.size();
   return DecodeResult::Error::None;
 }
 
 HpackDecoder::DecodeResult::Error HpackDecoder::storeFieldLine(std::string_view name, std::string_view value,
                                                                std::size_t recordedField) {
   if (recordedField == static_cast<std::size_t>(RecordedField::ContentLength) &&
-      _decodedHeaders.hasField(RecordedField::ContentLength)) {
+      _pDecodedHeaders->hasField(RecordedField::ContentLength)) {
     // RFC 9110 §8.6, as for the HTTP/1.1 response parser and nghttp2.
     return DecodeResult::Error::DuplicateHeaderForbiddenToMerge;
   }
-  _decodedHeaders.recordedFields[recordedField] = value;
-  _decodedHeaders.fieldLines.emplace_back(name, value);
-  _decodedHeaders.namesAndValuesSize += name.size() + value.size();
+  _pDecodedHeaders->recordedFields[recordedField] = value;
+  _pDecodedHeaders->fieldLines.emplace_back(name, value);
+  _pDecodedHeaders->namesAndValuesSize += name.size() + value.size();
   return DecodeResult::Error::None;
 }
 
@@ -1551,13 +1558,13 @@ void HpackDecoder::joinRepeatedFields() {
       return deferredJoin.name.data() != pName;
     });
 
-    std::string_view& value = _decodedHeaders.headers.find(first->name)->second;
+    std::string_view& value = _pDecodedHeaders->headers.find(first->name)->second;
     std::size_t joinedSize = value.size();
     for (auto it = first; it != last; ++it) {
       joinedSize += http::MergeSeparatorSize(it->separator) + it->value.size();
     }
 
-    char* pJoined = _decodedHeaders.storage.allocateAndDefaultConstruct(joinedSize);
+    char* pJoined = _pDecodedHeaders->storage.allocateAndDefaultConstruct(joinedSize);
     char* pData = Append(value, pJoined);
     for (auto it = first; it != last; ++it) {
       pData = Append(it->value, http::AppendMergeSeparator(it->separator, pData));
@@ -1569,7 +1576,7 @@ void HpackDecoder::joinRepeatedFields() {
 }
 
 void HpackDecoder::recordMergedField(std::string_view name, std::string_view value) noexcept {
-  _decodedHeaders.recordedFields[std::ranges::find(kRecordedFieldNames, name) - kRecordedFieldNames] = value;
+  _pDecodedHeaders->recordedFields[std::ranges::find(kRecordedFieldNames, name) - kRecordedFieldNames] = value;
 }
 
 // ============================

@@ -265,6 +265,24 @@ void ConnectionIo::waitForResetZerocopyBuffers() {
 }
 #endif
 
+void ConnectionIo::lendRequest(ConnectionState& state) {
+  if (state.pRequest == nullptr) {
+    ServerContext& ctx = *_pCtx;
+    state.pRequest = _requests.acquire(kMaxRecycledRequests);
+    state.request().init(ctx.config, ctx.compressionState, &ctx.sharedBuffers.response, state);
+  }
+}
+
+void ConnectionIo::releaseRequest(ConnectionState& state) noexcept {
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  if (state.isRequestUsedByAsyncHandler()) {
+    return;
+  }
+#endif
+  state.request().reset();
+  _requests.recycle(std::move(state.pRequest), kMaxRecycledRequests);
+}
+
 void ConnectionIo::recycle(RawChars buffer) noexcept {
   RawChars& recycled = _pCtx->sharedBuffers.response;
   if (recycled.capacity() < buffer.capacity() && buffer.capacity() <= ConnectionState::kMaxIdleBufferCapacity) {

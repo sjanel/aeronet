@@ -43,7 +43,7 @@ TEST(Http2Config, DefaultValues) {
   EXPECT_FALSE(config.enableH2cUpgrade);  // deprecated, ignored
   EXPECT_TRUE(config.enablePriority);
   EXPECT_EQ(config.maxPriorityTreeDepth, 256U);
-  EXPECT_EQ(config.maxRecycledRequests, 8U);
+  EXPECT_EQ(config.maxRecycledRequests, 64U);
   EXPECT_FALSE(config.indexRequestPath);
 }
 

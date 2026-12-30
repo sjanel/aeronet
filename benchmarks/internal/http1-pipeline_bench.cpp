@@ -15,6 +15,8 @@
 // buffers of the sent responses are reused.
 //
 // Streamed responses of several chunks of a given size, with and without a declared length.
+//
+// A request on each of many connections in turn: what the server touches of each one is no longer in the CPU caches.
 #include <benchmark/benchmark.h>
 
 #include <atomic>
@@ -28,6 +30,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request-view.hpp"
@@ -181,6 +184,32 @@ class PipelineFixture : public benchmark::Fixture {
     state.SetBytesProcessed(state.iterations() * static_cast<int64_t>(batch.size()));
   }
 
+  // Argument 0: the number of requests sent at once, each on its own connection. Argument 2: the number of connections.
+  void runOnEachConnection(benchmark::State& state) {
+    const auto batchSize = static_cast<std::size_t>(state.range(0));
+    std::vector<test::ClientConnection> clients;
+    for (int64_t idx = 0; idx < state.range(2); ++idx) {
+      clients.emplace_back(server->port());
+      test::setRecvTimeout(clients.back().fd(), 5s);
+    }
+    char response[1024];
+    std::size_t first = 0;
+    for ([[maybe_unused]] auto iter : state) {
+      for (std::size_t pos = first; pos != first + batchSize; ++pos) {
+        test::sendAll(clients[pos].fd(), kGet);
+      }
+      for (std::size_t pos = first; pos != first + batchSize; ++pos) {
+        // A small response, received whole.
+        if (::recv(clients[pos].fd(), response, sizeof(response), 0) <= 0) {
+          state.SkipWithError("response not received");
+          return;
+        }
+      }
+      first = (first + batchSize) % clients.size();
+    }
+    state.SetItemsProcessed(state.iterations() * static_cast<int64_t>(batchSize));
+  }
+
   // Argument 0: the size of the body in KiB, sent in chunks of kUploadChunkSize bytes.
   void runChunkedUpload(benchmark::State& state) {
     static constexpr std::size_t kUploadChunkSize = std::size_t{16} << 10U;
@@ -232,6 +261,12 @@ BENCHMARK_DEFINE_F(PipelineFixture, PipelinedGet)(benchmark::State& state) { run
 BENCHMARK_REGISTER_F(PipelineFixture, PipelinedGet)
     ->ArgsProduct({{1, 8, 64, 512, 4096}, {0, 1}})
     ->ArgNames({"batch", "nodelay"})
+    ->UseRealTime();
+
+BENCHMARK_DEFINE_F(PipelineFixture, GetOnEachConnection)(benchmark::State& state) { runOnEachConnection(state); }
+BENCHMARK_REGISTER_F(PipelineFixture, GetOnEachConnection)
+    ->ArgsProduct({{64}, {1}, {64, 1024, 8192}})
+    ->ArgNames({"batch", "nodelay", "connections"})
     ->UseRealTime();
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS

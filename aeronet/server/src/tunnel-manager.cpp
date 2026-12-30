@@ -70,7 +70,7 @@ TunnelManager::LoopAction TunnelManager::startHttp1Tunnel(ConnectionIt& cnxIt, s
 
   // authority-form requires a numeric port (RFC 9110 §9.3.6 / RFC 3986 port = *DIGIT). Reject anything
   // else (empty, non-numeric, or > 65535) up front with 400 instead of handing it to the resolver.
-  const ConnectTarget target(state.request.path());
+  const ConnectTarget target(state.request().path());
   if (target.invalid()) {
     _ctx.http1.emitSimpleError(cnxIt, http::StatusCodeBadRequest, "Malformed CONNECT target");
     return LoopAction::Break;

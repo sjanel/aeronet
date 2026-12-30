@@ -109,7 +109,6 @@ None of these gains is proven: measure before changing code.
 - **Header lookup and mutation**: `HttpMessage` rescans its flat buffer. Profile 4 to 32 headers before considering an index (no allocation, no growth of the common case).
 - **`Content-Length` getting shorter** moves the body (`bodyInlineSet()`, `bodyInlineAppend()`, direct compression). Measure how often, then consider leading zeroes or trailing spaces.
 - **JWT / JWKS**: linear `Jwks::find()` and branchy base64url decoding. Benchmark by algorithm, token size and key count, including failure paths.
-- **Hot object layout**: `sizeof` and cache-line profile of `ConnectionState`, `Http2Stream`, `WebSocketHandler`, `HttpMessage`, `HttpRequestView` and client connection state at 10k objects.
 - **zlib streaming** (not zlib-ng): each streamed response recreates the deflate state (4 allocations of 64 to 128 KiB).
 - **Missing benchmark**: fragmented and compressed WebSocket messages, end to end.
 - **Tracing**: measure the HTTP/2 and middleware spans in [tracing-span_bench.cpp](../benchmarks/internal/tracing-span_bench.cpp). Baseline of the HTTP/1.1 request span: about 90 ns and no allocation on the event loop, against 1.65 µs and 35 allocations through the opentelemetry-cpp SDK.

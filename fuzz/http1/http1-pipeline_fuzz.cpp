@@ -174,8 +174,11 @@ ServedConnection Serve(std::string_view input, const std::vector<uint16_t>& read
   loop.ctx.callbacks.parserErr = [&served, &loop](http::StatusCode status) {
     // The metrics record the errors of a request whose head is parsed.
     if (loop.state().parsingHeaders) {
-      // As the server, which answers a request whose request line is not parsed with the method of the previous one.
-      served.events.push_back({.status = status, .headRequest = loop.state().request.method() == http::Method::HEAD});
+      // As the server, which answers a request whose request line is not parsed with the method of the one pipelined
+      // before it, if any.
+      const auto& pRequest = loop.state().pRequest;
+      const bool isHead = pRequest != nullptr && pRequest->view.method() == http::Method::HEAD;
+      served.events.push_back({.status = status, .headRequest = isHead});
     }
   };
   auto readSizeIt = readSizes.begin();

@@ -1266,7 +1266,8 @@ TEST(HttpCodecDecompression, MaybeDecompressRequestBody_StreamingThresholdWithou
   cfg.streamingDecompressionThresholdBytes = 1;  // non-zero threshold
 
   ConnectionState cs;
-  HttpRequestView& req = cs.request;
+  cs.pRequest = std::make_unique<ConnectionState::Http1Request>();
+  HttpRequestView& req = cs.request();
 
   RawChars contentEncodingValue("gzip");
 
@@ -1334,7 +1335,8 @@ TEST(HttpCodecDecompression, MaybeDecompressRequestBody_LeavesTheBodyAccessUndec
   cfg.enable = true;
 
   ConnectionState cs;
-  HttpRequestView& req = cs.request;
+  cs.pRequest = std::make_unique<ConnectionState::Http1Request>();
+  HttpRequestView& req = cs.request();
   const_cast<SvToSvMap&>(req.headers()).insert_or_assign(http::ContentEncoding, "gzip");
 
   const RawChars compressed = test::Compress(Encoding::gzip, "small payload");

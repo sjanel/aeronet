@@ -107,8 +107,11 @@ class Http2Connection {
   /// @param config HTTP/2 configuration
   /// @param isServer True if this is the server side of the connection
   /// @param telemetryContext Optional telemetry destination for detailed HTTP/2 metrics; must outlive the connection
+  /// @param pDecodedHeaders Optional decoded headers shared by the connections of a thread (see HpackDecoder()); must
+  /// outlive the connection
   explicit Http2Connection(const Http2Config& config, bool isServer = true,
-                           tracing::TelemetryContext* telemetryContext = nullptr);
+                           tracing::TelemetryContext* telemetryContext = nullptr,
+                           DecodedHeaders* pDecodedHeaders = nullptr);
 
   // ============================
   // Connection lifecycle

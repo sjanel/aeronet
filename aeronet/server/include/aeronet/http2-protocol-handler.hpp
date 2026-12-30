@@ -2,7 +2,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <span>
 #include <string_view>
@@ -28,6 +27,7 @@
 #include "aeronet/http2-frame-types.hpp"
 #include "aeronet/http2-process-result-error-msg.hpp"
 #include "aeronet/http2-stream.hpp"
+#include "aeronet/internal/http2-stream-request.hpp"
 #include "aeronet/native-handle.hpp"
 #include "aeronet/object-pool.hpp"
 #include "aeronet/protocol-handler.hpp"
@@ -256,42 +256,8 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
 #endif
 
  private:
-  /// Per-stream request state during aggregation.
-  /// Allocated on the heap, so that it never moves while handled (the body bridge of the request points to
-  /// bodyContext), and recycled for the next streams (see acquireRequest()), which reuse the capacity of its maps and
-  /// buffers.
-  struct StreamRequest {
-    /// declaredBodyLength of a request without content-length.
-    static constexpr std::size_t kUnknownBodyLength = std::numeric_limits<std::size_t>::max();
-
-    StreamRequest() noexcept = default;
-
-    StreamRequest(const StreamRequest&) = delete;
-    StreamRequest(StreamRequest&&) noexcept = delete;
-    StreamRequest& operator=(const StreamRequest&) = delete;
-    StreamRequest& operator=(StreamRequest&&) noexcept = delete;
-
-    ~StreamRequest();
-
-    /// Make it a new request for the next stream, keeping the memory of its maps and buffers unless it grew large.
-    void clear() noexcept;
-
-    HttpRequestView request;
-    RawChars bodyBuffer;
-    // The content-length of the request, which its DATA frames must match (RFC 9113 §8.1.1).
-    std::size_t declaredBodyLength{kUnknownBodyLength};
-    // The decoded bytes of the headers and of the trailers of the request, taken over from the HPACK decoder.
-    DecodedHeaders::Storage storage{DecodedHeaders::kStorageInitialCapacity};
-    // Read position of the body for readBody() / hasMoreBody().
-    HttpRequestView::AggregatedBodyContext bodyContext;
-    // Whether its request middleware ran before 100 Continue was sent for its body: it does not run again with it.
-    bool requestMiddlewareRan{false};
-  };
-
+  using StreamRequest = ::aeronet::internal::Http2StreamRequest;
   using StreamRequestPtr = std::unique_ptr<StreamRequest>;
-
-  // Moved by memcpy in _recycledRequests (see amc-type-traits.hpp).
-  static_assert(amc::is_trivially_relocatable_v<StreamRequestPtr>);
 
   struct PendingFileSend {
     FilePayload filePayload;
@@ -511,10 +477,8 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// Take the request of a stream, which waits for nothing else, and erase its state.
   [[nodiscard]] StreamRequestPtr extractRequest(StreamsMap::iterator it);
 
-  /// A request for a new stream: a recycled one if any.
-  [[nodiscard]] StreamRequestPtr acquireRequest();
-
-  /// Release the request of a stream (if any), kept for the next streams up to Http2Config::maxRecycledRequests.
+  /// Release the request of a stream (if any), kept for the next streams of the event loop up to
+  /// Http2Config::maxRecycledRequests.
   void recycleRequest(StreamRequestPtr& pRequest);
 
   /// Tells whether a body of 'bodySize' bytes of 'request' exceeds the server limit, or the limit of the compressed
@@ -665,9 +629,6 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
 #endif
 
   Http2Connection _connection;
-
-  /// Requests of closed streams, reused by the next ones (see recycleRequest()).
-  vector<StreamRequestPtr> _recycledRequests;
 
   /// Pool for PendingWork allocations (avoids repeated heap alloc/free cycles).
   ObjectPool<PendingWork> _pendingWorkPool;

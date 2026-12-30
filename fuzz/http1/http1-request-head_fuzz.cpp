@@ -110,8 +110,7 @@ HeadOutcome ParseInReads(HttpRequestView& request, std::string_view input, const
   return outcome;
 }
 
-// A request that served a previous request of its connection, as the server reuses it: the views of that request point
-// to a buffer freed since.
+// A request that served a previous request, as the server reuses it.
 HttpRequestView MakeReusedRequest() {
   HttpRequestView request = HttpRequestViewTestAccess::Make();
   const HeadOutcome previous = ParseInReads(
@@ -120,7 +119,7 @@ HttpRequestView MakeReusedRequest() {
       "Cookie: d=2\r\nX-A: 2\r\nContent-Length: 3\r\n\r\nabc",
       {}, kDefaultMaxHeaderBytes, true);
   EXPECT_EQ(previous.status, http::StatusCodeOK);
-  HttpRequestViewTestAccess::ShrinkAndMaybeClear(request);
+  HttpRequestViewTestAccess::Reset(request);
   return request;
 }
 

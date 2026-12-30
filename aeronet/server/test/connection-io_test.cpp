@@ -173,6 +173,7 @@ TEST(ConnectionIoTest, TimeoutsOfTheFailedRequestDoNotDropTheOutputBeforeIt) {
     QueueBlockedOutput(loop);
     if (!headerRead) {
       loop.ctx.maintenance.stopHeaderReadTimer(state);
+      loop.ctx.io.lendRequest(state);
       loop.ctx.maintenance.trackRequestDeadline(state, 10ms);
     }
 

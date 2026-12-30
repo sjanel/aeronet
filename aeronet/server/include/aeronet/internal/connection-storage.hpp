@@ -30,8 +30,8 @@ namespace aeronet::internal {
 class ConnectionStorage {
  public:
   // ConnectionState addresses must remain stable for the lifetime of a connection. In particular, an async handler's
-  // coroutine frame retains the HttpRequestView& passed to it, while HttpRequestView itself points back to its owning
-  // state and to body-stream context stored in that state. Replacing the pointer below with an index into a resizable
+  // coroutine frame retains the HttpRequestView& passed to it, while HttpRequestView itself points back to the state of
+  // its connection. Replacing the pointer below with an index into a resizable
   // vector<ConnectionState> would therefore leave references outside ConnectionStorage dangling when the vector grows.
   // ObjectPool provides non-relocating block storage; retaining its resolved pointer here also avoids an indexed block
   // lookup on every hot-path state access.
@@ -252,7 +252,6 @@ class ConnectionStorage {
       ReserveExponential(_orphanedConnectionStates, nbStates);
 #endif
       statePtr = _connectionStatePool.allocateAndConstruct();
-      statePtr->request._pConnectionInfo = statePtr;
     } else {
       // Reset when cached (see cacheOrRelease()).
       statePtr = _cachedConnectionStates.back();
