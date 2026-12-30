@@ -466,14 +466,16 @@ class HttpClient : private internal::HttpClientMembers {
 
   HttpClientResult head(std::string_view url) { return request(makeRequest(http::Method::HEAD, url)); }
 
+  // `body` is sent without copy above 16 KiB: it must not change before this call returns.
   HttpClientResult post(std::string_view url, std::string_view body,
                         std::string_view contentType = http::ContentTypeTextPlain) {
-    return request(makeRequest(http::Method::POST, url, body, contentType));
+    return request(makeViewingRequest(http::Method::POST, url, body, contentType));
   }
 
+  // `body` is sent without copy, as with post().
   HttpClientResult put(std::string_view url, std::string_view body,
                        std::string_view contentType = http::ContentTypeTextPlain) {
-    return request(makeRequest(http::Method::PUT, url, body, contentType));
+    return request(makeViewingRequest(http::Method::PUT, url, body, contentType));
   }
 
   HttpClientResult del(std::string_view url) { return request(makeRequest(http::Method::DELETE, url)); }
@@ -691,6 +693,16 @@ class HttpClient : private internal::HttpClientMembers {
                                                 std::string_view url, HttpPayload body, std::string_view contentType) {
     return {additionalCapacity,   method,          url,        _config.globalHeaders.fullStringWithLastSep(),
             makeRequestOptions(), std::move(body), contentType};
+  }
+
+  // Largest body copied to be written in one piece with its head: a gather write costs more than the copy below that.
+  static constexpr std::size_t kMaxCopiedBodySize = 16UL * 1024UL;
+
+  // A request to send while 'body' is valid: only copied up to kMaxCopiedBodySize bytes.
+  [[nodiscard]] HttpRequest makeViewingRequest(http::Method method, std::string_view url, std::string_view body,
+                                               std::string_view contentType) {
+    return body.size() > kMaxCopiedBodySize ? makeCapturedRequest(0, method, url, HttpPayload(body), contentType)
+                                            : makeRequest(method, url, body, contentType);
   }
 
   void maybeCompressBody(SentRequest& sent);

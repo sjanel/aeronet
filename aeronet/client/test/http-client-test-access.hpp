@@ -3,8 +3,12 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 #include "aeronet/http-client.hpp"
+#include "aeronet/http-constants.hpp"
+#include "aeronet/http-method.hpp"
+#include "aeronet/http-request.hpp"
 #include "aeronet/raw-chars.hpp"
 
 namespace aeronet {
@@ -22,6 +26,13 @@ class HttpClientTest {
       nb += bucket.size();
     }
     return nb;
+  }
+
+  static constexpr std::size_t kMaxCopiedBodySize = HttpClient::kMaxCopiedBodySize;
+
+  // The request that post() sends.
+  static HttpRequest MakeViewingRequest(HttpClient& client, std::string_view body) {
+    return client.makeViewingRequest(http::Method::POST, "http://127.0.0.1/", body, http::ContentTypeTextPlain);
   }
 
   static std::size_t CacheEntries(const HttpClient& client) { return client._cache.size(); }

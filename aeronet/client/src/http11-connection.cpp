@@ -245,17 +245,22 @@ class ClientConnection::Http11RequestWriter {
     // A client sending the close option MUST NOT send another request on the connection (RFC 9112 section 9.6).
     _closes = !config.keepAlive || (hasConnectionHeader && HasCloseOption(req));
     const std::string_view cookies = _client.requestCookies();
+    // A body with trailers is in memory, never a file: when captured, it holds the chunked framing and the trailers.
+    std::string_view body = wireReq.hasBodyCaptured() ? wireReq.capturedPayloadForHttp11() : std::string_view{};
     if (addClose || !cookies.empty()) {
       // Into a scratch buffer (see scratch()). The request itself stays protocol-neutral, because a retry or redirect
-      // may select HTTP/2, which sends the cookies apart and forbids the Connection header. The captured body, if any,
-      // is still written straight from the request.
+      // may select HTTP/2, which sends the cookies apart and forbids the Connection header. Its body is still written
+      // straight from it, captured or inline, unless it is small.
+      const std::string_view inlineBody = wire.substr(headEnd + http::DoubleCRLF.size());
+      if (body.empty() && inlineBody.size() > HttpClient::kMaxCopiedBodySize) {
+        body = inlineBody;
+        wire.remove_suffix(inlineBody.size());
+      }
       RawChars& out = scratch();
       out.clear();
       headEnd = SpliceRequestHeadLines(wire, headEnd, cookies, {}, addClose, out);
       wire = out;
     }
-    // A body with trailers is in memory, never a file: when captured, it holds the chunked framing and the trailers.
-    const std::string_view body = wireReq.hasBodyCaptured() ? wireReq.capturedPayloadForHttp11() : std::string_view{};
     const bool expectContinue =
         config.expectContinueTimeout != HttpClientConfig::Duration::zero() && req.expectsContinue();
     const Step step =

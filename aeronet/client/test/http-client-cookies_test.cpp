@@ -15,6 +15,7 @@
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/client-connection.hpp"
 #include "aeronet/client-protocol.hpp"
+#include "aeronet/compression-test-helpers.hpp"
 #include "aeronet/cookie-jar.hpp"
 #include "aeronet/http-client-config.hpp"
 #include "aeronet/http-client-error.hpp"
@@ -33,6 +34,7 @@
 #include "aeronet/timedef.hpp"
 #include "aeronet/vector.hpp"
 #include "collecting-body-sink.hpp"
+#include "http-client-test-access.hpp"
 
 namespace aeronet {
 namespace {
@@ -104,6 +106,9 @@ test::TestServer MakeStore() {
   });
   store.setPath(http::Method::GET | http::Method::POST, "/echo",
                 [](const HttpRequestView& req) { return req.makeResponse(ReceivedCookies(req)); });
+  store.setPath(http::Method::POST, "/echo-body", [](const HttpRequestView& req) {
+    return req.makeResponse(ReceivedCookies(req) + '|' + std::string(req.body()));
+  });
   store.setPath(http::Method::GET, "/echo-connection", [](const HttpRequestView& req) {
     return req.makeResponse(ReceivedCookies(req) + '|' + std::string(req.headerValueOrEmpty(http::Connection)));
   });
@@ -508,6 +513,39 @@ TEST(HttpClientCookiesHttp1Test, CookiesWithTrailers) {
   const HttpClientResult echo = client.request(request);
   ASSERT_TRUE(echo) << ErrcToStr(echo.error());
   EXPECT_EQ(echo->bodyInMemory(), "session=abc;theme=dark");
+}
+
+// The body follows the cookies whether it is copied with the head or written from the request, inline or captured, with
+// or without the chunked framing of trailers.
+TEST(HttpClientCookiesHttp1Test, CookiesWithBodies) {
+  const RawChars payload = test::MakeRandomPayload(256UL * 1024UL);
+  for (const bool keepAlive : {true, false}) {
+    HttpClientConfig cfg;
+    cfg.withHttpVersion(HttpVersionMode::Http1_1).withCookies();
+    cfg.keepAlive = keepAlive;
+    HttpClient client(cfg);
+    ASSERT_TRUE(client.get(StoreUrl("/login")));
+    for (const std::size_t bodySize :
+         {std::size_t{1}, HttpClientTest::kMaxCopiedBodySize, HttpClientTest::kMaxCopiedBodySize + 1U,
+          static_cast<std::size_t>(payload.size())}) {
+      const std::string_view body = std::string_view(payload).substr(0, bodySize);
+      for (const bool captured : {false, true}) {
+        for (const bool withTrailers : {false, true}) {
+          SCOPED_TRACE(::testing::Message() << keepAlive << ' ' << bodySize << ' ' << captured << ' ' << withTrailers);
+          HttpRequest request = captured
+                                    ? client.makeRequest(http::Method::POST, StoreUrl("/echo-body"), std::string(body))
+                                    : client.makeRequest(http::Method::POST, StoreUrl("/echo-body"), body);
+          ASSERT_EQ(request.hasBodyCaptured(), captured);
+          if (withTrailers) {
+            request.trailerAddLine("x-checksum", "1");
+          }
+          const HttpClientResult echo = client.request(request);
+          ASSERT_TRUE(echo) << ErrcToStr(echo.error());
+          EXPECT_TRUE(echo->bodyInMemory() == "session=abc;theme=dark|" + std::string(body));
+        }
+      }
+    }
+  }
 }
 
 TEST(HttpClientCookiesConfigTest, PerDomainLimitMustBePositive) {
