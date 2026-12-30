@@ -105,6 +105,67 @@ bool SystemTrustStoreConfiguredViaEnv() {
   });
 }
 
+// Advertise the application protocols we can actually speak via ALPN (OpenSSL's length-prefixed wire format): "h2" is
+// offered first (preferred) in Auto, alone in Http2, and not at all in Http1_1 or a build without HTTP/2 support. The
+// negotiated protocol is read back from SSL_get0_alpn_selected() in HttpClient::finishConnect().
+void ConfigureAlpn(SSL_CTX* pCTX, [[maybe_unused]] HttpVersionMode httpVersion) {
+  std::span<const unsigned char> alpnWire(kAlpnHttp11);
+#ifdef AERONET_ENABLE_HTTP2
+  static constexpr unsigned char kAlpnH2Http11[]{2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+  static constexpr unsigned char kAlpnH2[]{2, 'h', '2'};
+  if (httpVersion == HttpVersionMode::Auto) {
+    alpnWire = kAlpnH2Http11;
+  } else if (httpVersion == HttpVersionMode::Http2) {
+    alpnWire = kAlpnH2;
+  }
+#endif
+  // SSL_CTX_set_alpn_protos returns 0 on success.
+  if (::SSL_CTX_set_alpn_protos(pCTX, alpnWire.data(), static_cast<unsigned int>(alpnWire.size())) != 0) {
+    throw HttpClientException("Failed to set TLS ALPN protocols");
+  }
+}
+
+// Load the CAs that the certificate of the peer is verified against: the configured ones, else those of the system.
+void ConfigureTrustStore(SSL_CTX* pCTX, const HttpClientConfig& cfg) {
+  // A forward proxy that intercepts TLS re-signs origin certificates with its own CA: verify against
+  // that CA (proxyCaFile) in preference to the general tlsCaFile / default trust store.
+  const char* caFile = nullptr;
+  if (!cfg.proxyCaFile().empty()) {
+    caFile = cfg.proxyCaFileCStr();
+  } else if (!cfg.tlsCaFile().empty()) {
+    caFile = cfg.tlsCaFileCStr();
+  }
+  const char* caPath = cfg.tlsCaPath().empty() ? nullptr : cfg.tlsCaPathCStr();
+  std::error_code caPathError;
+  if (caPath != nullptr && !std::filesystem::is_directory(caPath, caPathError)) {
+    throw HttpClientException("TLS CA path does not exist or is not a directory");
+  }
+  if (caFile != nullptr || caPath != nullptr) {
+    if (::SSL_CTX_load_verify_locations(pCTX, caFile, caPath) != 1) {
+      throw HttpClientException("Failed to load TLS CA trust store");
+    }
+    return;
+  }
+  // No explicit trust store configured: fall back to the system's. OpenSSL's default resolution
+  // honours the SSL_CERT_FILE / SSL_CERT_DIR environment variables and its compiled-in default paths.
+  bool trustLoaded = ::SSL_CTX_set_default_verify_paths(pCTX) == 1;
+  // OpenSSL's compiled-in default directory (often /usr/lib/ssl) is frequently absent from minimal
+  // container images that ship only a bundle such as /etc/ssl/certs/ca-certificates.crt, and Windows has
+  // no CA bundle file at all (its trusted roots live in the system certificate store), which would
+  // otherwise leave the store empty and fail every verification. Unless the environment already points
+  // OpenSSL at a store, augment it with the system's trusted roots (best effort).
+  if (!SystemTrustStoreConfiguredViaEnv()) {
+#ifdef AERONET_WINDOWS
+    trustLoaded = LoadWindowsSystemRootStore(pCTX) || trustLoaded;
+#else
+    trustLoaded = LoadExistingCaBundles(pCTX, kDefaultCaBundleFiles, kDefaultCaBundleDirs) || trustLoaded;
+#endif
+  }
+  if (!trustLoaded) {
+    throw HttpClientException("Failed to load default TLS trust store");
+  }
+}
+
 }  // namespace
 
 bool LoadExistingCaBundles(void* sslCtx, std::span<const char* const> caFiles, std::span<const char* const> caDirs) {
@@ -178,66 +239,10 @@ HttpClientTlsContext::HttpClientTlsContext(const HttpClientConfig& cfg) {
   // (its 5-byte header, then its body). The records received behind the ones asked for are then held by the transport:
   // see Transport::hasPendingReadData().
   ::SSL_CTX_set_read_ahead(pSSL, 1);
-  // Advertise the application protocols we can actually speak via ALPN (OpenSSL's length-prefixed wire
-  // format), driven by cfg.httpVersion: "h2" is offered first (preferred) in Auto, alone in Http2, and
-  // not at all in Http1_1 or a build without HTTP/2 support. The negotiated protocol is read back from
-  // SSL_get0_alpn_selected() in finishConnect(). SSL_CTX_set_alpn_protos returns 0 on success.
-#ifdef AERONET_ENABLE_HTTP2
-  static constexpr unsigned char kAlpnH2Http11[]{2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
-  static constexpr unsigned char kAlpnH2[]{2, 'h', '2'};
-  std::span<const unsigned char> alpnWire(kAlpnHttp11);
-  if (cfg.httpVersion == HttpVersionMode::Auto) {
-    alpnWire = kAlpnH2Http11;
-  } else if (cfg.httpVersion == HttpVersionMode::Http2) {
-    alpnWire = kAlpnH2;
-  }
-#else
-  const std::span<const unsigned char> alpnWire(kAlpnHttp11);
-#endif
-  if (::SSL_CTX_set_alpn_protos(pSSL, alpnWire.data(), static_cast<unsigned int>(alpnWire.size())) != 0) {
-    throw HttpClientException("Failed to set TLS ALPN protocols");
-  }
+  ConfigureAlpn(pSSL, cfg.httpVersion);
   if (cfg.tlsVerifyPeer) {
     ::SSL_CTX_set_verify(pSSL, SSL_VERIFY_PEER, nullptr);
-    bool trustLoaded = false;
-    // A forward proxy that intercepts TLS re-signs origin certificates with its own CA: verify against
-    // that CA (proxyCaFile) in preference to the general tlsCaFile / default trust store.
-    const char* caFile = nullptr;
-    if (!cfg.proxyCaFile().empty()) {
-      caFile = cfg.proxyCaFileCStr();
-    } else if (!cfg.tlsCaFile().empty()) {
-      caFile = cfg.tlsCaFileCStr();
-    }
-    const char* caPath = cfg.tlsCaPath().empty() ? nullptr : cfg.tlsCaPathCStr();
-    std::error_code caPathError;
-    if (caPath != nullptr && !std::filesystem::is_directory(caPath, caPathError)) {
-      throw HttpClientException("TLS CA path does not exist or is not a directory");
-    }
-    if (caFile != nullptr || caPath != nullptr) {
-      trustLoaded = ::SSL_CTX_load_verify_locations(pSSL, caFile, caPath) == 1;
-      if (!trustLoaded) {
-        throw HttpClientException("Failed to load TLS CA trust store");
-      }
-    } else {
-      // No explicit trust store configured: fall back to the system's. OpenSSL's default resolution
-      // honours the SSL_CERT_FILE / SSL_CERT_DIR environment variables and its compiled-in default paths.
-      trustLoaded = ::SSL_CTX_set_default_verify_paths(pSSL) == 1;
-      // OpenSSL's compiled-in default directory (often /usr/lib/ssl) is frequently absent from minimal
-      // container images that ship only a bundle such as /etc/ssl/certs/ca-certificates.crt, and Windows has
-      // no CA bundle file at all (its trusted roots live in the system certificate store), which would
-      // otherwise leave the store empty and fail every verification. Unless the environment already points
-      // OpenSSL at a store, augment it with the system's trusted roots (best effort).
-      if (!SystemTrustStoreConfiguredViaEnv()) {
-#ifdef AERONET_WINDOWS
-        trustLoaded = LoadWindowsSystemRootStore(pSSL) || trustLoaded;
-#else
-        trustLoaded = LoadExistingCaBundles(pSSL, kDefaultCaBundleFiles, kDefaultCaBundleDirs) || trustLoaded;
-#endif
-      }
-      if (!trustLoaded) {
-        throw HttpClientException("Failed to load default TLS trust store");
-      }
-    }
+    ConfigureTrustStore(pSSL, cfg);
   } else {
     ::SSL_CTX_set_verify(pSSL, SSL_VERIFY_NONE, nullptr);
   }

@@ -54,6 +54,14 @@ lxb_status_t VisitMatch(lxb_dom_node_t* pNode, [[maybe_unused]] lxb_css_selector
   }
 }
 
+const lxb_css_selector_list_t* ParseOrThrow(HtmlQueryEngine::Query& query, std::string_view selector) {
+  const lxb_css_selector_list_t* pList = query.parse(selector);
+  if (pList == nullptr) {
+    internal::ThrowInvalidSelector(selector);
+  }
+  return pList;
+}
+
 HtmlElement FindFirst(HtmlQueryEngine::Query& query, lxb_dom_node_t* pRoot, const lxb_css_selector_list_t* pList) {
   lxb_dom_node_t* pFirst = nullptr;
   internal::CheckStatus(query.find(pRoot, pList, StoreFirstMatch, static_cast<void*>(&pFirst)));
@@ -134,11 +142,7 @@ internal::SelectorMatch internal::MatchSelector(lxb_dom_node_t* pElement, std::s
 HtmlElement HtmlParentNode::querySelector(std::string_view selector) const {
   lxb_dom_node_t* pRoot = RootNode(*this);
   HtmlQueryEngine::Query query = HtmlQueryEngine::StartQuery(pRoot);
-  const lxb_css_selector_list_t* pList = query.parse(selector);
-  if (pList == nullptr) {
-    internal::ThrowInvalidSelector(selector);
-  }
-  return FindFirst(query, pRoot, pList);
+  return FindFirst(query, pRoot, ParseOrThrow(query, selector));
 }
 
 HtmlElement HtmlParentNode::querySelector(const CssSelector& selector) const {
@@ -163,11 +167,7 @@ void HtmlParentNode::forEachMatch(std::string_view selector, internal::HtmlEleme
                                   void* pCallback) const {
   lxb_dom_node_t* pRoot = RootNode(*this);
   HtmlQueryEngine::Query query = HtmlQueryEngine::StartQuery(pRoot);
-  const lxb_css_selector_list_t* pList = query.parse(selector);
-  if (pList == nullptr) {
-    internal::ThrowInvalidSelector(selector);
-  }
-  Visit(query, pRoot, pList, callback, pCallback);
+  Visit(query, pRoot, ParseOrThrow(query, selector), callback, pCallback);
 }
 
 void HtmlParentNode::forEachMatch(const CssSelector& selector, internal::HtmlElementCallback callback,

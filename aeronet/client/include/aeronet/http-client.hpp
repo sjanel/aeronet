@@ -638,12 +638,10 @@ class HttpClient : private internal::HttpClientMembers {
   // (ClientProtocol::Http2 without AERONET_ENABLE_HTTP2).
   HttpClientErrc ensureProtocolHandler(ActiveConnection& conn) const;
 
-#ifdef AERONET_ENABLE_OPENSSL
-  // Lazily build (once) and return the shared OpenSSL client context. Deferred to the first https request
-  // so a plain-http client never allocates an SSL_CTX and a bad TLS configuration surfaces as an
-  // HttpClientException here (at first-request time), not at client construction. Reused across connections.
-  internal::HttpClientTlsContext& tlsContext();
-#endif
+  // To call before connecting for `req`: for https, builds (and validates) the OpenSSL client context shared by the
+  // connections, once. A plain-http client never allocates it. Throws HttpClientException for an invalid TLS
+  // configuration, std::logic_error for https in a build without OpenSSL.
+  void ensureTlsReady(const HttpRequest& req);
 
   // --- Resources protocol engines borrow (see client-connection.hpp) ---
   // internal::ClientConnection (and the HTTP/2 engine it owns) read these (private) accessors during an

@@ -723,14 +723,7 @@ WebSocketConnection& WebSocketClient::addConnection(HttpRequest&& upgradeRequest
   if (upgradeRequest.hasBody()) {
     throw std::invalid_argument("a WebSocket upgrade request cannot have a body");
   }
-  if (upgradeRequest.isTlsRequest()) {
-#ifdef AERONET_ENABLE_OPENSSL
-    // Built (and validated) once: an invalid TLS configuration throws here rather than in poll().
-    _http.tlsContext();
-#else
-    throw std::logic_error("https requested but aeronet was built without OpenSSL support");
-#endif
-  }
+  _http.ensureTlsReady(upgradeRequest);  // an invalid TLS configuration throws here rather than in poll()
   upgradeRequest.headerAddLine(websocket::SecWebSocketVersion, websocket::kWebSocketVersion);
 #ifdef AERONET_ENABLE_ZLIB
   if (_config.deflateConfig.enabled) {

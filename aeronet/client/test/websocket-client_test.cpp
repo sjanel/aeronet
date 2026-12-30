@@ -752,6 +752,12 @@ TEST(WebSocketClientTls, EchoesOverTlsWithAlpnOfferingHttp11Only) {
   ASSERT_TRUE(PollUntil(client, [&asyncEvents] { return asyncEvents.messages.size() == 1; }));
   EXPECT_EQ(asyncEvents.messages[0], "async over tls");
 }
+#else
+TEST(WebSocketClientTls, WssWithoutOpenSslThrows) {
+  WebSocketClient client;
+  EXPECT_THROW(client.connectAsync("wss://127.0.0.1:1/", kRecording), std::logic_error);
+  EXPECT_EQ(client.nbConnections(), 0U);
+}
 #endif
 
 // --- Scripted servers: the bytes of the server, byte for byte ---

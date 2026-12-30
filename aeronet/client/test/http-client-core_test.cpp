@@ -3939,7 +3939,7 @@ void WaitFor(const std::atomic<bool>& flag) {
 // Server answering 200 from the head, then sending back each piece of the request body of `bodySize` bytes as a chunk
 // before reading the next one: it reads the request only while the client reads the response.
 void ChunkedEcho(NativeHandle fd, std::size_t bodySize) {
-  test::SetReceiveBufferSize(fd, kSmallReceiveBuffer);
+  // Not SO_RCVBUF: once a fixed receive buffer overflows, Linux may stall both directions of the connection.
   EXPECT_TRUE(SetSendBufferSize(fd, kSmallReceiveBuffer));
   std::string piece = test::RecvHead(fd);
   piece.erase(0, piece.find(http::DoubleCRLF) + http::DoubleCRLF.size());

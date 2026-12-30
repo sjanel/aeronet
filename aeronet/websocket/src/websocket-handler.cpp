@@ -558,33 +558,9 @@ bool WebSocketHandler::sendData(Opcode opcode, std::span<const std::byte> payloa
     return false;
   }
 
-#ifdef AERONET_ENABLE_ZLIB
-  // Try to compress if compression is enabled and payload is large enough
-  if (_deflateContext && !_deflateContext->shouldSkipCompression(payload.size())) {
-    // The previous payload sent from where it is may be in the compression buffer (and is queued first anyway).
-    prepareOutputAppend();
-    _compressBuffer.clear();
-    const char* errMsg = _deflateContext->compress(payload, _compressBuffer);
-    // A message that does not shrink is sent uncompressed, unless the compression keeps its context: the window of the
-    // peer must then hold it, the next messages referring to it. A failed compression stream keeps failing: the
-    // messages sent uncompressed from then on refer to nothing.
-    if (errMsg == nullptr && (_compressBuffer.size() < payload.size() || _deflateContext->keepsCompressionContext())) {
-      const bool shouldMask = !_config.isServerSide;
-      const MaskingKey mask = shouldMask ? nextMaskingKey() : MaskingKey{};
-      if (_compressBuffer.size() < kMinUnbufferedPayloadSize) {
-        BuildFrame(_outputBuffer, opcode, _compressBuffer, true, shouldMask, mask, true);
-      } else {
-        // Sent from the compression buffer (masked in place on the client side): only its frame header is buffered.
-        if (shouldMask) {
-          ApplyMask(std::span<std::byte>(_compressBuffer.data(), _compressBuffer.size()), mask);
-        }
-        BuildFrameHeader(_outputBuffer, opcode, _compressBuffer.size(), shouldMask, mask, true);
-        _unbufferedPayload = _compressBuffer;
-      }
-      return true;
-    }
+  if (trySendCompressed(opcode, payload)) {
+    return true;
   }
-#endif
 
   // A large payload received in the processed input (an echo) is sent from there, without copying it: only its frame
   // header is buffered. Masked frames (client side) need their own copy of the payload.
@@ -597,6 +573,42 @@ bool WebSocketHandler::sendData(Opcode opcode, std::span<const std::byte> payloa
 
   queueFrame(opcode, payload);
   return true;
+}
+
+bool WebSocketHandler::trySendCompressed([[maybe_unused]] Opcode opcode,
+                                         [[maybe_unused]] std::span<const std::byte> payload) {
+#ifdef AERONET_ENABLE_ZLIB
+  if (!_deflateContext || _deflateContext->shouldSkipCompression(payload.size())) {
+    return false;
+  }
+
+  // The previous payload sent from where it is may be in the compression buffer (and is queued first anyway).
+  prepareOutputAppend();
+  _compressBuffer.clear();
+  const char* errMsg = _deflateContext->compress(payload, _compressBuffer);
+  // A message that does not shrink is sent uncompressed, unless the compression keeps its context: the window of the
+  // peer must then hold it, the next messages referring to it. A failed compression stream keeps failing: the
+  // messages sent uncompressed from then on refer to nothing.
+  if (errMsg != nullptr || (_compressBuffer.size() >= payload.size() && !_deflateContext->keepsCompressionContext())) {
+    return false;
+  }
+
+  const bool shouldMask = !_config.isServerSide;
+  const MaskingKey mask = shouldMask ? nextMaskingKey() : MaskingKey{};
+  if (_compressBuffer.size() < kMinUnbufferedPayloadSize) {
+    BuildFrame(_outputBuffer, opcode, _compressBuffer, true, shouldMask, mask, true);
+  } else {
+    // Sent from the compression buffer (masked in place on the client side): only its frame header is buffered.
+    if (shouldMask) {
+      ApplyMask(std::span<std::byte>(_compressBuffer.data(), _compressBuffer.size()), mask);
+    }
+    BuildFrameHeader(_outputBuffer, opcode, _compressBuffer.size(), shouldMask, mask, true);
+    _unbufferedPayload = _compressBuffer;
+  }
+  return true;
+#else
+  return false;
+#endif
 }
 
 bool WebSocketHandler::sendPing(std::span<const std::byte> payload) {

@@ -15,6 +15,7 @@
 #include <system_error>
 
 #include "aeronet/client-connection.hpp"
+#include "aeronet/compiler-config.hpp"
 #include "aeronet/event.hpp"
 #include "aeronet/file-payload.hpp"
 #include "aeronet/file.hpp"
@@ -197,48 +198,16 @@ class Http2ClientEngine : private EventSink {
     return (_nextStreamId - 1U) / 2U < _conn.localSettings().maxStreamsPerConnection;
   }
 
-  // Drain protocol input that arrived while this connection was idle. This is deliberately non-blocking:
-  // a ReadReady result means all currently available TLS/application data was consumed. A frame can still be
-  // arriving, like the DATA the peer sent on a stream reset by the last exchange before it received the RST_STREAM:
-  // the next exchange processes its end. Refuse reuse when such a partial frame could be the prefix of a GOAWAY (its
-  // header is incomplete or announces one); reconnecting before sending is the conservative choice for non-idempotent
-  // requests.
+  // Whether this pooled connection can host one more exchange, once the input that arrived while it was idle is
+  // processed, without waiting for more.
   [[nodiscard]] bool prepareForReuse(Transport& transport, NativeHandle fd) {
     if (!reusable()) {
       return false;
     }
-
     // Most pool hits are quiet. Preserve the single raw socket probe used by HTTP/1.1 and avoid an
     // additional read/EAGAIN syscall unless the engine, TLS layer, or socket actually has input.
-    if (_inBuf.empty() && !transport.hasPendingReadData() && !IsConnectionStale(fd)) {
-      return true;
-    }
-
-    for (;;) {
-      const TransportResult res = readInput(transport);
-      if (res.bytesProcessed != 0) {
-        if (processBufferedInput() != HttpClientErrc::noError || !reusable()) {
-          return false;
-        }
-        continue;
-      }
-      if (res.want == TransportHint::ReadReady) {
-        // TlsTransport conservatively maps an unclean EOF with an empty OpenSSL error queue to
-        // ReadReady. The final raw probe distinguishes that EOF from bytes that raced in after the
-        // read, which are drained too.
-        if (IsConnectionStale(fd)) {
-          if (IsPeerClosed(fd)) {
-            return false;
-          }
-          continue;
-        }
-        // Complete frames are all processed: the buffer holds at most the beginning of one.
-        const std::span<const std::byte> partialFrame = bufferedInput();
-        return reusable() && (partialFrame.empty() || (partialFrame.size() >= FrameHeader::kSize &&
-                                                       ParseFrameHeader(partialFrame).type() != FrameType::GoAway));
-      }
-      return false;
-    }
+    return (_inBuf.empty() && !transport.hasPendingReadData() && !IsConnectionStale(fd)) ||
+           drainIdleInput(transport, fd);
   }
 
   // Flush the connection's pending output to the transport, waiting for the socket on would-block. Sets
@@ -379,6 +348,39 @@ class Http2ClientEngine : private EventSink {
       _inBuf.reserve(capacity);
     }
     return aeronet::internal::ReadAppend(transport, _inBuf, _inBuf.availableCapacity());
+  }
+
+  // Process the input of an idle connection, and return whether it stays reusable. This is deliberately non-blocking:
+  // a ReadReady result means all currently available TLS/application data was consumed. A frame can still be
+  // arriving, like the DATA the peer sent on a stream reset by the last exchange before it received the RST_STREAM:
+  // the next exchange processes its end. Refuse reuse when such a partial frame could be the prefix of a GOAWAY (its
+  // header is incomplete or announces one); reconnecting before sending is the conservative choice for non-idempotent
+  // requests.
+  [[nodiscard]] AERONET_NOINLINE bool drainIdleInput(Transport& transport, NativeHandle fd) {
+    for (;;) {
+      const TransportResult res = readInput(transport);
+      if (res.bytesProcessed != 0) {
+        if (processBufferedInput() != HttpClientErrc::noError || !reusable()) {
+          return false;
+        }
+        continue;
+      }
+      if (res.want != TransportHint::ReadReady) {
+        return false;
+      }
+      // TlsTransport conservatively maps an unclean EOF with an empty OpenSSL error queue to ReadReady. The final raw
+      // probe distinguishes that EOF from bytes that raced in after the read, which are drained too.
+      if (!IsConnectionStale(fd)) {
+        break;
+      }
+      if (IsPeerClosed(fd)) {
+        return false;
+      }
+    }
+    // Complete frames are all processed: the buffer holds at most the beginning of one.
+    const std::span<const std::byte> partialFrame = bufferedInput();
+    return partialFrame.empty() ||
+           (partialFrame.size() >= FrameHeader::kSize && ParseFrameHeader(partialFrame).type() != FrameType::GoAway);
   }
 
   // Write the pending output, without the cost of a gather write when it is contiguous (it holds no large DATA).
