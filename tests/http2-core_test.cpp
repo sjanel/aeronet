@@ -55,6 +55,7 @@
 #include "aeronet/request-task.hpp"
 #include "aeronet/reset-before-each-test.hpp"
 #include "aeronet/router-config.hpp"
+#include "aeronet/router.hpp"
 #include "aeronet/single-http-server.hpp"
 #include "aeronet/socket-ops.hpp"
 #include "aeronet/stall-tolerant-test-helpers.hpp"
@@ -1602,8 +1603,9 @@ class Http2Sendfile : public ::testing::Test {
 
   [[nodiscard]] std::string filePath() const { return file.filePath().string(); }
 
-  // Waits, without reading, until the server cannot write anymore: its output then stays as it is, most often in the
-  // middle of a frame, until the client reads.
+  // Waits, without reading, until the server cannot write anymore: its output most often stops in the middle of a
+  // frame. It may still write a little before the client reads, once the delayed ACK of the last bytes (40 ms) makes
+  // room.
   void waitUntilTheServerIsBlocked(const Download& download) const {
     static constexpr int kNbStableChecks = 3;
     const NativeHandle fd = download.h2.cnx.fd();
@@ -1790,7 +1792,8 @@ TEST_F(Http2Sendfile, SendfileErrorClosesTheConnection) {
   Download download(server.port());
   download.h2.sendRequest(1, http::Method::GET, "/file", true);
   waitUntilTheServerIsBlocked(download);
-  test::g_sendfile_path_actions.setActions(filePath(), {{-1, EIO}});
+  // Between two writes: one in progress could still end its frame.
+  server.postRouterUpdate([this](Router&) { test::g_sendfile_path_actions.push(filePath(), {-1, EIO}); });
   download.h2.client.sendPing(PingFrame{});
   download.h2.writePending();
   while (download.read(1)) {
@@ -1801,8 +1804,8 @@ TEST_F(Http2Sendfile, SendfileErrorClosesTheConnection) {
   EXPECT_EQ(download.h2.nbPingAcks, 0);
   EXPECT_TRUE(test::WaitForPeerClose(download.h2.cnx.fd(), std::chrono::milliseconds{2000}));
 
-  // The last frame, incomplete, only has bytes of the file.
-  ASSERT_GT(download.h2.inBuf.size(), FrameHeader::kSize);
+  // The last frame, incomplete, only has bytes of the file (none if the socket was full right after its header).
+  ASSERT_GE(download.h2.inBuf.size(), FrameHeader::kSize);
   const std::string_view lastBytes = std::string_view(download.h2.inBuf).substr(FrameHeader::kSize);
   EXPECT_TRUE(std::string_view(content).substr(download.responses[1].body.size()).starts_with(lastBytes));
 
@@ -1818,8 +1821,12 @@ TEST_F(Http2Sendfile, FrameEvictedWhileItWaitsForTheSocketIsLoadedInTheBackgroun
   waitUntilTheServerIsBlocked(download);
   {
     const test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> preadv2Guard{test::g_preadv2_path_actions};
-    const test::HeldPreads heldPreads;
-    test::g_preadv2_path_actions.push(filePath(), {-1, error::kWouldBlock});
+    std::optional<test::HeldPreads> heldPreads;
+    // Between two writes: one in progress, past its check of the page cache, could still end its frame.
+    server.postRouterUpdate([this, &heldPreads](Router&) {
+      heldPreads.emplace();
+      test::g_preadv2_path_actions.push(filePath(), {-1, error::kWouldBlock});
+    });
     // Only reads what already came: the server sends nothing more once it waits for the disk.
     const auto readAvailable = [&download] {
       while (ReceiveQueueBytes(download.h2.cnx.fd()) > 0) {

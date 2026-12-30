@@ -1194,6 +1194,72 @@ TEST(Http2Connection, WindowUpdatesAreSentAheadOfTheQueuedOutput) {
   EXPECT_EQ(windowUpdatePos, expectedWindowUpdatePos);
 }
 
+// Whatever the number of frames of a payload: only the last one may be shorter, and end the stream.
+TEST(Http2Connection, OwnedDataIsSentInFramesOfTheMaximumSize) {
+  for (const bool endStream : {false, true}) {
+    for (const std::size_t size : {16384U, 16385U, 32768U, 32769U, 49152U, 100000U}) {
+      Http2Connection connection(Http2Config{}, true);
+      StartResponseWithCredit(connection, size);
+      const std::size_t maxFrameSize = connection.peerSettings().maxFrameSize;
+      std::string body(size, '\0');
+      for (std::size_t pos = 0; pos < size; ++pos) {
+        body[pos] = static_cast<char>(pos % 251U);
+      }
+      SendOwnedData(connection, 1, body, endStream);
+      ASSERT_EQ(Http2ConnectionTest::NbOutputBlocks(connection), 1U);
+
+      const std::string expected = PendingOutput(connection);
+      const auto frames = ParseWire(expected);
+      ASSERT_EQ(frames.size(), (size + maxFrameSize - 1U) / maxFrameSize);
+      std::string receivedBody;
+      for (const WireFrame& frame : frames) {
+        const bool last = frame.pos == frames.back().pos;
+        EXPECT_EQ(frame.header.type(), FrameType::Data);
+        EXPECT_EQ(frame.header.streamId(), 1U);
+        EXPECT_EQ(frame.header.length(), last ? size - ((frames.size() - 1U) * maxFrameSize) : maxFrameSize);
+        EXPECT_EQ(frame.header.flags(), last && endStream ? FrameFlags::DataEndStream : FrameFlags::None);
+        receivedBody.append(expected, frame.pos + FrameHeader::kSize, frame.header.length());
+      }
+      EXPECT_TRUE(receivedBody == body);
+
+      // Writes ending anywhere in the headers and the payloads.
+      std::string wire;
+      while (connection.hasPendingOutput()) {
+        const std::string pending = PendingOutput(connection);
+        const std::size_t nbWritten = std::min<std::size_t>(pending.size(), wire.size() % 3U == 0 ? 5U : 9001U);
+        wire.append(pending, 0, nbWritten);
+        connection.onOutputWritten(nbWritten);
+      }
+      EXPECT_TRUE(wire == expected);
+    }
+  }
+}
+
+#if AERONET_WANT_MALLOC_OVERRIDES
+// The frame headers of owned DATA need no allocation, whatever their number.
+TEST(Http2Connection, OwnedDataIsQueuedAndGatheredWithoutAllocation) {
+  static constexpr std::size_t kSize = 1000000;
+  Http2Connection connection(Http2Config{}, true);
+  StartResponseWithCredit(connection, 2U * kSize);
+  StringViewBuffer fragments;
+  // The first payload makes room for the block and the fragments of the next one.
+  for (const bool failAllocations : {false, true}) {
+    RawBytes owner(kSize);
+    owner.setSize(kSize);
+    if (failAllocations) {
+      test::FailNextMalloc();
+      test::FailNextRealloc();
+    }
+    EXPECT_EQ(connection.sendData(1, std::move(owner), 0, kSize, false), ErrorCode::NoError);
+    connection.getPendingOutputFragments(fragments);
+    test::ResetToSysMalloc();
+    test::ResetToSysRealloc();
+    EXPECT_EQ(fragments.size(), 2U * ((kSize / connection.peerSettings().maxFrameSize) + 1U));
+    connection.onOutputWritten(connection.pendingOutputSize());
+  }
+}
+#endif
+
 // A PING is acknowledged ahead of the queued output too (RFC 9113 §6.7), with its opaque data. The frames sent ahead
 // keep their order and share a block while no output is written, however many PING frames the peer sends.
 TEST(Http2Connection, PingAcknowledgementsAreSentAheadOfTheQueuedOutput) {
@@ -2532,6 +2598,40 @@ TEST(Http2Connection, OversizedHeaderBlockGathersContinuationWithoutRecopy) {
   ASSERT_TRUE(decoded.decodeSuccess);
   EXPECT_TRUE(std::ranges::any_of(
       decoded.headers, [&](const auto& header) { return header.first == "x-large" && header.second == largeValue; }));
+}
+
+// END_STREAM is a flag of the HEADERS frame, END_HEADERS of the last CONTINUATION frame (RFC 9113 §6.2 and §6.10).
+TEST(Http2Connection, OversizedHeaderBlockEndsInItsLastContinuationFrame) {
+  for (const bool endStream : {false, true}) {
+    Http2Connection connection(Http2Config{}, true);
+    AdvanceToOpenAndDrainSettingsAck(connection);
+
+    const std::string largeValue(60000, 'Q');
+    RawChars headers;
+    headers.append(MakeHttp1HeaderLine("x-large", largeValue));
+    ASSERT_EQ(connection.sendHeaders(1, http::StatusCodeOK, HeadersView(headers), endStream), ErrorCode::NoError);
+
+    const std::string wire = PendingOutput(connection);
+    const auto frames = ParseWire(wire);
+    ASSERT_GE(frames.size(), 4U);
+    for (const WireFrame& frame : frames) {
+      const bool first = frame.pos == 0;
+      const bool last = frame.pos == frames.back().pos;
+      EXPECT_EQ(frame.header.type(), first ? FrameType::Headers : FrameType::Continuation);
+      EXPECT_EQ(frame.header.streamId(), 1U);
+      EXPECT_EQ(frame.header.flags(), first && endStream ? FrameFlags::HeadersEndStream
+                                      : last             ? FrameFlags::ContinuationEndHeaders
+                                                         : FrameFlags::None);
+      if (!last) {
+        EXPECT_EQ(frame.header.length(), connection.peerSettings().maxFrameSize);
+      }
+    }
+
+    const auto decoded = DecodeFirstHeadersFromOutput(DrainPendingOutput(connection));
+    ASSERT_TRUE(decoded.decodeSuccess);
+    EXPECT_TRUE(std::ranges::any_of(
+        decoded.headers, [&](const auto& header) { return header.first == "x-large" && header.second == largeValue; }));
+  }
 }
 
 TEST(Http2Connection, OversizedHeaderBlockPreservesEarlierBatchedFrames) {

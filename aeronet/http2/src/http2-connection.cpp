@@ -116,61 +116,52 @@ Http2Connection::OutputBlock::OutputBlock(HttpMessageData&& owner, std::span<con
                                           bool endStream, Kind kind)
     : _owner(std::move(owner)),
       _pPayload(payload.data()),
-      _payloadSize(payload.size()),
       _bufferOffset(bufferOffset),
+      _payloadSize(static_cast<uint32_t>(payload.size())),
       _maxFrameSize(maxFrameSize),
+      _frameCount(((_payloadSize - 1U) / maxFrameSize) + 1U),
       _kind(kind) {
   assert(!payload.empty());
+  assert(payload.size() <= kMaxWindowSize);
   assert(maxFrameSize != 0);
-  assert(kind != Kind::Control);
+  assert(kind == Kind::Data || (kind == Kind::Headers && _frameCount > 1U));
 
-  const uint32_t frameCount = this->frameCount();
-  _remainingSize = payload.size() + (static_cast<std::size_t>(frameCount) * FrameHeader::kSize);
-  if (frameCount > 1U) {
-    const auto continuationHeadersSize = static_cast<uint32_t>((frameCount - 1U) * FrameHeader::kSize);
-    _continuationHeaders = RawBytes32(continuationHeadersSize);
-    _continuationHeaders.setSize(continuationHeadersSize);
+  _remainingSize = _payloadSize + (_frameCount * static_cast<uint32_t>(FrameHeader::kSize));
+
+  const bool single = _frameCount == 1U;
+  FrameType firstType = FrameType::Data;
+  FrameType nextType = FrameType::Data;
+  uint8_t lastFlags = endStream ? FrameFlags::DataEndStream : FrameFlags::None;
+  uint8_t firstFlags = single ? lastFlags : FrameFlags::None;
+  if (kind == Kind::Headers) {
+    firstType = FrameType::Headers;
+    firstFlags = ComputeHeaderFrameFlags(endStream, false);
+    nextType = FrameType::Continuation;
+    lastFlags = FrameFlags::ContinuationEndHeaders;
   }
-
-  for (uint32_t frameIndex = 0; frameIndex < frameCount; ++frameIndex) {
-    const bool first = frameIndex == 0;
-    const bool last = frameIndex + 1U == frameCount;
-    FrameType frameType = FrameType::Data;
-    uint8_t flags = FrameFlags::None;
-    if (kind == Kind::Headers) {
-      if (first) {
-        frameType = FrameType::Headers;
-        flags = ComputeHeaderFrameFlags(endStream, last);
-      } else {
-        frameType = FrameType::Continuation;
-        flags = last ? FrameFlags::ContinuationEndHeaders : FrameFlags::None;
-      }
-    } else if (last && endStream) {
-      flags = FrameFlags::DataEndStream;
-    }
-
-    std::byte* pHeaderData = first ? _firstHeader
-                                   : _continuationHeaders.data() + (static_cast<std::ptrdiff_t>(frameIndex - 1U) *
-                                                                    static_cast<std::ptrdiff_t>(FrameHeader::kSize));
-    WriteFrameHeader(pHeaderData, {static_cast<uint32_t>(framePayloadSize(frameIndex)), frameType, flags, streamId});
+  WriteFrameHeader(_firstHeader, {framePayloadSize(0), firstType, firstFlags, streamId});
+  if (!single) {
+    WriteFrameHeader(_middleHeader, {maxFrameSize, nextType, FrameFlags::None, streamId});
+    WriteFrameHeader(_lastHeader, {framePayloadSize(_frameCount - 1U), nextType, lastFlags, streamId});
   }
 }
 
 // The frames of a Control block are the payload of a single frame whose header is already written.
 Http2Connection::OutputBlock::OutputBlock(std::span<const std::byte> frame, std::size_t bufferOffset)
-    : _continuationHeaders(frame),
-      _pPayload(_continuationHeaders.data()),
-      _payloadSize(frame.size()),
-      _remainingSize(frame.size()),
+    : _owner(OwnerOf(RawBytes(frame))),
+      _pPayload(reinterpret_cast<const std::byte*>(_owner.firstBuffer().data())),
       _bufferOffset(bufferOffset),
-      _maxFrameSize(kMaxWindowSize),
+      _payloadSize(static_cast<uint32_t>(frame.size())),
+      _remainingSize(_payloadSize),
+      _maxFrameSize(std::numeric_limits<uint32_t>::max()),
       _headerOffset(FrameHeader::kSize),
-      _kind(Kind::Control) {}
+      _kind(Kind::Control),
+      _zerocopy(Zerocopy::Never) {}
 
 Http2Connection::OutputBlock::OutputBlock(uint32_t payloadSize, std::size_t bufferOffset, uint32_t streamId)
-    : _payloadSize(payloadSize),
-      _remainingSize(FrameHeader::kSize + payloadSize),
-      _bufferOffset(bufferOffset),
+    : _bufferOffset(bufferOffset),
+      _payloadSize(payloadSize),
+      _remainingSize(static_cast<uint32_t>(FrameHeader::kSize) + payloadSize),
       _maxFrameSize(payloadSize),
       _kind(Kind::File) {
   assert(payloadSize != 0);
@@ -179,23 +170,21 @@ Http2Connection::OutputBlock::OutputBlock(uint32_t payloadSize, std::size_t buff
 
 Http2Connection::OutputBlock::OutputBlock(OutputBlock& block, uint32_t endFrameIndex)
     : _pPayload(block._pPayload + (static_cast<std::size_t>(block._frameIndex) * block._maxFrameSize)),
-      // Frames of the maximum size: the block has others after them.
-      _payloadSize(static_cast<std::size_t>(endFrameIndex - block._frameIndex) * block._maxFrameSize),
       _bufferOffset(block._bufferOffset),
+      // Frames of the maximum size: the block has others after them.
+      _payloadSize((endFrameIndex - block._frameIndex) * block._maxFrameSize),
       _maxFrameSize(block._maxFrameSize),
+      _frameCount(endFrameIndex - block._frameIndex),
       _framePayloadOffset(block._framePayloadOffset),
       _headerOffset(block._headerOffset) {
   assert(block._kind == Kind::Data);
-  assert(block._frameIndex < endFrameIndex && endFrameIndex < block.frameCount());
+  assert(block._frameIndex < endFrameIndex && endFrameIndex < block._frameCount);
 
-  const uint32_t nbFrames = endFrameIndex - block._frameIndex;
-  Copy(block.frameHeader(block._frameIndex), FrameHeader::kSize, _firstHeader);
-  if (nbFrames > 1U) {
-    _continuationHeaders = RawBytes32(block.frameHeader(block._frameIndex + 1U),
-                                      static_cast<uint64_t>((nbFrames - 1U) * FrameHeader::kSize));
+  for (std::byte* pHeader : {_firstHeader, _middleHeader, _lastHeader}) {
+    Copy(block._firstHeader, FrameHeader::kSize, pHeader);
   }
   _remainingSize =
-      _payloadSize + (static_cast<std::size_t>(nbFrames) * FrameHeader::kSize) - _headerOffset - _framePayloadOffset;
+      _payloadSize + (_frameCount * static_cast<uint32_t>(FrameHeader::kSize)) - _headerOffset - _framePayloadOffset;
 
   block._remainingSize -= _remainingSize;
   block._frameIndex = endFrameIndex;
@@ -206,13 +195,12 @@ Http2Connection::OutputBlock::OutputBlock(OutputBlock& block, uint32_t endFrameI
 uint32_t Http2Connection::OutputBlock::separableFrameIndex(std::size_t nbBytes) const noexcept {
   assert(!empty());
   assert(nbBytes != 0);
-  const uint32_t frameCount = this->frameCount();
   if (_kind != Kind::Data) {
-    return frameCount;
+    return _frameCount;
   }
   std::size_t framePos = FrameHeader::kSize - _headerOffset + framePayloadSize(_frameIndex) - _framePayloadOffset;
   uint32_t frameIndex = _frameIndex + 1U;
-  for (; frameIndex < frameCount && framePos < nbBytes; ++frameIndex) {
+  for (; frameIndex < _frameCount && framePos < nbBytes; ++frameIndex) {
     framePos += FrameHeader::kSize + framePayloadSize(frameIndex);
   }
   return frameIndex;
@@ -221,15 +209,10 @@ uint32_t Http2Connection::OutputBlock::separableFrameIndex(std::size_t nbBytes) 
 void Http2Connection::OutputBlock::appendControlFrame(std::span<const std::byte> frame) {
   assert(_kind == Kind::Control);
   assert(_remainingSize == _payloadSize);
-  _continuationHeaders.append(frame);
-  _pPayload = _continuationHeaders.data();
-  _payloadSize += frame.size();
-  _remainingSize += frame.size();
-}
-
-std::size_t Http2Connection::OutputBlock::framePayloadSize(uint32_t frameIndex) const noexcept {
-  const std::size_t frameOffset = static_cast<std::size_t>(frameIndex) * _maxFrameSize;
-  return std::min(_payloadSize - frameOffset, static_cast<std::size_t>(_maxFrameSize));
+  _owner.append(std::string_view(reinterpret_cast<const char*>(frame.data()), frame.size()));
+  _pPayload = reinterpret_cast<const std::byte*>(_owner.firstBuffer().data());
+  _payloadSize += static_cast<uint32_t>(frame.size());
+  _remainingSize = _payloadSize;
 }
 
 std::string_view Http2Connection::OutputBlock::firstFragment() const noexcept {
@@ -253,19 +236,16 @@ uint32_t Http2Connection::OutputBlock::pendingFragmentCount() const noexcept {
     return static_cast<uint32_t>(_headerOffset != FrameHeader::kSize);
   }
   // A frame header and a payload fragment per pending frame, minus the header of the current frame once written.
-  uint32_t fragmentCount = static_cast<uint32_t>((frameCount() - _frameIndex) * 2U);
-  fragmentCount -= static_cast<uint32_t>(_headerOffset == FrameHeader::kSize);
-  return fragmentCount;
+  return ((_frameCount - _frameIndex) * 2U) - static_cast<uint32_t>(_headerOffset == FrameHeader::kSize);
 }
 
 std::string_view* Http2Connection::OutputBlock::appendFragments(std::string_view* pFragments) const {
   assert(!empty());
-  const uint32_t frameCount = this->frameCount();
   uint32_t frameIndex = _frameIndex;
   uint32_t framePayloadOffset = _framePayloadOffset;
   uint8_t headerOffset = _headerOffset;
 
-  while (frameIndex < frameCount) {
+  while (frameIndex < _frameCount) {
     if (headerOffset < FrameHeader::kSize) {
       *pFragments++ = std::string_view(reinterpret_cast<const char*>(frameHeader(frameIndex) + headerOffset),
                                        FrameHeader::kSize - headerOffset);
@@ -291,7 +271,10 @@ std::string_view* Http2Connection::OutputBlock::appendFragments(std::string_view
 
 void Http2Connection::OutputBlock::consume(std::size_t bytesWritten) noexcept {
   assert(bytesWritten <= _remainingSize);
-  _remainingSize -= bytesWritten;
+  _remainingSize -= static_cast<uint32_t>(bytesWritten);
+  if (empty()) {
+    return;  // written whole, only its memory matters from now on
+  }
 
   // The written bytes never exceed the remaining frames.
   while (bytesWritten != 0) {
@@ -337,18 +320,17 @@ void Http2Connection::OutputBlock::fillFilePayload() {
   std::ranges::fill_n(zeros.data(), static_cast<std::ptrdiff_t>(_remainingSize), std::byte{0});
   _pPayload = zeros.data();
   _payloadSize = _remainingSize;
-  _maxFrameSize = static_cast<uint32_t>(_remainingSize);
+  _maxFrameSize = _remainingSize;
   _framePayloadOffset = 0;
   _owner = OwnerOf(std::move(zeros));
   _kind = Kind::Data;
 }
 
 void Http2Connection::OutputBlock::release(OutputMemoryRecycler recycler) noexcept {
-  if (recycler.recycle != nullptr && isOwner()) {
+  if (recycler.recycle != nullptr && isOwner() && _kind != Kind::Control) {
     recycler.recycle(recycler.pContext, std::move(_owner), zerocopySent());
   }
   _owner = {};
-  _continuationHeaders = {};
 }
 
 // ============================
@@ -525,50 +507,30 @@ std::span<const std::byte> Http2Connection::getPendingOutput() const noexcept {
 
 std::size_t Http2Connection::getPendingOutputFragments(StringViewBuffer& fragments,
                                                        vector<OutputBlock>::size_type endBlockIndex) const {
-  std::size_t bufferPos = _outputWritePos;
-
-  // The output ends before the payload of the first File block, if any.
-  std::size_t filePayloadSize = 0;
-  std::size_t bufferEnd =
-      endBlockIndex == _outputBlocks.size() ? _outputBuffer.size() : _outputBlocks[endBlockIndex].bufferOffset();
-
-  uint32_t fragmentCount = 0;
-  for (uint32_t blockIndex = _outputBlockReadPos; blockIndex < endBlockIndex; ++blockIndex) {
-    const OutputBlock& block = _outputBlocks[blockIndex];
-    fragmentCount += static_cast<uint32_t>(bufferPos < block.bufferOffset()) + block.pendingFragmentCount();
-    bufferPos = block.bufferOffset();
-    if (block.kind() == OutputBlock::Kind::File) {
-      filePayloadSize = block.remainingFileSize();
-      endBlockIndex = blockIndex + 1U;
-      bufferEnd = bufferPos;
-    }
-  }
-  fragmentCount += static_cast<uint32_t>(bufferPos < bufferEnd);
-
-  fragments.clear();
-  fragments.reserve(fragmentCount);
-
-  std::string_view* pSv = fragments.data();
-
   // The output buffer bytes before each block, the block, and the buffer bytes after the last one.
   const char* pBuffer = reinterpret_cast<const char*>(_outputBuffer.data());
-  bufferPos = _outputWritePos;
-  for (uint32_t blockIndex = _outputBlockReadPos; blockIndex < endBlockIndex; ++blockIndex) {
+  std::size_t bufferPos = _outputWritePos;
+  fragments.clear();
+  for (auto blockIndex = _outputBlockReadPos; blockIndex < endBlockIndex; ++blockIndex) {
     const OutputBlock& block = _outputBlocks[blockIndex];
+    fragments.ensureAvailableCapacityExponential(1U + block.pendingFragmentCount());
+    std::string_view* pSv = fragments.end();
     if (bufferPos < block.bufferOffset()) {
       std::construct_at(pSv, pBuffer + bufferPos, block.bufferOffset() - bufferPos);
       ++pSv;
       bufferPos = block.bufferOffset();
     }
-    pSv = block.appendFragments(pSv);
+    fragments.setEnd(block.appendFragments(pSv));
+    if (block.kind() == OutputBlock::Kind::File) {
+      return block.remainingFileSize();  // the output ends before its payload
+    }
   }
+  const std::size_t bufferEnd =
+      endBlockIndex == _outputBlocks.size() ? _outputBuffer.size() : _outputBlocks[endBlockIndex].bufferOffset();
   if (bufferPos < bufferEnd) {
-    std::construct_at(pSv, pBuffer + bufferPos, bufferEnd - bufferPos);
-    ++pSv;
+    fragments.emplace_back(pBuffer + bufferPos, bufferEnd - bufferPos);
   }
-  assert(pSv == fragments.data() + fragmentCount);
-  fragments.setEnd(pSv);
-  return filePayloadSize;
+  return 0;
 }
 
 ZerocopyOutput Http2Connection::getZerocopyOutput(StringViewBuffer& fragments, RawChars& copies,
