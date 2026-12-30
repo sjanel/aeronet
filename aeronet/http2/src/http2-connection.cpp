@@ -831,30 +831,21 @@ void Http2Connection::writeGoAway(ErrorCode errorCode, ErrorMsg msg) {
 
 Http2Connection::ProcessResult Http2Connection::checkTimeouts(std::chrono::steady_clock::time_point now,
                                                               std::chrono::steady_clock::time_point lastActivity) {
-  using TimePoint = std::chrono::steady_clock::time_point;
   if (_state == ConnectionState::Closed) {
     // Its GOAWAY is the last frame of the connection (RFC 9113 §5.4.1): it awaits nothing from the peer, and sends no
     // PING. It closes once the GOAWAY is written.
     return ProcessResult{ProcessResult::Action::Continue};
   }
-  if (_settingsSent && !_settingsAcked) {
-    if (_settingsAckDeadline == TimePoint{}) {
-      // The first check since the SETTINGS were sent starts their wait: no clock read to send them.
-      _settingsAckDeadline = DeadlineAfter(now, _localSettings.settingsTimeout);
-    } else if (now >= _settingsAckDeadline) {
-      return connectionError(ErrorCode::SettingsTimeout, ErrorMsg::SETTINGSTimeout);
-    }
+  startTimeouts(now);
+  if (_settingsSent && !_settingsAcked && now >= _settingsAckDeadline) {
+    return connectionError(ErrorCode::SettingsTimeout, ErrorMsg::SETTINGSTimeout);
   }
-  if (_headerBlockStreamId != 0) {
-    // The peer may send nothing but the CONTINUATION frames of its field block, which blocks the connection until it
-    // ends. A peer sends it at once: its frames do not restart the wait, a peer trickling them would keep it forever.
-    if (_headerBlockDeadline == TimePoint{}) {
-      _headerBlockDeadline = DeadlineAfter(now, _localSettings.streamIdleTimeout);
-    } else if (now >= _headerBlockDeadline) {
-      return connectionError(ErrorCode::NoError, ErrorMsg::HeaderBlockTimeout);
-    }
+  // The peer may send nothing but the CONTINUATION frames of its field block, which blocks the connection until it
+  // ends. A peer sends it at once: its frames do not restart the wait, a peer trickling them would keep it forever.
+  if (_headerBlockStreamId != 0 && now >= _headerBlockDeadline) {
+    return connectionError(ErrorCode::NoError, ErrorMsg::HeaderBlockTimeout);
   }
-  if (_pingAckDeadline != TimePoint{}) {
+  if (_pingAckDeadline != std::chrono::steady_clock::time_point{}) {
     // A peer active since the PING is alive: the PING may wait behind the output queued before it, which the peer
     // reads slowly. Its acknowledgement is awaited from the last activity (only an activity after the PING was sent
     // moves the deadline).
@@ -867,6 +858,37 @@ Http2Connection::ProcessResult Http2Connection::checkTimeouts(std::chrono::stead
     return ProcessResult{ProcessResult::Action::OutputReady};
   }
   return ProcessResult{ProcessResult::Action::Continue};
+}
+
+void Http2Connection::startTimeouts(std::chrono::steady_clock::time_point now) noexcept {
+  static constexpr std::chrono::steady_clock::time_point kNotStarted{};
+  if (_settingsSent && !_settingsAcked && _settingsAckDeadline == kNotStarted) {
+    _settingsAckDeadline = DeadlineAfter(now, _localSettings.settingsTimeout);
+  }
+  if (_headerBlockStreamId != 0 && _headerBlockDeadline == kNotStarted) {
+    _headerBlockDeadline = DeadlineAfter(now, _localSettings.streamIdleTimeout);
+  }
+}
+
+std::chrono::steady_clock::time_point Http2Connection::nextTimeout(
+    std::chrono::steady_clock::time_point lastActivity) const noexcept {
+  static constexpr std::chrono::steady_clock::time_point kNotStarted{};
+  auto next = std::chrono::steady_clock::time_point::max();
+  if (_state == ConnectionState::Closed) {
+    return next;
+  }
+  if (_settingsSent && !_settingsAcked && _settingsAckDeadline != kNotStarted) {
+    next = _settingsAckDeadline;
+  }
+  if (_headerBlockStreamId != 0 && _headerBlockDeadline != kNotStarted) {
+    next = std::min(next, _headerBlockDeadline);
+  }
+  if (_pingAckDeadline != kNotStarted) {
+    next = std::min(next, std::max(_pingAckDeadline, DeadlineAfter(lastActivity, _localSettings.pingTimeout)));
+  } else if (_activeStreamCount != 0) {
+    next = std::min(next, DeadlineAfter(lastActivity, _localSettings.pingInterval));
+  }
+  return next;
 }
 
 void Http2Connection::sendPing(PingFrame pingFrame) {
@@ -1707,7 +1729,7 @@ Http2Connection::ProcessResult Http2Connection::startFieldBlock(uint32_t streamI
   assert(streamId != 0);
   _headerBlockStreamId = streamId;
   _headerBlockEndStream = endStream;
-  _headerBlockDeadline = {};  // started by the next check (see checkTimeouts())
+  _headerBlockDeadline = {};  // see startTimeouts()
   _headerBlockBuffer.assign(fragment);
   return ProcessResult{ProcessResult::Action::Continue};
 }

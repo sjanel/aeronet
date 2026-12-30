@@ -243,8 +243,8 @@ struct Http2Config {
   // ============================
 
   /// Server only: time the client has to acknowledge the SETTINGS of the server, after which the connection is closed
-  /// with SETTINGS_TIMEOUT (RFC 9113 §6.5.3). Checked by the periodic maintenance, which starts the wait at its first
-  /// pass after the SETTINGS were sent (at most HttpServerConfig::pollInterval later).
+  /// with SETTINGS_TIMEOUT (RFC 9113 §6.5.3). Checked by the periodic maintenance, at most
+  /// HttpServerConfig::pollInterval later.
   /// Must be positive. std::chrono::milliseconds::max() means no timeout.
   /// Default: 5 seconds.
   std::chrono::milliseconds settingsTimeout{std::chrono::seconds{5}};

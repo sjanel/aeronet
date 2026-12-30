@@ -1409,9 +1409,11 @@ TEST(Http2ProtocolHandler, FileFrameOfATruncatedFileIsCompletedWithZeros) {
   }
 }
 
-// The rest of a frame that waited for the socket is checked again: out of the page cache, it is loaded in the
-// background, a time which does not count in the idle timeout of the stream.
-TEST(Http2ProtocolHandler, FileFrameEvictedFromThePageCacheIsLoaded) {
+namespace {
+
+// Downloads a file, whose frame waiting for the socket leaves the page cache. The timers of the connection are checked
+// while it is loaded, or only after.
+void DownloadEvictedFrame(bool checkedDuringTheLoad) {
   const std::string content = MakePatternedContent(1UL << 20U, 'a');
   test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> guard(test::g_preadv2_path_actions);
   test::ScopedTempDir tmpDir;
@@ -1433,9 +1435,14 @@ TEST(Http2ProtocolHandler, FileFrameEvictedFromThePageCacheIsLoaded) {
   }
   EXPECT_EQ(test::g_preadv2_path_actions.size(file.filePath().string()), 0U);
 
-  loop.advanceTime(loop.serverConfig.http2.streamIdleTimeout * 2);
-  EXPECT_TRUE(loop.handler.onSweep(loop.ctx.connections.now, false));
-  EXPECT_EQ(loop.handler.connection().activeStreamCount(), 1U);
+  const std::chrono::milliseconds streamIdleTimeout = loop.serverConfig.http2.streamIdleTimeout;
+  if (checkedDuringTheLoad) {
+    loop.advanceTime(streamIdleTimeout * 2);
+    EXPECT_TRUE(loop.handler.onSweep(loop.ctx.connections.now, false));
+    EXPECT_EQ(loop.handler.connection().activeStreamCount(), 1U);
+  } else {
+    loop.advanceTime(streamIdleTimeout - std::chrono::seconds{1});
+  }
 
   vector<internal::FileLoader::Requester> requesters;
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
@@ -1448,9 +1455,25 @@ TEST(Http2ProtocolHandler, FileFrameEvictedFromThePageCacheIsLoaded) {
   EXPECT_FALSE(loop.handler.onFileLoaded(3, requesters.front().offset));
   EXPECT_EQ(client.output.size(), outputSize);
   EXPECT_TRUE(loop.handler.onFileLoaded(requesters.front().streamId, requesters.front().offset));
+  if (!checkedDuringTheLoad) {
+    loop.advanceTime(std::chrono::seconds{2});
+    EXPECT_TRUE(loop.handler.onSweep(loop.ctx.connections.now, false));
+    EXPECT_EQ(loop.handler.connection().activeStreamCount(), 1U);
+  }
   client.writeAll();
   EXPECT_TRUE(client.response(1).ended);
   EXPECT_TRUE(client.response(1).body == content);
+}
+
+}  // namespace
+
+// The rest of a frame that waited for the socket is checked again: out of the page cache, it is loaded in the
+// background, a time which does not count in the idle timeout of the stream.
+TEST(Http2ProtocolHandler, FileFrameEvictedFromThePageCacheIsLoaded) {
+  for (const bool checkedDuringTheLoad : {true, false}) {
+    SCOPED_TRACE(checkedDuringTheLoad);
+    DownloadEvictedFrame(checkedDuringTheLoad);
+  }
 }
 
 // Once a write failed, nothing more is sent, whatever the client still sends: its credit, the end of its request.

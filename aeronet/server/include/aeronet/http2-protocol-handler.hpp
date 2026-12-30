@@ -150,6 +150,12 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// @return false when a timer of the connection expired: it should be closed.
   [[nodiscard]] bool onSweep(std::chrono::steady_clock::time_point now, bool draining) override;
 
+  /// The time of the next onSweep() of a connection swept at 'now': when its first timer elapses, or the first one that
+  /// can start meanwhile. Only the timers that may elapse sooner schedule it when they start (the SETTINGS, a field
+  /// block, the per-route deadline of a request, see internal::ConnectionMaintenance::bringDeadlineForward()).
+  [[nodiscard]] std::chrono::steady_clock::time_point nextSweep(
+      std::chrono::steady_clock::time_point now) const noexcept;
+
   /// Restarts from workEnd the idle times (Http2Config::streamIdleTimeout) started since the last activity of the
   /// connection: its handlers, which ran until workEnd, may have blocked.
   void restartStreamIdleTimes(std::chrono::steady_clock::time_point workEnd) noexcept;
@@ -429,6 +435,10 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// The current time without clock read: the start of the event loop iteration, or the end of its handlers if they
   /// blocked (see restartStreamIdleTimes()).
   [[nodiscard]] std::chrono::steady_clock::time_point cachedNow() const noexcept;
+
+  /// The last time bytes were received, or written to the client: its writes count too, as a client reading the output
+  /// is alive, even if it sends nothing.
+  [[nodiscard]] std::chrono::steady_clock::time_point lastActivity() const noexcept;
 
   /// The end of the idle time of a stream waiting for the client from now (see Http2Config::streamIdleTimeout),
   /// time_point::max() without timeout.

@@ -187,6 +187,20 @@ TEST(ConnectionIoTest, TimeoutsOfTheFailedRequestDoNotDropTheOutputBeforeIt) {
   }
 }
 
+// The client only waits for the end of the connection: it does not wait for another keepAliveTimeout.
+TEST(ConnectionIoTest, ConnectionClosesOnceItsExpirationWritesTheEndOfItsOutput) {
+  ConnectionLoopback loop;
+  const QueueResetGuard<decltype(g_write_actions)> guard(g_write_actions);
+  QueueBlockedOutput(loop);
+  loop.ctx.maintenance.stopHeaderReadTimer(loop.state());
+  loop.state().requestDrainAndClose();
+
+  g_write_actions.reset();
+  loop.ctx.connections.now += loop.ctx.config.keepAliveTimeout;
+  loop.ctx.maintenance.sweepIdleConnections();
+  EXPECT_TRUE(loop.closed());
+}
+
 // As when a resumed coroutine blocks before its metrics callback throws.
 TEST(ConnectionIoTest, TimeBlockedBeforeTheFailureIsNotCountedInTheKeepAliveTimeout) {
   ConnectionLoopback loop;
@@ -350,8 +364,12 @@ class ConnectionIoHttp2ZerocopyTest : public ::testing::Test {
   static constexpr std::size_t kAll = 8U << 20U;
   static constexpr uint32_t kLargeRoom = 8U << 20U;
 
-  // The keep-alive timeout is shorter than the other ones of the connection.
-  ConnectionIoHttp2ZerocopyTest() : loop(HttpServerConfig().withKeepAliveTimeout(100ms), MakeRouter()) {
+  // The keep-alive timeout is shorter than the other ones of the connection. The client never receives the SETTINGS
+  // that it should acknowledge.
+  ConnectionIoHttp2ZerocopyTest()
+      : loop(HttpServerConfig().withKeepAliveTimeout(100ms).withHttp2(
+                 Http2Config{}.withSettingsTimeout(std::chrono::milliseconds::max())),
+             MakeRouter()) {
     loop.startHttp2();
     ConnectionState& state = loop.state();
     state.transport = Transport(loop.fd());
@@ -618,6 +636,27 @@ TEST_F(ConnectionIoHttp2ZerocopyTest, ProgressingOutputOutlivesTheKeepAliveTimeo
   EXPECT_EQ(loop.ctx.stats.zerocopyResetConnections.load(), 1U);
 }
 
+// Its whole output is written, the GOAWAY included: only its sends are waited for, as long as they progress.
+TEST_F(ConnectionIoHttp2ZerocopyTest, IdleConnectionWaitsForItsSlowSends) {
+  ConnectionState& state = loop.state();
+  loop.ctx.config.maxZerocopyPendingBytes = 64U << 20U;
+  for (int nbChecks = 0; nbChecks < 5; ++nbChecks) {
+    setSocketRoom({kAll, kAll, kAll, kAll});
+    if (nbChecks == 0) {
+      loop.flush();
+    }
+    ASSERT_FALSE(state.hasPendingOutput());
+    ASSERT_TRUE(state.hasZerocopySendsInFlight());
+    g_acked_bytes += 1000;
+    g_recvmsg_actions.setActions(loop.fd(), {IoAction{-1, error::kWouldBlock}, IoAction{-1, error::kWouldBlock}});
+    expireDeadline();
+    ASSERT_FALSE(loop.closed());
+    EXPECT_TRUE(state.isDrainCloseRequested());
+  }
+  expireDeadline();
+  EXPECT_TRUE(loop.closed());
+}
+
 // Sending frames, PINGs for instance, does not tell that the client reads.
 TEST_F(ConnectionIoHttp2ZerocopyTest, ActiveClientReadingNothingIsReset) {
   ConnectionState& state = loop.state();
@@ -646,6 +685,42 @@ TEST_F(ConnectionIoHttp2ZerocopyTest, StallCheckRestartsWithTheNextSends) {
   setSocketRoom({});
   expireDeadline(true);
   EXPECT_FALSE(loop.closed());
+}
+
+// The timers of its HTTP/2 connection may check it several times during a keep-alive timeout.
+TEST_F(ConnectionIoHttp2ZerocopyTest, FrequentChecksDoNotShortenTheStallTimeout) {
+  loop.ctx.config.keepAliveTimeout = 5 * kDeadlineStep;
+  loop.ctx.config.http2.streamIdleTimeout = kDeadlineStep;
+  loop.ctx.maintenance.rebuildKeepAliveDeadlines();
+  write(1000);
+  setSocketRoom({});
+  // The first check starts the wait.
+  for (int nbChecks = 0; nbChecks < 5; ++nbChecks) {
+    expireDeadline(true);
+    ASSERT_FALSE(loop.closed()) << nbChecks;
+  }
+  expireDeadline(true);
+  EXPECT_TRUE(loop.closed());
+}
+
+// The same with a request in progress, whose stream may wait for its client less than keepAliveTimeout.
+TEST_F(ConnectionIoHttp2ZerocopyTest, FrequentChecksDoNotShortenTheStallTimeoutOfARequestInProgress) {
+  loop.ctx.config.keepAliveTimeout = 5 * kDeadlineStep;
+  loop.ctx.config.http2.streamIdleTimeout = kDeadlineStep;
+  loop.ctx.maintenance.rebuildKeepAliveDeadlines();
+  const uint32_t uploadStreamId = nextStreamId;
+  request("/small", false);
+  write(1000);
+  setSocketRoom({});
+  for (int nbChecks = 0; nbChecks < 6; ++nbChecks) {
+    ASSERT_FALSE(loop.closed()) << nbChecks;
+    ASSERT_TRUE(loop.state().protocolHandler->hasRequestsInProgress());
+    EXPECT_EQ(client.sendData(uploadStreamId, std::as_bytes(std::span<const char>("x", 1U)), false),
+              http2::ErrorCode::NoError);
+    feedClientOutput();
+    expireDeadline(true);
+  }
+  EXPECT_TRUE(loop.closed());
 }
 
 // The next check may come right after a configuration update.
@@ -764,6 +839,20 @@ TEST_F(ConnectionIoHttp2ZerocopyTest, StalledClientWithARequestInProgressIsReset
   uploadAndCheck();
   EXPECT_TRUE(loop.closed());
   EXPECT_EQ(loop.ctx.stats.zerocopyResetConnections.load(), 1U);
+}
+
+// As over HTTP/1.1 (see ConnectionClosesOnceItsExpirationWritesTheEndOfItsOutput).
+TEST_F(ConnectionIoHttp2ZerocopyTest, ConnectionClosesOnceItsExpirationWritesTheEndOfItsOutput) {
+  ConnectionState& state = loop.state();
+  state.zerocopyEnabled = false;
+  write(1000);
+  ASSERT_TRUE(state.waitingWritable);
+  ASSERT_FALSE(state.protocolHandler->hasRequestsInProgress());
+  state.requestDrainAndClose();
+  setSocketRoom({kAll, kAll, kAll, kAll, kAll, kAll, kAll, kAll});
+  expireDeadline();
+  ASSERT_FALSE(loop.closed());
+  EXPECT_TRUE(state.isLingering());
 }
 
 // Beyond maxZerocopyPendingBytes, or without memory for the send, the bodies are copied by the kernel.

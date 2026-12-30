@@ -176,6 +176,12 @@ ProtocolProcessResult Http2ProtocolHandler::processInput(std::span<const std::by
       break;
   }
 
+  if (_connection.hasTimeoutToStart()) [[unlikely]] {
+    // From now: a handler may have blocked since the start of the event loop iteration.
+    _connection.startTimeouts(std::chrono::steady_clock::now());
+    _pCtx->maintenance.bringDeadlineForward(*_pConnectionState, _fd, _connection.nextTimeout(lastActivity()));
+  }
+
   return output;
 }
 
@@ -1106,6 +1112,8 @@ void Http2ProtocolHandler::discardPendingOutput() noexcept {
 bool Http2ProtocolHandler::onFileLoaded(uint32_t streamId, std::size_t offset) {
   if (!_queuedFileFrames.empty() && _queuedFileFrames.front().streamId == streamId &&
       _queuedFileFrames.front().loadProgress.complete(offset)) {
+    // The output waited for the disk, not for the client (see onSweep()).
+    _lastDataWrite = cachedNow();
     return true;
   }
   const auto it = _streams.find(streamId);
@@ -1883,6 +1891,7 @@ void Http2ProtocolHandler::startAsyncHandler(StreamRequestPtr& request, const Ro
     log::debug("HTTP/2 async handler suspended on stream {}", req.streamId());
     // Completes later: the router may be updated meanwhile.
     pendingTask.task.routeMayHaveChanged = true;
+    _pCtx->maintenance.bringDeadlineForward(*_pConnectionState, _fd, state.deadline);
     return;
   }
 
@@ -1998,6 +2007,10 @@ void Http2ProtocolHandler::initiateGoAway(ErrorMsg msg) {
 
 std::chrono::steady_clock::time_point Http2ProtocolHandler::cachedNow() const noexcept {
   return std::max(_pCtx->connections.now, _pConnectionState->lastActivity);
+}
+
+std::chrono::steady_clock::time_point Http2ProtocolHandler::lastActivity() const noexcept {
+  return std::max(_pConnectionState->lastActivity, _lastOutputWrite);
 }
 
 std::chrono::steady_clock::time_point Http2ProtocolHandler::streamIdleDeadline() const noexcept {
@@ -2117,10 +2130,9 @@ bool Http2ProtocolHandler::onSweep(std::chrono::steady_clock::time_point now, bo
 
   _connection.reclaimOutputBufferMemory();
 
-  // A client reading the output is alive, even if it sends nothing (its windows may be large enough for the whole
-  // download): it is not pinged, and the acknowledgement of a PING may wait behind the output written before it.
-  const Http2Connection::ProcessResult result =
-      _connection.checkTimeouts(now, std::max(_pConnectionState->lastActivity, _lastOutputWrite));
+  // A client reading the output is not pinged (its windows may be large enough for the whole download), and the
+  // acknowledgement of a PING may wait behind the output written before it.
+  const Http2Connection::ProcessResult result = _connection.checkTimeouts(now, lastActivity());
   if (result.action == Http2Connection::ProcessResult::Action::Error) [[unlikely]] {
     log::debug("HTTP/2 connection fd # {} closed: {}", _fd, ConvertProcessResultErrorMsgToSv(result.errorMsg));
     _pCtx->telemetry.counterAdd(TimeoutCounterName(result.errorMsg));
@@ -2131,6 +2143,26 @@ bool Http2ProtocolHandler::onSweep(std::chrono::steady_clock::time_point now, bo
   return true;
 }
 
+std::chrono::steady_clock::time_point Http2ProtocolHandler::nextSweep(
+    std::chrono::steady_clock::time_point now) const noexcept {
+  // The timers starting after this sweep elapse later than these timeouts: the requests do not schedule a sweep.
+  const HttpServerConfig& config = _pCtx->config;
+  std::chrono::milliseconds delay =
+      std::min({config.keepAliveTimeout, config.http2.streamIdleTimeout, _connection.localSettings().pingInterval});
+  if (_connection.keepsLargeOutputBuffer()) {
+    // Each sweep halves it.
+    delay = std::min(delay, std::chrono::milliseconds{1000});
+  }
+  auto next = std::min(DeadlineAfter(now, delay), _connection.nextTimeout(lastActivity()));
+  for (const auto& [streamId, state] : _streams) {
+    if (state.deadline.time_since_epoch().count() != 0) {
+      next = std::min(next, state.deadline);
+    }
+  }
+  // The deadline of a stream elapses after its time: it may be 'now'.
+  return std::max(next, now + std::chrono::steady_clock::duration{1});
+}
+
 std::unique_ptr<IProtocolHandler> CreateHttp2ProtocolHandler(::aeronet::internal::ServerContext& ctx,
                                                              ::aeronet::ConnectionState& connectionState,
                                                              NativeHandle fd, bool sendServerPrefaceForTls) {
@@ -2138,6 +2170,7 @@ std::unique_ptr<IProtocolHandler> CreateHttp2ProtocolHandler(::aeronet::internal
   if (sendServerPrefaceForTls) {
     // For TLS ALPN "h2", the server must send SETTINGS immediately after TLS handshake
     protocolHandler->connection().sendServerPreface();
+    protocolHandler->connection().startTimeouts(std::chrono::steady_clock::now());
   }
   return protocolHandler;
 }

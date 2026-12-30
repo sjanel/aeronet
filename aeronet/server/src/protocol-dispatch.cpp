@@ -216,9 +216,11 @@ void ProtocolDispatch::installHttp2Handler(NativeHandle clientFd, ConnectionStat
                                            bool sendServerPrefaceForTls) {
   ServerContext& ctx = *_pCtx;
   state.protocolHandler = http2::CreateHttp2ProtocolHandler(ctx, state, clientFd, sendServerPrefaceForTls);
-  // Async resumption, stream deadline sweeps and the HTTP/2 connection count all key off the protocol.
-  ctx.maintenance.trackHttp2Connection();
+  // Async resumption and the timers of the connection key off the protocol.
   state.protocol = ProtocolType::Http2;
+  ctx.maintenance.bringDeadlineForward(
+      state, clientFd,
+      static_cast<const http2::Http2ProtocolHandler&>(*state.protocolHandler).nextSweep(ctx.connections.now));
   // The header read timer bounds the reception of an HTTP/1.1 request head: the one started for the request expected
   // since the accept (or since the first bytes of the preface) does not apply to the HTTP/2 connection.
   ctx.maintenance.stopHeaderReadTimer(state);

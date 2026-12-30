@@ -138,6 +138,7 @@ if(AERONET_ENABLE_HTTP2 AND AERONET_BUILD_TESTS)
 
     # One executable per theme.
     set(_http2_protocol_handler_tests
+        http2-connection-timers_test
         http2-protocol-handler_test
         http2-protocol-handler-connect_test
         http2-protocol-handler-flow-control_test

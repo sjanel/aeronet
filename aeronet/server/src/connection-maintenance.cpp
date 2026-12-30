@@ -110,8 +110,7 @@ void ConnectionMaintenance::refreshKeepAliveDeadline(ConnectionIt cnxIt) {
     // The first event since its TLS buffers were released: OpenSSL allocates them again to serve it. Bring its
     // deadline forward, to release them once it is idle again.
     state.tlsBuffersReleased = false;
-    _deadlines.upsert(state, cnxIt->fd(), state.lastActivity + IdleCheckDelay(config, state));
-    return;
+    bringDeadlineForward(state, cnxIt->fd(), state.lastActivity + IdleCheckDelay(config, state));
   }
 #endif
   // An armed deadline is never later than lastActivity + keepAliveTimeout, except when it watches zerocopy sends (see
@@ -119,8 +118,19 @@ void ConnectionMaintenance::refreshKeepAliveDeadline(ConnectionIt cnxIt) {
   // closeExpiredKeepAliveConnections() re-arms it from lastActivity when it fires, so that an active connection costs
   // one heap update per keepAliveTimeout (or per TLS idleBufferReleaseDelay) instead of one per event.
   if (!KeepAliveDeadlineQueue::contains(state)) {
-    _deadlines.upsert(state, cnxIt->fd(), state.lastActivity + IdleCheckDelay(config, state));
+    _deadlines.upsert(state, cnxIt->fd(), nextCheck(state, state.lastActivity + IdleCheckDelay(config, state)));
   }
+}
+
+std::chrono::steady_clock::time_point ConnectionMaintenance::nextCheck(
+    [[maybe_unused]] const ConnectionState& state, std::chrono::steady_clock::time_point idleCheck) const noexcept {
+#ifdef AERONET_ENABLE_HTTP2
+  if (state.protocol == ProtocolType::Http2) {
+    const auto& handler = static_cast<const http2::Http2ProtocolHandler&>(*state.protocolHandler);
+    return std::min(idleCheck, handler.nextSweep(_pCtx->connections.now));
+  }
+#endif
+  return idleCheck;
 }
 
 std::chrono::steady_clock::time_point ConnectionMaintenance::nextIdleCheck(
@@ -221,6 +231,21 @@ bool ConnectionMaintenance::checkExpiredDeadline(const KeepAliveDeadlineQueue::E
     return checkWebSocketTimeouts(cnxIt);
   }
 #endif
+  // As of the start of this check: the client gets some time to read the end of the streams that it ends.
+  const bool hasRequestsInProgress = state.protocolHandler && state.protocolHandler->hasRequestsInProgress();
+#ifdef AERONET_ENABLE_HTTP2
+  if (state.protocol == ProtocolType::Http2) {
+    if (sweepProtocolHandler(cnxIt)) {
+      return true;
+    }
+    // The end of its tunnels may have moved the entries of the connection storage (Windows).
+    cnxIt = ctx.connections.iterator(expired.fd);
+    if (closeIfDrained(cnxIt)) {
+      return true;
+    }
+    state.reclaimMemoryFromOversizedBuffers();
+  }
+#endif
 #ifdef AERONET_LINUX
   if (state.hasZerocopySendsInFlight()) {
     return watchZerocopySends(cnxIt);
@@ -236,15 +261,15 @@ bool ConnectionMaintenance::checkExpiredDeadline(const KeepAliveDeadlineQueue::E
   // stream may be waiting for peer flow-control credit and therefore produce no socket events at all; reaping
   // it here would truncate a response at the current window boundary. Recheck periodically until all streams
   // complete, at which point the last event-refreshed deadline resumes normal idle expiry.
-  if (state.protocolHandler && state.protocolHandler->hasRequestsInProgress()) {
-    _deadlines.upsert(state, expired.fd, now + config.keepAliveTimeout);
+  if (hasRequestsInProgress) {
+    _deadlines.upsert(state, expired.fd, nextCheck(state, now + config.keepAliveTimeout));
     return false;
   }
 
   // The writes of the output count as activity (see ConnectionIo::flushOutbound()).
   const std::chrono::steady_clock::time_point currentExpiry = state.lastActivity + config.keepAliveTimeout;
   if (currentExpiry > now) {
-    _deadlines.upsert(state, expired.fd, nextIdleCheck(state, currentExpiry));
+    _deadlines.upsert(state, expired.fd, nextCheck(state, nextIdleCheck(state, currentExpiry)));
     return false;
   }
 
@@ -254,7 +279,10 @@ bool ConnectionMaintenance::checkExpiredDeadline(const KeepAliveDeadlineQueue::E
     // most kMaxFlushRetriesPerSweep connections. Retry once more: a client still reading is kept, and so is one whose
     // file waits for the disk (possibly since this retry).
     if (ctx.io.flushOutbound(cnxIt) || state.isFileSendWaitingForDisk()) {
-      _deadlines.upsert(state, expired.fd, now + config.keepAliveTimeout);
+      if (closeIfDrained(cnxIt)) {
+        return true;
+      }
+      _deadlines.upsert(state, expired.fd, nextCheck(state, now + config.keepAliveTimeout));
       return false;
     }
     log::debug("sweepIdleConnections: fd # {} closed for its stalled output", expired.fd);
@@ -298,11 +326,14 @@ bool ConnectionMaintenance::watchZerocopySends(ConnectionIt cnxIt) {
   const bool isHttp2 = state.protocol == ProtocolType::Http2;
   const bool hasRequestsInProgress = isHttp2 && state.protocolHandler->hasRequestsInProgress();
   if (isHttp2) {
-    // As in checkExpiredDeadline(), a client with requests in progress may stop reading for longer than
-    // keepAliveTimeout: as long as a stream may wait for it.
+    // Its timers may check it sooner than a whole period after the previous check. As in checkExpiredDeadline(), a
+    // client with requests in progress may stop reading for longer than keepAliveTimeout: as long as a stream may wait
+    // for it.
     const auto stallStart =
         static_cast<http2::Http2ProtocolHandler&>(*state.protocolHandler).zerocopyStallStart(now, stalled);
-    stalled = stalled && (!hasRequestsInProgress || now >= DeadlineAfter(stallStart, config.http2.streamIdleTimeout));
+    const auto timeout = hasRequestsInProgress ? std::max(config.keepAliveTimeout, config.http2.streamIdleTimeout)
+                                               : config.keepAliveTimeout;
+    stalled = stalled && now >= DeadlineAfter(stallStart, timeout);
   }
 #else
   static constexpr bool hasRequestsInProgress = false;
@@ -314,8 +345,8 @@ bool ConnectionMaintenance::watchZerocopySends(ConnectionIt cnxIt) {
     ctx.telemetry.counterAdd("aeronet.connections.closed_for_zerocopy_stall");
     return true;
   }
-  // A whole period for the next check, whatever the last activity.
-  _deadlines.upsert(state, fd, now + config.keepAliveTimeout);
+  // A whole period for the next check, whatever the last activity (or sooner for the HTTP/2 timers).
+  _deadlines.upsert(state, fd, nextCheck(state, now + config.keepAliveTimeout));
 
   // The completions are read on EPOLLERR: the sends were in flight at the last event of the connection.
   if (hasRequestsInProgress || state.lastActivity + config.keepAliveTimeout > now) {
@@ -415,12 +446,6 @@ void ConnectionMaintenance::forgetConnectionMaintenance(ConnectionState& state) 
   _pCtx->io.forgetWritableInterest(state);
   stopHeaderReadTimer(state);
   trackBodyReception(state, true);
-#ifdef AERONET_ENABLE_HTTP2
-  if (state.protocol == ProtocolType::Http2) {
-    assert(_sweepState.http2Connections > 0U);
-    --_sweepState.http2Connections;
-  }
-#endif
 }
 
 bool ConnectionMaintenance::needsFullConnectionMaintenanceSweep() const noexcept {
@@ -441,11 +466,6 @@ bool ConnectionMaintenance::needsFullConnectionMaintenanceSweep() const noexcept
 #ifdef AERONET_ENABLE_OPENSSL
   // Only while handshakes are in progress: the established connections need no handshake timeout check.
   if (ctx.tls.nbHandshakesInFlight() != 0U && ctx.config.tls.handshakeTimeout != std::chrono::milliseconds::max()) {
-    return true;
-  }
-#endif
-#ifdef AERONET_ENABLE_HTTP2
-  if (_sweepState.http2Connections != 0U) {
     return true;
   }
 #endif
@@ -494,6 +514,37 @@ void ConnectionMaintenance::sweepIdleConnections() {
   connections.shrink_to_fit();
 }
 
+bool ConnectionMaintenance::sweepProtocolHandler(ConnectionIt cnxIt) {
+  ServerContext& ctx = *_pCtx;
+  ConnectionStorage& connections = ctx.connections;
+  ConnectionState& state = connections.connectionState(cnxIt);
+  const NativeHandle fd = cnxIt->fd();
+  const bool keep = state.protocolHandler->onSweep(connections.now, ctx.lifecycle.isDraining());
+  if (!keep) {
+    // The connection failed, the tunnels of its streams with it: releasing the connections to their targets may have
+    // moved the entries of the connection storage (Windows).
+    cnxIt = connections.iterator(fd);
+  }
+  // The output it queued (408 responses, PING and GOAWAY frames): the connection may receive no event to send it.
+  if (state.protocolHandler->hasPendingOutput() && !state.waitingWritable) {
+    ctx.io.flushOutbound(cnxIt);
+  }
+  if (!keep) {
+    ctx.io.closeConnection(cnxIt);
+  }
+  return !keep;
+}
+
+bool ConnectionMaintenance::closeIfDrained(ConnectionIt cnxIt) {
+  ServerContext& ctx = *_pCtx;
+  if (!ctx.connections.connectionState(cnxIt).canCloseConnectionForDrain()) {
+    return false;
+  }
+  ctx.io.closeConnection(cnxIt);
+  ctx.telemetry.counterAdd("aeronet.connections.closed_for_drain");
+  return true;
+}
+
 void ConnectionMaintenance::sweepConnection(ConnectionIt cnxIt, std::chrono::steady_clock::time_point now,
                                             int& nbFlushRetries) {
   // Cap the number of sendfile / outbound retries per sweep to avoid spending the
@@ -516,28 +567,13 @@ void ConnectionMaintenance::sweepConnection(ConnectionIt cnxIt, std::chrono::ste
   // EPOLLERR reports the zerocopy completions: polled here as well, in case of a missed event.
   ctx.io.pollZerocopyCompletions(state);
 #endif
-  // The timers of the protocol handler (HTTP/2 stream deadlines, PING keepalive, GOAWAY of a drain).
-  if (state.protocolHandler) {
-    const NativeHandle fd = cnxIt->fd();
-    const bool keep = state.protocolHandler->onSweep(now, ctx.lifecycle.isDraining());
-    if (!keep) {
-      // The connection failed, the tunnels of its streams with it: releasing the connections to their targets may
-      // have moved the entries of the connection storage (Windows).
-      cnxIt = connections.iterator(fd);
-    }
-    // The output it queued (408 responses, PING and GOAWAY frames): the connection may receive no event to send it.
-    if (state.protocolHandler->hasPendingOutput() && !state.waitingWritable) {
-      ctx.io.flushOutbound(cnxIt);
-    }
-    if (!keep) {
-      ctx.io.closeConnection(cnxIt);
-      return;
-    }
+  // The drain of the server is announced to the peers of the protocol handlers. Their timers have the deadline of their
+  // connection otherwise (see checkExpiredDeadline()).
+  if (state.protocolHandler && ctx.lifecycle.isDraining() && sweepProtocolHandler(cnxIt)) {
+    return;
   }
   // For DrainThenClose mode, only close after buffers and file payload are fully drained
-  if (state.canCloseConnectionForDrain()) {
-    ctx.io.closeConnection(cnxIt);
-    ctx.telemetry.counterAdd("aeronet.connections.closed_for_drain");
+  if (closeIfDrained(cnxIt)) {
     return;
   }
 

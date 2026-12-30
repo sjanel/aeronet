@@ -556,19 +556,23 @@ bool ConnectionIo::flushOutbound(ConnectionIt cnxIt) {
   const bool outputDrained =
       !hasPendingOutput && !state.isSendingFile() && (!state.isTunneling() || state.tunnelOrFileBuffer.empty());
 
+  bool interestUpdated = true;
   if (hasPendingOutput) {
     // A deferred output does not wait for the socket.
-    if (!state.outputDeferred && !state.waitingWritable && !enableWritableInterest(cnxIt)) {
-      return httpOutputWritten;
-    }
+    interestUpdated = state.outputDeferred || state.waitingWritable || enableWritableInterest(cnxIt);
   } else if (outputDrained) {
     // Output is drained (any TransportHint::WriteReady left bytes unwritten, handled above): drop writable interest.
-    if (state.waitingWritable && !disableWritableInterest(cnxIt)) {
-      return httpOutputWritten;
+    interestUpdated = !state.waitingWritable || disableWritableInterest(cnxIt);
+  }
+  if (!interestUpdated || (outputDrained && state.isAnyCloseRequested())) {
+#ifdef AERONET_ENABLE_HTTP2
+    if (state.protocol == ProtocolType::Http2 && state.canCloseConnectionForDrain()) {
+      // Closed by the next maintenance unless the caller does it: it may serve the target of a tunnel, whose end lets
+      // the connection of its client close after a GOAWAY.
+      ctx.maintenance.bringDeadlineForward(state, fd, ctx.connections.now);
     }
-    if (state.isAnyCloseRequested()) {
-      return httpOutputWritten;
-    }
+#endif
+    return httpOutputWritten;
   }
 
   resumeInputIfOutputDrained(fd, state);
@@ -983,8 +987,7 @@ bool ConnectionIo::startLingeringClose(ConnectionIt cnxIt) {
   ctx.maintenance.forgetConnectionMaintenance(state);
   if (state.protocolHandler != nullptr) {
     // Its protocol ends here: the tunnels of its HTTP/2 streams close, a WebSocket application gets its end, and its
-    // handler, which reads no frame and writes none anymore, is released (its timers and its connection count with it,
-    // see forgetConnectionMaintenance()).
+    // handler, which reads no frame and writes none anymore, is released (its timers with it).
 #ifdef AERONET_ENABLE_WEBSOCKET
     if (state.protocol == ProtocolType::WebSocket) {
       NotifyWebSocketTransportClosing(*state.protocolHandler, fd);

@@ -151,9 +151,9 @@ class IProtocolHandler {
   /// Allows cleanup of protocol-specific state.
   virtual void onTransportClosing() = 0;
 
-  /// Called by the periodic maintenance sweep of the server, which then sends the output queued meanwhile: runs the
-  /// timers of the handler. While the server drains, the handler lets its current requests complete, then requests the
-  /// close of its connection.
+  /// Called by the maintenance of the server, which then sends the output queued meanwhile: when a timer of an HTTP/2
+  /// handler elapses, and periodically while the server drains. Runs the timers of the handler, which lets its current
+  /// requests complete during a drain, then requests the close of its connection.
   /// @return false when the connection should be closed now.
   [[nodiscard]] virtual bool onSweep([[maybe_unused]] std::chrono::steady_clock::time_point now,
                                      [[maybe_unused]] bool draining) {

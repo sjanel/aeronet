@@ -15,9 +15,9 @@ namespace aeronet::internal {
 struct ServerContext;
 
 // The timeouts of the connections of a SingleHttpServer: the deadline queue of the idle keep-alive connections (also
-// watching the lingering closes, the WebSocket timeouts and the zerocopy sends in flight), the header read, body read
-// and per-route request timers, and the periodic sweep of the connections that need a closer look (missed writable
-// edges, timeouts, HTTP/2 stream deadlines, drain closes).
+// watching the lingering closes, the HTTP/2 and WebSocket timeouts and the zerocopy sends in flight), the header read,
+// body read and per-route request timers of HTTP/1.1, and the periodic sweep of the connections that need a closer look
+// (missed writable edges, HTTP/1.1 timers, drain closes).
 class ConnectionMaintenance {
  public:
   using ConnectionIt = ConnectionStorage::ConnectionIt;
@@ -52,6 +52,14 @@ class ConnectionMaintenance {
   // Arms the deadline of a connection at expiresAt, replacing the armed one.
   void armDeadline(ConnectionState& state, NativeHandle fd, std::chrono::steady_clock::time_point expiresAt) {
     _deadlines.upsert(state, fd, expiresAt);
+  }
+
+  // Arms the deadline of a connection at expiresAt if it is armed later. Without one, it is being checked, which arms
+  // it for all the timers of the connection.
+  void bringDeadlineForward(ConnectionState& state, NativeHandle fd, std::chrono::steady_clock::time_point expiresAt) {
+    if (KeepAliveDeadlineQueue::contains(state) && expiresAt < _deadlines.expiresAt(state)) {
+      _deadlines.upsert(state, fd, expiresAt);
+    }
   }
 
   // The timers below only update the connection and the counts deciding the sweeps (see ConnectionSweepState): inlined,
@@ -136,11 +144,6 @@ class ConnectionMaintenance {
     }
   }
 
-#ifdef AERONET_ENABLE_HTTP2
-  // Counts a connection switched to HTTP/2, whose stream deadlines are swept.
-  void trackHttp2Connection() noexcept { ++_sweepState.http2Connections; }
-#endif
-
   // Forgets all the timers and deadlines of a closing connection.
   void forgetConnectionMaintenance(ConnectionState& state) noexcept;
 
@@ -150,10 +153,10 @@ class ConnectionMaintenance {
   void refreshWebSocketDeadline(NativeHandle fd, ConnectionState& state);
 #endif
 
-  // Periodic maintenance of the connections. The keep-alive idle timeout is handled by the deadline queue, so that idle
-  // HTTP/1.1 connections do not require an O(n) scan. The full scan is reserved for the states that still need periodic
-  // observation: missed writable edges, header / body / request / TLS timeouts, HTTP/2 stream deadlines, and graceful
-  // drain closes.
+  // Periodic maintenance of the connections. The keep-alive idle timeout and the HTTP/2 timers are handled by the
+  // deadline queue, so that idle connections do not require an O(n) scan. The full scan is reserved for the states that
+  // still need periodic observation: missed writable edges, header / body / request / TLS timeouts, and graceful drain
+  // closes.
   void sweepIdleConnections();
 
  private:
@@ -175,6 +178,18 @@ class ConnectionMaintenance {
   // was closed.
   bool checkExpiredDeadline(const KeepAliveDeadlineQueue::Entry& expired);
 
+  // The time of the next check of a connection: 'idleCheck', the one of its idle time, or sooner for the timers of its
+  // HTTP/2 handler.
+  [[nodiscard]] std::chrono::steady_clock::time_point nextCheck(
+      const ConnectionState& state, std::chrono::steady_clock::time_point idleCheck) const noexcept;
+
+  // Runs the timers of the protocol handler of a connection (HTTP/2 stream deadlines, PING keepalive, GOAWAY of a
+  // drain...) and writes the output they queued. Returns true if the connection was closed.
+  bool sweepProtocolHandler(ConnectionIt cnxIt);
+
+  // Closes a connection whose drain close was waiting for its output, now written. Returns true if it was closed.
+  bool closeIfDrained(ConnectionIt cnxIt);
+
   // Sweeps a connection (see sweepIdleConnections()). 'nbFlushRetries' counts the writes retried by the sweep.
   void sweepConnection(ConnectionIt cnxIt, std::chrono::steady_clock::time_point now, int& nbFlushRetries);
 
@@ -192,8 +207,8 @@ class ConnectionMaintenance {
 #ifdef AERONET_LINUX
   // Handles the expired deadline of a connection whose zerocopy sends are in flight: an idle keep-alive connection is
   // closed once they complete (like copied data the kernel keeps sending after close), and a connection whose client
-  // acknowledged nothing during a whole keepAliveTimeout, or Http2Config::streamIdleTimeout with HTTP/2 requests in
-  // progress, is reset, active or not. Returns true if the connection was closed.
+  // acknowledged nothing during a whole keepAliveTimeout, or Http2Config::streamIdleTimeout if it is longer with HTTP/2
+  // requests in progress, is reset, active or not. Returns true if the connection was closed.
   bool watchZerocopySends(ConnectionIt cnxIt);
 #endif
 
@@ -204,9 +219,6 @@ class ConnectionMaintenance {
 
   struct ConnectionSweepState {
     uint32_t requestDeadlineConnections{0};
-#ifdef AERONET_ENABLE_HTTP2
-    uint32_t http2Connections{0};
-#endif
     // The connections receiving a request head (ConnectionState::parsingHeaders) and those awaiting body bytes
     // (ConnectionState::waitingForBody). They follow these flags whatever headerReadTimeout and bodyReadTimeout, which
     // a configuration update can change while requests are received: only the sweep decision depends on them.
