@@ -21,17 +21,6 @@
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/response-body-sink.hpp"
 
-#ifdef AERONET_ENABLE_BROTLI
-#include "aeronet/brotli-decoder.hpp"
-#endif
-#ifdef AERONET_ENABLE_ZLIB
-#include "aeronet/zlib-decoder.hpp"
-#include "aeronet/zlib-variant.hpp"
-#endif
-#ifdef AERONET_ENABLE_ZSTD
-#include "aeronet/zstd-decoder.hpp"
-#endif
-
 namespace aeronet::internal {
 
 void ResponseStreamer::beginRequest(ResponseBodySink* sink, const HttpClientConfig& config,
@@ -45,7 +34,6 @@ void ResponseStreamer::beginRequest(ResponseBodySink* sink, const HttpClientConf
 }
 
 void ResponseStreamer::beginExchange(bool redirectFollowed, bool statusRetried, bool expectationRetried) noexcept {
-  _decoder = nullptr;
   _compressedBytes = 0;
   _decodedBytes = 0;
   _error = HttpClientErrc::noError;
@@ -73,30 +61,8 @@ ResponseStreamer::Coding ResponseStreamer::selectDecoder(std::string_view conten
   if (encoding == kUnsupportedEncoding) {
     return Coding::Unsupported;
   }
-  switch (encoding) {
-#ifdef AERONET_ENABLE_ZLIB
-    case Encoding::gzip:
-      [[fallthrough]];
-    case Encoding::deflate: {
-      ZlibDecoder& decoder = _pCodec->decompressionState.zlibDecoder;
-      decoder.setVariant(encoding == Encoding::gzip ? ZlibVariant::gzip : ZlibVariant::deflate);
-      _decoder = decoder.makeContext();
-      break;
-    }
-#endif
-#ifdef AERONET_ENABLE_ZSTD
-    case Encoding::zstd:
-      _decoder = _pCodec->decompressionState.zstdDecoder.makeContext();
-      break;
-#endif
-#ifdef AERONET_ENABLE_BROTLI
-    case Encoding::br:
-      _decoder = _pCodec->decompressionState.brotliDecoder.makeContext();
-      break;
-#endif
-    default:
-      assert(encoding == Encoding::none);
-      break;
+  if (encoding != Encoding::none) {
+    _pCodec->decompressionState.startBody(encoding);
   }
   _encoding = encoding;
   return Coding::Streamed;
@@ -170,34 +136,11 @@ bool ResponseStreamer::decode(std::string_view chunk, bool finalChunk) {
       finalChunk ? compressedBytes : std::max<std::size_t>(compressedBytes, cfg.decoderChunkSize);
   const std::size_t maxDecodedBytes = cfg.computePlainBytesLimit(ratioBase);
   // The decoders stop at the limit, so that a bomb is not inflated by a single call before being refused. The limit of
-  // the final chunk may be below the bytes decoded already. Unused when no decoder is compiled in.
-  [[maybe_unused]] const std::size_t budget = maxDecodedBytes - std::min(maxDecodedBytes, _decodedBytes);
+  // the final chunk may be below the bytes decoded already.
+  const std::size_t budget = maxDecodedBytes - std::min(maxDecodedBytes, _decodedBytes);
   const std::size_t sizeBefore = out.size();
-  bool decoded = false;
-  switch (_encoding) {
-#ifdef AERONET_ENABLE_ZLIB
-    case Encoding::gzip:
-      [[fallthrough]];
-    case Encoding::deflate:
-      decoded = static_cast<ZlibDecoderContext*>(_decoder)->decompressChunk(chunk, finalChunk, budget,
-                                                                            cfg.decoderChunkSize, out);
-      break;
-#endif
-#ifdef AERONET_ENABLE_ZSTD
-    case Encoding::zstd:
-      decoded = static_cast<ZstdDecoderContext*>(_decoder)->decompressChunk(chunk, finalChunk, budget,
-                                                                            cfg.decoderChunkSize, out);
-      break;
-#endif
-    default:
-#ifdef AERONET_ENABLE_BROTLI
-      // selectDecoder() only selects the compiled-in codings, and none is never decoded.
-      assert(_encoding == Encoding::br);
-      decoded = static_cast<BrotliDecoderContext*>(_decoder)->decompressChunk(chunk, finalChunk, budget,
-                                                                              cfg.decoderChunkSize, out);
-#endif
-      break;
-  }
+  const bool decoded =
+      _pCodec->decompressionState.decompressChunk(_encoding, chunk, finalChunk, budget, cfg.decoderChunkSize, out);
   _compressedBytes = compressedBytes;
   _decodedBytes += out.size() - sizeBefore;
   // A decoder exceeding its budget fails with more bytes decoded, any other failure is a corrupt or truncated body.

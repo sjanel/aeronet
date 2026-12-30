@@ -1,6 +1,9 @@
 // Microbenchmark of the downloads of HttpClient: GET requests on one connection to an aeronet server, whose thread
 // sends the same body of state.range(0) bytes each time, without copy, in cleartext or over TLS.
 //
+// RunCodedDownloads does the same with a content-coded body, that the client decodes: state.range(0) is then the size
+// of the decoded body, in JSON-like text.
+//
 // The server works about as much as the client: compare the CPU time, the one of the client thread only. The wall time
 // also depends on how the two threads overlap.
 //
@@ -15,13 +18,18 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "aeronet/client-protocol.hpp"
+#include "aeronet/compression-test-helpers.hpp"
+#include "aeronet/encoding.hpp"
 #include "aeronet/http-client-config.hpp"
 #include "aeronet/http-client.hpp"
+#include "aeronet/http-constants.hpp"
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-server-config.hpp"
+#include "aeronet/raw-chars.hpp"
 #include "aeronet/response-body-sink.hpp"
 #include "aeronet/test_server_fixture.hpp"
 #ifdef AERONET_ENABLE_OPENSSL
@@ -136,6 +144,47 @@ void RunDownloads(benchmark::State& state, Protocol protocol, bool streamed) {
       benchmark::Counter(static_cast<double>(tNbReads - firstNbReads), benchmark::Counter::kAvgIterations);
 }
 
+#if defined(AERONET_ENABLE_ZLIB) || defined(AERONET_ENABLE_BROTLI) || defined(AERONET_ENABLE_ZSTD)
+// Text that compresses about 5 times.
+std::string MakeText(std::size_t size) {
+  std::string text;
+  text.reserve(size + 64U);
+  uint32_t seed = 1;
+  while (text.size() < size) {
+    seed = (seed * 1664525U) + 1013904223U;
+    text.append(R"({"id":)").append(std::to_string(seed)).append(R"(,"name":"item-)");
+    text.append(std::to_string(seed >> 24U)).append(R"(","active":true},)");
+  }
+  text.resize(size);
+  return text;
+}
+
+void RunCodedDownloads(benchmark::State& state, Protocol protocol, aeronet::Encoding encoding) {
+  const std::string text = MakeText(static_cast<std::size_t>(state.range(0)));
+  const aeronet::RawChars body = aeronet::test::Compress(encoding, text);
+
+  aeronet::test::TestServer server(MakeServerConfig(protocol));
+  server.router().setDefault([&body, encoding](const aeronet::HttpRequestView&) {
+    aeronet::HttpResponse resp;
+    resp.header(aeronet::http::ContentEncoding, aeronet::GetEncodingStr(encoding));
+    return std::move(resp).bodyStatic(std::string_view(body), "application/json");
+  });
+
+  aeronet::HttpClient client(MakeClientConfig(protocol));
+  const std::string url = "http://127.0.0.1:" + std::to_string(server.port()) + "/";
+  for ([[maybe_unused]] auto iter : state) {
+    if (Download(client, url, false) != text.size()) {
+      state.SkipWithError("download failed");
+      break;
+    }
+  }
+  state.SetBytesProcessed(state.iterations() * state.range(0));
+  state.counters["coded"] = static_cast<double>(body.size());
+}
+
+void CodedSizes(benchmark::Benchmark* bench) { bench->Arg(1U << 14U)->Arg(1U << 20U)->Arg(1U << 23U); }
+#endif
+
 void AllSizes(benchmark::Benchmark* bench) { bench->Arg(1U << 10U)->Arg(1U << 16U)->Arg(1U << 20U); }
 
 BENCHMARK_CAPTURE(RunDownloads, http11, Protocol::Http11, false)->Apply(AllSizes);
@@ -145,6 +194,17 @@ BENCHMARK_CAPTURE(RunDownloads, h2c_streamed, Protocol::H2c, true)->Arg(1U << 20
 BENCHMARK_CAPTURE(RunDownloads, http11_tls, Protocol::Http11Tls, false)->Apply(AllSizes);
 BENCHMARK_CAPTURE(RunDownloads, h2_tls, Protocol::H2Tls, false)->Apply(AllSizes);
 BENCHMARK_CAPTURE(RunDownloads, h2_tls_streamed, Protocol::H2Tls, true)->Arg(1U << 20U);
+#endif
+
+#ifdef AERONET_ENABLE_ZLIB
+BENCHMARK_CAPTURE(RunCodedDownloads, http11_gzip, Protocol::Http11, aeronet::Encoding::gzip)->Apply(CodedSizes);
+BENCHMARK_CAPTURE(RunCodedDownloads, h2c_gzip, Protocol::H2c, aeronet::Encoding::gzip)->Apply(CodedSizes);
+#endif
+#ifdef AERONET_ENABLE_BROTLI
+BENCHMARK_CAPTURE(RunCodedDownloads, http11_br, Protocol::Http11, aeronet::Encoding::br)->Apply(CodedSizes);
+#endif
+#ifdef AERONET_ENABLE_ZSTD
+BENCHMARK_CAPTURE(RunCodedDownloads, http11_zstd, Protocol::Http11, aeronet::Encoding::zstd)->Apply(CodedSizes);
 #endif
 
 }  // namespace

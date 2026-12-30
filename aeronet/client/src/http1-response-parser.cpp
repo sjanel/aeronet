@@ -26,6 +26,7 @@
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/search-crlf.hpp"
 #include "aeronet/string-trim.hpp"
+#include "aeronet/timedef.hpp"
 #include "aeronet/tolower-str.hpp"
 #include "aeronet/transfer-coding.hpp"
 #include "buffered-body.hpp"
@@ -60,6 +61,7 @@ void Http1ResponseParser::reset(bool headRequest, bool streamHead, bool upgradeR
   _streaming = false;
   _gatheredPiece = false;
   _bufferedBody = {};
+  _predecoder = {};
   _keepAlive = false;
   _http11 = false;
   _headerFlags = {};
@@ -85,7 +87,7 @@ Http1ResponseParser::Status Http1ResponseParser::installBody(HttpResponse& resp,
 
   if (_decode.pState != nullptr && _headerFlags.hasContentEncoding) {
     // Straight from the receive buffer / de-framed chunks, without intermediate copy of the compressed body.
-    const HttpClientErrc decodeErr = internal::DecodeBufferedBody(_decode, resp, body);
+    const HttpClientErrc decodeErr = internal::DecodeBufferedBody(_decode, resp, body, _predecoder);
     if (decodeErr != HttpClientErrc::noError) {
       return decodeErr == HttpClientErrc::responseTooLarge ? Status::TooLarge : Status::Error;
     }
@@ -131,6 +133,15 @@ Http1ResponseParser::Status Http1ResponseParser::parse(std::span<char> buffer, b
     _keepAlive = false;
   }
   return status;
+}
+
+bool Http1ResponseParser::decodeAhead(std::string_view buffer, const HttpResponse& resp, SteadyClock::time_point now) {
+  if (_decode.pState == nullptr || !_headerFlags.hasContentEncoding || _streaming || _framing == Framing::None) {
+    return false;
+  }
+  return _predecoder.decode(
+      _decode, resp,
+      _framing == Framing::Chunked ? std::string_view(_bodyBuf) : buffer.substr(_bodyStart, _pos - _bodyStart), now);
 }
 
 Http1ResponseParser::Status Http1ResponseParser::decideFraming() {

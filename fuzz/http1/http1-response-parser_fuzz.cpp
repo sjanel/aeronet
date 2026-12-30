@@ -20,6 +20,7 @@
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/timedef.hpp"
 #include "http1-fuzz-dictionary.hpp"
 #include "http1-response-parser.hpp"
 
@@ -144,6 +145,8 @@ ResponseOutcome ParseInReads(std::string_view input, const std::vector<uint16_t>
     }
     if (!parser.streaming()) {
       discardedBytes += receivedBytes - receive.size();  // the parsed chunks of a buffered body
+    }
+    while (parser.decodeAhead(receive, resp, SteadyClock::time_point{})) {
     }
     if (eof) {
       ADD_FAILURE() << "NeedMore after the end of the connection";
@@ -272,6 +275,39 @@ FUZZ_TEST(Http1ResponseParserFuzz, SplitReadsParseLikeOneRead)
                  fuzztest::VectorOf(fuzztest::InRange<uint16_t>(1, 1024)), fuzztest::Arbitrary<ParseMode>(),
                  fuzztest::InRange<uint32_t>(16U, 1U << 22U))
     .WithSeeds(SplitSeeds);
+
+// A body large enough to be decoded while it is received (see BodyPredecoder) gives the same response as received in
+// one read, then decoded whole: 'nbZeroes' zeroes then 'nbRandom' random bytes, coded with one of the supported
+// codings, 'corruption' being applied to one of the coded bytes (0: none).
+void BodyDecodedAheadIsTheBodyDecodedWhole(uint32_t encodingIdx, uint32_t nbZeroes, uint32_t nbRandom,
+                                           uint32_t corruptedPos, uint8_t corruption,
+                                           const std::vector<uint16_t>& readSizes, bool streamHead) {
+  const auto encodings = test::SupportedEncodings();
+  if (encodings.empty()) {
+    return;
+  }
+  const Encoding encoding = encodings[static_cast<decltype(encodings)::size_type>(encodingIdx % encodings.size())];
+  RawChars payload;
+  payload.append(std::string(nbZeroes, '\0'));
+  payload.append(test::MakeRandomPayload(nbRandom));
+  std::string body(std::string_view(test::Compress(encoding, std::string_view(payload))));
+  body[corruptedPos % body.size()] ^= static_cast<char>(corruption);
+  const std::string fields = std::string("content-encoding: ")
+                                 .append(GetEncodingStr(encoding))
+                                 .append("\r\ncontent-length: ")
+                                 .append(std::to_string(body.size()))
+                                 .append("\r\n");
+  SplitReadsParseLikeOneRead(MakeResponse(fields, body), readSizes, {.streamHead = streamHead, .decode = true},
+                             1U << 22U);
+}
+
+FUZZ_TEST(Http1ResponseParserFuzz, BodyDecodedAheadIsTheBodyDecodedWhole)
+    .WithDomains(fuzztest::Arbitrary<uint32_t>(), fuzztest::InRange<uint32_t>(0, kMaxDecompressedBytes),
+                 fuzztest::InRange<uint32_t>(1, kMaxDecompressedBytes), fuzztest::Arbitrary<uint32_t>(),
+                 fuzztest::Arbitrary<uint8_t>(), fuzztest::VectorOf(fuzztest::InRange<uint16_t>(1, 50000)),
+                 fuzztest::Arbitrary<bool>())
+    .WithSeeds({{0U, 0U, 60000U, 0U, uint8_t{0}, {40000, 10000}, false},
+                {1U, 10000U, 50000U, 45000U, uint8_t{1}, {35000}, true}});
 
 // A body streamed to a sink is the body that the response would have: its pieces, put together, are the body installed
 // in the response, and the parsing ends the same way.

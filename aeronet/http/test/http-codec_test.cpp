@@ -1302,6 +1302,32 @@ TEST(HttpCodecDecompression, MaybeDecompressRequestBody_StreamingThresholdWithou
               res.status == http::StatusCodeUnsupportedMediaType || res.status == http::StatusCodePayloadTooLarge);
 }
 
+// The body of an HTTP/2 request received in several DATA frames is in the buffer receiving the decompressed one.
+TEST(HttpCodecDecompression, MaybeDecompressRequestBody_BodyInItsOutputBuffer) {
+  // Decoded in place, the zeroes would overwrite the random bytes not read yet.
+  RawChars payload;
+  payload.append(std::string(100000, '\0'));
+  payload.append(test::MakeRandomPayload(100000));
+  for (const Encoding enc : test::SupportedEncodings()) {
+    RawChars body = test::Compress(enc, std::string_view(payload));
+    std::string contentEncoding(GetEncodingStr(enc));
+    for (int nbCodings = 1; nbCodings <= 3; ++nbCodings) {
+      HttpRequestView req = test::HttpRequestViewTestAccess::Make();
+      const_cast<SvToSvMap&>(req.headers()).insert_or_assign(http::ContentEncoding, contentEncoding);
+      RawChars bodyBuf(2U * payload.size());
+      bodyBuf.append(body);
+      test::HttpRequestViewTestAccess::SetBody(req, bodyBuf);
+      RawChars tmpBuf;
+      DecompressionState decompressionState;
+      const auto res = HttpCodec::MaybeDecompressRequestBody(decompressionState, {}, req, bodyBuf, tmpBuf);
+      EXPECT_EQ(res.status, http::StatusCodeOK) << contentEncoding;
+      EXPECT_TRUE(req.body() == std::string_view(payload)) << contentEncoding;
+      body = test::Compress(enc, std::string_view(body));
+      contentEncoding.append(", ").append(GetEncodingStr(enc));
+    }
+  }
+}
+
 // The handler chooses how to read the decompressed body: decompressing it must not select the aggregated access.
 TEST(HttpCodecDecompression, MaybeDecompressRequestBody_LeavesTheBodyAccessUndecided) {
   DecompressionConfig cfg;
@@ -1346,6 +1372,42 @@ TEST(HttpCodecFullBody, DecompressEachSupportedEncodingRoundTrips) {
         HttpCodec::DecompressFullBody(state, cfg, GetEncodingStr(enc), std::string_view(compressed), out, tmp, decoded);
     EXPECT_EQ(res.status, http::StatusCodeOK) << GetEncodingStr(enc);
     EXPECT_EQ(decoded, payload) << GetEncodingStr(enc);
+  }
+}
+
+// The two buffers keep their role, thus their allocations, from a body to the next one. The second one is only used by
+// stacked codings.
+TEST(HttpCodecFullBody, DecompressReusesItsBuffers) {
+  const std::string payload = test::MakePatternedPayload(100000);
+  for (const Encoding enc : test::SupportedEncodings()) {
+    RawChars body = test::Compress(enc, payload);
+    std::string contentEncoding(GetEncodingStr(enc));
+    for (int nbCodings = 1; nbCodings <= 3; ++nbCodings) {
+      SCOPED_TRACE(contentEncoding);
+      DecompressionState state;
+      DecompressionConfig cfg;
+      RawChars out;
+      RawChars tmp;
+      std::string_view decoded;
+      const char* pOut = nullptr;
+      const char* pTmp = nullptr;
+      for (int request = 0; request < 3; ++request) {
+        const auto res =
+            HttpCodec::DecompressFullBody(state, cfg, contentEncoding, std::string_view(body), out, tmp, decoded);
+        ASSERT_EQ(res.status, http::StatusCodeOK);
+        EXPECT_EQ(decoded, payload);
+        EXPECT_EQ(decoded.data(), out.data());
+        EXPECT_EQ(tmp.capacity() == 0, nbCodings == 1);
+        if (request != 0) {
+          EXPECT_EQ(out.data(), pOut);
+          EXPECT_EQ(tmp.data(), pTmp);
+        }
+        pOut = out.data();
+        pTmp = tmp.data();
+      }
+      body = test::Compress(enc, std::string_view(body));
+      contentEncoding.append(", ").append(GetEncodingStr(enc));
+    }
   }
 }
 

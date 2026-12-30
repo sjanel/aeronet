@@ -195,6 +195,28 @@ class FlushTelemetryOnExit {
   const tracing::TelemetryContext& _telemetry;
 };
 
+// Empties buffers at the end of the scope, so that shrink_to_fit(), which keeps the room of their content, can shrink
+// them.
+template <std::size_t N>
+class ClearOnExit {
+ public:
+  explicit ClearOnExit(RawChars* const (&buffers)[N]) noexcept { std::ranges::copy(buffers, _buffers); }
+
+  ClearOnExit(const ClearOnExit&) = delete;
+  ClearOnExit(ClearOnExit&&) = delete;
+  ClearOnExit& operator=(const ClearOnExit&) = delete;
+  ClearOnExit& operator=(ClearOnExit&&) = delete;
+
+  ~ClearOnExit() {
+    for (RawChars* pBuffer : _buffers) {
+      pBuffer->clear();
+    }
+  }
+
+ private:
+  RawChars* _buffers[N];
+};
+
 }  // namespace
 
 internal::HttpClientMembers::HttpClientMembers(HttpClientConfig config)
@@ -303,6 +325,8 @@ HttpClientResult HttpClient::requestProcess(SentRequest& sent, ResponseBodySink*
                                             const PageRequestContext* pPage) {
   // The client has no periodic tick: the counters of a request are exported when it ends.
   const FlushTelemetryOnExit flushTelemetryOnExit(_telemetry);
+  // A failed exchange leaves the bytes received and decoded so far in them.
+  const ClearOnExit clearOnExit({&_reqBodyScratch, &_responseBuffer, &_codec.decompressOut, &_codec.decompressTmp});
 
   maybeCompressBody(sent);
 

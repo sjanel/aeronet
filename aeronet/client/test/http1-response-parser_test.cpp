@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <initializer_list>
 #include <limits>
@@ -13,6 +14,7 @@
 #include <string_view>
 
 #include "aeronet/char-hexadecimal-converter.hpp"
+#include "aeronet/chrono-lite.hpp"
 #include "aeronet/compression-test-helpers.hpp"
 #include "aeronet/decompression-config.hpp"
 #include "aeronet/encoding.hpp"
@@ -24,6 +26,7 @@
 #include "aeronet/lower-ascii-key.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/response-body-sink.hpp"
+#include "aeronet/timedef.hpp"
 #include "aeronet/toupperlower.hpp"
 #include "aeronet/vector.hpp"
 
@@ -1515,8 +1518,8 @@ TEST(ResponseParserDecompress, DecodesEachSupportedEncodingLengthFramed) {
     Decode decode;
     decode.config.maxExpansionRatio = 1000;
     const std::size_t decodeScratchCapacity = payload.size();
-    decode.tmp = RawChars(decodeScratchCapacity);
-    const char* decodedAllocation = decode.tmp.data();
+    decode.out = RawChars(decodeScratchCapacity);
+    const char* decodedAllocation = decode.out.data();
     Http1ResponseParser parser(decode.bodyBuf);
     parser.reset(false);
     parser.setDecodeContext(decode.ctx());
@@ -1529,11 +1532,288 @@ TEST(ResponseParserDecompress, DecodesEachSupportedEncodingLengthFramed) {
     EXPECT_EQ(resp.bodyInMemory().data(), decodedAllocation) << GetEncodingStr(enc);
     EXPECT_EQ(decode.out.capacity(), decodeScratchCapacity) << GetEncodingStr(enc);
     EXPECT_NE(decode.out.data(), decodedAllocation) << GetEncodingStr(enc);
+    EXPECT_EQ(decode.tmp.capacity(), 0U) << GetEncodingStr(enc);
     EXPECT_TRUE(resp.headerValueOrEmpty(http::ContentEncoding).empty()) << GetEncodingStr(enc);
     EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodingHeaderName), GetEncodingStr(enc));
     EXPECT_EQ(resp.headerValueOrEmpty(http::OriginalEncodedLengthHeaderName), std::to_string(compressed.size()));
     EXPECT_EQ(resp.headerValueOrEmpty(http::ContentType), "text/plain") << GetEncodingStr(enc);
   }
+}
+
+namespace {
+
+// `body` received with the given framing headers (Transfer-Encoding: chunked, Content-Length, or none: the body then
+// ends with the connection).
+enum class BodyFraming : uint8_t { Length, Chunked, UntilClose };
+
+std::string Framed(BodyFraming framing, std::string_view encodingName, std::string_view body) {
+  if (framing == BodyFraming::Length) {
+    return LengthFramed(encodingName, body);
+  }
+  std::string raw = "HTTP/1.1 200 OK\r\ncontent-encoding: ";
+  raw.append(encodingName).append(http::CRLF);
+  if (framing == BodyFraming::UntilClose) {
+    return raw.append(http::CRLF).append(body);
+  }
+  raw.append("transfer-encoding: chunked\r\n\r\n");
+  for (std::size_t off = 0; off < body.size(); off += 5000) {
+    const std::string_view chunk = body.substr(off, 5000);
+    char hex[32];
+    raw.append(hex, ToLowerHex(chunk.size(), hex)).append(http::CRLF).append(chunk).append(http::CRLF);
+  }
+  return raw.append("0\r\n\r\n");
+}
+
+struct ReceivedInReads {
+  Http1ResponseParser::Status status{Http1ResponseParser::Status::NeedMore};
+  std::string body;
+  std::string encodedLength;
+  std::size_t decodedAhead{0};  // bytes decoded before the end of the response
+};
+
+// Parses `raw`, received in reads of `readSize` bytes then closed, decoding ahead after each read if `decodeAhead`. The
+// bytes of a read take `timePerByte` each to be received.
+ReceivedInReads ParseInReads(Decode& decode, std::string_view raw, std::size_t readSize, bool decodeAhead,
+                             bool streamHead = false, std::chrono::nanoseconds timePerByte = {}) {
+  SteadyClock::time_point now{std::chrono::hours{1}};
+  RawChars received;
+  Http1ResponseParser parser(decode.bodyBuf);
+  parser.reset(false, streamHead);
+  parser.setDecodeContext(decode.ctx());
+  HttpResponse resp;
+  ReceivedInReads res;
+  decode.out.clear();
+  while (res.status == Http1ResponseParser::Status::NeedMore) {
+    const std::string_view read = raw.substr(0, readSize);
+    raw.remove_prefix(read.size());
+    received.append(read);
+    now += static_cast<int64_t>(read.size()) * timePerByte;
+    do {
+      res.status = parser.parse(received, read.empty(), resp, kMaxResponseBytes);
+    } while (res.status == Http1ResponseParser::Status::HeadComplete);
+    if (decodeAhead && res.status == Http1ResponseParser::Status::NeedMore) {
+      while (parser.decodeAhead(received, resp, now)) {
+      }
+      res.decodedAhead = decode.out.size();
+    }
+  }
+  if (res.status == Http1ResponseParser::Status::Complete) {
+    res.body = streamHead ? parser.bufferedBody() : resp.bodyInMemory();
+    res.encodedLength = resp.headerValueOrEmpty(http::OriginalEncodedLengthHeaderName);
+  }
+  return res;
+}
+
+}  // namespace
+
+// The body is decoded while it is received, whatever its framing, installed in the response or left for a sink.
+TEST(ResponseParserDecompress, DecodesAheadOfTheEndOfTheBody) {
+  const RawChars payload = test::MakeRandomPayload(200000);  // incompressible: about as many coded bytes
+  for (const Encoding enc : test::SupportedEncodings()) {
+    const RawChars encoded = test::Compress(enc, std::string_view(payload));
+    Decode decode;  // shared, as between the requests of a client
+    for (const BodyFraming framing : {BodyFraming::Length, BodyFraming::Chunked, BodyFraming::UntilClose}) {
+      for (const bool streamHead : {false, true}) {
+        SCOPED_TRACE(std::string(GetEncodingStr(enc)) + " framing " + std::to_string(static_cast<int>(framing)));
+        const std::size_t readSize = streamHead ? 10000 : 60;  // the head in one read, or in several ones
+        const auto res = ParseInReads(decode, Framed(framing, GetEncodingStr(enc), std::string_view(encoded)), readSize,
+                                      /*decodeAhead=*/true, streamHead);
+        EXPECT_EQ(res.status, Http1ResponseParser::Status::Complete);
+        EXPECT_TRUE(res.body == std::string_view(payload));
+        EXPECT_EQ(res.encodedLength, std::to_string(encoded.size()));
+        EXPECT_GT(res.decodedAhead, payload.size() / 2U);
+        EXPECT_EQ(decode.tmp.capacity(), 0U);
+      }
+    }
+  }
+}
+
+TEST(ResponseParserDecompress, DecodesAheadFromTheSmallestPiece) {
+  static constexpr std::size_t kMinPieceBytes = internal::BodyPredecoder::kMinPieceBytes;
+  const RawChars payload = test::MakeRandomPayload(4U * kMinPieceBytes);
+  for (const Encoding enc : test::SupportedEncodings()) {
+    const RawChars encoded = test::Compress(enc, std::string_view(payload));
+    const std::string raw = LengthFramed(GetEncodingStr(enc), std::string_view(encoded));
+    const std::size_t headSize = raw.size() - encoded.size();
+    for (const std::size_t bodyBytes : {kMinPieceBytes - 1U, kMinPieceBytes}) {
+      Decode decode;
+      RawChars received(raw.substr(0, headSize + bodyBytes));
+      Http1ResponseParser parser(decode.bodyBuf);
+      parser.reset(false);
+      parser.setDecodeContext(decode.ctx());
+      HttpResponse resp;
+      ASSERT_EQ(parser.parse(received, false, resp, kMaxResponseBytes), Http1ResponseParser::Status::NeedMore);
+      parser.decodeAhead(received, resp, SteadyClock::now());
+      EXPECT_EQ(decode.out.empty(), bodyBytes < kMinPieceBytes) << GetEncodingStr(enc);
+    }
+  }
+}
+
+// Large pieces are decoded in several calls, between which the client reads the next bytes.
+TEST(ResponseParserDecompress, DecodesAheadBoundedPieces) {
+  static constexpr std::size_t kMaxPieceBytes = internal::BodyPredecoder::kMaxPieceBytes;
+  const RawChars payload = test::MakeRandomPayload(4U * kMaxPieceBytes);
+  for (const Encoding enc : test::SupportedEncodings()) {
+    const RawChars encoded = test::Compress(enc, std::string_view(payload));
+    const std::string raw = LengthFramed(GetEncodingStr(enc), std::string_view(encoded));
+    const std::size_t headSize = raw.size() - encoded.size();
+    Decode decode;
+    // Two whole pieces, then not enough bytes for another one.
+    RawChars received(raw.substr(0, headSize + (2U * kMaxPieceBytes) + 1000U));
+    Http1ResponseParser parser(decode.bodyBuf);
+    parser.reset(false);
+    parser.setDecodeContext(decode.ctx());
+    HttpResponse resp;
+    ASSERT_EQ(parser.parse(received, false, resp, kMaxResponseBytes), Http1ResponseParser::Status::NeedMore);
+    const auto now = SteadyClock::now();
+    std::size_t decodedBytes = 0;
+    for (int piece = 0; piece < 2; ++piece) {
+      EXPECT_TRUE(parser.decodeAhead(received, resp, now)) << GetEncodingStr(enc);
+      EXPECT_GT(decode.out.size(), decodedBytes) << GetEncodingStr(enc);
+      EXPECT_LE(decode.out.size() - decodedBytes, kMaxPieceBytes + 1000U) << GetEncodingStr(enc);
+      decodedBytes = decode.out.size();
+    }
+    EXPECT_FALSE(parser.decodeAhead(received, resp, now)) << GetEncodingStr(enc);
+    received.append(std::string_view(raw).substr(received.size()));
+    ASSERT_EQ(parser.parse(received, false, resp, kMaxResponseBytes), Http1ResponseParser::Status::Complete);
+    EXPECT_TRUE(resp.bodyInMemory() == std::string_view(payload)) << GetEncodingStr(enc);
+  }
+}
+
+#ifdef AERONET_ENABLE_ZSTD
+// The size declared by a zstd body is reserved once, as when it is decoded at its end: the response takes the buffer
+// over without copy, and without more room than needed.
+TEST(ResponseParserDecompress, DecodesAheadInABufferOfTheDeclaredSize) {
+  const RawChars payload = test::MakeRandomPayload(300000);
+  const RawChars encoded = test::Compress(Encoding::zstd, std::string_view(payload));
+  // The body in one frame, or followed by a second frame, not counted in the declared size.
+  for (const bool secondFrame : {false, true}) {
+    RawChars body = encoded;
+    RawChars expected = payload;
+    if (secondFrame) {
+      body.append(encoded);
+      expected.append(payload);
+    }
+    for (const BodyFraming framing : {BodyFraming::Length, BodyFraming::Chunked}) {
+      Decode decode;
+      // The last read holds the end of the framing only: the frames are decoded whole ahead.
+      const auto res = ParseInReads(decode, Framed(framing, "zstd", std::string_view(body)), 10000,
+                                    /*decodeAhead=*/true);
+      EXPECT_EQ(res.status, Http1ResponseParser::Status::Complete);
+      EXPECT_TRUE(res.body == std::string_view(expected));
+      EXPECT_GT(res.decodedAhead, 0U);
+      if (!secondFrame) {
+        EXPECT_EQ(decode.out.capacity(), payload.size() + 1U);  // the replacement of the one of the response
+      }
+    }
+  }
+
+  // A declared size beyond the limits is not reserved.
+  Decode decode;
+  decode.config.maxDecompressedBytes = payload.size() - 1U;
+  decode.config.decoderChunkSize = 1024;
+  RawChars received(LengthFramed("zstd", std::string_view(encoded)));
+  received.setSize(100000);
+  Http1ResponseParser parser(decode.bodyBuf);
+  parser.reset(false);
+  parser.setDecodeContext(decode.ctx());
+  HttpResponse resp;
+  ASSERT_EQ(parser.parse(received, false, resp, kMaxResponseBytes), Http1ResponseParser::Status::NeedMore);
+  EXPECT_TRUE(parser.decodeAhead(received, resp, SteadyClock::now()));
+  EXPECT_LT(decode.out.capacity(), payload.size());
+}
+#endif
+
+// A body received slowly is decoded at its end.
+TEST(ResponseParserDecompress, SlowBodyIsNotDecodedAhead) {
+  const RawChars payload = test::MakeRandomPayload(200000);
+  for (const Encoding enc : test::SupportedEncodings()) {
+    const RawChars encoded = test::Compress(enc, std::string_view(payload));
+    const std::string raw = LengthFramed(GetEncodingStr(enc), std::string_view(encoded));
+    for (const int slowness : {1, 2}) {
+      Decode decode;
+      const auto res = ParseInReads(decode, raw, 1000, /*decodeAhead=*/true, /*streamHead=*/false,
+                                    slowness * internal::BodyPredecoder::kMaxTimePerByte);
+      EXPECT_EQ(res.status, Http1ResponseParser::Status::Complete);
+      EXPECT_TRUE(res.body == std::string_view(payload));
+      EXPECT_EQ(res.decodedAhead == 0, slowness == 2) << GetEncodingStr(enc);
+    }
+  }
+}
+
+// A streamed body is decoded by the ResponseStreamer, in the same buffer.
+TEST(ResponseParserDecompress, StreamedBodyIsNotDecodedAhead) {
+  const std::string body(2U * internal::BodyPredecoder::kMinPieceBytes, 'x');
+  Decode decode;
+  std::string raw = LengthFramed("gzip", body);
+  raw.pop_back();  // the end of the body is not received
+  RawChars received(raw);
+  Http1ResponseParser parser(decode.bodyBuf);
+  parser.reset(false, /*streamHead=*/true);
+  parser.setDecodeContext(decode.ctx());
+  HttpResponse resp;
+  ASSERT_EQ(parser.parse(received, false, resp, kMaxResponseBytes), Http1ResponseParser::Status::HeadComplete);
+  parser.startStreaming();
+  ASSERT_EQ(parser.parse(received, false, resp, kMaxResponseBytes), Http1ResponseParser::Status::BodyPiece);
+  ASSERT_EQ(parser.parse(received, false, resp, kMaxResponseBytes), Http1ResponseParser::Status::NeedMore);
+  parser.decodeAhead(received, resp, SteadyClock::now());
+  EXPECT_EQ(decode.out.capacity(), 0U);
+}
+
+// Decoding ahead changes neither the body nor the failure of a response, which do not depend on how it is received.
+TEST(ResponseParserDecompress, DecodingAheadGivesTheSameResult) {
+  const RawChars random = test::MakeRandomPayload(150000);
+  // Its start expands far more than the whole body.
+  RawChars zeroesFirst;
+  zeroesFirst.append(std::string(2UL << 20U, '\0'));
+  zeroesFirst.append(random);
+
+  const auto expectSame = [](std::string_view encodingName, std::string_view body, const DecompressionConfig& config,
+                             Http1ResponseParser::Status expected) {
+    for (const BodyFraming framing : {BodyFraming::Length, BodyFraming::Chunked, BodyFraming::UntilClose}) {
+      Decode decode;
+      decode.config = config;
+      const std::string raw = Framed(framing, encodingName, body);
+      const auto whole = ParseInReads(decode, raw, 10000, /*decodeAhead=*/false);
+      const auto ahead = ParseInReads(decode, raw, 10000, /*decodeAhead=*/true);
+      EXPECT_EQ(whole.status, expected);
+      EXPECT_EQ(ahead.status, expected);
+      EXPECT_TRUE(ahead.body == whole.body);
+      EXPECT_EQ(ahead.encodedLength, whole.encodedLength);
+    }
+  };
+
+  using Status = Http1ResponseParser::Status;
+  for (const Encoding enc : test::SupportedEncodings()) {
+    const std::string_view encodingName = GetEncodingStr(enc);
+    SCOPED_TRACE(encodingName);
+    const RawChars encoded = test::Compress(enc, std::string_view(random));
+    const std::string_view body(encoded);
+
+    expectSame(encodingName, body, {}, Status::Complete);
+    expectSame(encodingName, body.substr(0, body.size() - 1U), {}, Status::Error);
+    expectSame(encodingName, std::string(body) + "garbage", {}, Status::Error);
+    std::string corrupted(body);
+    corrupted.replace(0, 64, 64, '\xff');
+    expectSame(encodingName, corrupted, {}, Status::Error);
+
+    expectSame(encodingName, body, {.maxCompressedBytes = body.size()}, Status::Complete);
+    expectSame(encodingName, body, {.maxCompressedBytes = body.size() - 1U}, Status::TooLarge);
+    expectSame(encodingName, body, {.maxDecompressedBytes = random.size()}, Status::Complete);
+    expectSame(encodingName, body, {.maxDecompressedBytes = random.size() - 1U}, Status::TooLarge);
+    expectSame(encodingName, body, {.maxDecompressedBytes = 50000}, Status::TooLarge);
+
+    const RawChars encodedZeroesFirst = test::Compress(enc, std::string_view(zeroesFirst));
+    const double ratio = static_cast<double>(zeroesFirst.size()) / static_cast<double>(encodedZeroesFirst.size());
+    expectSame(encodingName, encodedZeroesFirst, {.maxExpansionRatio = ratio * 1.01}, Status::Complete);
+    expectSame(encodingName, encodedZeroesFirst, {.maxExpansionRatio = ratio * 0.99}, Status::TooLarge);
+
+    const RawChars stacked = test::Compress(enc, body);
+    expectSame(std::string(encodingName) + ", " + std::string(encodingName), std::string_view(stacked), {},
+               Status::Complete);
+  }
+  expectSame(http::identity, std::string_view(random), {}, Status::Complete);
+  expectSame("made-up", std::string_view(random), {}, Status::Error);
 }
 
 TEST(ResponseParserDecompress, DecodesChunkedCompressed) {

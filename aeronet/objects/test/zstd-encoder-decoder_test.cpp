@@ -624,10 +624,13 @@ TEST(ZstdEncoderDecoderTest, DeclaresMoreThan) {
   ZstdEncoder encoder(cfg.zstd);
   RawChars oneShot;
   EncodeFull(encoder, std::string(1000UL, 'd'), oneShot, kExtraCapacity);
+  EXPECT_EQ(ZstdDecoder::DeclaredSize(oneShot), 1000U);
   EXPECT_TRUE(ZstdDecoder::DeclaresMoreThan(oneShot, 999));
   EXPECT_FALSE(ZstdDecoder::DeclaresMoreThan(oneShot, 1000));
   // Unknown declared size (streaming encoder) or invalid frame: nothing is declared.
   const auto streamed = test::BuildStreamingCompressed(*encoder.makeContext(), std::string(1000, 'd'), 64U);
+  EXPECT_EQ(ZstdDecoder::DeclaredSize(streamed), 0U);
+  EXPECT_EQ(ZstdDecoder::DeclaredSize("not zstd at all"), 0U);
   EXPECT_FALSE(ZstdDecoder::DeclaresMoreThan(streamed, 1));
   EXPECT_FALSE(ZstdDecoder::DeclaresMoreThan("not zstd at all", 1));
 }

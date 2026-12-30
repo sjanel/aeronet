@@ -93,10 +93,13 @@ bool ZstdDecoderContext::decompressChunk(std::string_view chunk, bool finalChunk
   }
 }
 
-bool ZstdDecoder::DeclaresMoreThan(std::string_view input, std::size_t maxDecompressedBytes) noexcept {
+uint64_t ZstdDecoder::DeclaredSize(std::string_view input) noexcept {
   const auto declaredSize = ZSTD_getFrameContentSize(input.data(), input.size());
-  return declaredSize != ZSTD_CONTENTSIZE_ERROR && declaredSize != ZSTD_CONTENTSIZE_UNKNOWN &&
-         maxDecompressedBytes < declaredSize;
+  return declaredSize == ZSTD_CONTENTSIZE_ERROR || declaredSize == ZSTD_CONTENTSIZE_UNKNOWN ? 0 : declaredSize;
+}
+
+bool ZstdDecoder::DeclaresMoreThan(std::string_view input, std::size_t maxDecompressedBytes) noexcept {
+  return maxDecompressedBytes < DeclaredSize(input);
 }
 
 bool ZstdDecoder::decompressFull(std::string_view input, std::size_t maxDecompressedBytes, uint32_t decoderChunkSize,

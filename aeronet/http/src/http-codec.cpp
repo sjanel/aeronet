@@ -198,8 +198,8 @@ inline RequestDecompressionResult DualBufferDecodeLoop([[maybe_unused]] Decompre
                                                        RawChars& bodyAndTrailersBuffer, RawChars& tmpBuffer) {
   // Codings are compared exactly: the parsers lower-case received Content-Encoding values.
   assert(!LowerAsciiKey::ContainsUpperAscii(contentEncoding));
-  // NOLINTNEXTLINE(modernize-use-integer-sign-comparison)
-  if (static_cast<std::size_t>(std::ranges::count(contentEncoding, ',')) >= kMaxContentCodings) [[unlikely]] {
+  const auto nbSeparators = static_cast<std::size_t>(std::ranges::count(contentEncoding, ','));
+  if (nbSeparators >= kMaxContentCodings) [[unlikely]] {
     return {.status = http::StatusCodeUnsupportedMediaType, .message = "Too many Content-Encoding codings"};
   }
 #if defined(AERONET_ENABLE_BROTLI) || defined(AERONET_ENABLE_ZLIB) || defined(AERONET_ENABLE_ZSTD)
@@ -208,7 +208,10 @@ inline RequestDecompressionResult DualBufferDecodeLoop([[maybe_unused]] Decompre
   const std::size_t maxPlainBytes = decompressionConfig.computePlainBytesLimit(compressedSize);
   const RequestDecompressionResult& limitExceeded =
       maxPlainBytes < decompressionConfig.maxDecompressedBytes ? kExpansionTooLarge : kDecompressedSizeTooLarge;
-  RawChars* dst = &tmpBuffer;
+  // An odd number of codings starts in bodyAndTrailersBuffer to end there, so that tmpBuffer stays unused by a single
+  // one, unless src is in it (the body of an HTTP/2 request).
+  const bool startsInTmp = nbSeparators % 2U != 0 || (!src.empty() && src.data() == bodyAndTrailersBuffer.data());
+  RawChars* dst = startsInTmp ? &tmpBuffer : &bodyAndTrailersBuffer;
 #endif
 
   http::StatusCode decompressStatus = http::StatusCodeNotModified;
@@ -329,6 +332,65 @@ constexpr CompressResponseResult ConvertEncoderResultErrorToCompressResponseResu
 }
 
 }  // namespace
+
+uint64_t DecompressionState::DeclaredSize([[maybe_unused]] Encoding encoding,
+                                          [[maybe_unused]] std::string_view start) noexcept {
+#ifdef AERONET_ENABLE_ZSTD
+  if (encoding == Encoding::zstd) {
+    return ZstdDecoder::DeclaredSize(start);
+  }
+#endif
+  return 0;
+}
+
+void DecompressionState::startBody(Encoding encoding) {
+  switch (encoding) {
+#ifdef AERONET_ENABLE_ZLIB
+    case Encoding::gzip:
+      [[fallthrough]];
+    case Encoding::deflate:
+      zlibDecoder.setVariant(encoding == Encoding::gzip ? ZlibVariant::gzip : ZlibVariant::deflate);
+      zlibDecoder.makeContext();
+      break;
+#endif
+#ifdef AERONET_ENABLE_ZSTD
+    case Encoding::zstd:
+      zstdDecoder.makeContext();
+      break;
+#endif
+    default:
+#ifdef AERONET_ENABLE_BROTLI
+      assert(encoding == Encoding::br);
+      brotliDecoder.makeContext();
+#endif
+      break;
+  }
+}
+
+bool DecompressionState::decompressChunk(Encoding encoding, [[maybe_unused]] std::string_view chunk,
+                                         [[maybe_unused]] bool finalChunk,
+                                         [[maybe_unused]] std::size_t maxDecompressedBytes,
+                                         [[maybe_unused]] uint32_t decoderChunkSize, [[maybe_unused]] RawChars& out) {
+  switch (encoding) {
+#ifdef AERONET_ENABLE_ZLIB
+    case Encoding::gzip:
+      [[fallthrough]];
+    case Encoding::deflate:
+      return zlibDecoder.context()->decompressChunk(chunk, finalChunk, maxDecompressedBytes, decoderChunkSize, out);
+#endif
+#ifdef AERONET_ENABLE_ZSTD
+    case Encoding::zstd:
+      return zstdDecoder.context()->decompressChunk(chunk, finalChunk, maxDecompressedBytes, decoderChunkSize, out);
+#endif
+    default:
+#ifdef AERONET_ENABLE_BROTLI
+      assert(encoding == Encoding::br);
+      return brotliDecoder.context()->decompressChunk(chunk, finalChunk, maxDecompressedBytes, decoderChunkSize, out);
+#else
+      return false;
+#endif
+  }
+}
 
 CompressionState::CompressionState(const CompressionConfig& cfg) noexcept
     : selector(cfg),

@@ -5237,6 +5237,91 @@ TEST(HttpClientSinkE2ETest, DecompressionLimitsApplyToStreamedBodies) {
   }
 }
 
+// The client decodes the start of a body before waiting for the rest of it.
+TEST(HttpClientRawServerTest, BodyIsDecodedWhileItsEndIsAwaited) {
+  const RawChars payload = test::MakeRandomPayload(200000);
+  for (const Encoding enc : test::SupportedEncodings()) {
+    const RawChars encoded = test::Compress(enc, std::string_view(payload));
+    const std::string response = EncodedResponse(GetEncodingStr(enc), std::string_view(encoded));
+    const std::string_view start = std::string_view(response).substr(0, response.size() / 2U);
+
+    RawServer stalledServer([start](NativeHandle fd, int) {
+      test::RecvHead(fd);
+      SendAll(fd, start);
+      test::WaitReadable(fd, 20000);  // until the client gives up
+    });
+    // Tried again on a machine too slow to receive the start of the body in time.
+    bool decoded = false;
+    for (const int timeoutMs : {100, 200, 500, 1000, 2000, 5000}) {
+      HttpClientConfig cfg;
+      cfg.requestTimeout = std::chrono::milliseconds{timeoutMs};
+      HttpClient client(cfg);
+      const auto result = client.get(MakeUrl(stalledServer.port()));
+      ASSERT_FALSE(result) << GetEncodingStr(enc);
+      EXPECT_EQ(result.error(), HttpClientErrc::timeout) << GetEncodingStr(enc);
+      decoded = HttpClientTest::DecodeBufferCapacity(client) != 0;
+      if (decoded) {
+        // What the failed exchange left does not prevent its memory from being released.
+        for (int call = 0; call < 32; ++call) {
+          client.releaseUnusedMemory();
+        }
+        EXPECT_LE(HttpClientTest::ScratchCapacity(client), 8192U) << GetEncodingStr(enc);
+        break;
+      }
+    }
+    EXPECT_TRUE(decoded) << GetEncodingStr(enc);
+
+    RawServer slowServer([start, &response](NativeHandle fd, int) {
+      test::RecvHead(fd);
+      SendAll(fd, start);
+      std::this_thread::sleep_for(std::chrono::milliseconds{10});
+      SendAll(fd, std::string_view(response).substr(start.size()));
+    });
+    HttpClient client;
+    for (int request = 0; request < 2; ++request) {
+      const auto result = client.get(MakeUrl(slowServer.port()));
+      ASSERT_TRUE(result) << GetEncodingStr(enc);
+      EXPECT_TRUE(result->bodyInMemory() == std::string_view(payload)) << GetEncodingStr(enc);
+    }
+  }
+}
+
+#ifdef AERONET_LINUX
+// The end of a response received before the deadline of the request is not lost when the start of its body is still
+// being decoded at that time.
+TEST(HttpClientRawServerTest, DeadlineReachedWhileDecodingAhead) {
+  if (test::SupportedEncodings().empty()) {
+    GTEST_SKIP() << "no codec compiled in";
+  }
+  // The zeroes, decoded with the first piece, take most of the time of the exchange.
+  std::string payload(64UL << 20U, '\0');
+  payload.append(std::string_view(test::MakeRandomPayload(50000)));
+  const Encoding enc = test::SupportedEncodings().front();
+  const RawChars encoded = test::Compress(enc, payload);
+  const std::string response = EncodedResponse(GetEncodingStr(enc), std::string_view(encoded));
+  RawServer server([&response](NativeHandle fd, int) {
+    test::RecvHead(fd);
+    const std::string_view start = std::string_view(response).substr(0, response.size() - 100U);
+    SendAll(fd, start);
+    std::this_thread::sleep_for(std::chrono::microseconds{500});  // for the client to wait for the end
+    SendAll(fd, std::string_view(response).substr(start.size()));
+  });
+
+  HttpClientConfig cfg;
+  cfg.decompression.maxExpansionRatio = 1e9;
+  bool completed = false;
+  for (int attempt = 0; attempt < 10 && !completed; ++attempt) {  // again if the end comes after the deadline
+    cfg.requestTimeout = std::chrono::seconds{30};
+    const auto start = std::chrono::steady_clock::now();
+    ASSERT_TRUE(HttpClient(cfg).get(MakeUrl(server.port())));
+    cfg.requestTimeout = std::chrono::ceil<HttpClientConfig::Duration>((std::chrono::steady_clock::now() - start) / 3);
+    const auto result = HttpClient(cfg).get(MakeUrl(server.port()));
+    completed = result.has_value() && result->bodyInMemory() == payload;
+  }
+  EXPECT_TRUE(completed);
+}
+#endif
+
 // maxExpansionRatio stops the decoding of a streamed bomb at its limit: a read of a few KiB is not inflated to the 4
 // MiB it holds before the ratio is checked.
 TEST(HttpClientSinkE2ETest, ExpansionRatioStopsTheDecodingOfAStreamedBomb) {

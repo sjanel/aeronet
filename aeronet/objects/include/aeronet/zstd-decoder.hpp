@@ -46,6 +46,9 @@ class ZstdDecoder {
   bool decompressFull(std::string_view input, std::size_t maxDecompressedBytes, uint32_t decoderChunkSize,
                       RawChars& out);
 
+  // The decompressed size declared by the zstd frame starting `input`, 0 if none is.
+  static uint64_t DeclaredSize(std::string_view input) noexcept;
+
   // Whether the zstd frame starting `input` declares a decompressed size above maxDecompressedBytes, which
   // decompressFull() rejects without decoding.
   static bool DeclaresMoreThan(std::string_view input, std::size_t maxDecompressedBytes) noexcept;
@@ -54,6 +57,9 @@ class ZstdDecoder {
     _ctx.init();
     return &_ctx;
   }
+
+  // The context of the last makeContext().
+  ZstdDecoderContext* context() noexcept { return &_ctx; }
 
  private:
   ZstdDecoderContext _ctx;
