@@ -5393,6 +5393,51 @@ TEST(Http2Connection, UnacknowledgedSettingsTimeOut) {
   }
 }
 
+// The next check of the timers must come when the first of the running ones elapses.
+TEST(Http2Connection, NextTimeoutIsTheFirstTimerToElapse) {
+  using namespace std::chrono_literals;
+  using Action = Http2Connection::ProcessResult::Action;
+  static constexpr auto kNever = std::chrono::steady_clock::time_point::max();
+  Http2Config config;
+  config.settingsTimeout = 5s;
+  config.streamIdleTimeout = 3s;
+  config.pingInterval = 2s;
+  config.pingTimeout = 1s;
+  Http2Connection conn(config, true);
+  RecordingEventSink connSink(conn);
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_FALSE(conn.hasTimeoutToStart());
+  EXPECT_EQ(conn.nextTimeout(start), kNever);
+
+  AdvanceToOpenAndDrainSettingsAck(conn);
+  EXPECT_TRUE(conn.hasTimeoutToStart());
+  EXPECT_EQ(conn.nextTimeout(start), kNever);
+  conn.startTimeouts(start);
+  EXPECT_FALSE(conn.hasTimeoutToStart());
+  conn.startTimeouts(start + 1s);  // started already
+  EXPECT_EQ(conn.nextTimeout(start), start + 5s);
+
+  const std::span<const std::byte> request(kStaticGetRequest);
+  FeedConnection(conn, HeadersFrame(1, request.first(1), FrameFlags::HeadersEndStream));
+  EXPECT_TRUE(conn.hasTimeoutToStart());
+  conn.startTimeouts(start + 1s);
+  EXPECT_FALSE(conn.hasTimeoutToStart());
+  EXPECT_EQ(conn.nextTimeout(start + 2500ms), start + 4s);
+  // A stream is open: a PING once the connection is silent.
+  EXPECT_EQ(conn.nextTimeout(start + 1s), start + 3s);
+  FeedConnection(conn, LastContinuationFrame(1, request.subspan(1)));
+  EXPECT_EQ(conn.nextTimeout(start + 2500ms), start + 4500ms);
+  EXPECT_EQ(conn.nextTimeout(start + 4s), start + 5s);
+  AcknowledgeSettings(conn);
+  EXPECT_EQ(conn.nextTimeout(start + 10s), start + 12s);
+  EXPECT_EQ(conn.checkTimeouts(start + 12s, start + 10s).action, Action::OutputReady);
+  EXPECT_EQ(conn.nextTimeout(start + 10s), start + 13s);
+  EXPECT_EQ(conn.nextTimeout(start + 12500ms), start + 13500ms);
+
+  EXPECT_EQ(conn.checkTimeouts(start + 13s, start + 10s).action, Action::Error);
+  EXPECT_EQ(conn.nextTimeout(start + 10s), kNever);
+}
+
 // No timer can be disabled with 0 (Http2Config::validate() rejects it): std::chrono::milliseconds::max(), or any value
 // beyond the range of the clock, never expires.
 TEST(Http2Connection, TimeoutsBeyondTheRangeOfTheClockNeverExpire) {

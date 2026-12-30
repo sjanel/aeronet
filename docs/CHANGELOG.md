@@ -30,6 +30,7 @@ All notable changes to aeronet are documented in this file.
 
 ### Bug fixes
 
+- **A connection closing once its response is written no longer stays open for another `keepAliveTimeout`** when its client reads so slowly that the maintenance of the server writes the last bytes.
 - **`maxBodyBytes` bounds the body of the requests redirected by `TrailingSlashPolicy::Redirect`** over HTTP/1.1: a client could make the server buffer a body of any size. See [Per-route options](guides/routing.md#per-route-options).
 - **An async handler awaiting the body of an HTTP/2 request that has none is answered**: `co_await req.bodyAwaitable()` or `readBodyAsync()` never resumed for a `GET`, and `readBody()` threw. See [HTTP/2 handlers](protocols/http2.md#handlers).
 - **The `maxBodyBytes` of a route applies to the body as received over HTTP/2 too**, instead of its decompressed bytes. See [Per-route options](guides/routing.md#per-route-options).
@@ -188,6 +189,7 @@ Found by the new fuzz tests, and by a review of their fixes.
 
 ### Performance
 
+- **HTTP/2 connections waiting for their client cost less CPU**: a single one made each maintenance of the server (every `pollInterval`, 500 ms by default) scan all the connections, HTTP/1.1 ones included. They are now checked when one of their timers elapses: 3.7 to 5.5 times less time per maintenance with 100 to 10,000 of them. See [Connection lifetime](protocols/http2.md#connection-lifetime).
 - **On Windows, idle connections no longer slow down the event loop**: it scanned all its sockets at each poll (`WSAPoll()`), and now waits for the ready ones on an I/O completion port. With 100 active connections among 1000 idle ones, 70% more requests per second; with 8 among 5000, 66,000 instead of 820. Up to 10% fewer with 8 to 32 connections and no idle one. See [Many idle connections on Windows](operations/performance.md#many-idle-connections-on-windows).
 - **Files that are not in the page cache are loaded by background threads** (Linux, `HttpServerConfig::maxFileLoadThreads`, 4 per event loop by default), those of the static file handler included, whatever their size: the other connections no longer wait for the disk. See [Files read from the disk](operations/performance.md#files-read-from-the-disk).
 - **Static file handler**: fewer system calls and a single allocation per response: 8 to 11% more requests per second on one core for files of 1 KiB. The handler takes less than half the time for a file that is not in its header cache, and a fifth of it for a `304`, answered without opening the file. See [Caching and conditional requests](guides/static-files.md#caching-and-conditional-requests).

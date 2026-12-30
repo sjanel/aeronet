@@ -1,6 +1,6 @@
 // HTTP/2 request handling micro-benchmarks: the server side of a stream, from its HEADERS frame to its response.
 // Measures the HPACK decoding of the request head, the building of its HttpRequestView, the routing and the response
-// encoding, as done for each stream of a connection.
+// encoding, as done for each stream of a connection. Also the maintenance of many HTTP/2 connections.
 #include <benchmark/benchmark.h>
 
 #include <algorithm>
@@ -14,7 +14,10 @@
 #include <string_view>
 #include <utility>
 
+#include "aeronet/base-fd.hpp"
+#include "aeronet/chrono-lite.hpp"
 #include "aeronet/connection-state.hpp"
+#include "aeronet/connection.hpp"
 #include "aeronet/file.hpp"
 #include "aeronet/format-lite.hpp"
 #include "aeronet/hpack.hpp"
@@ -35,6 +38,12 @@
 #include "aeronet/sv-buffer.hpp"
 #include "aeronet/temp-file.hpp"
 #include "aeronet/vector.hpp"
+
+#ifdef AERONET_WINDOWS
+#include <winsock2.h>
+#else
+#include <sys/socket.h>
+#endif
 
 namespace aeronet::http2 {
 namespace {
@@ -414,6 +423,118 @@ void BM_Http2ParallelDownloads(benchmark::State& state) {
   state.SetBytesProcessed(state.iterations() * nbStreams * static_cast<int64_t>(bodySize));
 }
 BENCHMARK(BM_Http2ParallelDownloads)->ArgsProduct({{1, 4, 32, 100}, {100000, 400000}})->ArgNames({"streams", "body"});
+
+// The connections of a server, each with uploads waiting for their client.
+class Http2MaintenanceBench {
+ public:
+  Http2MaintenanceBench(uint32_t nbConnections, uint32_t nbStreams) : _ctx(MakeConfig(nbStreams), Router{}) {
+    _ctx.config.validate();
+    _ctx.lifecycle.enterStarting();
+    _ctx.lifecycle.enterRunning();
+    const RawBytes input = MakeInput(nbStreams);
+    const auto start = std::chrono::steady_clock::now();
+    for (uint32_t pos = 0; pos < nbConnections; ++pos) {
+      // Accepted at a steady pace during a keepAliveTimeout.
+      _ctx.connections.now = start + (_ctx.config.keepAliveTimeout * pos / nbConnections);
+      if (!open(input)) {
+        break;
+      }
+    }
+  }
+
+  Http2MaintenanceBench(const Http2MaintenanceBench&) = delete;
+  Http2MaintenanceBench(Http2MaintenanceBench&&) = delete;
+  Http2MaintenanceBench& operator=(const Http2MaintenanceBench&) = delete;
+  Http2MaintenanceBench& operator=(Http2MaintenanceBench&&) = delete;
+
+  ~Http2MaintenanceBench() { _ctx.io.closeAllConnections(); }
+
+  // The maintenance that the event loop runs every pollInterval.
+  void tick() {
+    _ctx.connections.now += _ctx.config.pollInterval;
+    _ctx.maintenance.sweepIdleConnections();
+  }
+
+  [[nodiscard]] std::size_t nbConnections() const { return _ctx.connections.size(); }
+
+ private:
+  // No timeout elapses.
+  [[nodiscard]] static HttpServerConfig MakeConfig(uint32_t nbStreams) {
+    HttpServerConfig config;
+    config.http2.withMaxConcurrentStreams(nbStreams)
+        .withPingInterval(std::chrono::milliseconds::max())
+        .withStreamIdleTimeout(std::chrono::milliseconds::max());
+    return config;
+  }
+
+  // What the client sends: its preface, then the HEADERS frames of the uploads.
+  [[nodiscard]] static RawBytes MakeInput(uint32_t nbStreams) {
+    RawBytes input;
+    input.append(std::as_bytes(std::span<const char>(kConnectionPreface)));
+    WriteSettingsFrame(input, {});
+    WriteSettingsAckFrame(input);
+    HpackEncoder encoder(0, 0);
+    RawBytes block;
+    encoder.encode(block, ":method", "POST");
+    encoder.encode(block, ":scheme", "http");
+    encoder.encode(block, ":authority", "bench.example.com");
+    encoder.encode(block, ":path", "/upload");
+    for (uint32_t pos = 0; pos < nbStreams; ++pos) {
+      WriteFrame(input, FrameType::Headers, ComputeHeaderFrameFlags(false, true), (2U * pos) + 1U,
+                 static_cast<uint32_t>(block.size()));
+      input.append(block);
+    }
+    return input;
+  }
+
+  // Returns false without a descriptor for the connection.
+  [[nodiscard]] bool open(std::span<const std::byte> input) {
+    Connection cnx(BaseFd(::socket(AF_INET, SOCK_STREAM, 0)));
+    if (!cnx) {
+      return false;
+    }
+    const auto cnxIt = _ctx.connections.emplace(std::move(cnx));
+    const NativeHandle fd = cnxIt->fd();
+    ::aeronet::ConnectionState& state = _ctx.connections.connectionState(cnxIt);
+    state.initializeStateNewConnection(_ctx.config, sockaddr_storage{}, _ctx.compressionState,
+                                       _ctx.sharedBuffers.response);
+    state.lastActivity = _ctx.connections.now;
+    _ctx.maintenance.refreshKeepAliveDeadline(cnxIt);
+    _ctx.dispatch.installHttp2Handler(fd, state, false);
+    IProtocolHandler& handler = *state.protocolHandler;
+    while (!input.empty()) {
+      input = input.subspan(handler.processInput(input).bytesConsumed);
+    }
+    handler.onOutputWritten(handler.pendingOutputSize());
+    return true;
+  }
+
+  ::aeronet::internal::ServerContext _ctx;
+};
+
+// One maintenance tick. Arguments: number of HTTP/2 connections, and of uploads waiting on each.
+void BM_Http2Maintenance(benchmark::State& state) {
+  const auto nbConnections = static_cast<uint32_t>(state.range(0));
+  Http2MaintenanceBench bench(nbConnections, static_cast<uint32_t>(state.range(1)));
+  if (bench.nbConnections() != nbConnections) {
+    state.SkipWithError("unable to open the connections (limit of open descriptors?)");
+    return;
+  }
+  for ([[maybe_unused]] auto iter : state) {
+    bench.tick();
+  }
+  if (bench.nbConnections() != nbConnections) {
+    state.SkipWithError("connections closed by the maintenance");
+  }
+}
+BENCHMARK(BM_Http2Maintenance)
+    ->Args({100, 1})
+    ->Args({1000, 1})
+    ->Args({10000, 1})
+    ->Args({100, 100})
+    ->Args({1000, 100})
+    ->ArgNames({"connections", "streams"})
+    ->Unit(benchmark::kMicrosecond);
 
 }  // namespace
 }  // namespace aeronet::http2

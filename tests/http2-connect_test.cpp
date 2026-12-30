@@ -8,6 +8,7 @@
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -23,6 +24,7 @@
 #include "aeronet/http2-config.hpp"
 #include "aeronet/http2-frame-types.hpp"
 #include "aeronet/http2-frame.hpp"
+#include "aeronet/http2-process-result-error-msg.hpp"
 #include "aeronet/http2-stream.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/native-handle.hpp"
@@ -247,6 +249,44 @@ TEST(Http2ConnectTest, TargetResetResetsTheStreamWithConnectError) {
   ASSERT_NE(pStream, nullptr);
   EXPECT_TRUE(pStream->isClosed());
   EXPECT_EQ(pStream->errorCode(), http2::ErrorCode::ConnectError);
+}
+
+// The end of its last tunnel, by the target, closes a connection whose client sent a GOAWAY, without waiting for the
+// next event nor the next timeout of the connection.
+TEST(Http2ConnectTest, EndOfTheLastTunnelAfterAGoAwayClosesTheConnection) {
+  test::TlsHttp2TestServer ts;
+  AllowConnectHost(ts, "127.0.0.1");
+  ts.server.postConfigUpdate([](HttpServerConfig& cfg) {
+    cfg.withPollInterval(5ms).withKeepAliveTimeout(1h);
+    cfg.tls.idleBufferReleaseDelay = 1h;
+  });
+  // The barrier of the maintenance timer, which follows the new poll interval after the update.
+  ts.server.postConfigUpdate([](HttpServerConfig&) {});
+  test::TlsHttp2Client client(ts.port());
+  ASSERT_TRUE(client.isConnected());
+  std::optional<test::LoopbackPeer> upstream(std::in_place);
+  const uint32_t streamId = client.connect("127.0.0.1:" + std::to_string(upstream->port()));
+  ASSERT_GT(streamId, 0U);
+  const NativeHandle upstreamFd = upstream->accept();
+
+  // The target receives what follows the GOAWAY, then resets its connection.
+  RawBytes goAway;
+  http2::WriteGoAwayFrame(goAway, 0, http2::ErrorCode::NoError, http2::ErrorMsg::NoError);
+  ASSERT_TRUE(client.writeAll(goAway));
+  constexpr std::string_view kLastBytes = "after the GOAWAY";
+  ASSERT_TRUE(client.sendTunnelData(streamId, std::as_bytes(std::span<const char>(kLastBytes))));
+  ASSERT_EQ(test::recvWithTimeout(upstreamFd, 5s, kLastBytes.size()), kLastBytes);
+  ASSERT_TRUE(SetAbortiveClose(upstreamFd));
+  upstream.reset();
+
+  // The socket of the client is non-blocking.
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  bool closed = false;
+  while (!closed && std::chrono::steady_clock::now() < deadline) {
+    closed = test::WaitForPeerClose(client.fd(), 10ms);
+    std::this_thread::sleep_for(1ms);
+  }
+  EXPECT_TRUE(closed);
 }
 
 // A target ending its side (TCP FIN) ends the stream (RFC 9113 §8.5: END_STREAM is the TCP FIN), the other direction

@@ -138,15 +138,15 @@ class Http2Connection {
            _activeStreamCount == 0;
   }
 
-  /// Run the timers of the connection, to be called periodically.
-  /// - The SETTINGS of this endpoint must be acknowledged within Http2Config::settingsTimeout of the first call after
-  ///   their sending: a connection error SETTINGS_TIMEOUT otherwise (RFC 9113 §6.5.3).
+  /// Run the timers of the connection, to be called at nextTimeout() at the latest.
+  /// - The SETTINGS of this endpoint must be acknowledged within Http2Config::settingsTimeout of startTimeouts(): a
+  ///   connection error SETTINGS_TIMEOUT otherwise (RFC 9113 §6.5.3).
   /// - While streams are open, a PING is sent once nothing happened on the connection for Http2Config::pingInterval,
   ///   and must be acknowledged within pingTimeout of its sending, or of the last activity after it (the PING may wait
   ///   behind output that the peer reads slowly). An idle connection is not pinged: its keep-alive timeout applies.
-  /// - A field block split in CONTINUATION frames must be complete within Http2Config::streamIdleTimeout of the first
-  ///   call after its HEADERS frame: a connection error NO_ERROR otherwise. The peer can send no other frame meanwhile
-  ///   (RFC 9113 §6.10), and the block cannot be dropped without losing the HPACK state of the connection.
+  /// - A field block split in CONTINUATION frames must be complete within Http2Config::streamIdleTimeout of
+  ///   startTimeouts(): a connection error NO_ERROR otherwise. The peer can send no other frame meanwhile (RFC 9113
+  ///   §6.10), and the block cannot be dropped without losing the HPACK state of the connection.
   /// - None once a connection error closed the connection: its GOAWAY is its last frame (RFC 9113 §5.4.1).
   /// @param now The current time
   /// @param lastActivity The last time the connection received bytes, or wrote some to the peer
@@ -154,6 +154,21 @@ class Http2Connection {
   ///         connection should be closed. OutputReady when a PING was queued, Continue otherwise.
   [[nodiscard]] ProcessResult checkTimeouts(std::chrono::steady_clock::time_point now,
                                             std::chrono::steady_clock::time_point lastActivity);
+
+  /// Whether startTimeouts() has a wait to start: the connection does not read the clock itself.
+  [[nodiscard]] bool hasTimeoutToStart() const noexcept {
+    return (!_settingsAcked && _settingsSent && _settingsAckDeadline.time_since_epoch().count() == 0) ||
+           (_headerBlockStreamId != 0 && _headerBlockDeadline.time_since_epoch().count() == 0);
+  }
+
+  /// Start from now the waits for the acknowledgement of the SETTINGS and for the end of a field block (see
+  /// checkTimeouts(), which starts them otherwise).
+  void startTimeouts(std::chrono::steady_clock::time_point now) noexcept;
+
+  /// The time of the first of the timers of checkTimeouts() to elapse if nothing happens on the connection meanwhile,
+  /// time_point::max() without any. Those not started yet are not considered.
+  [[nodiscard]] std::chrono::steady_clock::time_point nextTimeout(
+      std::chrono::steady_clock::time_point lastActivity) const noexcept;
 
   /// Process incoming data from the transport.
   /// @param data Incoming bytes from the socket
@@ -216,6 +231,13 @@ class Http2Connection {
     if (!hasPendingOutput()) {
       _outputBuffer.shrink_to_fit();
     }
+  }
+
+  /// Whether the output buffer keeps the memory of a large batch of frames without pending output: it is worth calling
+  /// reclaimOutputBufferMemory() soon.
+  [[nodiscard]] bool keepsLargeOutputBuffer() const noexcept {
+    static constexpr std::size_t kLargeCapacity = 16384;
+    return _outputBuffer.capacity() > kLargeCapacity && !hasPendingOutput();
   }
 
   /// Initiate graceful shutdown by sending GOAWAY.
@@ -786,9 +808,8 @@ class Http2Connection {
   // for most clients, which open their streams in sequence, like this endpoint as a client.
   vector<SkippedStreamIds> _skippedStreamIds;
 
-  // Timers (see checkTimeouts()), the epoch when not running. The SETTINGS one is started by the first check after the
-  // SETTINGS were sent, and no longer checked once they are acknowledged. The field block one by the first check after
-  // its HEADERS frame, and checked while _headerBlockStreamId is set.
+  // Timers (see checkTimeouts()), the epoch when not running. startTimeouts() starts the SETTINGS one, no longer
+  // checked once they are acknowledged, and the field block one, checked while _headerBlockStreamId is set.
   std::chrono::steady_clock::time_point _settingsAckDeadline;
   std::chrono::steady_clock::time_point _pingAckDeadline;
   std::chrono::steady_clock::time_point _headerBlockDeadline;
