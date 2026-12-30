@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
+#include <span>
 #include <string_view>
 
 #include "aeronet/city-hash.hpp"
@@ -37,15 +39,21 @@ class StaticFileHandler {
   StaticFileHandler& operator=(StaticFileHandler&&) noexcept = default;
 
   /// Build a response for the given request. Only GET and HEAD are served.
-  /// Registered as such in the router, this handler does not wait for the disk where the system can tell that it would
-  /// (Linux): the server loads the file in the background first (see HttpServerConfig::maxFileLoadThreads). Called by
-  /// another handler, it waits.
+  /// Registered as such in the router, this handler does not wait for the disk: the server lists the directories, and
+  /// loads the files that may not be in the page cache (Linux), in the background first (see
+  /// HttpServerConfig::maxFileLoadThreads). Called by another handler, it waits.
   [[nodiscard]] HttpResponse operator()(const HttpRequestView& request) const;
 
  private:
   friend struct internal::ServerContext;
 
   struct CacheNode;
+  struct Loaded;
+  struct Loader;
+
+  // How to know whether the page cache holds a file: from File::readLoadedAt(), from the recent loads if it cannot
+  // tell, or the file is just read.
+  enum class LoadQuery : std::uint8_t { PageCache, RecentLoads, None };
 
   enum class ConditionalOutcome : std::uint8_t { None, NotModified, PreconditionFailed };
 
@@ -75,18 +83,37 @@ class StaticFileHandler {
     char etag[kMaxEtagSize];                  // formatted strong ETag (quotes included), etagLen bytes used
     char lastModifiedStr[RFC7231DateStrLen];  // formatted RFC 7231 date, valid iff lastModified is valid
     std::uint8_t etagLen{0};                  // 0 means no ETag
-    bool maySkipDisk{true};                   // false once File::readLoadedAt() could not tell whether it is loaded
+    LoadQuery loadQuery{LoadQuery::PageCache};
   };
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
-  // Return the async handler answering 'request', for which this handler returned nothing: it loads its file in the
-  // page cache in the background, then calls a copy of this handler.
-  [[nodiscard]] SharedAsyncRequestHandler makeLoadingHandler(const HttpRequestView& request) const;
+  // Return the async handler answering the requests for which this handler returned nothing: it reads what they need
+  // from the disk in the background, then calls a copy of this handler.
+  [[nodiscard]] SharedAsyncRequestHandler loadingHandler() const;
 #endif
+
+  // Read what the response to 'request' needs from the disk. Called by a background thread.
+  void load(const HttpRequestView& request, Loaded& loaded) const;
+
+  // Tell whether this very region of 'file' was loaded recently, for a file system that cannot tell.
+  [[nodiscard]] bool wasLoaded(const HttpRequestView& request, const File& file, std::size_t offset,
+                               std::size_t length) const noexcept;
+
+  // Read a region of the file of 'meta' into 'dst'. Return File::kNotLoaded if it has to be loaded first, only when
+  // 'mayLoadFirst'.
+  [[nodiscard]] std::size_t readFile(const HttpRequestView& request, const File& file, CachedFileHeaders& meta,
+                                     bool mayLoadFirst, std::span<std::byte> dst, std::size_t offset) const;
+
+  // Build a response for the given request, from what was read for it in the background if 'pLoaded' is not null.
+  [[nodiscard]] HttpResponse serve(const HttpRequestView& request, Loaded* pLoaded) const;
 
   // Tell whether the server calls this handler, and can thus call it again: it may then return nothing (an unallocated
   // response) when its file has to be loaded from the disk.
   [[nodiscard]] bool mayBeCalledAgain(const HttpRequestView& request) const noexcept;
+
+  // Tell whether a file reached without link may be served, its path being then its real one: the segments of the
+  // request were checked, unlike the name of the index file.
+  [[nodiscard]] bool mayHaveNoLink(bool isDirectoryUrl) const;
 
   // Tell whether the real path of 'path' (symbolic links and Windows short names resolved) may be served: the root
   // directory or below it, without hidden segment below the root unless showHiddenFiles. 'pFile', when not null, is
@@ -110,12 +137,15 @@ class StaticFileHandler {
   // whose opening failed with 'openError', or something never served. 'targetPath' does not include the name of the
   // index file.
   [[nodiscard]] AERONET_NOINLINE HttpResponse serveWithoutFile(const HttpRequestView& request,
-                                                               const std::filesystem::path& targetPath,
-                                                               int openError) const;
+                                                               const std::filesystem::path& targetPath, int openError,
+                                                               Loaded* pLoaded) const;
+
+  // Tell whether the directory at 'targetPath' has an index file.
+  [[nodiscard]] bool hasIndexFile(const std::filesystem::path& targetPath) const;
 
   // Serve a directory: its listing, or the redirect to its URL with a trailing slash when requested without it.
-  [[nodiscard]] HttpResponse serveDirectory(const HttpRequestView& request,
-                                            const std::filesystem::path& targetPath) const;
+  [[nodiscard]] HttpResponse serveDirectory(const HttpRequestView& request, const std::filesystem::path& targetPath,
+                                            Loaded* pLoaded) const;
 
   // Evaluate the preconditions of a request for the file of 'meta'.
   [[nodiscard]] static ConditionalOutcome EvaluateConditionals(const HttpRequestView& request,
@@ -127,11 +157,11 @@ class StaticFileHandler {
                                               ConditionalOutcome outcome) const;
 
   // Handle Range / If-Range headers on a GET request, populating 'resp' with a 206 or 416 response when handled.
-  // Returns true when 'resp' is complete; false falls through to the full 200 response.
+  // Returns true when 'resp' is complete, or unallocated if the ranges have to be loaded first, only when
+  // 'mayLoadFirst'; false falls through to the full 200 response.
   [[nodiscard]] AERONET_NOINLINE bool tryServeRangeRequest(const HttpRequestView& request,
-                                                           std::string_view rangeHeaderVal,
-                                                           const CachedFileHeaders& meta, File& file,
-                                                           HttpResponse& resp) const;
+                                                           std::string_view rangeHeaderVal, CachedFileHeaders& meta,
+                                                           bool mayLoadFirst, File& file, HttpResponse& resp) const;
 
   // One cached entry plus its LRU-list linkage. Allocated from a pool that provides pointer-stability across
   // growth, so the map value is a plain CacheNode* and the LRU links are plain CacheNode* too - no index
@@ -161,6 +191,9 @@ class StaticFileHandler {
   mutable ObjectPool<CacheNode> _headerCachePool;
   mutable CacheNode* _lruHead{nullptr};  // most-recently-used
   mutable CacheNode* _lruTail{nullptr};  // least-recently-used (eviction victim)
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  mutable std::shared_ptr<Loader> _pLoader;  // created by the first load, kept by the requests using it
+#endif
 };
 
 }  // namespace aeronet

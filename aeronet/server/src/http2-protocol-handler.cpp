@@ -960,7 +960,9 @@ TransportResult Http2ProtocolHandler::sendFileRegion() {
   QueuedFileFrame& frame = _queuedFileFrames.front();
   FilePayload& filePayload = frame.filePayload;
   if (const auto now = _pCtx->connections.now; frame.loadedTime != now) {
-    if (_pCtx->loadedFileBytes(filePayload, frame.loadProgress, filePayload.length, _fd, frame.streamId) == 0) {
+    static constexpr bool kWereLoaded = true;
+    if (_pCtx->loadedFileBytes(filePayload, frame.loadProgress, filePayload.length, _fd, frame.streamId, kWereLoaded) ==
+        0) {
       return {0, TransportHint::None};  // resumed by onFileLoaded()
     }
     frame.loadedTime = now;
@@ -1825,7 +1827,7 @@ void Http2ProtocolHandler::startAsyncHandler(StreamRequestPtr& request, const Ro
   // The path parameter names are owned by the router, which may be updated while the coroutine is suspended.
   req.pinPathParamKeys(pendingTask.pathParamKeys);
 
-  auto [handler, pThreadPool] = _pCtx->asyncRoute(req, routingResult);
+  auto [handler, pThreadPool] = _pCtx->asyncRoute(routingResult);
   auto requestTask = RequestPipeline::CallAsyncHandler(*handler, req);
   if (!requestTask.valid()) {
     request = releaseAsyncTask(it);

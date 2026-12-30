@@ -55,6 +55,7 @@
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 #include "aeronet/path-handlers.hpp"
+#include "aeronet/recent-file-loads.hpp"
 #include "aeronet/request-task.hpp"
 #endif
 
@@ -184,16 +185,6 @@ File OpenTarget(const char* path, bool onlyCached, bool& hasNoLink) {
   }
   return file;
 }
-
-#ifdef AERONET_ENABLE_ASYNC_HANDLERS
-// Loads in the page cache what the opening of a file reads from the disk, and its bytes if it has at most 'maxBytes'.
-void LoadFile(const char* path, std::size_t maxBytes) noexcept {
-  const File file = File::TryOpen(path);
-  if (file.isRegularFile() && file.size() <= maxBytes) {
-    file.load(0, file.size());
-  }
-}
-#endif
 
 // The HTML escape sequence of a character, empty when it is written as is.
 constexpr std::string_view HtmlEscapeSequence(char ch) {
@@ -363,9 +354,11 @@ RawChars RenderDefaultDirectoryListing(std::string_view requestPath, std::span<c
 }
 
 struct DirectoryListingResult {
+  enum class State : std::uint8_t { NotRead, Failed, Valid };
+
   vector<DirectoryListingEntry> entries;
   bool truncated{false};
-  bool isValid{false};
+  State state{State::NotRead};
 };
 
 // Listing order: directories first, then by name.
@@ -443,6 +436,7 @@ template <class IsLinkServable>
   const std::size_t limit = config.maxEntriesToList;
 
   DirectoryListingResult result;
+  result.state = DirectoryListingResult::State::Failed;
   std::error_code ec;
   std::filesystem::directory_iterator it(directory, ec);
   if (ec) {
@@ -501,7 +495,7 @@ template <class IsLinkServable>
     }
   }
 
-  result.isValid = true;
+  result.state = DirectoryListingResult::State::Valid;
   if (isHeap) {
     std::ranges::sort_heap(result.entries, comp);
   } else {
@@ -923,10 +917,18 @@ std::size_t EstimateMultipartBodySize(std::span<const RangeSelection> ranges, st
   return total;
 }
 
-// Build the multipart/byteranges body by reading file segments and assembling the MIME structure.
-// Returns an empty string on file read error or if the body would exceed maxBodySize.
-bool BuildMultipartBody(const File& file, std::span<const RangeSelection> ranges, std::size_t fileSize,
-                        std::string_view contentType, std::size_t maxBodySize, HttpResponse& resp) {
+constexpr std::string_view kContentTypeHeaderPrefix = "multipart/byteranges; boundary=";
+constexpr std::string_view kBoundaryPrefix = "\r\n--";
+constexpr std::string_view kBoundarySuffix = "--\r\n";
+constexpr std::string_view kContentTypeHeader = "\r\nContent-Type: ";
+constexpr std::string_view kContentRangeHeader = "\r\nContent-Range: ";
+
+// Build the multipart/byteranges body by reading file segments with 'readRange(dst, offset)' and assembling the MIME
+// structure. Returns false on file read error or if the body would exceed maxBodySize. The response is unallocated if a
+// segment is File::kNotLoaded.
+template <class ReadRange>
+bool BuildMultipartBody(std::span<const RangeSelection> ranges, std::size_t fileSize, std::string_view contentType,
+                        std::size_t maxBodySize, HttpResponse& resp, ReadRange readRange) {
   const std::size_t estimate = EstimateMultipartBodySize(ranges, contentType, maxBodySize);
   if (estimate == kInvalidSize) {
     return false;
@@ -938,18 +940,11 @@ bool BuildMultipartBody(const File& file, std::span<const RangeSelection> ranges
 
   resp.reserve(resp.sizeInlined() + estimate);
 
-  static constexpr std::string_view kContentTypeHeaderPrefix = "multipart/byteranges; boundary=";
-
   char contentTypeHeader[kContentTypeHeaderPrefix.size() + kBoundarySize];
   char* endPtr = AppendFixed<kContentTypeHeaderPrefix>(contentTypeHeader);
   endPtr = Append(boundarySv, endPtr);
 
   assert(ranges.size() > 1U);
-
-  static constexpr std::string_view kBoundaryPrefix = "\r\n--";
-  static constexpr std::string_view kBoundarySuffix = "--\r\n";
-  static constexpr std::string_view kContentTypeHeader = "\r\nContent-Type: ";
-  static constexpr std::string_view kContentRangeHeader = "\r\nContent-Range: ";
 
   // Compute additional body size.
   std::size_t neededSize = kBoundaryPrefix.size();
@@ -964,9 +959,10 @@ bool BuildMultipartBody(const File& file, std::span<const RangeSelection> ranges
   neededSize += boundarySv.size() + kBoundarySuffix.size();
 
   bool error = false;
+  bool isLoaded = true;
   resp.bodyInlineAppend(
       neededSize,
-      [fileSize, contentType, boundarySv, &file, &ranges, &error](char* pInsert) {
+      [fileSize, contentType, boundarySv, &readRange, &ranges, &error, &isLoaded](char* pInsert) {
         char* pData = AppendFixed<kBoundaryPrefix>(pInsert);
 
         for (const auto& rng : ranges) {
@@ -979,9 +975,10 @@ bool BuildMultipartBody(const File& file, std::span<const RangeSelection> ranges
           pData = AppendFixed<http::DoubleCRLF>(pData);
 
           const std::size_t bytesRead =
-              file.readAt(std::span<std::byte>(reinterpret_cast<std::byte*>(pData), rng.length), rng.offset);
+              readRange(std::span<std::byte>(reinterpret_cast<std::byte*>(pData), rng.length), rng.offset);
           if (bytesRead != rng.length) {
             error = true;
+            isLoaded = bytesRead != File::kNotLoaded;
             return static_cast<std::size_t>(0);
           }
           pData += bytesRead;
@@ -995,6 +992,10 @@ bool BuildMultipartBody(const File& file, std::span<const RangeSelection> ranges
         return static_cast<std::size_t>(pData - pInsert);
       },
       std::string_view(contentTypeHeader, endPtr));
+  if (!isLoaded) {
+    resp = internal::HttpResponseAccess::MakeUnallocated();
+    return true;
+  }
   if (error) {
     resp.body(std::string_view{});
     return false;
@@ -1014,6 +1015,52 @@ AERONET_NOINLINE HttpResponse MakeMethodNotAllowedResponse(const HttpRequestView
 }
 
 }  // namespace
+
+// What a background thread read from the disk for a request.
+struct StaticFileHandler::Loaded {
+  void listDirectory(const StaticFileHandler& handler, const std::filesystem::path& directory) {
+    listing = CollectDirectoryListing(directory, handler._config, [&handler](const std::filesystem::path& linkPath) {
+      return handler.isRealPathServable(linkPath, nullptr, /*logRefusal=*/false);
+    });
+  }
+
+  File file;                       // the requested one, or the index file of the requested directory
+  bool hasNoLink{false};           // see OpenTarget()
+  bool isUnknown{false};           // whether only wasLoaded() can tell that the regions are loaded
+  vector<RangeSelection> regions;  // of the file
+  DirectoryListingResult listing;  // of the requested directory
+};
+
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+// The copy of a handler that answers the requests whose files are read in the background. The handler may be destroyed
+// meanwhile.
+struct StaticFileHandler::Loader {
+  explicit Loader(StaticFileHandler copy)
+      : handler(std::move(copy)), asyncHandler([this](HttpRequestView& request) { return answer(request); }) {
+    handler._config.headerCacheCapacity = 0;  // the one of the original handler is used
+  }
+
+  RequestTask<HttpResponse> answer(HttpRequestView& request) {
+    Loaded loaded;
+    try {
+      co_await request.deferWork([this, &request, &loaded] { handler.load(request, loaded); });
+    } catch (const std::system_error& ex) {
+      log::debug("'{}' is read by the event loop: {}", LogEscaped(request.path()), LogEscaped(ex.what()));
+    }
+    if (loaded.isUnknown) {
+      const auto now = std::chrono::steady_clock::now();
+      for (const RangeSelection& region : loaded.regions) {
+        recentLoads.add(loaded.file, region.offset, region.length, now);
+      }
+    }
+    co_return handler.serve(request, &loaded);
+  }
+
+  StaticFileHandler handler;
+  AsyncRequestHandler asyncHandler;
+  internal::RecentFileLoads recentLoads;
+};
+#endif
 
 StaticFileHandler::StaticFileHandler(std::filesystem::path rootDirectory, StaticFileConfig config)
     : _root(std::move(rootDirectory)), _config(std::move(config)) {
@@ -1043,6 +1090,9 @@ StaticFileHandler& StaticFileHandler::operator=(const StaticFileHandler& rhs) {
 
     _root = rhs._root;
     _config = rhs._config;
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+    _pLoader.reset();
+#endif
   }
   return *this;
 }
@@ -1057,24 +1107,92 @@ bool StaticFileHandler::mayBeCalledAgain([[maybe_unused]] const HttpRequestView&
 }
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
-SharedAsyncRequestHandler StaticFileHandler::makeLoadingHandler(const HttpRequestView& request) const {
-  // As in operator(), which built it before.
-  TargetPath target;
-  [[maybe_unused]] const bool isValid = target.append(PathString(_root).view) &&
-                                        AppendRequestPath(request.path(), _config.showHiddenFiles, target) &&
-                                        (request.path().back() != '/' || target.append(_config.defaultIndex()));
-  assert(isValid);
-  return std::make_shared<AsyncRequestHandler>(
-      [handler = *this, path = std::string(target.view())](HttpRequestView& req) -> RequestTask<HttpResponse> {
-        try {
-          co_await req.deferWork([&] { LoadFile(path.c_str(), handler._config.inlineFileThresholdBytes); });
-        } catch (const std::system_error&) {
-          log::debug("Too many files being loaded: '{}' is read by the event loop", LogEscaped(path));
-        }
-        co_return handler(req);
-      });
+SharedAsyncRequestHandler StaticFileHandler::loadingHandler() const {
+  if (!_pLoader) {
+    _pLoader = std::make_shared<Loader>(*this);
+  }
+  return {_pLoader, &_pLoader->asyncHandler};
 }
 #endif
+
+void StaticFileHandler::load(const HttpRequestView& request, Loaded& loaded) const {
+  // As in serve(), which built it before.
+  TargetPath target;
+  [[maybe_unused]] const bool isValid =
+      target.append(PathString(_root).view) && AppendRequestPath(request.path(), _config.showHiddenFiles, target);
+  assert(isValid);
+  const std::size_t requestedSize = target.size;
+  const bool isDirectoryUrl = request.path().back() == '/';
+  if (isDirectoryUrl && !_config.defaultIndex().empty()) {
+    (void)target.append(_config.defaultIndex());
+  }
+
+  loaded.hasNoLink = mayHaveNoLink(isDirectoryUrl);
+  loaded.file = OpenTarget(target.data, false, loaded.hasNoLink);
+  const File& file = loaded.file;
+  if (!file.isRegularFile()) {
+    const std::filesystem::path directory(target.view().substr(0, requestedSize));
+    if (isDirectoryUrl && _config.enableDirectoryIndex && !hasIndexFile(directory) &&
+        isRealPathServable(directory, nullptr, /*logRefusal=*/false)) {
+      loaded.listDirectory(*this, directory);
+    }
+    return;
+  }
+
+  // The file may be served whole despite its Range header.
+  const bool isReadWhole = file.size() <= _config.inlineFileThresholdBytes;
+  if (_config.enableRange && request.method() == http::Method::GET) {
+    MultiRangeResult ranges =
+        ParseRanges(request.headerValueOrEmpty(http::Range), file.size(), _config.maxMultipartRanges);
+    if (ranges.kind == MultiRangeResult::Kind::MultiValid &&
+        EstimateMultipartBodySize(ranges.ranges, {}, _config.maxMultipartBodySize) != kInvalidSize) {
+      loaded.regions = std::move(ranges.ranges);
+    }
+  }
+  if (isReadWhole) {
+    file.load(0, file.size());
+  } else {
+    for (const RangeSelection& region : loaded.regions) {
+      file.load(region.offset, region.length);
+    }
+  }
+  if (isReadWhole && file.size() != 0) {
+    loaded.regions.push_back({.offset = 0, .length = file.size()});
+  }
+  loaded.isUnknown =
+      !loaded.regions.empty() && file.loadState(loaded.regions.front().offset, 1U) == File::LoadState::Unknown;
+}
+
+bool StaticFileHandler::wasLoaded([[maybe_unused]] const HttpRequestView& request, [[maybe_unused]] const File& file,
+                                  [[maybe_unused]] std::size_t offset,
+                                  [[maybe_unused]] std::size_t length) const noexcept {
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  return _pLoader && _pLoader->recentLoads.contains(file, offset, length, request.reqStart());
+#else
+  return false;
+#endif
+}
+
+std::size_t StaticFileHandler::readFile(const HttpRequestView& request, const File& file, CachedFileHeaders& meta,
+                                        bool mayLoadFirst, std::span<std::byte> dst, std::size_t offset) const {
+  if (mayLoadFirst && !dst.empty()) {
+    if (meta.loadQuery == LoadQuery::PageCache) {
+      const std::size_t nbRead = file.readLoadedAt(dst, offset);
+      if (nbRead != File::kNotLoaded || errno == error::kWouldBlock) {
+        return nbRead;
+      }
+      meta.loadQuery = errno == EOPNOTSUPP ? LoadQuery::RecentLoads : LoadQuery::None;
+    }
+    if (meta.loadQuery == LoadQuery::RecentLoads && !wasLoaded(request, file, offset, dst.size())) {
+      return File::kNotLoaded;
+    }
+  }
+  return file.readAt(dst, offset);
+}
+
+bool StaticFileHandler::mayHaveNoLink(bool isDirectoryUrl) const {
+  return !isDirectoryUrl || _config.showHiddenFiles || !IsHiddenName(_config.defaultIndex());
+}
 
 bool StaticFileHandler::isRealPathServable(const std::filesystem::path& path, const File* pFile,
                                            bool logRefusal) const {
@@ -1122,6 +1240,7 @@ bool StaticFileHandler::CachedFileHeaders::isOf(const File& file) const noexcept
 
 void StaticFileHandler::buildHeaderMeta(std::string_view filePath, const File& file, CachedFileHeaders& out) const {
   out.fileSize = file.size();
+  out.loadQuery = LoadQuery::PageCache;
   out.lastModified = file.lastModified();
   file.appendIdentityData(out.identity);
   // A successfully opened File always carries a valid mtime from its fstat(); operator() returns 503 before
@@ -1196,7 +1315,8 @@ StaticFileHandler::CachedFileHeaders* StaticFileHandler::resolveHeaderMeta(std::
 }
 
 HttpResponse StaticFileHandler::serveWithoutFile(const HttpRequestView& request,
-                                                 const std::filesystem::path& targetPath, int openError) const {
+                                                 const std::filesystem::path& targetPath, int openError,
+                                                 Loaded* pLoaded) const {
   const bool isDirectoryUrl = request.path().back() == '/';
   std::error_code ec;
   const auto status = std::filesystem::status(targetPath, ec);
@@ -1204,10 +1324,9 @@ HttpResponse StaticFileHandler::serveWithoutFile(const HttpRequestView& request,
   if (std::filesystem::is_directory(status)) {
     // A directory is served (its index file, or its listing) at the URL ending with a slash, against which the relative
     // references of the page resolve (RFC 3986 §5.2): '/dir' is redirected to '/dir/' first.
-    const bool hasIndex =
-        !_config.defaultIndex().empty() && std::filesystem::is_regular_file(targetPath / _config.defaultIndex(), ec);
+    const bool hasIndex = hasIndexFile(targetPath);
     if (isDirectoryUrl ? (_config.enableDirectoryIndex && !hasIndex) : (_config.enableDirectoryIndex || hasIndex)) {
-      return serveDirectory(request, targetPath);
+      return serveDirectory(request, targetPath, pLoaded);
     }
     isFile = isDirectoryUrl && hasIndex;
   } else {
@@ -1222,8 +1341,13 @@ HttpResponse StaticFileHandler::serveWithoutFile(const HttpRequestView& request,
   return request.makeResponse(http::StatusCodeNotFound);
 }
 
-HttpResponse StaticFileHandler::serveDirectory(const HttpRequestView& request,
-                                               const std::filesystem::path& targetPath) const {
+bool StaticFileHandler::hasIndexFile(const std::filesystem::path& targetPath) const {
+  std::error_code ec;
+  return !_config.defaultIndex().empty() && std::filesystem::is_regular_file(targetPath / _config.defaultIndex(), ec);
+}
+
+HttpResponse StaticFileHandler::serveDirectory(const HttpRequestView& request, const std::filesystem::path& targetPath,
+                                               Loaded* pLoaded) const {
   // The redirect does not reveal a directory that would be answered 404 once redirected.
   if (!isRealPathServable(targetPath, nullptr)) {
     return request.makeResponse(http::StatusCodeNotFound);
@@ -1250,11 +1374,18 @@ HttpResponse StaticFileHandler::serveDirectory(const HttpRequestView& request,
   }
 
   assert(_config.enableDirectoryIndex);
-  DirectoryListingResult listing =
-      CollectDirectoryListing(targetPath, _config, [this](const std::filesystem::path& linkPath) {
-        return isRealPathServable(linkPath, nullptr, /*logRefusal=*/false);
-      });
-  if (!listing.isValid) {
+  if (pLoaded == nullptr && mayBeCalledAgain(request)) {
+    return internal::HttpResponseAccess::MakeUnallocated();
+  }
+  Loaded readHere;
+  if (pLoaded == nullptr) {
+    pLoaded = &readHere;
+  }
+  DirectoryListingResult& listing = pLoaded->listing;
+  if (listing.state == DirectoryListingResult::State::NotRead) {
+    pLoaded->listDirectory(*this, targetPath);
+  }
+  if (listing.state != DirectoryListingResult::State::Valid) {
     return request.makeResponse(http::StatusCodeInternalServerError);
   }
 
@@ -1376,7 +1507,8 @@ HttpResponse StaticFileHandler::makeFileResponse(const HttpRequestView& request,
 }
 
 bool StaticFileHandler::tryServeRangeRequest(const HttpRequestView& request, std::string_view rangeHeaderVal,
-                                             const CachedFileHeaders& meta, File& file, HttpResponse& resp) const {
+                                             CachedFileHeaders& meta, bool mayLoadFirst, File& file,
+                                             HttpResponse& resp) const {
   if (const auto ifRange = request.headerValue(http::IfRange);
       ifRange.has_value() && !IfRangeAllowsPartial(*ifRange, meta.etagView(), meta.lastModified)) {
     return false;
@@ -1406,15 +1538,19 @@ bool StaticFileHandler::tryServeRangeRequest(const HttpRequestView& request, std
     }
     case MultiRangeResult::Kind::MultiValid:
       // false when the body exceeds maxMultipartBodySize or on read error: the caller serves the full 200 response
-      return BuildMultipartBody(file, rangeResult.ranges, fileSize, meta.contentType(), _config.maxMultipartBodySize,
-                                resp);
+      return BuildMultipartBody(rangeResult.ranges, fileSize, meta.contentType(), _config.maxMultipartBodySize, resp,
+                                [&](std::span<std::byte> dst, std::size_t offset) {
+                                  return readFile(request, file, meta, mayLoadFirst, dst, offset);
+                                });
     default:
       assert(rangeResult.kind == MultiRangeResult::Kind::None);
       return false;
   }
 }
 
-HttpResponse StaticFileHandler::operator()(const HttpRequestView& request) const {
+HttpResponse StaticFileHandler::operator()(const HttpRequestView& request) const { return serve(request, nullptr); }
+
+HttpResponse StaticFileHandler::serve(const HttpRequestView& request, Loaded* pLoaded) const {
   if (request.method() != http::Method::GET && request.method() != http::Method::HEAD) {
     return MakeMethodNotAllowedResponse(request);
   }
@@ -1429,7 +1565,7 @@ HttpResponse StaticFileHandler::operator()(const HttpRequestView& request) const
   const std::size_t requestedSize = target.size;
   const bool isDirectoryUrl = requestPath.back() == '/';
   if (isDirectoryUrl && (_config.defaultIndex().empty() || !target.append(_config.defaultIndex()))) {
-    return serveWithoutFile(request, target.view(), 0);
+    return serveWithoutFile(request, target.view(), 0, pLoaded);
   }
 
   const auto it = _headerCache.find(target.view());
@@ -1446,12 +1582,17 @@ HttpResponse StaticFileHandler::operator()(const HttpRequestView& request) const
   }
 
   // The file is opened before anything is known of its path, so that a single fstat() gives its type, the metadata that
-  // validates its cached headers, and its size. The real path of a file reached without link is the requested one,
-  // whose segments were checked, unlike the name of the index file. Only a file not cached yet needs to know it.
-  bool hasNoLink =
-      pNode == nullptr && (!isDirectoryUrl || _config.showHiddenFiles || !IsHiddenName(_config.defaultIndex()));
-  const bool mayLoadFirst = mayBeCalledAgain(request);
-  File file = OpenTarget(target.data, mayLoadFirst, hasNoLink);
+  // validates its cached headers, and its size. Only a file not cached yet needs to know whether its path has a link.
+  const bool mayLoadFirst = pLoaded == nullptr && mayBeCalledAgain(request);
+  bool hasNoLink;
+  File file;
+  if (pLoaded != nullptr && pLoaded->file) {
+    hasNoLink = pLoaded->hasNoLink;
+    file = std::move(pLoaded->file);
+  } else {
+    hasNoLink = pNode == nullptr && mayHaveNoLink(isDirectoryUrl);
+    file = OpenTarget(target.data, mayLoadFirst, hasNoLink);
+  }
   if (!file.isRegularFile()) {
     const int openError = file ? 0 : errno;
     if (mayLoadFirst && openError == error::kWouldBlock) {
@@ -1460,7 +1601,7 @@ HttpResponse StaticFileHandler::operator()(const HttpRequestView& request) const
     if (IsMissingFileError(openError) && !(isDirectoryUrl && _config.enableDirectoryIndex)) {
       return request.makeResponse(http::StatusCodeNotFound);
     }
-    return serveWithoutFile(request, target.view().substr(0, requestedSize), openError);
+    return serveWithoutFile(request, target.view().substr(0, requestedSize), openError, pLoaded);
   }
 
   CachedFileHeaders scratchMeta;
@@ -1486,7 +1627,7 @@ HttpResponse StaticFileHandler::operator()(const HttpRequestView& request) const
 
   if (request.method() == http::Method::GET && _config.enableRange) {
     if (const auto rangeHeaderVal = request.headerValue(http::Range);
-        rangeHeaderVal.has_value() && tryServeRangeRequest(request, *rangeHeaderVal, meta, file, resp)) {
+        rangeHeaderVal.has_value() && tryServeRangeRequest(request, *rangeHeaderVal, meta, mayLoadFirst, file, resp)) {
       return resp;
     }
   }
@@ -1498,22 +1639,10 @@ HttpResponse StaticFileHandler::operator()(const HttpRequestView& request) const
     std::size_t actualBytesRead = File::kNotLoaded;
     resp.bodyInlineSet(
         fileSize,
-        [&file, &meta, fileSize, mayLoadFirst, &actualBytesRead](std::byte* buf) -> std::size_t {
-          const std::span<std::byte> dst(buf, fileSize);
-          if (mayLoadFirst && meta.maySkipDisk) {
-            actualBytesRead = file.readLoadedAt(dst, 0);
-            if (actualBytesRead == File::kNotLoaded) {
-              if (errno == error::kWouldBlock) {
-                return 0UL;
-              }
-              meta.maySkipDisk = false;
-            }
-          }
-          if (actualBytesRead == File::kNotLoaded) {
-            actualBytesRead = file.readAt(dst, 0);
-          }
-          // Convert File::kError (SIZE_MAX) to 0 to signal bodyInlineSet that nothing was written
-          return actualBytesRead == File::kError ? 0UL : actualBytesRead;
+        [&](std::byte* buf) -> std::size_t {
+          actualBytesRead = readFile(request, file, meta, mayLoadFirst, std::span<std::byte>(buf, fileSize), 0);
+          // 0 signals bodyInlineSet that nothing was written, for File::kError and File::kNotLoaded
+          return actualBytesRead > fileSize ? 0UL : actualBytesRead;
         },
         meta.contentType());
 

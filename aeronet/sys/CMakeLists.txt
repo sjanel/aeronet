@@ -153,6 +153,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     )
 
     AeronetAddUnitTest(
+        recent-file-loads_test
+        test/recent-file-loads_test.cpp
+        LIBRARIES
+        aeronet_basic_test_support
+    )
+
+    AeronetAddUnitTest(
         file_test
         test/file_test.cpp
         LIBRARIES

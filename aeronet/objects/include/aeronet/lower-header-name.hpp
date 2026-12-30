@@ -70,7 +70,7 @@ AERONET_ALWAYS_INLINE LoweredHeaderName LowerHeaderName(char* pName, std::size_t
   } else {
     tolower(pName, size);
     usualChars = 0;
-    ret.hash = CityHash{}(std::string_view(pName, size));
+    ret.hash = CityHash{}(pName, size);
   }
   ret.isValid = usualChars == swar::kHiBits || IsValidHeaderName(std::string_view(pName, size));
   return ret;

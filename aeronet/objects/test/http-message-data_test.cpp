@@ -21,6 +21,15 @@
 #include "aeronet/temp-file.hpp"
 #include "aeronet/vector.hpp"
 
+#ifdef AERONET_LINUX
+#include <cerrno>
+
+#include "aeronet/system-error.hpp"
+
+#define AERONET_WANT_SENDFILE_PREAD_OVERRIDES
+#include "aeronet/sys-test-support.hpp"
+#endif
+
 using namespace aeronet;
 
 // Test default constructor
@@ -778,6 +787,27 @@ TEST_P(InlineFilePayloadTest, OfAShorterFileKeepsTheBytesRead) {
   EXPECT_FALSE(data.hasFilePayload());
   EXPECT_EQ(data.firstBuffer(), "Headbc");
 }
+
+#ifdef AERONET_LINUX
+// Not in the page cache, or on a file system that cannot tell.
+TEST(HttpMessageDataTest, FilePayloadNotKnownToBeLoadedIsKept) {
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, "0123456789");
+  const std::string path = tmp.filePath().string();
+  for (const int errorCode : {error::kWouldBlock, EOPNOTSUPP}) {
+    HttpMessageData data(RawChars("Head"), HttpPayload(FilePayload{File(path), 3, 5}));
+    test::g_preadv2_path_actions.setActions(path, {{-1, errorCode}});
+
+    EXPECT_EQ(data.inlineFilePayload(false), HttpMessageData::FileInlining::NotLoaded);
+    EXPECT_EQ(test::g_preadv2_path_actions.size(path), 0U);
+    ASSERT_TRUE(data.hasFilePayload());
+    EXPECT_EQ(data.firstBuffer(), "Head");
+
+    EXPECT_EQ(data.inlineFilePayload(true), HttpMessageData::FileInlining::Complete);
+    EXPECT_EQ(data.firstBuffer(), "Head34567");
+  }
+}
+#endif
 
 TEST_P(InlineFilePayloadTest, FailingToReadKeepsTheMessage) {
   const bool mayWaitForDisk = GetParam();

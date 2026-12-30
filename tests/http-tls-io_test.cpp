@@ -1144,7 +1144,8 @@ TEST(HttpTlsIdleBuffers, IdleConnectionReleasesTheBufferOfItsLastFile) {
   test::ScopedTempDir tmpDir;
   test::ScopedTempFile tmp(tmpDir, std::string(kFileSize - kIdleBody.size(), 'f') + std::string(kIdleBody));
   test::TlsTestServer localTs({"http/1.1"}, [](HttpServerConfig& cfg) {
-    cfg.withTlsKtlsMode(TLSConfig::KtlsMode::Disabled).withTlsIdleBufferReleaseDelay(30ms);
+    // Without background loads, whose memory would be counted.
+    cfg.withTlsKtlsMode(TLSConfig::KtlsMode::Disabled).withTlsIdleBufferReleaseDelay(30ms).withMaxFileLoadThreads(0);
   });
   localTs.setDefault([](const HttpRequestView&) { return HttpResponse(kIdleBody); });
   localTs.router().setPath(http::Method::GET, "/file", [path = tmp.filePath().string()](const HttpRequestView&) {

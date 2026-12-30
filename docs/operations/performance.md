@@ -97,6 +97,8 @@ Tests: [zerocopy_test.cpp](../../aeronet/sys/test/zerocopy_test.cpp) (sends, cut
 
 An event loop sending a file that the page cache does not hold would wait for the disk, and its other connections with it. On Linux, it first asks the kernel whether the next bytes are cached (`preadv2(RWF_NOWAIT)`). If not, one of `maxFileLoadThreads` background threads loads the next MiB of the file in the page cache, while the event loop serves its other connections. The other responses that need this part of the file wait for the same load. The file is then sent from the page cache as any other one, its following MiB being loaded meanwhile (not further, however slowly its client reads): over HTTP/1.1, with or without TLS, and over HTTP/2, where only the stream of the file waits. The time that the disk takes does not count in `keepAliveTimeout` nor in the `streamIdleTimeout` of HTTP/2. At most 256 loads wait for a thread of each event loop, which reads the files beyond itself.
 
+Some file systems cannot tell whether the bytes are cached: overlayfs above all (the files of a container image, unlike those of its volumes), and some network ones. Each part of a file is then loaded in the background, cached or not, and sent without another load for the next 10 seconds.
+
 Latency of small requests (8 connections saturating one event loop) while other clients download files evicted from the page cache (NVMe drive, loopback):
 
 | Downloads | 99th percentile, read by the event loop | by the background threads |
@@ -109,23 +111,28 @@ Latency of small requests (8 connections saturating one event loop) while other 
 
 In exchange, a download from the disk takes up to 0.5 ms more: 10% at most for a download alone from this drive, which reads 5 GB/s.
 
-The small files, [read into their response](../guides/static-files.md#transfers), are loaded by the same threads. The request of a file of the static file handler then waits like the one of an [async handler](../guides/async-handlers.md), and is answered as if the file had been in the page cache, compression included. For a file that is not in its [header cache](../guides/static-files.md#caching-and-conditional-requests), the same goes for the directories and the inodes that its path needs, when the kernel does not have them in memory (`openat2(RESOLVE_CACHED)`, since Linux 5.12).
+The small files, [read into their response](../guides/static-files.md#transfers), are loaded by the same threads. The request of a file of the static file handler then waits like the one of an [async handler](../guides/async-handlers.md), and is answered as if the file had been in the page cache, compression included. So are the ranges sent as `multipart/byteranges`, and the directory listings, always read by these threads, on every system (a `directoryIndexRenderer` is still called by the event loop). For a file that is not in its [header cache](../guides/static-files.md#caching-and-conditional-requests), the same goes for the directories and the inodes that its path needs, when the kernel does not have them in memory (`openat2(RESOLVE_CACHED)`, since Linux 5.12).
 
-Latency of small requests (8 connections saturating one event loop) while other clients request files of 64 KiB evicted from the page cache from the static file handler. The slower storage is emulated, each read from the disk taking 1 ms more, as on network block storage:
+Latency of small requests (8 connections saturating one event loop) while other clients request files of 64 KiB evicted from the page cache, whose paths the kernel still knows, or directory listings, from the static file handler. The slower storage is emulated, each read from the disk taking 1 ms more, as on network block storage:
 
 | Requests | 99th percentile, read by the event loop | by the background threads |
 | --- | --- | --- |
 | none | 0.07 ms | 0.07 ms |
 | 1000 files per second, NVMe drive | 0.23 ms | 0.08 ms |
 | 300 files per second, 1 ms more per read | 3.3 ms | 0.07 ms |
+| 170 files per second from overlayfs, 1 ms more per read | 2.5 ms | 0.06 ms |
+| 10 listings of 1,000 files per second | 3.1 ms | 0.05 ms |
+| 10 listings of 5,000 files per second | 20.8 ms | 0.6 ms |
+
+In exchange, a listing takes 4 to 8% longer. The files already in the page cache are served as fast from overlayfs as if the event loop read them all.
 
 The event loop still waits for the disk:
 
-- on macOS and Windows, and when `maxFileLoadThreads` is `0`;
-- for the bytes of the files on the file systems that do not support `RWF_NOWAIT`: overlayfs (the files of a container image, unlike those of its volumes), tmpfs, and some network ones;
-- for the static file handler, in directory listings and ranges sent as `multipart/byteranges`, when it is called by another handler rather than registered in the router, and without async handlers (`AERONET_ENABLE_ASYNC_HANDLERS`).
+- for the bytes of the files on macOS and Windows, and when `maxFileLoadThreads` is `0`;
+- to open a file on a network file system that asks its server each time;
+- for the static file handler, when it is called by another handler rather than registered in the router, and without async handlers (`AERONET_ENABLE_ASYNC_HANDLERS`).
 
-Tests: [http-errors_test.cpp](../../tests/http-errors_test.cpp) (`HttpFileLoad.*`, `HttpStaticFileLoad.*`, `HttpFileSend.LargeFileIsSentInSeveralFlushes`), [file-loader_test.cpp](../../aeronet/sys/test/file-loader_test.cpp), [file_test.cpp](../../aeronet/sys/test/file_test.cpp) (`IsLoaded*`, `ReadLoadedAt*`, `Load*`, `TryOpen*`), and for HTTP/2 [http2-core_test.cpp](../../tests/http2-core_test.cpp) (`Http2FileLoad.*`) and [http2-protocol-handler-flow-control_test.cpp](../../aeronet/server/test/http2-protocol-handler-flow-control_test.cpp) (`FilesLoadedTogetherKeepTheOutputBounded`, `Http2ProtocolHandlerFileLoad.*`). Read-ahead and timeouts: [connection-loopback_test.cpp](../../aeronet/server/test/connection-loopback_test.cpp) (`FileSendLoopbackTest.*`).
+Tests: [http-errors_test.cpp](../../tests/http-errors_test.cpp) (`HttpFileLoad.*`, `HttpStaticFileLoad.*`, `HttpFileSend.LargeFileIsSentInSeveralFlushes`), [file-loader_test.cpp](../../aeronet/sys/test/file-loader_test.cpp), [recent-file-loads_test.cpp](../../aeronet/sys/test/recent-file-loads_test.cpp), [file_test.cpp](../../aeronet/sys/test/file_test.cpp) (`LoadState*`, `ReadLoadedAt*`, `Load*`, `TryOpen*`), and for HTTP/2 [http2-core_test.cpp](../../tests/http2-core_test.cpp) (`Http2FileLoad.*`) and [http2-protocol-handler-flow-control_test.cpp](../../aeronet/server/test/http2-protocol-handler-flow-control_test.cpp) (`FilesLoadedTogetherKeepTheOutputBounded`, `FileFrameOfUnknownStateIsLoadedOnce`, `Http2ProtocolHandlerFileLoad.*`). Read-ahead and timeouts: [connection-loopback_test.cpp](../../aeronet/server/test/connection-loopback_test.cpp) (`FileSendLoopbackTest.*`).
 
 ## Many idle connections on Windows
 

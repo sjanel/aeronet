@@ -5,6 +5,7 @@
 #include <sys/types.h>
 
 #ifdef AERONET_LINUX
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #if defined(SYS_openat2) && __has_include(<linux/openat2.h>)
@@ -183,6 +184,24 @@ inline BaseFd DuplicateFileBaseFd(const BaseFd& src) {
 #endif
 }
 
+#ifdef AERONET_LINUX
+// Read at most 'length' bytes without waiting for the disk. The error is EOPNOTSUPP only if the file system may have to
+// read them from a disk, and cannot tell: 0 for the ones in memory.
+inline ssize_t ReadNoWait(int fd, std::byte* pData, std::size_t length, std::size_t offset) noexcept {
+  const iovec ioVec{pData, length};
+  const auto readResult = ::preadv2(fd, &ioVec, 1, static_cast<off_t>(offset), RWF_NOWAIT);
+  if (readResult == -1 && errno == EOPNOTSUPP) {
+    // TMPFS_MAGIC and RAMFS_MAGIC of linux/magic.h
+    static constexpr uint32_t kTmpfsMagic = 0x01021994;
+    static constexpr uint32_t kRamfsMagic = 0x858458f6;
+    struct statfs st{};
+    const auto type = ::fstatfs(fd, &st) == 0 ? static_cast<uint32_t>(st.f_type) : 0U;
+    errno = type == kTmpfsMagic || type == kRamfsMagic ? 0 : EOPNOTSUPP;
+  }
+  return readResult;
+}
+#endif
+
 }  // namespace
 
 File::File(std::string_view path, OpenMode mode) : File(std::string(path).c_str(), mode) {}
@@ -303,8 +322,7 @@ std::size_t File::readLoadedAt([[maybe_unused]] std::span<std::byte> dst,
 #ifdef AERONET_LINUX
   std::size_t totalRead = 0;
   while (totalRead < dst.size()) {
-    const iovec ioVec{dst.data() + totalRead, dst.size() - totalRead};
-    const auto readResult = ::preadv2(_fd.fd(), &ioVec, 1, static_cast<off_t>(offset + totalRead), RWF_NOWAIT);
+    const auto readResult = ReadNoWait(_fd.fd(), dst.data() + totalRead, dst.size() - totalRead, offset + totalRead);
     if (readResult == 0) {
       break;  // end of file
     }
@@ -321,19 +339,26 @@ std::size_t File::readLoadedAt([[maybe_unused]] std::span<std::byte> dst,
 #endif
 }
 
-bool File::isLoaded([[maybe_unused]] std::size_t offset, [[maybe_unused]] std::size_t length) const noexcept {
+File::LoadState File::loadState([[maybe_unused]] std::size_t offset,
+                                [[maybe_unused]] std::size_t length) const noexcept {
   assert(length != 0);
 #ifdef AERONET_LINUX
   // The default read-ahead of the kernel.
   static constexpr std::size_t kMaxGroupSize = 128UL << 10U;
-  const auto isByteMissing = [this](std::size_t pos) {
+  const auto byteState = [this](std::size_t pos) {
     std::byte byte;
-    const iovec ioVec{&byte, 1};
-    return ::preadv2(_fd.fd(), &ioVec, 1, static_cast<off_t>(pos), RWF_NOWAIT) == -1 && errno == error::kWouldBlock;
+    if (ReadNoWait(_fd.fd(), &byte, 1U, pos) != -1) {
+      return LoadState::Loaded;
+    }
+    if (errno == error::kWouldBlock) {
+      return LoadState::NotLoaded;
+    }
+    return errno == EOPNOTSUPP ? LoadState::Unknown : LoadState::Loaded;
   };
-  return !isByteMissing(offset) && (length <= kMaxGroupSize || !isByteMissing(offset + length - 1U));
+  const LoadState state = byteState(offset);
+  return state == LoadState::Loaded && length > kMaxGroupSize ? byteState(offset + length - 1U) : state;
 #else
-  return true;
+  return LoadState::Loaded;
 #endif
 }
 

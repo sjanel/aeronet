@@ -29,6 +29,7 @@
 #if AERONET_WANT_SYS_OVERRIDES
 #include <linux/memfd.h>
 #include <sys/epoll.h>
+#include <sys/statfs.h>  // IWYU pragma: keep (struct statfs)
 #include <sys/syscall.h>
 
 #include <thread>
@@ -1201,6 +1202,10 @@ inline KeyedActionQueue<std::string, IoAction> g_sendfile_path_actions;
 #ifdef AERONET_LINUX
 // The reads limited to the page cache (preadv2(RWF_NOWAIT)), keyed by file path. WouldBlock: not in the page cache.
 inline KeyedActionQueue<std::string, IoAction> g_preadv2_path_actions;
+
+// The file system type that fstatfs() returns: the one of the temporary files, tmpfs or not, does not matter.
+inline constexpr uint32_t kOverlayfsMagic = 0x794c7630;
+inline std::atomic<uint32_t> g_fstatfs_type{kOverlayfsMagic};
 #endif
 
 // While it lives, the pread() calls wait: a file being loaded by a background thread stays so.
@@ -1269,6 +1274,14 @@ extern "C" __attribute__((no_sanitize("address"))) ssize_t preadv2(int fd, const
     return real(fd, iov, iovcnt, offset, flags & ~RWF_NOWAIT);
   }
   return ret;
+}
+#endif
+
+#ifdef AERONET_LINUX
+// NOLINTNEXTLINE
+extern "C" __attribute__((no_sanitize("address"))) int fstatfs([[maybe_unused]] int fd, struct statfs* buf) {
+  buf->f_type = static_cast<decltype(buf->f_type)>(aeronet::test::g_fstatfs_type.load(std::memory_order_relaxed));
+  return 0;
 }
 #endif
 

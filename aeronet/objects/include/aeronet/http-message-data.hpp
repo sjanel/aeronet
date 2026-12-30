@@ -86,7 +86,7 @@ class HttpMessageData {
   enum class FileInlining : std::uint8_t {
     Complete,
     Incomplete,  // the file could not be read whole (a read error, or it shrank since its length was taken)
-    NotLoaded,   // the page cache does not hold the whole file: it is still the payload
+    NotLoaded,   // the page cache does not hold the whole file, or cannot tell: it is still the payload
   };
 
   // Replaces the file payload by its bytes, read after the message bytes, so that the message is written at once. The

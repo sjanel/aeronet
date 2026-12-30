@@ -28,10 +28,9 @@
 
 #ifdef AERONET_LINUX
 #include <cstdint>
-#include <thread>
 
 #include "aeronet/file-load-progress.hpp"
-#include "aeronet/file-loader.hpp"
+#include "aeronet/file-loader-test-support.hpp"
 #include "aeronet/file-payload.hpp"
 #include "aeronet/file.hpp"
 #include "aeronet/system-error.hpp"
@@ -329,14 +328,9 @@ class FileSendLoopbackTest : public ::testing::Test {
     socketTakes(0);
   }
 
-  // Ends the load in progress, as SingleHttpServer::resumeFileSends().
+  // Ends the load in progress, as the event loop of a server.
   void completeLoad() {
-    vector<internal::FileLoader::Requester> requesters;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
-    while (requesters.empty() && std::chrono::steady_clock::now() < deadline) {
-      loop.ctx.fileLoader->takeLoaded(requesters);
-      std::this_thread::sleep_for(std::chrono::milliseconds{1});
-    }
+    const FileRequesters requesters = TakeLoaded(*loop.ctx.fileLoader, 1);
     ASSERT_EQ(requesters.size(), 1U);
     EXPECT_TRUE(progress().complete(requesters.front().offset));
   }

@@ -27,7 +27,7 @@ HttpMessageData::FileInlining HttpMessageData::inlineFilePayload(bool mayWaitFor
   const std::span<std::byte> dst(reinterpret_cast<std::byte*>(_buf.end()), filePayload.length);
   std::size_t nbRead = mayWaitForDisk ? File::kNotLoaded : filePayload.file.readLoadedAt(dst, filePayload.offset);
   if (nbRead == File::kNotLoaded) {
-    if (!mayWaitForDisk && errno == error::kWouldBlock) {
+    if (!mayWaitForDisk && (errno == error::kWouldBlock || errno == EOPNOTSUPP)) {
       const std::size_t msgSize = _buf.size();
       EmbeddedPayload::Emplace(_buf, HttpPayload(std::move(filePayload)));
       setPayloadFootprint(_buf.size() - msgSize);

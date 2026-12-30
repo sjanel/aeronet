@@ -83,6 +83,24 @@
 #if AERONET_WANT_MALLOC_OVERRIDES
 #include <malloc.h>
 #include <nss.h>
+#include <sys/uio.h>
+
+namespace {
+// Whether the file systems cannot tell which files are in the page cache, as overlayfs: they are loaded in the
+// background.
+std::atomic<bool> gUnknownLoadStates{false};
+}  // namespace
+
+// NOLINTNEXTLINE
+extern "C" ssize_t preadv2(int fd, const struct iovec* iov, int iovcnt, off_t offset, int flags) {
+  if (gUnknownLoadStates && (flags & RWF_NOWAIT) != 0) {
+    errno = EOPNOTSUPP;
+    return -1;
+  }
+  static const auto real =
+      aeronet::test::ResolveNext<ssize_t (*)(int, const struct iovec*, int, off_t, int)>("preadv2");
+  return real(fd, iov, iovcnt, offset, flags);
+}
 
 namespace aeronet {
 namespace {
@@ -298,6 +316,16 @@ void SweepAllocationFailures(const Router& router, const Scenario& scenario) {
   log::set_level(level);
 }
 
+// As SweepAllocationFailures(), with files read at once, then loaded in the background.
+void SweepAllocationFailuresWithFiles(const Router& router, const Scenario& scenario) {
+  for (const bool unknownLoadStates : {false, true}) {
+    SCOPED_TRACE(unknownLoadStates ? "unknown load states" : "known load states");
+    gUnknownLoadStates = unknownLoadStates;
+    SweepAllocationFailures(router, scenario);
+  }
+  gUnknownLoadStates = false;
+}
+
 constexpr std::size_t kLargeBodySize = std::size_t{2} << 20U;
 constexpr std::size_t kFileSize = std::size_t{30} << 10U;
 
@@ -472,8 +500,8 @@ TEST(AllocationFailuresTest, Http1PipelinedRequests) {
   const std::vector<std::string> bodies{
       "plain", echoed, "abcde", "stream", FileContent(), std::string(kLargeBodySize, 'l'), "plain",
   };
-  SweepAllocationFailures(SweepRouter(&file),
-                          {.newExchange = [&](bool) { return std::make_unique<Http1Exchange>(requests, bodies); }});
+  SweepAllocationFailuresWithFiles(
+      SweepRouter(&file), {.newExchange = [&](bool) { return std::make_unique<Http1Exchange>(requests, bodies); }});
 }
 
 // The buffers read by the kernel are kept until their sends complete.
@@ -676,17 +704,17 @@ class Http2Exchange : public Exchange {
 TEST(AllocationFailuresTest, Http2Requests) {
   const test::ScopedTempDir dir;
   const test::ScopedTempFile file(dir, FileContent());
-  SweepAllocationFailures(SweepRouter(&file), {
-                                                  .newExchange =
-                                                      [](bool) {
-                                                        return std::make_unique<Http2Exchange>(PathsAndBodies{
-                                                            {"/plain", "plain"},
-                                                            {"/stream", "stream"},
-                                                            {"/file", FileContent()},
-                                                            {"/plain", "plain"},
-                                                        });
-                                                      },
-                                              });
+  SweepAllocationFailuresWithFiles(SweepRouter(&file), {
+                                                           .newExchange =
+                                                               [](bool) {
+                                                                 return std::make_unique<Http2Exchange>(PathsAndBodies{
+                                                                     {"/plain", "plain"},
+                                                                     {"/stream", "stream"},
+                                                                     {"/file", FileContent()},
+                                                                     {"/plain", "plain"},
+                                                                 });
+                                                               },
+                                                       });
 }
 
 // The bodies read by the kernel are kept until their sends complete.

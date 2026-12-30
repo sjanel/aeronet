@@ -13,6 +13,7 @@
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/event-fd.hpp"
 #include "aeronet/file-load-progress.hpp"
+#include "aeronet/file-loader-test-support.hpp"
 #include "aeronet/file.hpp"
 #include "aeronet/no-new-thread-scope.hpp"
 #include "aeronet/temp-file.hpp"
@@ -30,17 +31,8 @@ constexpr std::size_t kOffsetPerStream = 1000;
 
 // Takes loads until 'nbLoads' of them are done, or 5 s elapsed. Returns their stream identifiers, sorted.
 vector<uint32_t> TakeStreamIds(FileLoader& loader, std::size_t nbLoads) {
-  vector<FileLoader::Requester> requesters;
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
-  while (requesters.size() < nbLoads && std::chrono::steady_clock::now() < deadline) {
-    if (loader.hasLoaded()) {
-      loader.takeLoaded(requesters);
-    } else {
-      std::this_thread::sleep_for(std::chrono::milliseconds{1});
-    }
-  }
   vector<uint32_t> streamIds;
-  for (const FileLoader::Requester& requester : requesters) {
+  for (const FileLoader::Requester& requester : test::TakeLoaded(loader, nbLoads)) {
     EXPECT_EQ(requester.connectionFd, 42);
     EXPECT_EQ(requester.offset, requester.streamId * kOffsetPerStream);
     streamIds.push_back(requester.streamId);
@@ -103,6 +95,67 @@ TEST(FileLoader, RegionBeingLoadedIsLoadedOnce) {
   EXPECT_EQ(TakeStreamIds(loader, 4), (vector<uint32_t>{1, 1, 1, 2}));
   EXPECT_FALSE(loader.isLoading(file, 0, 100000));
   EXPECT_FALSE(loader.isLoading(other, 0, 100000));
+}
+
+// No memory is needed to resume the sends, and those may load other regions, or the same one again.
+TEST(FileLoader, ResumesWithoutMemory) {
+  static constexpr uint32_t kNbStreams = 100;
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, std::string(100000, 'f'));
+  const EventFd wakeupFd;
+  struct Context {
+    File file;
+    FileLoader loader;
+    uint32_t nbResumed{0};
+  } context{.file = File(tmp.filePath().string()), .loader = FileLoader(wakeupFd, 1)};
+  FileLoader& loader = context.loader;
+  {
+    const test::HeldPreads heldPreads;
+    for (uint32_t streamId = 0; streamId < kNbStreams; ++streamId) {
+      ASSERT_TRUE(loader.load(context.file, 1000, {42, streamId, 0}, true));
+    }
+  }
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+  while (!loader.hasLoaded() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+  }
+  {
+    const test::FailAllAllocationsGuard noMemory;
+    loader.resumeLoaded(
+        [](void* pContext, [[maybe_unused]] const FileLoader::Requester& requester) {
+          ++static_cast<Context*>(pContext)->nbResumed;
+        },
+        &context);
+  }
+  EXPECT_EQ(context.nbResumed, kNbStreams);
+
+  ASSERT_TRUE(loader.load(context.file, 1000, {42, 1, 1000}));
+  while (!loader.hasLoaded() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+  }
+  loader.resumeLoaded(
+      [](void* pContext, const FileLoader::Requester& requester) {
+        Context& ctx = *static_cast<Context*>(pContext);
+        EXPECT_FALSE(ctx.loader.isLoading(ctx.file, requester.offset, 1000));
+        EXPECT_TRUE(ctx.loader.load(ctx.file, 1000, requester));
+      },
+      &context);
+  EXPECT_EQ(TakeStreamIds(loader, 1), vector<uint32_t>{1});
+}
+
+// Where the file system cannot tell whether a region is loaded, the loader remembers it.
+TEST(FileLoader, RemembersTheRegionsWhoseStateIsUnknown) {
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, std::string(100000, 'f'));
+  const File file(tmp.filePath().string());
+  const EventFd wakeupFd;
+  FileLoader loader(wakeupFd, 1);
+  for (const bool isUnknown : {false, true}) {
+    EXPECT_FALSE(loader.wasLoaded(file, 1000, 5000));
+    ASSERT_TRUE(loader.load(file, 5000, {42, 1, 1000}, isUnknown));
+    EXPECT_EQ(TakeStreamIds(loader, 1), vector<uint32_t>{1});
+    EXPECT_EQ(loader.wasLoaded(file, 1000, 5000), isUnknown);
+  }
 }
 
 TEST(FileLoader, QueueIsBounded) {

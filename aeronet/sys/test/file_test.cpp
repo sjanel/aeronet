@@ -184,7 +184,7 @@ TEST(FileTest, ReadAtRetriesOnEintr) {
   EXPECT_EQ(readBytes, sizeof(buf));
 }
 
-TEST(FileTest, IsLoadedChecksBothEndsOfALargeRegion) {
+TEST(FileTest, LoadStateChecksBothEndsOfALargeRegion) {
   test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> guard(test::g_preadv2_path_actions);
   static constexpr std::size_t kSmallSize = 128UL << 10U;
   ScopedTempDir dir("aeronet-file-is-loaded");
@@ -192,19 +192,31 @@ TEST(FileTest, IsLoadedChecksBothEndsOfALargeRegion) {
   const std::string path = tmp.filePath().string();
   const File file(path);
 
-  EXPECT_TRUE(file.isLoaded(0, 1));
-  EXPECT_TRUE(file.isLoaded(0, kSmallSize + 1U));
+  EXPECT_EQ(file.loadState(0, 1), File::LoadState::Loaded);
+  EXPECT_EQ(file.loadState(0, kSmallSize + 1U), File::LoadState::Loaded);
 
   static constexpr IoAction kMissing{-1, error::kWouldBlock};
   test::g_preadv2_path_actions.setActions(path, {kMissing, {1, 0}, kMissing, {1, 0}, kMissing});
-  EXPECT_FALSE(file.isLoaded(0, kSmallSize + 1U));
-  EXPECT_FALSE(file.isLoaded(0, kSmallSize + 1U));
-  EXPECT_TRUE(file.isLoaded(0, kSmallSize));  // its first byte only
+  EXPECT_EQ(file.loadState(0, kSmallSize + 1U), File::LoadState::NotLoaded);
+  EXPECT_EQ(file.loadState(0, kSmallSize + 1U), File::LoadState::NotLoaded);
+  EXPECT_EQ(file.loadState(0, kSmallSize), File::LoadState::Loaded);  // its first byte only
   EXPECT_EQ(test::g_preadv2_path_actions.size(path), 1U);
 
-  // The file system cannot tell: nothing is read.
-  test::g_preadv2_path_actions.setActions(path, {{-1, EOPNOTSUPP}, {-1, EOPNOTSUPP}});
-  EXPECT_TRUE(file.isLoaded(0, kSmallSize + 1U));
+  // The file system cannot tell, unless it has no disk. The other errors are left to the read.
+  test::g_preadv2_path_actions.setActions(path, {{-1, EOPNOTSUPP}});
+  EXPECT_EQ(file.loadState(0, kSmallSize + 1U), File::LoadState::Unknown);
+  test::g_preadv2_path_actions.setActions(path, {{-1, EIO}});
+  EXPECT_EQ(file.loadState(0, kSmallSize), File::LoadState::Loaded);
+  for (const uint32_t inMemoryType : {0x01021994U, 0x858458f6U}) {
+    test::g_fstatfs_type = inMemoryType;
+    test::g_preadv2_path_actions.setActions(path, {{-1, EOPNOTSUPP}});
+    EXPECT_EQ(file.loadState(0, kSmallSize), File::LoadState::Loaded);
+    std::byte byte;
+    test::g_preadv2_path_actions.setActions(path, {{-1, EOPNOTSUPP}});
+    EXPECT_EQ(file.readLoadedAt(std::span<std::byte>(&byte, 1U), 0), File::kNotLoaded);
+    EXPECT_EQ(errno, 0);
+  }
+  test::g_fstatfs_type = test::kOverlayfsMagic;
   EXPECT_EQ(test::g_preadv2_path_actions.size(path), 0U);
 }
 

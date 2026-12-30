@@ -41,11 +41,9 @@
 #ifdef AERONET_LINUX
 #include <sys/socket.h>
 
-#include <thread>
-
 #include "aeronet/base-fd.hpp"
 #include "aeronet/endian.hpp"
-#include "aeronet/file-loader.hpp"
+#include "aeronet/file-loader-test-support.hpp"
 #include "aeronet/system-error.hpp"
 #include "aeronet/transport-result.hpp"
 #include "aeronet/transport.hpp"
@@ -1244,6 +1242,7 @@ class SendfileLoopback {
     _clientEnd = BaseFd(fds[1]);
     EXPECT_EQ(::setsockopt(fds[0], SOL_SOCKET, SO_SNDBUF, &kSocketBufferSize, sizeof(kSocketBufferSize)), 0);
 
+    loop.serverConfig.maxFileLoadThreads = 1;  // the test resumes the sends
     loop.connect();
     loop.state.transport = Transport(fds[0]);
     RawBytes frames;
@@ -1444,12 +1443,7 @@ void DownloadEvictedFrame(bool checkedDuringTheLoad) {
     loop.advanceTime(streamIdleTimeout - std::chrono::seconds{1});
   }
 
-  vector<internal::FileLoader::Requester> requesters;
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
-  while (requesters.empty() && std::chrono::steady_clock::now() < deadline) {
-    loop.ctx.fileLoader->takeLoaded(requesters);
-    std::this_thread::sleep_for(std::chrono::milliseconds{1});
-  }
+  const test::FileRequesters requesters = test::TakeLoaded(*loop.ctx.fileLoader, 1);
   ASSERT_EQ(requesters.size(), 1U);
   EXPECT_FALSE(loop.handler.onFileLoaded(1, requesters.front().offset + 1U));
   EXPECT_FALSE(loop.handler.onFileLoaded(3, requesters.front().offset));
@@ -1466,6 +1460,31 @@ void DownloadEvictedFrame(bool checkedDuringTheLoad) {
 }
 
 }  // namespace
+
+// Where the file system cannot tell whether the frame is still in the page cache, it is sent without another load.
+TEST(Http2ProtocolHandler, FileFrameOfUnknownStateIsLoadedOnce) {
+  const std::string content = MakePatternedContent(1UL << 20U, 'a');
+  test::QueueResetGuard<decltype(test::g_preadv2_path_actions)> guard(test::g_preadv2_path_actions);
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile file(tmpDir, content);
+  Router router;
+  SetFileRoute(router, "/file", file.filePath().string());
+  SendfileLoopback client(router, 8U << 20U);
+  Http2ProtocolLoopback& loop = client.loop;
+  test::g_preadv2_path_actions.setActions(file.filePath().string(), vector<IoAction>(100, {-1, EOPNOTSUPP}));
+  client.request(1, "/file");
+  const test::FileRequesters requesters = test::TakeLoaded(*loop.ctx.fileLoader, 1);
+  ASSERT_EQ(requesters.size(), 1U);
+  EXPECT_TRUE(loop.handler.onFileLoaded(1, requesters.front().offset));
+
+  client.writeUntilInsideAFileFrame();
+  loop.advanceTime(std::chrono::milliseconds{1});
+  EXPECT_GT(client.writeOnce().bytesProcessed, 0U);
+  client.writeAll();
+  EXPECT_FALSE(loop.handler.isLoadingFile());
+  EXPECT_TRUE(client.response(1).ended);
+  EXPECT_TRUE(client.response(1).body == content);
+}
 
 // The rest of a frame that waited for the socket is checked again: out of the page cache, it is loaded in the
 // background, a time which does not count in the idle timeout of the stream.
@@ -1525,6 +1544,7 @@ TEST(Http2ProtocolHandler, FilesLoadedTogetherKeepTheOutputBounded) {
   Router router;
   SetFileRoute(router, "/file", filePath);
   Http2ProtocolLoopback loop(router, kMaxOutboundBufferBytes, kMaxOutboundBufferBytes, 1U << 20U);
+  loop.serverConfig.maxFileLoadThreads = 1;
   loop.connect();
   loop.client.sendWindowUpdate(0, 1U << 30U);
   EXPECT_FALSE(loop.handler.isLoadingFile());
@@ -1539,12 +1559,7 @@ TEST(Http2ProtocolHandler, FilesLoadedTogetherKeepTheOutputBounded) {
   EXPECT_TRUE(loop.clientData.empty());
   EXPECT_TRUE(loop.handler.isLoadingFile());
 
-  vector<internal::FileLoader::Requester> requesters;
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
-  while (requesters.size() < kNbStreams && std::chrono::steady_clock::now() < deadline) {
-    loop.ctx.fileLoader->takeLoaded(requesters);
-    std::this_thread::sleep_for(std::chrono::milliseconds{1});
-  }
+  const test::FileRequesters requesters = test::TakeLoaded(*loop.ctx.fileLoader, kNbStreams);
   ASSERT_EQ(requesters.size(), kNbStreams);
   for (const auto [connectionFd, streamId, offset] : requesters) {
     EXPECT_FALSE(loop.handler.onFileLoaded(streamId, offset + 1));  // not the region being loaded
@@ -1566,6 +1581,7 @@ namespace {
 class Http2ProtocolHandlerFileLoad : public ::testing::Test {
  protected:
   Http2ProtocolHandlerFileLoad() {
+    loop.serverConfig.maxFileLoadThreads = 1;
     loop.connect();
     test::g_preadv2_path_actions.setActions(filePath, {{-1, error::kWouldBlock}, {-1, error::kWouldBlock}});
     loop.request(1, MakeGetHeaders("/file"));

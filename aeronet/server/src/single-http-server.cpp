@@ -36,7 +36,6 @@
 #include "aeronet/tcp-no-delay-mode.hpp"
 #include "aeronet/transport-result.hpp"
 #include "aeronet/transport.hpp"
-#include "aeronet/vector.hpp"
 #include "tunnel-manager.hpp"
 
 #ifdef AERONET_ENABLE_HTTP2
@@ -67,6 +66,26 @@ bool IsConnectionFailed([[maybe_unused]] NativeHandle fd, [[maybe_unused]] Event
 #endif
 }
 
+// Resumes a file send whose next bytes were loaded, 'pContext' being the ServerContext.
+void ResumeFileSend(void* pContext, const internal::FileLoader::Requester& requester) {
+  internal::ServerContext& ctx = *static_cast<internal::ServerContext*>(pContext);
+  const auto [fd, streamId, offset] = requester;
+  const auto cnxIt = ctx.connections.findConnection(fd);
+  if (cnxIt == ctx.connections.end()) {
+    return;
+  }
+  // Possibly a newer connection with the same descriptor. If it is loading a region at the same offset, it is taken
+  // for loaded: at worst, the event loop reads it.
+  ConnectionState& state = ctx.connections.connectionState(cnxIt);
+  ctx.io.serveOrClose(fd, [&] {
+    if (streamId == 0 ? state.isSendingFile() && state.fileSend.loadProgress.complete(offset) &&
+                            state.fileSend.filePayload.offset >= offset
+                      : state.protocolHandler != nullptr && state.protocolHandler->onFileLoaded(streamId, offset)) {
+      ctx.io.deferOutput(fd, state);
+    }
+  });
+}
+
 }  // namespace
 
 // ============================================================================
@@ -81,7 +100,7 @@ void SingleHttpServer::eventLoop() {
     _ctx.tunnels->completeResolvedTunnels();
   }
   if (_ctx.fileLoader != nullptr && _ctx.fileLoader->hasLoaded()) {
-    resumeFileSends();
+    _ctx.fileLoader->resumeLoaded(&ResumeFileSend, &_ctx);
   }
 
   // Poll for events. The connections deferred by ConnectionIo::deferInput() and deferOutput() are served at the end of
@@ -232,27 +251,6 @@ AERONET_ALWAYS_INLINE void SingleHttpServer::handleConnectionEvent(EventLoop::Ev
     if (IsValid(connections, finalIt)) {
       _ctx.io.closeConnection(finalIt);
     }
-  }
-}
-
-void SingleHttpServer::resumeFileSends() {
-  vector<internal::FileLoader::Requester> requesters;
-  _ctx.fileLoader->takeLoaded(requesters);
-  for (const auto [fd, streamId, offset] : requesters) {
-    const auto cnxIt = _ctx.connections.findConnection(fd);
-    if (cnxIt == _ctx.connections.end()) {
-      continue;
-    }
-    // Possibly a newer connection with the same descriptor. If it is loading a region at the same offset, it is taken
-    // for loaded: at worst, the event loop reads it.
-    ConnectionState& state = _ctx.connections.connectionState(cnxIt);
-    _ctx.io.serveOrClose(fd, [&] {
-      if (streamId == 0 ? state.isSendingFile() && state.fileSend.loadProgress.complete(offset) &&
-                              state.fileSend.filePayload.offset >= offset
-                        : state.protocolHandler != nullptr && state.protocolHandler->onFileLoaded(streamId, offset)) {
-        _ctx.io.deferOutput(fd, state);
-      }
-    });
   }
 }
 

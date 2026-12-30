@@ -197,19 +197,27 @@ void ServerContext::emitRequestMetrics(const HttpRequestView& request, http::Sta
 }
 
 std::size_t ServerContext::loadedFileBytes(const FilePayload& filePayload, FileLoadProgress& progress,
-                                           std::size_t maxBytes, NativeHandle connectionFd, uint32_t streamId) {
+                                           std::size_t maxBytes, NativeHandle connectionFd, uint32_t streamId,
+                                           bool wereLoaded) {
   const auto& [file, offset, length] = filePayload;
   maxBytes = std::min({maxBytes, length, FileLoadProgress::kRegionSize});
   if (config.maxFileLoadThreads == 0) {
     return maxBytes;
   }
   const std::size_t end = offset + length;
-  const auto isLoaded = [&](std::size_t regionOffset, std::size_t regionLength) {
-    return (!fileLoader || !fileLoader->isLoading(file, regionOffset, regionLength)) &&
-           file.isLoaded(regionOffset, regionLength);
+  const auto loadState = [&](std::size_t regionOffset, std::size_t regionLength) {
+    return fileLoader && fileLoader->isLoading(file, regionOffset, regionLength)
+               ? File::LoadState::NotLoaded
+               : file.loadState(regionOffset, regionLength);
   };
-  const auto startLoad = [&] {
-    if (!ensureFileLoader().load(file, end - progress.loadedEnd, {connectionFd, streamId, progress.loadedEnd})) {
+  // Whether the region starting at progress.loadedEnd, whose state is Unknown, was loaded recently.
+  const auto wasLoaded = [&] {
+    return fileLoader && fileLoader->wasLoaded(file, progress.loadedEnd,
+                                               std::min(end - progress.loadedEnd, FileLoadProgress::kRegionSize));
+  };
+  const auto startLoad = [&](File::LoadState state) {
+    if (!ensureFileLoader().load(file, end - progress.loadedEnd, {connectionFd, streamId, progress.loadedEnd},
+                                 state == File::LoadState::Unknown)) {
       return false;
     }
     progress.loading = 1;
@@ -219,23 +227,35 @@ std::size_t ServerContext::loadedFileBytes(const FilePayload& filePayload, FileL
     if (progress.loading != 0) {
       return 0;
     }
-    if (isLoaded(offset, maxBytes)) {
+    const File::LoadState state = loadState(offset, maxBytes);
+    if (state == File::LoadState::Loaded || (state == File::LoadState::Unknown && wereLoaded)) {
       return maxBytes;
     }
     progress.moveTo(offset);
-    return startLoad() ? 0 : maxBytes;
+    if (state == File::LoadState::Unknown && wasLoaded()) {
+      progress.loadedEnd += FileLoadProgress::kRegionSize;
+      return maxBytes;
+    }
+    return startLoad(state) ? 0 : maxBytes;
   }
   // The file is read from the disk: its next region is loaded while this one is sent, not earlier (the client may read
   // slowly).
   if (progress.loading == 0 && progress.loadedEnd < end &&
       progress.loadedEnd - offset <= FileLoadProgress::kRegionSize) {
-    if (isLoaded(progress.loadedEnd, std::min(end - progress.loadedEnd, FileLoadProgress::kRegionSize))) {
+    const File::LoadState state =
+        loadState(progress.loadedEnd, std::min(end - progress.loadedEnd, FileLoadProgress::kRegionSize));
+    if (state == File::LoadState::Loaded || (state == File::LoadState::Unknown && wasLoaded())) {
       progress.loadedEnd += FileLoadProgress::kRegionSize;
     } else {
-      (void)startLoad();
+      (void)startLoad(state);
     }
   }
   return std::min(maxBytes, progress.loadedEnd - offset);
+}
+
+bool ServerContext::mayReadFile(const FilePayload& filePayload) const noexcept {
+  return config.maxFileLoadThreads == 0 ||
+         (fileLoader && fileLoader->wasLoaded(filePayload.file, filePayload.offset, filePayload.length));
 }
 
 FileLoader& ServerContext::ensureFileLoader() {
@@ -246,12 +266,11 @@ FileLoader& ServerContext::ensureFileLoader() {
 }
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
-ServerContext::AsyncRoute ServerContext::asyncRoute(const HttpRequestView& request,
-                                                    const Router::RoutingResult& routingResult) {
+ServerContext::AsyncRoute ServerContext::asyncRoute(const Router::RoutingResult& routingResult) {
   if (const RequestHandler* pHandler = routingResult.requestHandler(); pHandler != nullptr) [[unlikely]] {
     const auto* pFileHandler = pHandler->target<StaticFileHandler>();
     assert(pFileHandler != nullptr);  // the only one that may not answer
-    return {pFileHandler->makeLoadingHandler(request), &ensureFileLoader().threads()};
+    return {pFileHandler->loadingHandler(), &ensureFileLoader().threads()};
   }
   return {routingResult.sharedAsyncRequestHandler(), threadPool.get()};
 }
