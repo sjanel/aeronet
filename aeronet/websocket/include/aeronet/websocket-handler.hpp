@@ -296,6 +296,10 @@ class WebSocketHandler final : public IProtocolHandler {
   /// Send a data message with optional compression.
   bool sendData(Opcode opcode, std::span<const std::byte> payload);
 
+  /// Queue a data message compressed. Returns false, the message not queued, if it must be sent uncompressed:
+  /// compression not negotiated (or not built), message too small or that does not shrink.
+  bool trySendCompressed(Opcode opcode, std::span<const std::byte> payload);
+
   /// Before appending anything else to the output buffer: erase its written bytes if they are many, then copy
   /// _unbufferedPayload at its end.
   void prepareOutputAppend();

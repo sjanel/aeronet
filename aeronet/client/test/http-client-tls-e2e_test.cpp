@@ -898,9 +898,10 @@ class RawTlsServer {
       if (!cnx) {
         continue;
       }
-      // Never hang the test on a stalled handshake.
+      // Never hang the test on a stalled connection.
       const timeval timeout{.tv_sec = 5, .tv_usec = 0};                            // NOLINT(misc-include-cleaner)
       ::setsockopt(cnx.fd(), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));  // NOLINT(misc-include-cleaner)
+      ::setsockopt(cnx.fd(), SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));  // NOLINT(misc-include-cleaner)
       SslPtr ssl(::SSL_new(_ctx.get()), ::SSL_free);
       ::SSL_set_fd(ssl.get(), cnx.fd());
       std::this_thread::sleep_for(_handshakeDelay);
@@ -942,10 +943,10 @@ bool TlsWrite(SSL* ssl, std::string_view data) {
 // Server answering 200 from the head, then sending back each piece of the request body of `bodySize` bytes as a chunk
 // before reading the next one: it reads the request only while the client reads the response.
 void TlsChunkedEcho(SSL* ssl, std::size_t bodySize) {
-  const int fd = ::SSL_get_fd(ssl);
+  // Not SO_RCVBUF: once a fixed receive buffer overflows, Linux may stall both directions of the connection.
   const int bufferSize = 256 * 1024;
-  ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufferSize, sizeof(bufferSize));  // NOLINT(misc-include-cleaner)
-  ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufferSize, sizeof(bufferSize));  // NOLINT(misc-include-cleaner)
+  ::setsockopt(::SSL_get_fd(ssl), SOL_SOCKET, SO_SNDBUF, &bufferSize,  // NOLINT(misc-include-cleaner)
+               sizeof(bufferSize));
   std::string piece(64UL * 1024, '\0');
   std::string head;
   std::size_t nbRead = 0;
