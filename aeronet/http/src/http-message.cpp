@@ -58,16 +58,6 @@ namespace aeronet {
 
 namespace {
 
-// Returns 'value' without its surrounding whitespace, throws std::invalid_argument if it is not a valid header value
-// (in particular if it contains CR or LF, which would inject header lines).
-constexpr std::string_view TrimmedValidHeaderValue(std::string_view value) {
-  value = TrimOws(value);
-  if (!http::IsValidHeaderValue(value)) [[unlikely]] {
-    throw std::invalid_argument("HTTP header value is invalid");
-  }
-  return value;
-}
-
 [[noreturn]] void ThrowReservedResponseHeader(std::string_view headerName) {
   throw std::invalid_argument(
       std::string("reserved response header '").append(headerName).append("' cannot be set: aeronet manages it"));
@@ -108,6 +98,46 @@ AERONET_ALWAYS_INLINE void CheckAddableHeader(LowerAsciiKey headerName, bool isR
     throw std::invalid_argument("Cannot add reserved or forbidden header to HTTP request");
   }
   CheckSettableHeader(headerName, isRequest, hasBody);
+}
+
+// Tells whether the header 'headerName' of a message can be removed on its own: content-type and content-length are
+// managed with the body. Throws std::logic_error for the content-encoding of a body already set, and
+// std::invalid_argument for the host of a request.
+bool CheckRemovableHeader(LowerAsciiKey headerName, bool isRequest, bool hasBody) {
+  if (headerName == http::ContentType || headerName == http::ContentLength) {
+    return false;
+  }
+  if (hasBody && headerName == http::ContentEncoding) [[unlikely]] {
+    throw std::logic_error("Cannot remove Content-Encoding header when message has body");
+  }
+  if (isRequest && headerName == http::Host) [[unlikely]] {
+    throw std::invalid_argument("Cannot remove Host header from HTTP request");
+  }
+  return true;
+}
+
+// Returns the part of the list 'headerValue' to erase to remove its first token 'value', with one adjacent separator,
+// or an empty view if there is none. An empty 'value' removes the separator of one empty token. 'value' must not be
+// the whole 'headerValue'.
+constexpr std::string_view FindRemovableTokenSpan(std::string_view headerValue, std::string_view value,
+                                                  std::string_view sep) noexcept {
+  assert(value != headerValue && !sep.empty());
+  const std::string_view needle = value.empty() ? sep : value;
+  for (std::size_t pos = headerValue.find(needle); pos != std::string_view::npos;
+       pos = headerValue.find(needle, pos + needle.size())) {
+    const std::string_view before = headerValue.substr(0, pos);
+    const std::string_view after = headerValue.substr(pos + needle.size());
+    if (value.empty()) {
+      // A separator between two non-empty tokens is left alone.
+      if (before.empty() || after.empty() || after.starts_with(sep)) {
+        return headerValue.substr(pos, sep.size());
+      }
+    } else if ((before.empty() || before.ends_with(sep)) && (after.empty() || after.starts_with(sep))) {
+      // Not a substring of a longer token. The separator before it goes too, the one after it for the first token.
+      return headerValue.substr(before.empty() ? 0 : pos - sep.size(), value.size() + sep.size());
+    }
+  }
+  return {};
 }
 
 }  // namespace
@@ -770,16 +800,13 @@ void HttpMessage::headerAppendValueImpl(LowerAsciiKey key, std::string_view valu
   // The same checks as headerAddLineImpl(): the Host of a request, which holds a single value, refuses one more.
   CheckAddableHeader(key, _opts.isHttpRequest(), hasBodyHeaders());
 
-  value = TrimOws(value);
+  value = TrimmedValidHeaderValue(value);
   if (value.empty()) {
     // nothing to append; avoids dangling/whitespace-terminated separator.
     // RFC 9113 §8.2.1: 'A field value MUST NOT start or end with an ASCII whitespace character'
     return;
   }
 
-  if (!http::IsValidHeaderValue(value)) [[unlikely]] {
-    throw std::invalid_argument("HTTP header value is invalid");
-  }
   if (!http::IsValidHeaderValue(sep)) [[unlikely]] {
     throw std::invalid_argument("HTTP header value separator is invalid");
   }
@@ -833,6 +860,10 @@ void HttpMessage::eraseHeaderLine(std::string_view key, const char* valueFirst, 
   std::memmove(_data.data() + destPos, _data.data() + lineEndPos, _data.size() - lineEndPos);
   _data.setSize(_data.size() - lineSize);
   adjustBodyStartNoCheck(bodyShift);
+
+  if (key == http::ContentEncoding && !hasHeader(http::ContentEncoding)) {
+    _opts.resetHasContentEncoding();
+  }
 }
 
 void HttpMessage::weakenStrongETag() {
@@ -848,10 +879,12 @@ bool HttpMessage::isPartialContentResponse() const noexcept {
 }
 
 void HttpMessage::removeContentEncodingHeaders() {
-  const auto [first, last] = HeadersReverseLinearSearch(headersFlatView(), http::ContentEncoding);
-  assert(first != nullptr);
-  eraseHeaderLine(http::ContentEncoding, first, last);
-  _opts.resetHasContentEncoding();
+  assert(hasContentEncoding());
+  do {
+    const auto [first, last] = HeadersReverseLinearSearch(headersFlatView(), http::ContentEncoding);
+    assert(first != nullptr);
+    eraseHeaderLine(http::ContentEncoding, first, last);
+  } while (hasContentEncoding());
   _opts.resetAutomaticDirectCompression();
   if (_opts.isAddVaryAcceptEncoding()) {
     headerRemoveValueImpl(http::Vary, http::AcceptEncoding);
@@ -859,49 +892,23 @@ void HttpMessage::removeContentEncodingHeaders() {
 }
 
 void HttpMessage::headerRemoveLineImpl(LowerAsciiKey key) {
-  // Content-Type and Content-Length are managed with the body: they cannot be removed separately from it.
-  if (key == http::ContentType || key == http::ContentLength) {
-    return;
-  }
   const auto [first, last] = HeadersReverseLinearSearch(headersFlatView(), key);
-  if (first == nullptr) {
+  if (first == nullptr || !CheckRemovableHeader(key, _opts.isHttpRequest(), hasBodyHeaders())) {
     return;
-  }
-
-  if (key == http::ContentEncoding) {
-    if (hasBodyHeaders()) {
-      throw std::logic_error("Cannot remove Content-Encoding header when message has body");
-    }
-    _opts.resetHasContentEncoding();
-  }
-
-  if (_opts.isHttpRequest() && key == http::Host) {
-    throw std::invalid_argument("Cannot remove Host header from HTTP request");
   }
 
   eraseHeaderLine(key, first, last);
 }
 
 void HttpMessage::headerRemoveAllLinesImpl(LowerAsciiKey key) {
-  // Same rules as headerRemoveLineImpl for the headers managed with the body.
-  if (key == http::ContentType || key == http::ContentLength) {
-    return;
-  }
   const std::string_view flatHeaders = headersFlatView();
   const auto [first, last] = HeadersLinearSearch(flatHeaders, key);
-  if (first == nullptr) {
+  if (first == nullptr || !CheckRemovableHeader(key, _opts.isHttpRequest(), hasBodyHeaders())) {
     return;
   }
 
   if (key == http::ContentEncoding) {
-    if (hasBodyHeaders()) {
-      throw std::logic_error("Cannot remove Content-Encoding header when message has body");
-    }
     _opts.resetHasContentEncoding();
-  }
-
-  if (_opts.isHttpRequest() && key == http::Host) {
-    throw std::invalid_argument("Cannot remove Host header from HTTP request");
   }
 
   // Positions instead of pointers: the guard may relocate the buffer when an embedded payload is extracted.
@@ -937,21 +944,9 @@ void HttpMessage::headerRemoveValueImpl(LowerAsciiKey key, std::string_view valu
   if (sep.empty()) [[unlikely]] {
     throw std::invalid_argument("Separator cannot be empty when removing a header value");
   }
-  // Same rules as headerRemoveLineImpl for the headers managed with the body.
-  if (key == http::ContentType || key == http::ContentLength) {
-    return;
-  }
   const auto [first, last] = HeadersReverseLinearSearch(headersFlatView(), key);
-  if (first == nullptr) {
+  if (first == nullptr || !CheckRemovableHeader(key, _opts.isHttpRequest(), hasBodyHeaders())) {
     return;
-  }
-
-  if (key == http::ContentEncoding && hasBodyHeaders()) {
-    throw std::logic_error("Cannot remove Content-Encoding header value when message has body");
-  }
-
-  if (_opts.isHttpRequest() && key == http::Host) {
-    throw std::invalid_argument("Cannot remove Host header value from HTTP request");
   }
 
   value = TrimOws(value);  // same normalization as headerAppendValueImpl
@@ -959,59 +954,24 @@ void HttpMessage::headerRemoveValueImpl(LowerAsciiKey key, std::string_view valu
   const std::string_view headerValue(first, last);
   if (value == headerValue) {
     // value matches the whole header value, we remove the whole header line
-    if (key == http::ContentEncoding) {
-      _opts.resetHasContentEncoding();
-    }
     eraseHeaderLine(key, first, last);
     return;
   }
 
-  const char* removeFirst = nullptr;
-  const char* removeLast = nullptr;
-
-  if (value.empty()) {
-    // Remove one separator adjacent to an empty token. A separator between two non-empty tokens is left alone.
-    for (const char* it = std::search(first, last, sep.begin(), sep.end()); it != last;
-         it = std::search(it + sep.size(), last, sep.begin(), sep.end())) {
-      const char* after = it + sep.size();
-      if (it == first || after == last ||
-          (static_cast<std::size_t>(last - after) >= sep.size() && std::equal(sep.begin(), sep.end(), after))) {
-        removeFirst = it;
-        removeLast = after;
-        break;
-      }
-    }
-  } else {
-    for (const char* it = std::search(first, last, value.begin(), value.end()); it != last;
-         it = std::search(it + value.size(), last, value.begin(), value.end())) {
-      const char* after = it + value.size();
-      const bool startsToken = it == first || (static_cast<std::size_t>(it - first) >= sep.size() &&
-                                               std::equal(sep.begin(), sep.end(), it - sep.size()));
-      const bool endsToken = after == last || (static_cast<std::size_t>(last - after) >= sep.size() &&
-                                               std::equal(sep.begin(), sep.end(), after));
-      if (!startsToken || !endsToken) {
-        continue;  // substring of a longer token
-      }
-      // whole-value match was handled above, so at least one neighbour separator exists
-      removeFirst = it == first ? it : it - sep.size();
-      removeLast = it == first ? after + sep.size() : after;
-      break;
-    }
-  }
-
-  if (removeFirst == nullptr) {
+  const std::string_view removedSpan = FindRemovableTokenSpan(headerValue, value, sep);
+  if (removedSpan.empty()) {
     return;
   }
 
-  const std::size_t removeFirstPos = static_cast<std::size_t>(removeFirst - _data.data());
-  const std::size_t removeLastPos = static_cast<std::size_t>(removeLast - _data.data());
-  const int64_t bodyShift = -static_cast<int64_t>(removeLastPos - removeFirstPos);
+  const std::size_t removeFirstPos = static_cast<std::size_t>(removedSpan.data() - _data.data());
+  const std::size_t removeLastPos = removeFirstPos + removedSpan.size();
+  const int64_t bodyShift = -static_cast<int64_t>(removedSpan.size());
 
   // Offsets are used after the guard, which may reallocate the buffer when an embedded payload is extracted.
   HeadGrowthManager headGrowthManager(*this, bodyShift);
 
   std::memmove(_data.data() + removeFirstPos, _data.data() + removeLastPos, _data.size() - removeLastPos);
-  _data.setSize(_data.size() - (removeLastPos - removeFirstPos));
+  _data.setSize(_data.size() - removedSpan.size());
   adjustBodyStartNoCheck(bodyShift);
 }
 
@@ -1027,18 +987,7 @@ void HttpMessage::finalizeHeadersAndBody() {
 }
 
 void HttpMessage::trailerAddLineImpl(LowerAsciiKey name, std::string_view value) {
-  if (!http::IsValidLowerCaseHeaderName(name)) [[unlikely]] {
-    throw std::invalid_argument("Invalid trailer header name (a token, in lower case)");
-  }
-  // RFC 9110 §6.5.1: a sender MUST NOT generate a trailer field that framing, routing, authentication or the content
-  // metadata need before the content.
-  if (http::IsForbiddenTrailerHeader(name)) [[unlikely]] {
-    throw std::invalid_argument("This field is not allowed in trailers");
-  }
-  value = TrimOws(value);
-  if (!http::IsValidHeaderValue(value)) [[unlikely]] {
-    throw std::invalid_argument("HTTP header value is invalid");
-  }
+  value = CheckTrailerLine(name, value);
   if (!hasBodyInMemory() && !_opts.isAutomaticDirectCompression()) [[unlikely]] {
     throw std::logic_error("Trailers must be added after a non empty body is set");
   }
@@ -1395,13 +1344,14 @@ std::string_view PayloadTrailers(const HttpPayload& payload, std::size_t trailer
   return payloadView.substr(payloadView.size() - trailersLen);
 }
 
-constexpr std::size_t TrailerHeaderValueSize(std::string_view flatTrailersView) noexcept {
-  std::size_t size = 0;
+// Size of the Trailer header line that announces the names of 'flatTrailersView', not empty (see WriteTrailerHeader()).
+constexpr std::size_t TrailerHeaderSize(std::string_view flatTrailersView) noexcept {
+  std::size_t valueSize = 0;
   for (const auto& [name, value] : HeadersView(flatTrailersView)) {
-    size += name.size() + kTrailerValueSep.size();
+    valueSize += name.size() + kTrailerValueSep.size();
   }
-  assert(size > kTrailerValueSep.size());
-  return size - kTrailerValueSep.size();
+  assert(valueSize > kTrailerValueSep.size());
+  return http::HeaderSize(http::Trailer.size(), valueSize - kTrailerValueSep.size());
 }
 
 constexpr char* WriteTrailerHeader(char* pData, std::string_view flatTrailersView) {
@@ -1465,10 +1415,7 @@ void HttpMessage::stripHeadBodyForHttp1(std::size_t bodySz, std::size_t totalNew
     // trailers themselves during the append. At the end, we will append the Content-Length header back.
     std::string_view flatTrailersView =
         embeddedPayload.hasCapturedBody() ? PayloadTrailers(embeddedPayload, trailersSize()) : internalTrailers();
-    const std::size_t trailerHeaderValueSize = TrailerHeaderValueSize(flatTrailersView);
-
-    const std::size_t neededCapacity =
-        totalNewHeadersSize + http::HeaderSize(http::Trailer.size(), trailerHeaderValueSize);
+    const std::size_t neededCapacity = totalNewHeadersSize + TrailerHeaderSize(flatTrailersView);
     _data.ensureAvailableCapacity(neededCapacity);
 
     if (hasBodyInlined) {
@@ -1511,8 +1458,7 @@ char* HttpMessage::finalizeChunkedTrailersForHttp1(std::size_t bodySz, std::size
       hasBodyCaptured ? PayloadTrailers(embeddedPayload, trailersSize()) : internalTrailers();
 
   if (addTrailerHeader) {
-    headerSizeDiff +=
-        static_cast<int64_t>(http::HeaderSize(http::Trailer.size(), TrailerHeaderValueSize(trailersView)));
+    headerSizeDiff += static_cast<int64_t>(TrailerHeaderSize(trailersView));
   }
 
   // Calculate extra space needed for chunked framing:

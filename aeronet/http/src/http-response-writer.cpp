@@ -4,7 +4,6 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
 #include <string_view>
 #include <utility>
 
@@ -15,7 +14,6 @@
 #include "aeronet/header-write.hpp"
 #include "aeronet/http-codec.hpp"
 #include "aeronet/http-constants.hpp"
-#include "aeronet/http-header-is-valid.hpp"
 #include "aeronet/http-message-common.hpp"
 #include "aeronet/http-message.hpp"
 #include "aeronet/http-method.hpp"
@@ -24,8 +22,6 @@
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/raw-chars.hpp"
-#include "aeronet/reserved-headers.hpp"
-#include "aeronet/string-trim.hpp"
 #include "aeronet/writer-transport.hpp"
 
 namespace aeronet {
@@ -361,17 +357,7 @@ bool HttpResponseWriter::writeBeyondDeclaredLength(std::string_view data) {
 }
 
 void HttpResponseWriter::trailerAddLine(LowerAsciiKey name, std::string_view value) {
-  if (!http::IsValidLowerCaseHeaderName(name)) [[unlikely]] {
-    throw std::invalid_argument("Invalid trailer header name (a token, in lower case)");
-  }
-  // RFC 9110 §6.5.1, as for HttpResponse::trailerAddLine().
-  if (http::IsForbiddenTrailerHeader(name)) [[unlikely]] {
-    throw std::invalid_argument("This field is not allowed in trailers");
-  }
-  value = TrimOws(value);
-  if (!http::IsValidHeaderValue(value)) [[unlikely]] {
-    throw std::invalid_argument("HTTP header value is invalid");
-  }
+  value = CheckTrailerLine(name, value);
   if (_state == State::Ended || _state == State::Failed) {
     log::warn("Streaming: trailerAddLine ignored {} name={} reason={}", _transport->logId(), name.get(),
               _state == State::Failed ? "writer-failed" : "already-ended");

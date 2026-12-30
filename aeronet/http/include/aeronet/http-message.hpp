@@ -1318,10 +1318,11 @@ class HttpMessage {
   void removeBodyAndItsHeaders();
 
   // Erases the header line 'key' whose value is [valueFirst, valueLast), without any check.
+  // hasContentEncoding() stays true until the last Content-Encoding line is erased.
   // An embedded payload, if any, is relocated right after the shrunk head.
   void eraseHeaderLine(std::string_view key, const char* valueFirst, const char* valueLast);
 
-  // Removes the Content-Encoding header (which must be present), resets the content encoding and direct compression
+  // Removes all the Content-Encoding lines (there must be one), resets the content encoding and direct compression
   // states and removes the 'accept-encoding' Vary value if aeronet adds it. Unlike headerRemoveLineImpl(), allowed
   // while the body headers are present: for internal use when the body is replaced or removed.
   void removeContentEncodingHeaders();
