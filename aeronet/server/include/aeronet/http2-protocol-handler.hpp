@@ -345,7 +345,7 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
     /// True while the pending send of the stream waits for the output of the connection to be written: the last flush
     /// of the pending sends (or the response) queued frames of the stream, and the next one only runs once the whole
     /// output is written (see flushPendingSends()). The writes of the output are then the progress of the stream (see
-    /// onSweep()).
+    /// onSweep()). It stays set until the first flush that visits the stream.
     bool waitsForOutput{false};
     /// The deadline of the stream, the epoch when none (swept by onSweep()): while its request body is received, or
     /// while the rest of its response waits for the client, the end of its idle time (Http2Config::streamIdleTimeout,

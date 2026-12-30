@@ -1097,14 +1097,15 @@ bool Http2ProtocolHandler::isLoadingFile() const noexcept {
 }
 
 void Http2ProtocolHandler::flushPendingSends() {
-  const auto nbPendingSends = _pendingSends.size();
+  if (_connection.connectionSendWindow() <= 0) {
+    // Often the case once the output that used all the credit is written: no need to visit the streams.
+    return;
+  }
   // The file sends share the read-ahead room (the streaming sends counted among them, which only lowers their share).
-  const std::size_t fileReadShare = fileReadBudget(nbPendingSends);
+  const std::size_t fileReadShare = fileReadBudget(_pendingSends.size());
   // Each stream sends as much as the credit left by the previous ones allows. When the credit of the connection does
-  // not suffice for all of them, the next flush starts with the first one that the previous ones left without enough:
-  // each gets its turn, whatever the others could send. A flush that sends nothing keeps the order (one also follows
-  // the write of the output that used all the credit).
-  auto nextFirstPos = nbPendingSends;
+  // not suffice for all of them, the flush ends at the first one that the previous ones left without enough, and the
+  // next flush starts with it: each gets its turn, whatever the others could send.
   bool creditUsed = false;
   for (decltype(_pendingSends)::size_type pos = 0; pos < _pendingSends.size();) {
     const uint32_t streamId = _pendingSends[pos];
@@ -1138,16 +1139,12 @@ void Http2ProtocolHandler::flushPendingSends() {
       state.deadline = streamIdleDeadline();
     }
     state.waitsForOutput = resumed.progressed;
-    if (creditUsed && nextFirstPos == nbPendingSends && _connection.connectionSendWindow() <= 0 &&
-        pStream->sendWindow() > 0) {
-      nextFirstPos = pos;
+    if (creditUsed && _connection.connectionSendWindow() <= 0 && pStream->sendWindow() > 0) {
+      std::ranges::rotate(_pendingSends, _pendingSends.begin() + pos);
+      return;
     }
     creditUsed = creditUsed || resumed.progressed;
     ++pos;
-  }
-  // No stream is forgotten once the credit of the connection is used up, thus after the position found.
-  if (nextFirstPos != nbPendingSends) {
-    std::ranges::rotate(_pendingSends, _pendingSends.begin() + nextFirstPos);
   }
 }
 

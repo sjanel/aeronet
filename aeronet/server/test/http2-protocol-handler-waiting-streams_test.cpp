@@ -467,6 +467,39 @@ TEST(Http2ProtocolHandler, ResponseWithoutCreditIsNotKeptByTheOutputOfOtherStrea
   EXPECT_FALSE(loop.handler.hasRequestsInProgress());
 }
 
+// A response that used up its own credit waits for the client from the next flush that reaches it, at most one turn of
+// the others later: they do not keep it.
+TEST(Http2ProtocolHandler, ResponseWithoutCreditIsReleasedWhileTheOthersTakeTurns) {
+  const std::string body = MakePatternedBody(2UL << 20U);
+  Router router;
+  SetStringRoute(router, body);
+
+  // The first response has the credit for a single turn, the others for all of them.
+  static constexpr uint32_t kCredit = 4U << 10U;
+  Http2ProtocolLoopback loop(router, 16U << 20U, Http2ProtocolLoopback::kDefaultBufferBytes,
+                             kConnectionWindowSize + kCredit);
+  static constexpr std::string_view kPaths[]{"/string", "/string", "/string", "/string"};
+  StartResponsesWithoutConnectionCredit(loop, kPaths);
+
+  const auto start = loop.ctx.connections.now;
+  const auto lastTurnEnd = start + (kSlowReaderWritePeriod * std::size(kPaths));
+  static constexpr std::size_t kNbGrants = 12;
+  for (std::size_t grant = 0; grant < kNbGrants; ++grant) {
+    loop.advanceTime(kSlowReaderWritePeriod);
+    GiveConnectionCredit(loop, kCredit);
+    ASSERT_TRUE(loop.handler.onSweep(loop.ctx.connections.now, false));
+    loop.pumpServerToClient();
+    EXPECT_EQ(WasCancelled(loop, 1), loop.ctx.connections.now > lastTurnEnd + kDefaultStreamIdleTimeout)
+        << "grant " << grant;
+  }
+  EXPECT_EQ(loop.receivedData(1).size(), kConnectionWindowSize + kCredit);
+  // The other responses shared the rest of the credit.
+  EXPECT_EQ(loop.streamResets.size(), 1U);
+  EXPECT_EQ(loop.handler.connection().activeStreamCount(), std::size(kPaths) - 1U);
+  EXPECT_EQ(loop.receivedData(3).size() + loop.receivedData(5).size() + loop.receivedData(7).size(),
+            (kNbGrants - 1U) * kCredit);
+}
+
 // Credit granted while the output is not written yet is used once it is: meanwhile, the response waits for the
 // output, like the others, and each write restarts its wait.
 TEST(Http2ProtocolHandler, ResponseGrantedCreditWaitsForTheOutputLikeTheOthers) {
