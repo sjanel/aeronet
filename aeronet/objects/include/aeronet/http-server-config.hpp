@@ -211,10 +211,10 @@ struct HttpServerConfig {
   // always reads files to frame them. Default: 16 KiB.
   std::size_t inlineFileThresholdBytes{16UL << 10U};  // 16 KiB
 
-  // Most background threads of each event loop loading in the page cache the files to send that it does not hold: the
-  // event loop then serves its other connections instead of waiting for the disk. They start on demand, and stop once
-  // idle for 10 s: a server whose files are cached has none. 0 reads all the files on the event loop, as on the systems
-  // that cannot tell whether a file is cached (macOS, Windows, some file systems). Default: 4.
+  // Most background threads of each event loop loading in the page cache the files to send that it may not hold, and
+  // listing the directories of the static file handler: the event loop then serves its other connections instead of
+  // waiting for the disk. They start on demand, and stop once idle for 10 s. 0 reads everything on the event loop. The
+  // files are always read by the event loop on macOS and Windows. Default: 4.
   std::uint16_t maxFileLoadThreads{4};
 
   // =============================================

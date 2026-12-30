@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 
+#include "aeronet/chrono-lite.hpp"
 #include "aeronet/event-fd.hpp"
 #include "aeronet/file-load-progress.hpp"
 #include "aeronet/file.hpp"
@@ -20,6 +21,7 @@ struct FileLoader::Load : ThreadPoolTask {
   File file;
   std::size_t length;
   Requester requester;
+  bool isUnknown;
   // The other sends waiting for this region, only used by the event loop.
   vector<Requester> otherRequesters;
 };
@@ -41,7 +43,11 @@ bool FileLoader::isLoading(const File& file, std::size_t offset, std::size_t len
   });
 }
 
-bool FileLoader::load(const File& file, std::size_t length, Requester requester) {
+bool FileLoader::wasLoaded(const File& file, std::size_t offset, std::size_t length) const noexcept {
+  return _recentLoads.contains(file, offset, length, std::chrono::steady_clock::now());
+}
+
+bool FileLoader::load(const File& file, std::size_t length, Requester requester, bool isUnknown) {
   length = std::min(length, FileLoadProgress::kRegionSize);
   for (Load* pLoad : _loads) {
     const std::size_t loadOffset = pLoad->requester.offset;
@@ -51,7 +57,7 @@ bool FileLoader::load(const File& file, std::size_t length, Requester requester)
       return true;
     }
   }
-  auto pLoad = std::make_unique<Load>(ThreadPoolTask{&FileLoader::Run}, *this, file, length, requester);
+  auto pLoad = std::make_unique<Load>(ThreadPoolTask{&FileLoader::Run}, *this, file, length, requester, isUnknown);
   if (!pLoad->file) [[unlikely]] {
     return false;
   }
@@ -80,18 +86,24 @@ void FileLoader::Run(ThreadPoolTask& task) noexcept {
   loader._wakeupFd.send();
 }
 
-void FileLoader::takeLoaded(vector<Requester>& out) {
+void FileLoader::resumeLoaded(Resume resume, void* pContext) {
   LoadedList loads;
   loads.pHead.store(_loaded.pHead.exchange(nullptr, std::memory_order_acquire), std::memory_order_relaxed);
   const ThreadPoolTask* pHead = loads.pHead.load(std::memory_order_relaxed);
-  // First, as adding the requesters may throw: the loads done are destroyed on return.
+  // All of them first: a send resumed below must not wait for one of these loads.
   for (const ThreadPoolTask* pTask = pHead; pTask != nullptr; pTask = pTask->pNext) {
-    _loads.erase(std::ranges::find(_loads, static_cast<const Load*>(pTask)));
+    const Load& load = static_cast<const Load&>(*pTask);
+    _loads.erase(std::ranges::find(_loads, &load));
+    if (load.isUnknown) {
+      _recentLoads.add(load.file, load.requester.offset, load.length, std::chrono::steady_clock::now());
+    }
   }
   for (const ThreadPoolTask* pTask = pHead; pTask != nullptr; pTask = pTask->pNext) {
     const Load& load = static_cast<const Load&>(*pTask);
-    out.push_back(load.requester);
-    out.insert(out.end(), load.otherRequesters.begin(), load.otherRequesters.end());
+    resume(pContext, load.requester);
+    for (const Requester& requester : load.otherRequesters) {
+      resume(pContext, requester);
+    }
   }
 }
 

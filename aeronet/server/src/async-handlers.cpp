@@ -123,7 +123,7 @@ bool Http1Pipeline::dispatchAsyncHandler(ConnectionIt cnxIt, const Router::Routi
   HttpRequestView& request = state.request();
   const CorsPolicy* pCorsPolicy = routingResult.corsPolicy();
   const std::span<const ResponseMiddleware> responseMiddleware = routingResult.postMiddlewareRange();
-  auto [handler, pThreadPool] = ctx.asyncRoute(request, routingResult);
+  auto [handler, pThreadPool] = ctx.asyncRoute(routingResult);
   RequestTask<HttpResponse> requestTask = RequestPipeline::CallAsyncHandler(*handler, request);
 
   if (!requestTask.valid()) {

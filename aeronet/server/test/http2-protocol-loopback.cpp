@@ -97,6 +97,7 @@ HttpServerConfig MakeLoopServerConfig(uint32_t maxOutboundBufferBytes, const Htt
   config.maxOutboundBufferBytes = maxOutboundBufferBytes;
   config.http2 = http2Config;
   config.telemetry = std::move(telemetryConfig);
+  config.maxFileLoadThreads = 0;  // no event loop resumes the sends
   config.validate();
   return config;
 }

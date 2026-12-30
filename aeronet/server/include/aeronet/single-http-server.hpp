@@ -457,9 +457,6 @@ class SingleHttpServer {
   // Serves the input of the connections deferred by ConnectionIo::deferInput().
   void resumeDeferredConnections();
 
-  // Resumes the file sends whose next bytes were loaded from the disk (see internal::FileLoader).
-  void resumeFileSends();
-
   // Periodic maintenance: timeouts sweep, access log flush, end of a stop or a drain.
   void runMaintenance(std::chrono::steady_clock::time_point now);
 

@@ -302,6 +302,7 @@ HttpServerConfig MakeConfig(const ServerSetup& setup) {
   config.decompression.enable = setup.decompressBodies;
   config.decompression.maxDecompressedBytes = 64U << 10U;
   config.decompression.streamingDecompressionThresholdBytes = 512;
+  config.maxFileLoadThreads = 0;  // no event loop resumes the sends
   config.validate();
   return config;
 }

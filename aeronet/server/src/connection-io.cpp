@@ -314,7 +314,7 @@ void ConnectionIo::queueData(ConnectionIt cnxIt, HttpMessageData httpResponseDat
   if (pFilePayload != nullptr && pFilePayload->length <= InlineFileThreshold(ctx.config, state) &&
       state.bufferedOutputBytes() + httpResponseData.remainingSize() + pFilePayload->length <=
           ctx.config.maxOutboundBufferBytes) {
-    const auto inlining = httpResponseData.inlineFilePayload(ctx.config.maxFileLoadThreads == 0);
+    const auto inlining = httpResponseData.inlineFilePayload(ctx.mayReadFile(*pFilePayload));
     if (inlining == HttpMessageData::FileInlining::Incomplete) [[unlikely]] {
       // As for a file failing while sent: the connection is closed after the bytes read, which the client reads as an
       // incomplete body (RFC 9112 §8).

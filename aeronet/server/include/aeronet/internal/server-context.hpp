@@ -126,9 +126,16 @@ struct ServerContext {
 
   // Returns how many bytes of 'filePayload' (at most 'maxBytes', and FileLoadProgress::kRegionSize) the event loop can
   // send now. 0 if they are not in the page cache: they are loaded in the background, the send of the HTTP/1 connection
-  // 'connectionFd' (or of its HTTP/2 stream 'streamId') being then resumed by SingleHttpServer::resumeFileSends().
+  // 'connectionFd' (or of its HTTP/2 stream 'streamId') being then resumed by the event loop
+  // (FileLoader::resumeLoaded()). 'wereLoaded' tells that they were in the page cache shortly before: enough where the
+  // file system cannot tell.
   [[nodiscard]] std::size_t loadedFileBytes(const FilePayload& filePayload, FileLoadProgress& progress,
-                                            std::size_t maxBytes, NativeHandle connectionFd, uint32_t streamId);
+                                            std::size_t maxBytes, NativeHandle connectionFd, uint32_t streamId,
+                                            bool wereLoaded = false);
+
+  // Tells whether the event loop can read the bytes of 'filePayload', a small file, without asking whether they are in
+  // the page cache.
+  [[nodiscard]] bool mayReadFile(const FilePayload& filePayload) const noexcept;
 
   // Returns the loader of the files that are not in the page cache, creating it if needed.
   [[nodiscard]] FileLoader& ensureFileLoader();
@@ -159,7 +166,7 @@ struct ServerContext {
 
   // The async handler of a request that RequestPipeline::CallRequestHandler() did not answer: the one of its route, or
   // for a StaticFileHandler, one that loads its file in the background, then calls it.
-  [[nodiscard]] AsyncRoute asyncRoute(const HttpRequestView& request, const Router::RoutingResult& routingResult);
+  [[nodiscard]] AsyncRoute asyncRoute(const Router::RoutingResult& routingResult);
 
   // Creates the thread pool of the deferred work from the configuration, unless it already has one (the pool of a
   // previous run, or the one of the first server of its MultiHttpServer).

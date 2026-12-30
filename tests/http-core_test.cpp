@@ -6557,6 +6557,8 @@ TEST(HttpSmallFile, IsWrittenWithItsHead) {
   for (const std::string_view target : {"/buffered/small", "/streamed/small", "/buffered/large", "/streamed/large"}) {
     SCOPED_TRACE(target);
     const bool isSmall = target.ends_with("small");
+    // Some file systems (overlayfs) cannot tell that a file is in the page cache: it is loaded by the first request.
+    (void)test::simpleGet(localTs.port(), target);
     const auto before = localTs.server.stats();
     // Read until the server closes the connection, after its writes (and their statistics).
     const std::string resp = test::simpleGet(localTs.port(), target);
@@ -6641,6 +6643,7 @@ TEST(HttpSmallFile, ResponsesToPipelinedRequestsAreWrittenTogether) {
     requests += Format("GET /r{} HTTP/1.1\r\nhost: x\r\n{}\r\n", requestPos,
                        requestPos + 1 == kNbRequests ? "connection: close\r\n" : "");
   }
+  (void)test::simpleGet(localTs.port(), "/");  // loads the file, as in IsWrittenWithItsHead
   test::ClientConnection clientConnection(localTs.port());
   const auto before = localTs.server.stats();
   test::sendAll(clientConnection.fd(), requests);  // a single segment on loopback: a single read

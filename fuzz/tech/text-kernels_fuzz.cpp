@@ -9,7 +9,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -46,6 +45,8 @@ std::string ReferenceLower(std::string_view text) {
 }
 
 bool IsUpper(char ch) { return ch >= 'A' && ch <= 'Z'; }
+
+char XorBits(char ch, uint8_t bits) { return static_cast<char>(static_cast<uint8_t>(ch) ^ uint32_t{bits}); }
 
 bool IsControl(char ch) { return static_cast<unsigned char>(ch) < 0x20U || ch == '\x7F'; }
 
@@ -201,9 +202,9 @@ auto OffsetDomain() { return fuzztest::InRange<uint8_t>(0, 31); }
 // Several registers of 32 bytes and what is left after them.
 constexpr std::size_t kMaxTextSize = 200;
 
-auto TextDomain(std::vector<std::string> dictionary) {
+auto TextDomain(const std::vector<std::string>& dictionary) {
   return fuzztest::OneOf(
-      fuzztest::String().WithMaxSize(kMaxTextSize).WithDictionary(std::move(dictionary)),
+      fuzztest::String().WithMaxSize(kMaxTextSize).WithDictionary(dictionary),
       // Mostly the plain text that these functions skip.
       fuzztest::StringOf(fuzztest::OneOf(fuzztest::InRange('A', 'z'), fuzztest::InRange('a', 'z'),
                                          fuzztest::ElementOf({'@', '[', '`', '{', '-', '0', '9', '%', '\r', '\n'})))
@@ -238,11 +239,13 @@ void LowerCaseLikeTheByteLoop(const std::string& text, uint8_t offset, uint8_t t
 
 FUZZ_TEST(TextKernelsFuzz, LowerCaseLikeTheByteLoop)
     .WithDomains(TextDomain({"Content-Length", "X-", "@", "[", "`", "{", "\xC1\xDA"}), OffsetDomain(), OffsetDomain())
-    .WithSeeds({{"", 0, 0},
-                {"TE", 1, 2},
-                {"@AZ[`az{", 3, 0},
-                {"Access-Control-Allow-Origin", 0, 7},
-                {"\xC1\xDAX-A-Header-Longer-Than-The-Registers-Of-32-Bytes: VALUE", 5, 31}});
+    .WithSeeds({
+        {"", 0, 0},
+        {"TE", 1, 2},
+        {"@AZ[`az{", 3, 0},
+        {"Access-Control-Allow-Origin", 0, 7},
+        {"\xC1\xDAX-A-Header-Longer-Than-The-Registers-Of-32-Bytes: VALUE", 5, 31},
+    });
 
 // 'text' compared with a copy whose letters change their case where 'flippedCases' has a bit, and whose byte at
 // 'changedPos' is xored with 'changedBits'.
@@ -250,13 +253,13 @@ void EqualIgnoringCaseLikeTheByteLoop(const std::string& text, uint64_t flippedC
                                       uint8_t changedBits, uint8_t offset, uint8_t otherOffset) {
   std::string other = text;
   for (std::size_t pos = 0; pos < other.size(); ++pos) {
-    if (IsUpper(static_cast<char>(other[pos] & ~0x20)) && IsAscii(other[pos]) &&
-        ((flippedCases >> (pos % 64U)) & 1U) != 0) {
-      other[pos] = static_cast<char>(other[pos] ^ 0x20);
+    const char flipped = XorBits(other[pos], 0x20);
+    if ((IsUpper(other[pos]) || IsUpper(flipped)) && ((flippedCases >> (pos % 64U)) & 1U) != 0) {
+      other[pos] = flipped;
     }
   }
   if (changedPos < other.size()) {
-    other[changedPos] = static_cast<char>(other[changedPos] ^ changedBits);
+    other[changedPos] = XorBits(other[changedPos], changedBits);
   }
   const TextAt lhs(text, offset);
   const TextAt rhs(other, otherOffset);
@@ -273,10 +276,12 @@ FUZZ_TEST(TextKernelsFuzz, EqualIgnoringCaseLikeTheByteLoop)
                  fuzztest::InRange<uint8_t>(0, kMaxTextSize),
                  fuzztest::OneOf(fuzztest::ElementOf<uint8_t>({0, 0x20, 0x80}), fuzztest::Arbitrary<uint8_t>()),
                  OffsetDomain(), OffsetDomain())
-    .WithSeeds({{"Host", 1, 0, 0, 0, 1},
-                {"transfer-encoding", ~uint64_t{0}, 16, 0x20, 3, 0},
-                {"@@@@@@@@@@@@@@@@@@@", 0, 18, 0x20, 0, 0},
-                {"\xC1\xC1\xC1\xC1\xC1\xC1\xC1\xC1\xC1", 0, 8, 0x20, 0, 0}});
+    .WithSeeds({
+        {"Host", 1, 0, 0, 0, 1},
+        {"transfer-encoding", ~uint64_t{0}, 16, 0x20, 3, 0},
+        {"@@@@@@@@@@@@@@@@@@@", 0, 18, 0x20, 0, 0},
+        {"\xC1\xC1\xC1\xC1\xC1\xC1\xC1\xC1\xC1", 0, 8, 0x20, 0, 0},
+    });
 
 // ---- Checks of whole words
 
@@ -385,13 +390,15 @@ void TargetDecodedLikeTheByteLoop(const std::string& pathAndQuery) {
 
 FUZZ_TEST(TextKernelsFuzz, TargetDecodedLikeTheByteLoop)
     .WithDomains(TextDomain(fuzz::Http1Dictionary()))
-    .WithSeeds({{""},
-                {"users/42/orders?limit=10&sort=a+b&&=v&flag"},
-                {"0123456?a=1"},
-                {"01234567%20?a%3D=%26&b=%zz&c=%4"},
-                {"caf\xC3\xA9/a%2Fb"},
-                {"path#fragment"},
-                {"!\"$?a=%00%1f"}});
+    .WithSeeds({
+        {""},
+        {"users/42/orders?limit=10&sort=a+b&&=v&flag"},
+        {"0123456?a=1"},
+        {"01234567%20?a%3D=%26&b=%zz&c=%4"},
+        {"caf\xC3\xA9/a%2Fb"},
+        {"path#fragment"},
+        {"!\"$?a=%00%1f"},
+    });
 
 }  // namespace
 }  // namespace aeronet
