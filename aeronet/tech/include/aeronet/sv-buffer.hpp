@@ -23,9 +23,11 @@ class StringViewBuffer {
   /// Removes all the views, keeps the capacity.
   void clear() noexcept { _buffer.clear(); }
 
-  /// Ensures room for 'nbStringViews' views in total (exact, no exponential growth).
+  /// Ensures room for 'nbStringViews' views after the current ones, growing the capacity exponentially if needed.
   /// Throws std::bad_alloc if the allocation fails, std::overflow_error if the capacity exceeds 4 GiB.
-  void reserve(uint32_t nbStringViews) { _buffer.reserve(nbStringViews * sizeof(std::string_view)); }
+  void ensureAvailableCapacityExponential(uint32_t nbStringViews) {
+    _buffer.ensureAvailableCapacityExponential(nbStringViews * sizeof(std::string_view));
+  }
 
   [[nodiscard]] std::string_view* data() noexcept { return reinterpret_cast<std::string_view*>(_buffer.data()); }
 
@@ -62,7 +64,7 @@ class StringViewBuffer {
   void push_back(std::string_view elem) { emplace_back(elem.data(), elem.size()); }
 
   /// Sets the end of the buffer to 'pSv', after views were written by the caller in [end(), pSv) within the capacity
-  /// (typically after reserve()). 'pSv' may be before the current end to drop views.
+  /// (see ensureAvailableCapacityExponential()). 'pSv' may be before the current end to drop views.
   void setEnd(std::string_view* pSv) noexcept { _buffer.setEnd(reinterpret_cast<char*>(pSv)); }
 
   /// Releases memory of a mostly unused buffer: halves the capacity when under 25% used and above 1 KiB, else no-op.

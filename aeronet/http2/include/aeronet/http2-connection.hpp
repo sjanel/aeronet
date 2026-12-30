@@ -453,9 +453,7 @@ class Http2Connection {
 
     [[nodiscard]] Kind kind() const noexcept { return _kind; }
 
-    [[nodiscard]] uint32_t frameCount() const noexcept {
-      return static_cast<uint32_t>((_payloadSize + _maxFrameSize - 1U) / _maxFrameSize);
-    }
+    [[nodiscard]] uint32_t frameCount() const noexcept { return _frameCount; }
 
     // Index of the first frame starting at least 'nbBytes' (not 0) after the first pending byte of the block, and
     // before which another frame can be sent. frameCount() if there is none.
@@ -542,8 +540,7 @@ class Http2Connection {
     // Release its memory, the one of the payload going to 'recycler' if any.
     void release(OutputMemoryRecycler recycler) noexcept;
 
-    using trivially_relocatable = std::bool_constant<amc::is_trivially_relocatable_v<HttpMessageData> &&
-                                                     amc::is_trivially_relocatable_v<RawBytes32>>;
+    using trivially_relocatable = amc::is_trivially_relocatable<HttpMessageData>::type;
 
    private:
     enum class Zerocopy : uint8_t { Allowed, Sent, Never };
@@ -553,26 +550,33 @@ class Http2Connection {
     // See splitBefore().
     OutputBlock(OutputBlock& block, uint32_t endFrameIndex);
 
-    [[nodiscard]] std::size_t framePayloadSize(uint32_t frameIndex) const noexcept;
+    [[nodiscard]] uint32_t framePayloadSize(uint32_t frameIndex) const noexcept {
+      return std::min(_payloadSize - (frameIndex * _maxFrameSize), _maxFrameSize);
+    }
 
     [[nodiscard]] const std::byte* frameHeader(uint32_t frameIndex) const noexcept {
-      return frameIndex == 0 ? _firstHeader
-                             : _continuationHeaders.data() + (static_cast<std::ptrdiff_t>(frameIndex - 1U) *
-                                                              static_cast<std::ptrdiff_t>(FrameHeader::kSize));
+      if (frameIndex == 0) {
+        return _firstHeader;
+      }
+      return frameIndex + 1U == _frameCount ? _lastHeader : _middleHeader;
     }
 
     // Owns the memory of the payload, which may be a captured body embedded in it: moving it does not move the payload.
+    // The whole frames of a Control block.
     HttpMessageData _owner;
-    // The headers of the frames after the first one. The whole frames of a Control block.
-    RawBytes32 _continuationHeaders;
     const std::byte* _pPayload{nullptr};
-    std::size_t _payloadSize{0};
-    std::size_t _remainingSize{0};
     std::size_t _bufferOffset{0};
+    // The flow control and the limits of the output keep the sizes below 4 GiB.
+    uint32_t _payloadSize{0};
+    uint32_t _remainingSize{0};
     uint32_t _maxFrameSize{0};
+    uint32_t _frameCount{1};
     uint32_t _frameIndex{0};
     uint32_t _framePayloadOffset{0};
+    // The frames between the first and the last one all have the same header.
     std::byte _firstHeader[FrameHeader::kSize]{};
+    std::byte _middleHeader[FrameHeader::kSize]{};
+    std::byte _lastHeader[FrameHeader::kSize]{};
     uint8_t _headerOffset{0};
     Kind _kind{Kind::Data};
     Zerocopy _zerocopy{Zerocopy::Allowed};

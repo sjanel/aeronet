@@ -154,7 +154,7 @@ TEST(StringViewBufferTest, LargeNumberOfViews) {
 
   StringViewBuffer buf;
 #ifdef AERONET_ENABLE_ADDITIONAL_MEMORY_CHECKS
-  buf.reserve(kNbViews);
+  buf.ensureAvailableCapacityExponential(kNbViews);
 #endif
   FillWithViews(buf, kNbViews);
   ExpectViews(buf, kNbViews);
@@ -171,43 +171,40 @@ TEST(StringViewBufferTest, LargeNumberOfViews) {
   EXPECT_GE(buf.capacity(), capacity);
 }
 
-TEST(StringViewBufferTest, ReserveIsExactAndKeepsTheViews) {
+TEST(StringViewBufferTest, EnsureAvailableCapacityKeepsTheViews) {
   StringViewBuffer buf;
-  buf.reserve(0);
+  buf.ensureAvailableCapacityExponential(0);
   EXPECT_EQ(buf.data(), nullptr);
   EXPECT_EQ(buf.capacity(), 0U);
 
-  buf.reserve(10);
-  EXPECT_EQ(buf.capacity(), 10U);
+  buf.ensureAvailableCapacityExponential(10);
+  EXPECT_GE(buf.capacity(), 10U);
   EXPECT_TRUE(buf.empty());
   ASSERT_NE(buf.data(), nullptr);
 
   // Nothing moves while the views fit in the capacity.
   const std::string_view* pData = buf.data();
-  FillWithViews(buf, 10);
+  const uint32_t capacity = buf.capacity();
+  FillWithViews(buf, 6);
+  buf.ensureAvailableCapacityExponential(capacity - 6U);
   EXPECT_EQ(buf.data(), pData);
-  EXPECT_EQ(buf.capacity(), 10U);
-  ExpectViews(buf, 10);
+  EXPECT_EQ(buf.capacity(), capacity);
+  ExpectViews(buf, 6);
 
-  // A smaller reservation does nothing, a larger one keeps the views.
-  buf.reserve(5);
-  EXPECT_EQ(buf.capacity(), 10U);
-  EXPECT_EQ(buf.data(), pData);
-  buf.reserve(10);
-  EXPECT_EQ(buf.capacity(), 10U);
-  buf.reserve(100);
-  EXPECT_EQ(buf.capacity(), 100U);
-  ExpectViews(buf, 10);
+  // The room is counted after the current views.
+  buf.ensureAvailableCapacityExponential(capacity - 5U);
+  EXPECT_GT(buf.capacity(), capacity);
+  ExpectViews(buf, 6);
 }
 
-TEST(StringViewBufferTest, ReserveBeyondTheMaximumCapacityThrows) {
+TEST(StringViewBufferTest, CapacityBeyondTheMaximumThrows) {
   StringViewBuffer buf;
   buf.push_back("abc");
   const uint32_t capacity = buf.capacity();
 
   // The capacity is held in bytes in 32 bits: 2^28 views of 16 bytes do not fit.
-  EXPECT_THROW(buf.reserve(1U << 28U), std::overflow_error);
-  EXPECT_THROW(buf.reserve(std::numeric_limits<uint32_t>::max()), std::overflow_error);
+  EXPECT_THROW(buf.ensureAvailableCapacityExponential(1U << 28U), std::overflow_error);
+  EXPECT_THROW(buf.ensureAvailableCapacityExponential(std::numeric_limits<uint32_t>::max()), std::overflow_error);
 
   EXPECT_EQ(buf.capacity(), capacity);
   ASSERT_EQ(buf.size(), 1U);
@@ -256,8 +253,9 @@ TEST(StringViewBufferTest, ScratchReusedWithVaryingNumbersOfViews) {
 
 TEST(StringViewBufferTest, SetEndAfterWritingThroughData) {
   StringViewBuffer buf;
-  buf.reserve(8);
-  ASSERT_EQ(buf.capacity(), 8U);
+  buf.ensureAvailableCapacityExponential(8);
+  const uint32_t capacity = buf.capacity();
+  ASSERT_GE(capacity, 8U);
 
   // The way of the HTTP/2 fragments: views written in the capacity, then the end set once.
   std::string_view* pSv = buf.data();
@@ -266,13 +264,13 @@ TEST(StringViewBufferTest, SetEndAfterWritingThroughData) {
   }
   buf.setEnd(pSv);
   EXPECT_EQ(buf.end(), pSv);
-  EXPECT_EQ(buf.capacity(), 8U);
+  EXPECT_EQ(buf.capacity(), capacity);
   ExpectViews(buf, 5);
 
   // The next views are appended after the ones written.
   buf.push_back(ViewAt(5));
   ExpectViews(buf, 6);
-  EXPECT_EQ(buf.capacity(), 8U);
+  EXPECT_EQ(buf.capacity(), capacity);
 
   // The end can go back to drop views, to the start to empty the buffer.
   buf.setEnd(buf.data() + 2);
@@ -283,15 +281,15 @@ TEST(StringViewBufferTest, SetEndAfterWritingThroughData) {
 
   // Up to the capacity, then beyond it by growing.
   pSv = buf.data();
-  for (std::size_t pos = 0; pos < 8; ++pos) {
+  for (std::size_t pos = 0; pos < capacity; ++pos) {
     *pSv++ = ViewAt(pos);
   }
   buf.setEnd(pSv);
   ASSERT_EQ(buf.size(), buf.capacity());
-  ExpectViews(buf, 8);
-  buf.push_back(ViewAt(8));
-  EXPECT_GT(buf.capacity(), 8U);
-  ExpectViews(buf, 9);
+  ExpectViews(buf, capacity);
+  buf.push_back(ViewAt(capacity));
+  EXPECT_GT(buf.capacity(), capacity);
+  ExpectViews(buf, capacity + 1U);
 
   StringViewBuffer empty;
   empty.setEnd(empty.data());
@@ -346,7 +344,7 @@ TEST(StringViewBufferTest, ShrinkToFitOfAnEmptyBuffer) {
 TEST(StringViewBufferTest, ShrinkToFitKeepsSmallBuffers) {
   // Up to 1 KiB (64 views), a buffer is kept whatever its use.
   StringViewBuffer buf;
-  buf.reserve(64);
+  buf.ensureAvailableCapacityExponential(64);
   buf.shrink_to_fit();
   EXPECT_EQ(buf.capacity(), 64U);
 
@@ -358,7 +356,7 @@ TEST(StringViewBufferTest, ShrinkToFitKeepsSmallBuffers) {
 
 TEST(StringViewBufferTest, ShrinkToFitHalvesAMostlyUnusedBuffer) {
   StringViewBuffer buf;
-  buf.reserve(128);
+  buf.ensureAvailableCapacityExponential(128);
   FillWithViews(buf, 31);
 
   // Less than a quarter used: halved, the views are kept.
@@ -373,7 +371,7 @@ TEST(StringViewBufferTest, ShrinkToFitHalvesAMostlyUnusedBuffer) {
 
   // A quarter used is kept.
   StringViewBuffer quarter;
-  quarter.reserve(128);
+  quarter.ensureAvailableCapacityExponential(128);
   FillWithViews(quarter, 32);
   quarter.shrink_to_fit();
   EXPECT_EQ(quarter.capacity(), 128U);
@@ -381,7 +379,7 @@ TEST(StringViewBufferTest, ShrinkToFitHalvesAMostlyUnusedBuffer) {
 
   // An unused large buffer is halved at each call, down to 1 KiB.
   StringViewBuffer large;
-  large.reserve(1024);
+  large.ensureAvailableCapacityExponential(1024);
   for (const uint32_t expectedCapacity : {512U, 256U, 128U, 64U, 64U}) {
     large.shrink_to_fit();
     EXPECT_EQ(large.capacity(), expectedCapacity);
@@ -393,7 +391,7 @@ TEST(StringViewBufferTest, ShrinkToFitSurvivesAnAllocationFailure) {
     GTEST_SKIP() << "malloc overrides disabled on this toolchain; skipping";
   }
   StringViewBuffer buf;
-  buf.reserve(128);
+  buf.ensureAvailableCapacityExponential(128);
   FillWithViews(buf, 3);
 
 #ifdef AERONET_ENABLE_ADDITIONAL_MEMORY_CHECKS
@@ -426,7 +424,7 @@ TEST(StringViewBufferTest, AllocationFailuresLeaveTheBufferUsable) {
   ExpectViews(buf, 1);
 
   // A block of more than 1 KiB is grown with a realloc (always into a new block with the additional memory checks).
-  buf.reserve(100);
+  buf.ensureAvailableCapacityExponential(99);
   while (buf.size() < 100) {
     buf.push_back(ViewAt(buf.size()));
   }
@@ -448,10 +446,10 @@ TEST(StringViewBufferTest, AllocationFailuresLeaveTheBufferUsable) {
   // A reservation.
   StringViewBuffer other;
   test::FailNextMalloc();
-  EXPECT_THROW(other.reserve(10), std::bad_alloc);
+  EXPECT_THROW(other.ensureAvailableCapacityExponential(10), std::bad_alloc);
   EXPECT_EQ(other.capacity(), 0U);
   EXPECT_EQ(other.data(), nullptr);
-  other.reserve(10);
+  other.ensureAvailableCapacityExponential(10);
   EXPECT_EQ(other.capacity(), 10U);
 }
 

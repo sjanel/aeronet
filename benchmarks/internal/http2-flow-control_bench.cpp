@@ -698,6 +698,60 @@ class SinkConnectionBench {
   uint32_t _nbOpenedStreams{0};
 };
 
+// ---------------------------------------------------------------------------
+// Connection: queue owned DATA, gather its frames and write them, the memory of the payloads being reused
+// ---------------------------------------------------------------------------
+
+// Arguments: number of payloads queued before each write, and size of each (one DATA frame per 16 KiB).
+void BM_ConnectionWriteOwnedData(benchmark::State& state) {
+  static constexpr uint32_t kStreamId = 1;
+  const auto nbPayloads = static_cast<uint32_t>(state.range(0));
+  const auto payloadSize = static_cast<std::size_t>(state.range(1));
+
+  SinkConnectionBench bench(1);
+  Http2Connection& connection = bench.connection();
+  benchmark::DoNotOptimize(connection.sendHeaders(kStreamId, http::StatusCodeOK, HeadersView{}, false));
+
+  vector<HttpMessageData> spares;
+  spares.reserve(nbPayloads);
+  for (uint32_t idx = 0; idx < nbPayloads; ++idx) {
+    spares.emplace_back(RawChars(std::string(payloadSize, 'x')));
+  }
+  const OutputMemoryRecycler recycler{
+      [](void* pSpares, HttpMessageData&& memory, [[maybe_unused]] bool zerocopySent) noexcept {
+        static_cast<vector<HttpMessageData>*>(pSpares)->push_back(std::move(memory));
+      },
+      &spares};
+
+  RawBytes credit;
+  StringViewBuffer fragments;
+  for ([[maybe_unused]] auto iter : state) {
+    // Rarely, so that it does not count.
+    if (connection.connectionSendWindow() < static_cast<int32_t>(kMaxWindowSize / 2U)) {
+      credit.clear();
+      const uint32_t increment = kMaxWindowSize - static_cast<uint32_t>(connection.connectionSendWindow());
+      WriteWindowUpdateFrame(credit, 0, increment);
+      WriteWindowUpdateFrame(credit, kStreamId, increment);
+      bench.feed(credit);
+    }
+    for (uint32_t idx = 0; idx < nbPayloads; ++idx) {
+      HttpMessageData owner = std::move(spares.back());
+      spares.pop_back();
+      const auto payload = std::as_bytes(std::span<const char>(owner.firstBuffer()));
+      benchmark::DoNotOptimize(connection.sendData(kStreamId, std::move(owner), payload, false));
+    }
+    connection.getPendingOutputFragments(fragments);
+    benchmark::DoNotOptimize(fragments.data());
+    benchmark::ClobberMemory();
+    connection.onOutputWritten(connection.pendingOutputSize(), recycler);
+  }
+  bench.checkActiveStreams();
+  state.SetItemsProcessed(static_cast<int64_t>(state.iterations()) * nbPayloads);
+}
+BENCHMARK(BM_ConnectionWriteOwnedData)
+    ->ArgsProduct({{1, 16, 100}, {4096, 65536, 262144}})
+    ->ArgNames({"payloads", "size"});
+
 // 'batch' requests per input, each in a new stream (HEADERS with END_STREAM) answered and closed from the callback,
 // on a connection with 'nbActiveStreams' other streams that stay open.
 void RunAnsweredStreams(benchmark::State& state, uint32_t batch, uint32_t nbActiveStreams) {
