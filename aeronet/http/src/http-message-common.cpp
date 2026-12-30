@@ -8,6 +8,8 @@
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-header-is-valid.hpp"
 #include "aeronet/log.hpp"
+#include "aeronet/lower-ascii-key.hpp"
+#include "aeronet/reserved-headers.hpp"
 
 namespace aeronet {
 
@@ -32,6 +34,18 @@ void ThrowInvalidContentTypeHeaderValue(std::string_view contentType) {
 void ThrowSetBodyAfterTrailers() {
   log::critical("Cannot set the body of an HTTP message after trailers have been added");
   throw std::logic_error("Cannot set body after trailers have been added");
+}
+
+std::string_view CheckTrailerLine(LowerAsciiKey name, std::string_view value) {
+  if (!http::IsValidLowerCaseHeaderName(name)) [[unlikely]] {
+    throw std::invalid_argument("Invalid trailer header name (a token, in lower case)");
+  }
+  // RFC 9110 §6.5.1: a sender MUST NOT generate a trailer field that framing, routing, authentication or the content
+  // metadata need before the content.
+  if (http::IsForbiddenTrailerHeader(name)) [[unlikely]] {
+    throw std::invalid_argument("This field is not allowed in trailers");
+  }
+  return TrimmedValidHeaderValue(value);
 }
 
 }  // namespace aeronet

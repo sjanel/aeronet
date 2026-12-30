@@ -1,10 +1,12 @@
 #pragma once
 
 #include <cstdint>
+#include <stdexcept>
 #include <string_view>
 
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-header-is-valid.hpp"
+#include "aeronet/lower-ascii-key.hpp"
 #include "aeronet/static-string-view-helpers.hpp"
 #include "aeronet/string-trim.hpp"
 
@@ -27,6 +29,21 @@ constexpr std::string_view CheckContentType(std::string_view& contentType) {
   }
   return contentType;
 }
+
+// Returns 'value' without its surrounding whitespace, throws std::invalid_argument if it is not a valid header value
+// (in particular if it contains CR or LF, which would inject header lines).
+constexpr std::string_view TrimmedValidHeaderValue(std::string_view value) {
+  value = TrimOws(value);
+  if (!http::IsValidHeaderValue(value)) [[unlikely]] {
+    throw std::invalid_argument("HTTP header value is invalid");
+  }
+  return value;
+}
+
+// Checks a trailer line to add to a message and returns its trimmed value. Throws std::invalid_argument if 'name' is
+// not a token in lower case or cannot be a trailer (http::IsForbiddenTrailerHeader), or if 'value' is not a valid
+// value.
+[[nodiscard]] std::string_view CheckTrailerLine(LowerAsciiKey name, std::string_view value);
 
 inline constexpr std::string_view kTrailerValueSep = ", ";
 

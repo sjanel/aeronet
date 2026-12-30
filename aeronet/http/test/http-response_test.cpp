@@ -2628,6 +2628,72 @@ TEST_F(HttpResponseTest, HeaderRemoveValueOfWholeContentEncodingReenablesDirectC
     EXPECT_EQ(partial.bodyInMemory(), kBody);
   }
 }
+
+// Aeronet compresses the body again only once no user Content-Encoding line is left.
+TEST_F(HttpResponseTest, RemovingOneOfSeveralContentEncodingLinesKeepsCompressionDisabled) {
+  using Remover = void (*)(HttpResponse&, std::string_view);
+  static constexpr Remover kRemovers[]{
+      [](HttpResponse& resp, std::string_view) { resp.headerRemoveLine(http::ContentEncoding); },
+      [](HttpResponse& resp, std::string_view value) { resp.headerRemoveValue(http::ContentEncoding, value); },
+  };
+  const std::string body(4096, 'a');
+  for (Encoding enc : test::SupportedEncodings()) {
+    for (const Remover remove : kRemovers) {
+      SCOPED_TRACE(std::string(GetEncodingStr(enc)) + (remove == kRemovers[0] ? " line" : " value"));
+      HttpResponse resp = makePrepared(PreparedOptions{.expectedEncoding = enc});
+      resp.directCompressionMode(DirectCompressionMode::On);
+      resp.headerAddLine(http::ContentEncoding, "aa")
+          .headerAddLine("x-a", "1")
+          .headerAddLine(http::ContentEncoding, "bb");
+      remove(resp, "bb");
+      EXPECT_TRUE(resp.hasContentEncoding());
+
+      HttpResponse none = resp;
+      remove(none, "aa");
+      EXPECT_FALSE(none.hasContentEncoding());
+      none.body(std::string_view(body), http::ContentTypeTextPlain);
+      EXPECT_TRUE(IsAutomaticDirectCompression(none));
+      EXPECT_EQ(none.headerValueOrEmpty(http::ContentEncoding), GetEncodingStr(enc));
+
+      // Neither a captured body, compressed when the response is finalized, nor an inline one.
+      HttpResponse captured = resp;
+      captured.body(std::string(body), http::ContentTypeTextPlain);
+      EXPECT_EQ(HttpCodec::TryCompressBody(compressionState, enc, captured), CompressResponseResult::Uncompressed);
+      resp.body(std::string_view(body), http::ContentTypeTextPlain);
+      EXPECT_FALSE(IsAutomaticDirectCompression(resp));
+      for (const HttpResponse* pResp : {&captured, &resp}) {
+        EXPECT_EQ(pResp->headerValueOrEmpty(http::ContentEncoding), "aa");
+        EXPECT_EQ(CountSubstr(pResp->headersFlatView(), http::ContentEncoding), 1U) << pResp->headersFlatView();
+        EXPECT_EQ(pResp->bodyInMemory(), body);
+      }
+    }
+  }
+}
+
+// The Content-Encoding lines describe the removed body: none is left next to the one of the next body.
+TEST_F(HttpResponseTest, RemovingTheBodyRemovesEveryContentEncodingLine) {
+  static constexpr std::string_view kBody = "hello hello hello";
+  for (Encoding enc : test::SupportedEncodings()) {
+    SCOPED_TRACE(GetEncodingStr(enc));
+    HttpResponse resp = makePrepared(PreparedOptions{.expectedEncoding = enc});
+    resp.directCompressionMode(DirectCompressionMode::On);
+    resp.headerAddLine(http::ContentEncoding, "aa")
+        .headerAddLine("x-a", "1")
+        .headerAddLine(http::ContentEncoding, "bb");
+    resp.body(kBody, http::ContentTypeTextPlain);
+    EXPECT_EQ(resp.bodyInMemory(), kBody);
+
+    resp.body("");
+    EXPECT_FALSE(resp.hasHeader(http::ContentEncoding));
+    EXPECT_FALSE(resp.hasContentEncoding());
+    EXPECT_EQ(resp.headerValueOrEmpty("x-a"), "1");
+
+    resp.body(kBody, http::ContentTypeTextPlain);
+    EXPECT_TRUE(IsAutomaticDirectCompression(resp));
+    EXPECT_EQ(resp.headerValueOrEmpty(http::ContentEncoding), GetEncodingStr(enc));
+    EXPECT_EQ(CountSubstr(resp.headersFlatView(), http::ContentEncoding), 1U) << resp.headersFlatView();
+  }
+}
 #endif
 
 // headerAppendValue() and headerRemoveValue() follow the same rules as the other header methods for the headers managed
