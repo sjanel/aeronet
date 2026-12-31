@@ -38,6 +38,7 @@
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/city-hash.hpp"
+#include "aeronet/clock-test-support.hpp"
 #include "aeronet/compression-config.hpp"
 #include "aeronet/compression-test-helpers.hpp"
 #include "aeronet/cors-policy.hpp"
@@ -899,10 +900,11 @@ test::StallOutcome RequestAfterSlowHandler(std::string_view requests, std::chron
                                            std::chrono::milliseconds keepAliveTimeout) {
   const auto stallThreshold = keepAliveTimeout * 4 / 5;
 
+  const test::TimeSkip timeSkip;
   auto timeoutScope = makeKeepAliveTimeoutScope(keepAliveTimeout);
   ts.router().setDefault([handlerDuration](const HttpRequestView& req) {
     if (req.path() == "/slow") {
-      std::this_thread::sleep_for(handlerDuration);
+      test::TimeSkip::Advance(handlerDuration);
     }
     return HttpResponse(Format("ECHO{}", req.path()));
   });
@@ -1417,10 +1419,11 @@ TEST(HttpLingeringClose, SlowSynchronousHandlerDoesNotShortenIt) {
   static constexpr std::chrono::milliseconds kHandlerDuration{150};
   for (const bool configUpdate : {false, true}) {
     SCOPED_TRACE(configUpdate);
+    const test::TimeSkip timeSkip;
     test::TestServer server(
         HttpServerConfig{}.withKeepAliveTimeout(1h).withLingeringCloseTimeout(kLingeringCloseTimeout));
     server.router().setDefault([](const HttpRequestView&) {
-      std::this_thread::sleep_for(kHandlerDuration);
+      test::TimeSkip::Advance(kHandlerDuration);
       return HttpResponse("slow");
     });
 
@@ -1567,8 +1570,9 @@ TEST(HttpDate, StableWithinSameSecond) {
 // of a slow handler, and the one of the request pipelined after it (served in the same event loop iteration), carry the
 // second of their generation, not the one of the start of the iteration.
 TEST(HttpDate, IsTheSecondOfTheGenerationOfTheResponse) {
+  const test::TimeSkip timeSkip;
   ts.router().setPath(http::Method::GET, "/date-slow",
-                      [](const HttpRequestView&) { return HttpResponse(test::SleepIntoNextSecond()); });
+                      [](const HttpRequestView&) { return HttpResponse(test::TimeSkip::AdvanceIntoNextSecond()); });
   ts.router().setPath(http::Method::GET, "/date-next", [](const HttpRequestView&) { return HttpResponse("next"); });
 
   const std::string raw = test::sendAndCollect(port,
@@ -1595,21 +1599,15 @@ TEST(HttpDate, IsTheSecondOfTheGenerationOfTheResponse) {
 }
 
 TEST(HttpDate, ChangesAcrossSecondBoundary) {
+  const test::TimeSkip timeSkip;
   ts.router().setDefault([](const HttpRequestView& req) { return req.makeResponse(http::StatusCodeOK); });
 
-  auto first = rawGet();
-  auto d1 = headerValue(first, http::Date);
-  ASSERT_EQ(29U, d1.size());
-  // spin until date changes (max ~1500ms)
-  std::string d2;
-  for (int i = 0; i < 1500; ++i) {
-    std::this_thread::sleep_for(1ms);
-    d2 = headerValue(rawGet(), http::Date);
-    if (d2 != d1 && !d2.empty()) {
-      break;
-    }
-  }
-  ASSERT_NE(d1, d2) << "Date header did not change across boundary after waiting";
+  const std::string before = headerValue(rawGet(), http::Date);
+  ASSERT_EQ(29U, before.size());
+  test::TimeSkip::AdvanceIntoNextSecond();
+  const std::string after = headerValue(rawGet(), http::Date);
+  ASSERT_EQ(29U, after.size());
+  EXPECT_NE(before, after);
 }
 
 namespace {
@@ -6300,9 +6298,10 @@ TEST(HttpReadTimeouts, DoNotCountTheHandlerOfTheRequestPipelinedBefore) {
   using TimePoint = std::chrono::steady_clock::time_point;
   std::atomic<TimePoint> handlerEnd;
   std::atomic<TimePoint> timeoutTime;
+  const test::TimeSkip timeSkip;
   test::TestServer server(HttpServerConfig{}.withHeaderReadTimeout(kReadTimeout).withBodyReadTimeout(kReadTimeout));
   server.router().setDefault([&handlerEnd](const HttpRequestView& req) {
-    std::this_thread::sleep_for(kReadTimeout + 50ms);
+    test::TimeSkip::Advance(kReadTimeout + 50ms);
     handlerEnd.store(std::chrono::steady_clock::now());
     return req.makeResponse("ok");
   });

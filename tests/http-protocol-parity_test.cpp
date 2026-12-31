@@ -18,6 +18,7 @@
 
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/client-protocol.hpp"
+#include "aeronet/clock-test-support.hpp"
 #include "aeronet/compression-test-helpers.hpp"
 #include "aeronet/cors-policy.hpp"
 #include "aeronet/encoding.hpp"
@@ -979,10 +980,11 @@ TEST_P(ProtocolParity, MetricsCountTheBodyBytesSent) {
 // RFC 9110 §6.6.1: the Date of a response is the second of its generation, also after a slow handler, for a buffered
 // response and for the headers of a streamed one.
 TEST_P(ProtocolParity, DateIsTheSecondOfTheGenerationOfTheResponse) {
+  const test::TimeSkip timeSkip;
   ts.router().setPath(http::Method::GET, "/slow",
-                      [](const HttpRequestView&) { return HttpResponse(test::SleepIntoNextSecond()); });
+                      [](const HttpRequestView&) { return HttpResponse(test::TimeSkip::AdvanceIntoNextSecond()); });
   ts.router().setPath(http::Method::GET, "/slow-stream", [](const HttpRequestView&, HttpResponseWriter& writer) {
-    writer.writeBody(test::SleepIntoNextSecond());
+    writer.writeBody(test::TimeSkip::AdvanceIntoNextSecond());
     writer.end();
   });
 

@@ -42,9 +42,7 @@
 #include "aeronet/string-trim.hpp"
 #include "aeronet/system-error-message.hpp"
 #include "aeronet/system-error.hpp"
-#include "aeronet/time-constants.hpp"
 #include "aeronet/timedef.hpp"
-#include "aeronet/timestring.hpp"
 #include "aeronet/tolower-str.hpp"
 #include "aeronet/toupperlower.hpp"
 #include "aeronet/vector.hpp"
@@ -515,6 +513,10 @@ struct TcpSocketEntry {
   uint8_t state;
 };
 
+bool IsInProgressTo(const TcpSocketEntry& entry, uint16_t port) {
+  return entry.remotePort == port && entry.state == kTcpSynSent;
+}
+
 // The TCP sockets of the host, IPv4 then IPv6 (a dual-stack socket is listed in the second table, which does not exist
 // on a kernel without IPv6).
 vector<TcpSocketEntry> ListTcpSockets() {
@@ -600,9 +602,8 @@ bool WaitForPeerToLeaveEstablished(NativeHandle fd, std::chrono::milliseconds ti
 
 bool WaitForConnectionInProgress(uint16_t port, bool inProgress, std::chrono::milliseconds timeout) {
   return WaitForTcpTable(timeout, [port, inProgress](const vector<TcpSocketEntry>& sockets) {
-    return std::ranges::any_of(sockets, [port](const TcpSocketEntry& entry) {
-             return entry.remotePort == port && entry.state == kTcpSynSent;
-           }) == inProgress;
+    return std::ranges::any_of(sockets, [port](const TcpSocketEntry& entry) { return IsInProgressTo(entry, port); }) ==
+           inProgress;
   });
 }
 #endif
@@ -611,14 +612,6 @@ std::string toLower(std::string input) {
   tolower(input.data(), input.size());
 
   return input;
-}
-
-std::string SleepIntoNextSecond() {
-  const SysTimePoint target = std::chrono::floor<std::chrono::seconds>(SysClock::now()) + 1050ms;
-  std::this_thread::sleep_until(target);
-  std::string date(RFC7231DateStrLen, '\0');
-  TimeToStringRFC7231(target, date.data());
-  return date;
 }
 
 // Very small HTTP/1.1 response parser (not resilient to all malformed cases, just for test consumption)
@@ -726,11 +719,17 @@ void setSendTimeout(NativeHandle fd, SysDuration timeout) {
 
 namespace {
 
-// Binds the socket 'fd' to an ephemeral port of 127.0.0.1, and returns it.
-uint16_t BindLoopback(NativeHandle fd) {
+sockaddr_in LoopbackAddress(uint16_t port) {
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = htons(port);
+  return addr;
+}
+
+// Binds the socket 'fd' to 'port' of 127.0.0.1 (an ephemeral one if 0), and returns the port.
+uint16_t BindLoopback(NativeHandle fd, uint16_t port = 0) {
+  sockaddr_in addr = LoopbackAddress(port);
   socklen_t addrLen = sizeof(addr);  // NOLINT(misc-include-cleaner) sys/socket.h is the correct header
   if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), addrLen) != 0 ||
       ::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &addrLen) != 0) {
@@ -757,32 +756,57 @@ RefusingPort::RefusingPort() {
   _port = BindLoopback(socket.fd());
 }
 
-StalledListener::StalledListener() : _listener(NewStreamSocket()), _port(BindLoopback(_listener.fd())) {
+#ifdef AERONET_LINUX
+namespace {
+
+// A socket that can bind the port of another one of this function, even listening.
+BaseFd NewReusePortSocket() {
+  BaseFd socket = NewStreamSocket();
+  static constexpr int kEnable = 1;
+  // NOLINTNEXTLINE(misc-include-cleaner) sys/socket.h is the correct header for SOL_SOCKET and SO_REUSEPORT
+  if (::setsockopt(socket.fd(), SOL_SOCKET, SO_REUSEPORT, &kEnable, sizeof(kEnable)) != 0) {
+    ThrowSystemError("Error from setsockopt(SO_REUSEPORT)");
+  }
+  return socket;
+}
+
+void ConnectLoopback(NativeHandle fd, uint16_t port) {
+  const sockaddr_in addr = LoopbackAddress(port);
+  if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+    ThrowSystemError("Unable to connect to port {} of 127.0.0.1", port);
+  }
+}
+
+}  // namespace
+
+StalledListener::StalledListener() : _listener(NewReusePortSocket()), _port(BindLoopback(_listener.fd())) {
   if (::listen(_listener.fd(), 1) != 0) {
     ThrowSystemError("Unable to listen");
   }
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  addr.sin_port = htons(_port);
   for (BaseFd& queued : _queued) {
     queued = NewStreamSocket();
-    if (::connect(queued.fd(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
-      ThrowSystemError("Unable to fill the accept queue");
-    }
+    ConnectLoopback(queued.fd(), _port);
   }
 }
 
 NativeHandle StalledListener::release(std::chrono::milliseconds timeout) {
-  setRecvTimeout(_listener.fd(), timeout);  // bounds accept() too
-  for (BaseFd& accepted : _accepted) {
-    accepted = BaseFd(::accept(_listener.fd(), nullptr, nullptr));
-    if (!accepted) {
-      ThrowSystemError("No connection accepted");
-    }
+  uint16_t remotePort = 0;
+  if (!WaitForTcpTable(timeout, [this, &remotePort](const vector<TcpSocketEntry>& sockets) {
+        for (const TcpSocketEntry& entry : sockets) {
+          if (IsInProgressTo(entry, _port)) {
+            remotePort = entry.localPort;
+          }
+        }
+        return remotePort != 0;
+      })) {
+    throw std::runtime_error("No connection in progress to the stalled listener");
   }
-  return _accepted[std::size(_accepted) - 1U].fd();
+  _peer = NewReusePortSocket();
+  BindLoopback(_peer.fd(), _port);
+  ConnectLoopback(_peer.fd(), remotePort);
+  return _peer.fd();
 }
+#endif
 
 LoopbackPeer::LoopbackPeer(int bufferSize) {
 #ifdef AERONET_WINDOWS

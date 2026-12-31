@@ -26,6 +26,7 @@
 
 #include "aeronet/access-log-config.hpp"
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/clock-test-support.hpp"
 #include "aeronet/tls-raii.hpp"
 
 #ifdef AERONET_LINUX
@@ -70,10 +71,10 @@ struct CertKeyCache {
 
  private:
   CertKeyCache() {
-    // Pre-generate all certificate pairs on first access
+    // Pre-generate all certificate pairs on first access. A single RSA key: its generation takes 50 to 200 ms.
     localhost = test::SharedEphemeralCertKey();
-    server = test::MakeEphemeralCertKey("server");
-    client = test::MakeEphemeralCertKey("client");
+    server = test::MakeEphemeralCertKey("server", 3600, test::KeyAlgorithm::EcdsaP256);
+    client = test::MakeEphemeralCertKey("client", 3600, test::KeyAlgorithm::EcdsaP256);
   }
 };
 
@@ -498,13 +499,14 @@ TEST(HttpTlsHandshakeCallback, EmitsFailureEventAndBucketsReasonOnHandshakeTimeo
 // handshakeTimeout starts at the accept, not before the handler served before it in the same event loop iteration.
 TEST(HttpTlsHandshakeTimeout, StartsAtTheAcceptBehindASlowHandler) {
   test::RunStallTolerant([](std::chrono::milliseconds timeout) -> test::StallOutcome {
+    const test::TimeSkip timeSkip;
     test::TlsTestServer server({}, [timeout](HttpServerConfig& cfg) { cfg.tls.handshakeTimeout = timeout; });
     test::EventLoopBlocker blocker;
     server.setDefault([timeout, block = blocker.handler()](const HttpRequestView& req) {
       if (req.path() == "/block") {
         return block(req);
       }
-      std::this_thread::sleep_for(2 * timeout);
+      test::TimeSkip::Advance(2 * timeout);
       return HttpResponse("slow");
     });
     test::TlsClient blocking(server.port());
@@ -532,40 +534,33 @@ TEST(HttpTlsHandshakeCallback, BucketsReasonWhenSslNewFails) {
 }
 
 TEST(HttpTlsHandshakeCallback, RefillsRateLimitAfterInterval) {
+  const test::TimeSkip timeSkip;
   test::TlsTestServer ts({}, [](HttpServerConfig& cfg) {
     cfg.tls.handshakeRateLimitPerSecond = 1;
     cfg.tls.handshakeRateLimitBurst = 1;
-    cfg.tls.handshakeTimeout = 500ms;
   });
 
   ts.setDefault([](const HttpRequestView&) { return HttpResponse("OK"); });
 
   // Consume the single token (already taken by the readiness probe of the test server, as above)
   test::ClientConnection first(ts.port());
-  const auto firstHandshakeFinished = std::chrono::steady_clock::now();
-  // Wait well over one second to ensure the seconds-based refill calculation
-  // yields addIntervals > 0 in TlsAcceptor::admitHandshake() (which uses whole-second intervals).
-  // 1500 ms gives comfortable margin for Windows timer resolution (~15.6 ms) and
-  // the scheduling delta between client-side sleep and server-side accept timestamps.
-  const auto waitUntil = firstHandshakeFinished + 1500ms;
 
   // Second connection in same second should be rejected
   test::ClientConnection rejected(ts.port());
   EXPECT_TRUE(test::WaitForPeerClose(rejected.fd(), kRejectedCloseTimeout));
+  const uint64_t nbRejected = ts.stats().tlsHandshakesRejectedRateLimit;
+  EXPECT_GE(nbRejected, 1U);
 
-  // Wait more than one second so refill happens (addIntervals > 0)
-  const auto now = std::chrono::steady_clock::now();
-  if (now < waitUntil) {
-    std::this_thread::sleep_for(waitUntil - now);
-  }
+  // More than one second, for at least one whole-second interval of refill in TlsAcceptor::admitHandshake(). The margin
+  // covers the timer resolution of Windows (~15.6 ms).
+  test::TimeSkip::Advance(1500ms);
 
-  // Now a new connection should be accepted because tokens were refilled
+  // Now a new connection should be accepted because tokens were refilled: it is not closed once accepted. Its handshake
+  // never completes (plain TCP), and times out after 10 s only.
   test::ClientConnection after(ts.port());
-  // Use a timeout well below handshakeTimeout (500 ms) to avoid a race:
-  // ClientConnection is plain TCP so the server-side TLS handshake never
-  // completes; it will be closed when handshakeTimeout fires.  We only need
-  // to verify that the connection is *not* closed immediately (= accepted).
-  EXPECT_FALSE(test::WaitForPeerClose(after.fd(), 250ms));
+  ts.server.waitForReceivedInput();
+  EXPECT_FALSE(test::WaitForPeerClose(after.fd(), 1ms));
+  EXPECT_EQ(ts.stats().tlsHandshakesRejectedRateLimit, nbRejected);
   ts.stop();
 }
 

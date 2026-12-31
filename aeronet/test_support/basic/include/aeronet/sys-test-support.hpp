@@ -128,6 +128,8 @@ inline size_t g_malloc_fail_min_size = 0;
 inline size_t g_calloc_fail_min_size = 0;
 // Optional: every allocation of the thread that raises it fails until it lowers it, those of the others succeeding.
 inline thread_local bool g_fail_thread_allocations = false;
+// Optional: called before each malloc and calloc of the thread that sets it. It must not allocate.
+inline thread_local void (*g_on_thread_allocation)() = nullptr;
 
 __attribute__((no_sanitize("address"))) inline void FailNextMalloc(int count = 1) {
   // Backwards compatible: request `count` immediate failing allocations.
@@ -436,6 +438,9 @@ void* CallRealCalloc(size_t nmemb, size_t size) {
 #if AERONET_WANT_MALLOC_OVERRIDES
 // NOLINTBEGIN(misc-definitions-in-headers): interposers, defined once per test binary
 extern "C" void* malloc(size_t size) noexcept {
+  if (aeronet::test::g_on_thread_allocation != nullptr) {
+    aeronet::test::g_on_thread_allocation();
+  }
   if (aeronet::test::ShouldFailMalloc() || aeronet::test::ShouldFailMallocOfSize(size)) {
     errno = ENOMEM;
     return nullptr;
@@ -444,6 +449,9 @@ extern "C" void* malloc(size_t size) noexcept {
 }
 
 extern "C" void* calloc(size_t nmemb, size_t size) noexcept {
+  if (aeronet::test::g_on_thread_allocation != nullptr) {
+    aeronet::test::g_on_thread_allocation();
+  }
   if (aeronet::test::ShouldFailMalloc() || aeronet::test::ShouldFailCallocOfSize(nmemb, size)) {
     errno = ENOMEM;
     return nullptr;

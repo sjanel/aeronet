@@ -146,10 +146,6 @@ ParsedResponse simpleGet(uint16_t port, std::string_view target,
 
 std::string toLower(std::string input);
 
-// A slow request handler: sleeps into the next wall-clock second, 50 ms past its start (more than the tick of a coarse
-// wall clock), and returns that second as an HTTP date (RFC 7231 IMF-fixdate).
-std::string SleepIntoNextSecond();
-
 #ifdef AERONET_LINUX
 // Whether a plain socket (without SO_REUSEADDR nor SO_REUSEPORT) can bind the given port, as an unrelated process
 // would.
@@ -166,6 +162,26 @@ bool WaitForPeerToLeaveEstablished(NativeHandle fd, std::chrono::milliseconds ti
 // when 'inProgress' is true, until none is when it is false. Returns false on timeout. Throws if the table cannot be
 // read. A StalledListener keeps the connections to it in progress.
 bool WaitForConnectionInProgress(uint16_t port, bool inProgress, std::chrono::milliseconds timeout);
+
+// A port of 127.0.0.1 whose new connections stay in progress until release(): its accept queue is full (backlog 1, two
+// connections not accepted), the kernel dropping the SYN of the next ones.
+class StalledListener {
+ public:
+  StalledListener();
+
+  [[nodiscard]] uint16_t port() const noexcept { return _port; }
+
+  // Completes the connection in progress to the port, waited for 'timeout' at most, and returns its other end. That end
+  // connects to it from the port (a simultaneous open, RFC 9293 §3.5): its SYN is retransmitted 1 s later only.
+  // Throws if no connection comes.
+  NativeHandle release(std::chrono::milliseconds timeout);
+
+ private:
+  BaseFd _listener;
+  BaseFd _queued[2];
+  BaseFd _peer;
+  uint16_t _port{0};
+};
 #endif
 
 // Very small HTTP/1.1 response parser (not resilient to all malformed cases, just for test consumption)
@@ -221,26 +237,6 @@ class RefusingPort {
   [[nodiscard]] uint16_t port() const noexcept { return _port; }
 
  private:
-  uint16_t _port{0};
-};
-
-// A port of 127.0.0.1 whose new connections stay in progress until release() (on Linux): its accept queue is full
-// (backlog 1, two connections not accepted), the kernel dropping the SYN of the next ones, retransmitted from 1 s
-// later.
-class StalledListener {
- public:
-  StalledListener();
-
-  [[nodiscard]] uint16_t port() const noexcept { return _port; }
-
-  // Accepts the connections filling the accept queue, then the next one (in progress until its SYN is retransmitted),
-  // and returns it. Throws if it does not come within 'timeout'.
-  NativeHandle release(std::chrono::milliseconds timeout);
-
- private:
-  BaseFd _listener;
-  BaseFd _queued[2];
-  BaseFd _accepted[3];
   uint16_t _port{0};
 };
 

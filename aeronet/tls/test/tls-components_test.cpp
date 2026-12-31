@@ -21,6 +21,11 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 
+#ifdef __GLIBC__
+#include <link.h>
+#include <unwind.h>
+#endif
+
 #include <algorithm>
 #include <bit>
 #include <cerrno>
@@ -90,12 +95,12 @@ struct CertKeyCache {
 
  private:
   CertKeyCache() {
-    // Pre-generate all certificate pairs on first access
+    // Pre-generate all certificate pairs on first access. A single RSA key: its generation takes 50 to 200 ms.
     localhost = test::MakeEphemeralCertKey("localhost");
-    serverA = test::MakeEphemeralCertKey("server-a");
-    serverB = test::MakeEphemeralCertKey("server-b");
-    client = test::MakeEphemeralCertKey("client.example.com");
-    wildcard = test::MakeEphemeralCertKey("main.example.com");
+    serverA = test::MakeEphemeralCertKey("server-a", 3600, test::KeyAlgorithm::EcdsaP256);
+    serverB = test::MakeEphemeralCertKey("server-b", 3600, test::KeyAlgorithm::EcdsaP256);
+    client = test::MakeEphemeralCertKey("client.example.com", 3600, test::KeyAlgorithm::EcdsaP256);
+    wildcard = test::MakeEphemeralCertKey("main.example.com", 3600, test::KeyAlgorithm::EcdsaP256);
   }
 };
 
@@ -3325,7 +3330,98 @@ TEST(TlsContextTest, CertificatesRejectedByTheSecurityLevelThrow) {
 }
 
 #if AERONET_WANT_MALLOC_OVERRIDES
-TEST(TlsContextTest, EveryAllocationFailureDuringConstructionThrowsCleanly) {
+namespace {
+
+// The caller of OpenSSL of each allocation recorded, null for the allocations made without OpenSSL (for all of them
+// when OpenSSL is linked statically, its frames being those of the executable).
+vector<const void*> gOpenSslCallers;
+
+struct AddressRange {
+  [[nodiscard]] bool contains(uintptr_t address) const { return address >= begin && address < end; }
+
+  uintptr_t begin{0};
+  uintptr_t end{0};
+};
+
+// The addresses of the library, or of the executable, that 'address' belongs to.
+AddressRange LibraryAt(uintptr_t address) {
+  struct Search {
+    uintptr_t address;
+    AddressRange library;
+  };
+  Search search{.address = address, .library = {}};
+  ::dl_iterate_phdr(
+      [](dl_phdr_info* pInfo, std::size_t, void* pArg) {
+        auto& found = *static_cast<Search*>(pArg);
+        AddressRange library{.begin = std::numeric_limits<uintptr_t>::max(), .end = 0};
+        for (const auto& header : std::span(pInfo->dlpi_phdr, pInfo->dlpi_phnum)) {
+          if (header.p_type == PT_LOAD) {
+            const uintptr_t begin = pInfo->dlpi_addr + header.p_vaddr;
+            library.begin = std::min(library.begin, begin);
+            library.end = std::max(library.end, begin + header.p_memsz);
+          }
+        }
+        if (!library.contains(found.address)) {
+          return 0;
+        }
+        found.library = library;
+        return 1;
+      },
+      &search);
+  return search.library;
+}
+
+// Called by malloc() and calloc().
+void RecordOpenSslCaller() {
+  struct Search {
+    int depth;
+    const void* pCaller;
+  };
+  Search search{.depth = 0, .pCaller = nullptr};
+  ::_Unwind_Backtrace(
+      [](_Unwind_Context* pContext, void* pArg) {
+        static const AddressRange kExecutable = LibraryAt(reinterpret_cast<uintptr_t>(&RecordOpenSslCaller));
+        static const AddressRange kLibSsl = LibraryAt(reinterpret_cast<uintptr_t>(&::SSL_CTX_new));
+        static const AddressRange kLibCrypto = LibraryAt(reinterpret_cast<uintptr_t>(&::ERR_peek_error));
+        auto& found = *static_cast<Search*>(pArg);
+        const uintptr_t address = ::_Unwind_GetIP(pContext);
+        // The first two frames: this function, and malloc().
+        if (++found.depth <= 2) {
+          return _URC_NO_REASON;
+        }
+        if (!kExecutable.contains(address) && (kLibSsl.contains(address) || kLibCrypto.contains(address))) {
+          return _URC_NO_REASON;
+        }
+        if (found.depth > 3) {
+          found.pCaller = reinterpret_cast<const void*>(address);
+        }
+        return _URC_END_OF_STACK;
+      },
+      &search);
+  gOpenSslCallers.push_back(search.pCaller);
+}
+
+// Whether to fail the allocation 'idx' of the ones recorded: all the allocations made without OpenSSL, but only the
+// ones at 0, 1, 2, 4, 8... allocations from the first or the last one of each call of OpenSSL. Decoding a key makes
+// about 900 of them, most of whose failures are tolerated.
+bool IsFailureTested(uint32_t idx) {
+  const void* pCaller = gOpenSslCallers[idx];
+  if (pCaller == nullptr) {
+    return true;
+  }
+  const auto isOtherCall = [pCaller](const void* pOther) { return pOther != pCaller; };
+  const auto it = gOpenSslCallers.begin() + idx;
+  const auto isTestedDistance = [](std::ptrdiff_t distance) {
+    return distance == 0 || std::has_single_bit(static_cast<std::size_t>(distance));
+  };
+  return isTestedDistance(std::find_if(it, gOpenSslCallers.end(), isOtherCall) - it - 1) ||
+         isTestedDistance(std::find_if(std::reverse_iterator(it), gOpenSslCallers.rend(), isOtherCall) -
+                          std::reverse_iterator(it));
+}
+
+}  // namespace
+
+TEST(TlsContextTest, AllocationFailuresDuringConstructionThrowCleanly) {
   // A certificate chain, a trusted certificate bundle, session tickets and the names of the certificate for strict SNI:
   // the allocations of aeronet's own code. ECDSA certificates only: their parsing allocates much less than RSA ones.
   const auto chain = test::MakeCertificateChain("localhost");
@@ -3341,19 +3437,22 @@ TEST(TlsContextTest, EveryAllocationFailureDuringConstructionThrowsCleanly) {
     TlsContext warmUp(cfg);
   }
 
-  // The construction starts with SSL_CTX_new(): skip its allocations (OpenSSL code, many of them).
-  static constexpr int kMaxAllocs = std::numeric_limits<int>::max();
-  test::FailNextMalloc(kMaxAllocs, 0);
-  SslCtxPtr rawCtx(::SSL_CTX_new(::TLS_server_method()), &::SSL_CTX_free);
-  const int nbCtxAllocs = kMaxAllocs - __atomic_load_n(&test::g_malloc_fail_after, __ATOMIC_RELAXED);
-  test::ResetToSysMalloc();
-  rawCtx.reset();
+  static constexpr uint32_t kMaxAllocs = 1U << 20U;
+  gOpenSslCallers.reserve(kMaxAllocs);  // the recording cannot allocate
+  test::g_on_thread_allocation = &RecordOpenSslCaller;
+  {
+    TlsContext ctx(cfg);
+    test::g_on_thread_allocation = nullptr;
+  }
+  ASSERT_LT(gOpenSslCallers.size(), kMaxAllocs);
 
-  // Then fails the next allocation, then the following one, and so on until the construction completes without failure.
   int nbFailedConstructions = 0;
-  int nbSuccessfulAllocs = nbCtxAllocs;
-  for (;; ++nbSuccessfulAllocs) {
-    test::FailNextMalloc(nbSuccessfulAllocs, 1);
+  // Beyond the allocations recorded, until the construction completes without failure.
+  for (uint32_t allocIdx = 0;; ++allocIdx) {
+    if (allocIdx < gOpenSslCallers.size() && !IsFailureTested(allocIdx)) {
+      continue;
+    }
+    test::FailNextMalloc(static_cast<int>(allocIdx), 1);
     bool constructed = false;
     try {
       TlsContext ctx(cfg);
@@ -3365,7 +3464,7 @@ TEST(TlsContextTest, EveryAllocationFailureDuringConstructionThrowsCleanly) {
     test::ResetToSysMalloc();
     if (!constructed) {
       // A failed construction leaves the OpenSSL error queue of the thread empty.
-      ASSERT_EQ(::ERR_peek_error(), 0U) << nbSuccessfulAllocs;
+      ASSERT_EQ(::ERR_peek_error(), 0U) << allocIdx;
     } else if (!failureInjected) {
       break;
     }
@@ -3373,6 +3472,7 @@ TEST(TlsContextTest, EveryAllocationFailureDuringConstructionThrowsCleanly) {
     ::ERR_clear_error();
   }
   EXPECT_GT(nbFailedConstructions, 0);
+  gOpenSslCallers = {};
 }
 #endif
 

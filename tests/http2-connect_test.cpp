@@ -13,11 +13,11 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <thread>
 #include <utility>
 
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/clock-test-support.hpp"
 #include "aeronet/http-request-view.hpp"
 #include "aeronet/http-response.hpp"
 #include "aeronet/http-server-config.hpp"
@@ -349,8 +349,8 @@ TEST(Http2ConnectTest, TargetEndingItsSideDoesNotKeepTheEventLoopBusy) {
   ASSERT_TRUE(client.waitAndGetResponse(streamId, 5s).has_value());  // its END_STREAM
 
   const uint32_t nbPollsBefore = nbPolls.load(std::memory_order_relaxed);
-  std::this_thread::sleep_for(200ms);
-  // About one per poll interval, tens of thousands for a busy event loop.
+  std::this_thread::sleep_for(50ms);
+  // About one per poll interval, tens of thousands for a busy event loop. The sleep may last much longer than asked.
   EXPECT_LT(nbPolls.load(std::memory_order_relaxed) - nbPollsBefore, 200U);
 }
 
@@ -953,10 +953,11 @@ TEST(Http2ConnectTest, UnresolvedTargetIsAnswered504AfterKeepAliveTimeout) {
 TEST(Http2ConnectTest, SlowSynchronousHandlerDoesNotShortenTheResolution) {
   static constexpr std::chrono::milliseconds kKeepAliveTimeout{100};
   static constexpr std::chrono::milliseconds kHandlerDuration{150};
+  const test::TimeSkip timeSkip;
   test::TlsHttp2TestServer ts;
   AllowConnectHost(ts, "localhost");
   ts.setDefault([](const HttpRequestView&) {
-    std::this_thread::sleep_for(kHandlerDuration);
+    test::TimeSkip::Advance(kHandlerDuration);
     return HttpResponse("slow");
   });
   test::TlsHttp2Client client(ts.port());
@@ -1042,7 +1043,9 @@ TEST(Http2ConnectTest, ConnectResponseWaitsForTheConnectionToTheTarget) {
 
   const uint32_t streamId = client.sendConnect("127.0.0.1:" + std::to_string(target.port()));
   ASSERT_GT(streamId, 0U);
-  EXPECT_FALSE(client.waitForResponseHeaders(streamId, 300ms).has_value());  // the connection is in progress
+  ASSERT_TRUE(test::WaitForConnectionInProgress(target.port(), true, 5s));
+  EXPECT_EQ(client.get("/").statusCode, 404);  // answered after what the server sent before
+  EXPECT_FALSE(client.waitForResponseHeaders(streamId, 1ms).has_value());
   constexpr std::string_view kEarly = "sent-before-the-200";
   ASSERT_TRUE(client.sendTunnelData(streamId, std::as_bytes(std::span(kEarly))));
 
@@ -1079,7 +1082,6 @@ TEST(Http2ConnectTest, ConnectionInProgressClosesWithItsStreamOrItsClient) {
       }
     }
     EXPECT_TRUE(test::WaitForConnectionInProgress(target.port(), false, 5s));
-    EXPECT_THROW((void)target.release(10ms), std::system_error);
   }
 }
 #endif

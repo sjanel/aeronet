@@ -561,6 +561,21 @@ if(AeronetFetchContentPackagesToMakeAvailable)
     aeronet_add_options_to_dir_targets("${opentelemetry_cpp_SOURCE_DIR}" ${AERONET_TSAN_OPTIONS})
   endif()
 
+  # Optimized in Debug too, as lexbor is by its own build: at -O0, these C libraries take 70 to 95 % of the CPU time of
+  # the tests of aeronet_web and of the codecs. Their assertions stay enabled. Not with MSVC, whose /RTC1 of the Debug
+  # flags excludes /O2.
+  foreach(_c_dependency IN ITEMS brotli quickjs_ng zlib zlib-ng zstd)
+    # Not <name>_SOURCE_DIR: the project() of a dependency caches it, for the next configurations that do not use it too.
+    FetchContent_GetProperties(${_c_dependency} SOURCE_DIR _c_dependency_dir POPULATED _c_dependency_populated)
+    if(_c_dependency_populated)
+      if(_c_dependency STREQUAL "zstd")
+        string(APPEND _c_dependency_dir "/build/cmake")  # its SOURCE_SUBDIR
+      endif()
+      aeronet_add_options_to_dir_targets("${_c_dependency_dir}"
+        $<$<AND:$<CONFIG:Debug>,$<C_COMPILER_ID:GNU,Clang,AppleClang>>:-O2>)
+    endif()
+  endforeach()
+
   # aeronet_web runs remote scripts in the process: the ASAN legs also check the memory accesses of the engine.
   # Two adjustments make the sanitized engine usable:
   # - Optimized (-O1): QuickJS-ng recurses on the native stack for each call of a script, and at -O0 with ASAN and UBSAN

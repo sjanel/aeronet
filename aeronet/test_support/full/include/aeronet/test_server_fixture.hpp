@@ -90,7 +90,7 @@ class TestServer {
 class PollCountingServer {
  public:
   // Far above the polls of an idle event loop during countPolls() (one per poll interval of 20 ms), and far below the
-  // ones of a busy one (tens of thousands).
+  // ones of a busy one (tens of thousands). A loaded machine may sleep much longer than asked: up to 4 s here.
   static constexpr uint32_t kMaxIdlePolls = 200;
 
   explicit PollCountingServer(HttpServerConfig config = {});
@@ -99,7 +99,7 @@ class PollCountingServer {
 
   RouterUpdateProxy router() { return server.router(); }
 
-  // The number of polls of the event loop during 200 ms.
+  // The number of polls of the event loop during 50 ms.
   [[nodiscard]] uint32_t countPolls() const;
 
   SingleHttpServer server;

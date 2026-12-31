@@ -27,6 +27,7 @@
 #include "aeronet/base-fd.hpp"
 #include "aeronet/char-hexadecimal-converter.hpp"
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/clock-test-support.hpp"
 #include "aeronet/file.hpp"
 #include "aeronet/format-lite.hpp"
 #include "aeronet/http-constants.hpp"
@@ -1988,6 +1989,7 @@ TEST(ConnectionManagerErrors, SweepRetryAfterASlowHandlerKeepsTheConnection) {
   test::QueueResetGuard<decltype(test::g_writev_actions)> guardWritev(test::g_writev_actions);
 
   static constexpr auto kKeepAliveTimeout = 500ms;
+  const test::TimeSkip timeSkip;
   HttpServerConfig cfg;
   // Zerocopy sends are not driven by the injected writev actions.
   cfg.withPollInterval(5ms).withKeepAliveTimeout(kKeepAliveTimeout).withZerocopyMode(ZerocopyMode::Disabled);
@@ -1997,7 +1999,7 @@ TEST(ConnectionManagerErrors, SweepRetryAfterASlowHandlerKeepsTheConnection) {
   auto router = localTs.router();
   router.setPath(http::Method::GET, "/block", blocker.handler());
   router.setPath(http::Method::GET, "/slow", [body](const HttpRequestView&) {
-    std::this_thread::sleep_for(kKeepAliveTimeout + 100ms);
+    test::TimeSkip::Advance(kKeepAliveTimeout + 100ms);
     return HttpResponse(body);
   });
   router.setPath(http::Method::GET, "/fast", [](const HttpRequestView&) { return HttpResponse("fast"); });
