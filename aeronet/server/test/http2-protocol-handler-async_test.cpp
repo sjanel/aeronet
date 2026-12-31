@@ -587,6 +587,28 @@ TEST(Http2ProtocolHandler, SweepNoExpiryDoesNothing) {
 
 // ============== Work outliving its stream ==============
 
+TEST(Http2ProtocolHandler, FailureOfTheConnectionDropsTheResponsesOfTheRunningWork) {
+  // They would follow a frame possibly cut by the failure.
+  HoldWork();
+  Router router;
+  router.setPath(http::Method::GET, "/async-slow", AnswerHeldWork);
+  Http2ProtocolLoopback loop(router);
+  AsyncResumeRecorder resumes(loop);
+  loop.connect();
+  loop.request(1, MakeGetHeaders("/async-slow"));
+  EXPECT_TRUE(loop.handler.isAwaitingDeferredWork());
+
+  loop.handler.onInputProcessingException();
+  EXPECT_FALSE(loop.handler.isAwaitingDeferredWork());
+  EXPECT_TRUE(loop.handler.hasAsyncWorkInFlight());
+
+  ReleaseWork();
+  ASSERT_TRUE(resumes.waitForPosts(1));
+  EXPECT_FALSE(loop.handler.resumeAsyncTaskByHandle(resumes.handle()));
+  EXPECT_FALSE(loop.handler.hasAsyncWorkInFlight());
+  EXPECT_FALSE(loop.handler.hasPendingOutput());
+}
+
 TEST(Http2ProtocolHandler, OrphanedAsyncTasksCountAgainstMaxConcurrentStreams) {
   // The work of the handler runs until released: it outlives the resets of its streams.
   HoldWork();

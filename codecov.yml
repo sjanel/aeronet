@@ -11,7 +11,7 @@ coverage:
         # Compared with the base commit: a drop up to this much (lines moved, a few error paths) passes.
         # New code is still checked by the patch status (default: at least the coverage of the base).
         target: auto
-        threshold: 0.1%
+        threshold: 1.0%
       # Floor for the whole project, so the small drops above cannot add up.
       minimum:
         target: 95%

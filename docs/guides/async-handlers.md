@@ -132,7 +132,7 @@ Tests: `WorkOfResetStreamsCountsAgainstMaxConcurrentStreams`, `TimedOutHandlerIs
 | --- | --- | --- |
 | Dispatch | As soon as the head is parsed | Once the whole body is received |
 | Concurrency on one connection | One request at a time (pipelined requests are served in order) | One handler per stream, all in parallel |
-| Client disconnects while work runs | Noticed after the handler completes (or by the route timeout) | `RST_STREAM`: the stream is closed, the work completes in the background |
+| Client disconnects while work runs | Noticed after the handler completes (or by the route timeout) | `RST_STREAM`, or a reset connection: the stream is closed, the work completes in the background. A client only ending its side still gets its response |
 | Route timeout expires | `408 Request Timeout`, then the connection is closed | `408 Request Timeout`, which ends the stream |
 | Keep-alive idle timeout | Does not apply while the handler works (deferred work included), applies while it only waits for the rest of its body | Does not apply to a connection with active streams |
 

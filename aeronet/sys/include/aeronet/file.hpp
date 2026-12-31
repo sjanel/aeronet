@@ -31,7 +31,7 @@ class File {
   enum class LoadState : uint8_t {
     Loaded,
     NotLoaded,
-    Unknown,  // the file system cannot tell: overlayfs, some network ones
+    Unknown,  // the system cannot tell: overlayfs, some network file systems, and Windows
   };
 
   static constexpr std::size_t kError = std::numeric_limits<std::size_t>::max();
@@ -124,19 +124,20 @@ class File {
   [[nodiscard]] std::size_t readAt(std::span<std::byte> dst, std::size_t offset) const;
 
   // As readAt(), but never waits for the disk: returns kNotLoaded if the page cache does not hold the whole region
-  // (errno is then error::kWouldBlock), if the file system cannot tell (EOPNOTSUPP, see LoadState::Unknown), or if
-  // readAt() is to be called instead (another errno). dst is then unspecified.
+  // (errno is then error::kWouldBlock), if the system cannot tell (EOPNOTSUPP, see LoadState::Unknown), or if readAt()
+  // is to be called instead (another errno). dst is then unspecified.
   [[nodiscard]] std::size_t readLoadedAt(std::span<std::byte> dst, std::size_t offset) const noexcept;
 
   // Tell whether a region (not empty, within the file) most likely is in the page cache, from its first byte, and its
   // last one if it is large: the page cache reads and drops the pages of a file by groups. Loaded also for the files in
-  // memory (tmpfs), on error, that readAt() reports, and on the other systems than Linux, which cannot tell.
+  // memory (tmpfs), on error, that readAt() reports, and on macOS, where nothing is loaded in the background. Always
+  // Unknown on Windows.
   // A missing byte is read by the kernel meanwhile: once NotLoaded, only load() tells when the whole region is loaded.
   [[nodiscard]] LoadState loadState(std::size_t offset, std::size_t length) const noexcept;
 
-  // Load a region in the page cache, waiting for the disk, and start loading the next three ones, of the same length: a
-  // file loaded region by region is then read from the disk as fast as at once. Stops at the first error, that readAt()
-  // reports. Does nothing on Windows.
+  // Load a region in the page cache, waiting for the disk, and on Linux start loading the next three ones, of the same
+  // length: a file loaded region by region is then read from the disk as fast as at once. Stops at the first error,
+  // that readAt() reports.
   void load(std::size_t offset, std::size_t length) const noexcept;
 
   // Returns the probable content type based on the file extension.

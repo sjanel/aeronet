@@ -62,6 +62,7 @@
 #include "aeronet/single-http-server.hpp"
 #include "aeronet/socket-ops.hpp"
 #include "aeronet/stall-tolerant-test-helpers.hpp"
+#include "aeronet/static-file-handler.hpp"
 #include "aeronet/sv-buffer.hpp"
 #include "aeronet/sv-to-sv-map.hpp"
 #include "aeronet/temp-file.hpp"
@@ -1335,6 +1336,107 @@ TEST(Http2Core, HalfCloseBehindRequestsLeftAtTheOutputLimitStillGetsTheirRespons
   EXPECT_FALSE(client.goAwayReceived) << ErrorCodeName(client.goAwayErrorCode);
   EXPECT_TRUE(AllAnswered200(client, kNbRequests, kSmallResponseSize));
 }
+
+TEST(Http2Core, HalfCloseRightAfterTheRequestOfAStaticFileStillGetsIt) {
+  // On Windows, which cannot tell that the file is cached, it is first loaded in the background.
+  test::ScopedTempDir tmpDir;
+  const test::ScopedTempFile file(tmpDir, "content");
+  test::TestServer server(HttpServerConfig{}.withHttp2(Http2Config{}.withEnableH2c(true)));
+  server.router().setDefault(StaticFileHandler(tmpDir.dirPath()));
+
+  SlowDownload client(server.port());
+  client.h2.roundTrip();
+  client.h2.sendRequest(1, http::Method::GET, "/" + std::string(file.filename()), true);
+  ASSERT_TRUE(ShutdownWrite(client.h2.cnx.fd()));
+  while (client.h2.receiveAtMost(1024)) {
+  }
+  EXPECT_FALSE(client.goAwayReceived) << ErrorCodeName(client.goAwayErrorCode);
+  EXPECT_EQ(client.responses[1].status, "200");
+  EXPECT_TRUE(client.responses[1].ended);
+  EXPECT_EQ(client.responses[1].body, "content");
+}
+
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+TEST(Http2Core, HalfCloseWhileDeferredWorkRunsStillGetsTheResponses) {
+  // The connection closes once all of them are sent, and does not keep the event loop busy meanwhile.
+  std::atomic<int> nbStarted{0};
+  std::atomic<int> nbReleased{0};
+  const auto waitFor = [](const std::atomic<int>& counter, int value) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    while (counter.load(std::memory_order_acquire) < value && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    return counter.load(std::memory_order_acquire) >= value;
+  };
+  test::PollCountingServer server(HttpServerConfig{}.withHttp2(Http2Config{}.withEnableH2c(true)));
+  // Waits twice: for its release, then for the next one.
+  const auto addRoute = [&](std::string_view path, int release) {
+    server.router().setPath(http::Method::GET, path, [&, release](HttpRequestView& req) -> RequestTask<HttpResponse> {
+      const bool first = co_await req.deferWork([&, release] {
+        nbStarted.fetch_add(1, std::memory_order_release);
+        return waitFor(nbReleased, release);
+      });
+      const bool second = co_await req.deferWork([&, release] { return waitFor(nbReleased, release + 1); });
+      co_return HttpResponse(first && second ? "done" : "timeout");
+    });
+  };
+  addRoute("/first", 1);
+  addRoute("/second", 3);
+
+  SlowDownload client(server.port());
+  client.h2.roundTrip();
+  client.h2.sendRequest(1, http::Method::GET, "/first", true);
+  client.h2.sendRequest(3, http::Method::GET, "/second", true);
+  ASSERT_TRUE(waitFor(nbStarted, 2));
+  ASSERT_TRUE(ShutdownWrite(client.h2.cnx.fd()));
+  EXPECT_LT(server.countPolls(), test::PollCountingServer::kMaxIdlePolls);
+
+  nbReleased.store(2, std::memory_order_release);
+  while (!client.responses[1].ended && client.h2.receiveAtMost(1024)) {
+  }
+  EXPECT_EQ(client.responses[1].body, "done");
+  EXPECT_FALSE(client.responses[3].ended);
+  EXPECT_LT(server.countPolls(), test::PollCountingServer::kMaxIdlePolls);
+
+  nbReleased.store(4, std::memory_order_release);
+  while (client.h2.receiveAtMost(1024)) {
+  }
+  EXPECT_FALSE(client.goAwayReceived) << ErrorCodeName(client.goAwayErrorCode);
+  EXPECT_TRUE(client.responses[3].ended);
+  EXPECT_EQ(client.responses[3].body, "done");
+  EXPECT_TRUE(test::DrainEndsWithin(server.server, std::chrono::seconds{2}));
+}
+
+TEST(Http2Core, ResetAfterAHalfCloseWhileDeferredWorkRunsDoesNotKeepTheEventLoopBusy) {
+  std::atomic<bool> started{false};
+  std::atomic<bool> released{false};
+  test::PollCountingServer server(HttpServerConfig{}.withHttp2(Http2Config{}.withEnableH2c(true)));
+  server.router().setPath(http::Method::GET, "/", [&](HttpRequestView& req) -> RequestTask<HttpResponse> {
+    co_await req.deferWork([&] {
+      started.store(true, std::memory_order_release);
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+      while (!released.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+      }
+    });
+    co_return HttpResponse("late");
+  });
+  {
+    ManualH2cClient client(server.port());
+    client.roundTrip();
+    client.sendRequest(1, http::Method::GET, "/", true);
+    while (!started.load(std::memory_order_acquire)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    ASSERT_TRUE(ShutdownWrite(client.cnx.fd()));
+    EXPECT_LT(server.countPolls(), test::PollCountingServer::kMaxIdlePolls);
+    ASSERT_TRUE(SetAbortiveClose(client.cnx.fd()));
+  }
+  EXPECT_LT(server.countPolls(), test::PollCountingServer::kMaxIdlePolls);
+  released.store(true, std::memory_order_release);
+  EXPECT_TRUE(test::DrainEndsWithin(server.server, std::chrono::seconds{2}));
+}
+#endif
 
 #ifdef AERONET_LINUX
 

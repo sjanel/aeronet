@@ -95,7 +95,23 @@ AeronetAddUnitTest(
     aeronet_basic_test_support
 )
 
+# The regions of files loaded recently (allocation failures emulated on Linux)
+AeronetAddUnitTest(
+    recent-file-loads_test
+    test/recent-file-loads_test.cpp
+    LIBRARIES
+    aeronet_basic_test_support
+)
+
 if(WIN32)
+    # File::load() and FileLoader where the system cannot tell what the page cache holds
+    AeronetAddUnitTest(
+        file-load_test
+        test/file-load_test.cpp
+        LIBRARIES
+        aeronet_basic_test_support
+    )
+
     # The loopback TCP socket pair standing for eventfd / pipes on Windows
     AeronetAddUnitTest(
         local-socket-pair_test
@@ -148,13 +164,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     AeronetAddUnitTest(
         file-loader_test
         test/file-loader_test.cpp
-        LIBRARIES
-        aeronet_basic_test_support
-    )
-
-    AeronetAddUnitTest(
-        recent-file-loads_test
-        test/recent-file-loads_test.cpp
         LIBRARIES
         aeronet_basic_test_support
     )

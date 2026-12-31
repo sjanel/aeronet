@@ -85,6 +85,30 @@ class TestServer {
   SingleHttpServer server;
 };
 
+// A running server whose polls are counted: an event loop kept busy by an event that nothing consumes does not wait at
+// its polls.
+class PollCountingServer {
+ public:
+  // Far above the polls of an idle event loop during countPolls() (one per poll interval of 20 ms), and far below the
+  // ones of a busy one (tens of thousands).
+  static constexpr uint32_t kMaxIdlePolls = 200;
+
+  explicit PollCountingServer(HttpServerConfig config = {});
+
+  [[nodiscard]] uint16_t port() const noexcept { return server.port(); }
+
+  RouterUpdateProxy router() { return server.router(); }
+
+  // The number of polls of the event loop during 200 ms.
+  [[nodiscard]] uint32_t countPolls() const;
+
+  SingleHttpServer server;
+
+ private:
+  std::atomic<uint32_t> _nbPolls{0};
+  std::jthread _loop;
+};
+
 void LogScopedConfigUpdateDestructorError();
 
 // Blocks the event loop of a server in the handler of a route while a client sends, so that its next poll reports all

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 
 #include "aeronet/chrono-lite.hpp"
 
@@ -12,7 +13,7 @@ class File;
 
 namespace internal {
 
-// Remembers for a while the regions of files loaded in the page cache, where the file system cannot tell that they are
+// Remembers for a while the regions of files loaded in the page cache, where the system cannot tell that they are
 // (see File::LoadState::Unknown): they are then read without being loaded each time. Used by a single event loop.
 class RecentFileLoads {
  public:
@@ -35,7 +36,15 @@ class RecentFileLoads {
 
   static constexpr std::size_t kNbEntries = 8192;
 
-  // Indexed by the hash of the region, allocated by the first one.
+  // The entries that a region may take: with a single one, a quarter of 5000 regions would replace others.
+  static constexpr std::size_t kNbCandidates = 4;
+
+  // Those of a region follow each other, from a position given by its hash. Allocated by the first one.
+  [[nodiscard]] std::span<Entry, kNbCandidates> candidates(uint64_t hash) const noexcept {
+    return std::span<Entry, kNbCandidates>{_entries.get() + (hash % kNbEntries / kNbCandidates * kNbCandidates),
+                                           kNbCandidates};
+  }
+
   std::unique_ptr<Entry[]> _entries;
 };
 

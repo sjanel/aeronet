@@ -128,7 +128,7 @@ struct ServerContext {
   // send now. 0 if they are not in the page cache: they are loaded in the background, the send of the HTTP/1 connection
   // 'connectionFd' (or of its HTTP/2 stream 'streamId') being then resumed by the event loop
   // (FileLoader::resumeLoaded()). 'wereLoaded' tells that they were in the page cache shortly before: enough where the
-  // file system cannot tell.
+  // system cannot tell.
   [[nodiscard]] std::size_t loadedFileBytes(const FilePayload& filePayload, FileLoadProgress& progress,
                                             std::size_t maxBytes, NativeHandle connectionFd, uint32_t streamId,
                                             bool wereLoaded = false);

@@ -1,11 +1,13 @@
 #include "aeronet/test_server_fixture.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <exception>
 #include <functional>
 #include <future>
 #include <memory>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -226,6 +228,20 @@ void TestServer::restore(const Snapshot& state) {
     server.setMiddlewareMetricsCallback({});
   });
   postRouterUpdate([saved = state.router](Router& router) { router = saved; });
+}
+
+PollCountingServer::PollCountingServer(HttpServerConfig config)
+    : server(std::move(config.withPollInterval(std::chrono::milliseconds{20}))), _loop([this](std::stop_token token) {
+        server.runUntil([this, &token] {
+          _nbPolls.fetch_add(1, std::memory_order_relaxed);
+          return token.stop_requested();
+        });
+      }) {}
+
+uint32_t PollCountingServer::countPolls() const {
+  const uint32_t nbPollsBefore = _nbPolls.load(std::memory_order_relaxed);
+  std::this_thread::sleep_for(std::chrono::milliseconds{200});
+  return _nbPolls.load(std::memory_order_relaxed) - nbPollsBefore;
 }
 
 void LogScopedConfigUpdateDestructorError() {

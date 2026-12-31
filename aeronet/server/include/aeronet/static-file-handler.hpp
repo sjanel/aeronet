@@ -40,7 +40,7 @@ class StaticFileHandler {
 
   /// Build a response for the given request. Only GET and HEAD are served.
   /// Registered as such in the router, this handler does not wait for the disk: the server lists the directories, and
-  /// loads the files that may not be in the page cache (Linux), in the background first (see
+  /// loads the files that may not be in the page cache (Linux and Windows), in the background first (see
   /// HttpServerConfig::maxFileLoadThreads). Called by another handler, it waits.
   [[nodiscard]] HttpResponse operator()(const HttpRequestView& request) const;
 
@@ -95,7 +95,7 @@ class StaticFileHandler {
   // Read what the response to 'request' needs from the disk. Called by a background thread.
   void load(const HttpRequestView& request, Loaded& loaded) const;
 
-  // Tell whether this very region of 'file' was loaded recently, for a file system that cannot tell.
+  // Tell whether this very region of 'file' was loaded recently, for a system that cannot tell.
   [[nodiscard]] bool wasLoaded(const HttpRequestView& request, const File& file, std::size_t offset,
                                std::size_t length) const noexcept;
 

@@ -325,6 +325,8 @@ void ConnectionState::reset() {
 #ifdef AERONET_LINUX
   zerocopyEnabled = false;
   zerocopyStopOnCopy = false;
+#elifdef AERONET_WINDOWS
+  inputUnwatched = false;
 #endif
   outQueueFrontZerocopySent = false;
 #ifdef AERONET_ENABLE_OPENSSL

@@ -214,7 +214,7 @@ struct HttpServerConfig {
   // Most background threads of each event loop loading in the page cache the files to send that it may not hold, and
   // listing the directories of the static file handler: the event loop then serves its other connections instead of
   // waiting for the disk. They start on demand, and stop once idle for 10 s. 0 reads everything on the event loop. The
-  // files are always read by the event loop on macOS and Windows. Default: 4.
+  // files are always read by the event loop on macOS. Default: 4.
   std::uint16_t maxFileLoadThreads{4};
 
   // =============================================
