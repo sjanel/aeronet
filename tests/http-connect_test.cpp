@@ -24,6 +24,7 @@
 #define AERONET_WANT_READ_WRITE_OVERRIDES
 
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/clock-test-support.hpp"
 #include "aeronet/event.hpp"
 #include "aeronet/format-lite.hpp"
 #include "aeronet/http-constants.hpp"
@@ -639,10 +640,11 @@ TEST_F(HttpConnectDefaultConfig, UnresolvedTargetIsAnswered504AfterKeepAliveTime
 TEST_F(HttpConnectDefaultConfig, SlowSynchronousHandlerDoesNotShortenTheResolution) {
   static constexpr std::chrono::milliseconds kKeepAliveTimeout{200};
   static constexpr std::chrono::milliseconds kHandlerDuration{250};
+  const test::TimeSkip timeSkip;
   AllowConnectHost(ts, "localhost");
   ts.postConfigUpdate([](HttpServerConfig& cfg) { cfg.withKeepAliveTimeout(kKeepAliveTimeout); });
   ts.router().setDefault([](const HttpRequestView&) {
-    std::this_thread::sleep_for(kHandlerDuration);
+    test::TimeSkip::Advance(kHandlerDuration);
     return HttpResponse(http::StatusCodeNoContent);
   });
 
@@ -807,7 +809,9 @@ TEST_F(HttpConnectDefaultConfig, ConnectResponseWaitsForTheConnectionToTheTarget
   constexpr std::string_view payload = "sent-with-the-connect-head";
   test::sendAll(fd, "CONNECT 127.0.0.1:" + std::to_string(target.port()) + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n" +
                         std::string(payload));
-  EXPECT_EQ(test::recvWithTimeout(fd, 300ms), "");  // the connection to the target is in progress
+  ASSERT_TRUE(test::WaitForConnectionInProgress(target.port(), true, 5s));
+  ts.waitForReceivedInput();
+  EXPECT_EQ(test::recvWithTimeout(fd, 1ms), "");
   const NativeHandle upstream = target.release(5s);
   const std::string head = RecvConnectResponseHead(fd, 5000ms);
   ASSERT_TRUE(head.starts_with("HTTP/1.1 200")) << head;
@@ -865,9 +869,9 @@ TEST_F(HttpConnectDefaultConfig, ClientClosingWithItsRequestToAConnectingTargetI
 
 namespace {
 
-// Sends the CONNECT request of 'fd' to 'target', and returns the socket of the connection of the server to it (in
+// Sends the CONNECT request of 'fd' to 'target', and returns the socket of the connection of 'server' to it (in
 // progress), once registered by the server.
-int SendConnectToStalledTarget(NativeHandle fd, const test::StalledListener& target) {
+int SendConnectToStalledTarget(test::TestServer& server, NativeHandle fd, const test::StalledListener& target) {
   test::g_last_connect_fd.store(-1, std::memory_order_release);
   test::sendAll(fd, "CONNECT 127.0.0.1:" + std::to_string(target.port()) + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
   int upstreamFd = -1;
@@ -875,7 +879,7 @@ int SendConnectToStalledTarget(NativeHandle fd, const test::StalledListener& tar
        upstreamFd == -1 && std::chrono::steady_clock::now() < deadline; std::this_thread::sleep_for(1ms)) {
     upstreamFd = test::g_last_connect_fd.load(std::memory_order_acquire);
   }
-  std::this_thread::sleep_for(50ms);  // registered by the server, the request waiting for it
+  server.waitForReceivedInput();  // the request, processed, waits for the connection
   return upstreamFd;
 }
 
@@ -891,12 +895,13 @@ TEST_F(HttpConnectDefaultConfig, TargetReadableBeforeItsConnectionCompletesIsNot
   test::QueueResetGuard readActionsGuard(test::g_read_actions);
   test::StalledListener target;
   AllowConnectHost(ts, "127.0.0.1");
-  const int upstreamFd = SendConnectToStalledTarget(fd, target);
+  const int upstreamFd = SendConnectToStalledTarget(ts, fd, target);
   ASSERT_NE(upstreamFd, -1);
 
   test::SetReadActions(upstreamFd, {{0, 0}});  // the end of its input, if read
   test::PushEpollWaitAction(test::WaitReturn(1, {test::MakeEvent(upstreamFd, EPOLLIN | EPOLLRDHUP)}));
-  EXPECT_FALSE(test::WaitForPeerClose(fd, 300ms));
+  ts.waitForReceivedInput();  // the event injected is processed
+  EXPECT_FALSE(test::WaitForPeerClose(fd, 1ms));
 
   test::g_read_actions.reset();
   const NativeHandle upstream = target.release(5s);
@@ -913,11 +918,12 @@ TEST_F(HttpConnectDefaultConfig, WritableEventOfAClosedSocketDoesNotCompleteTheC
   test::EventLoopHookGuard hookGuard;
   test::StalledListener target;
   AllowConnectHost(ts, "127.0.0.1");
-  const int upstreamFd = SendConnectToStalledTarget(fd, target);
+  const int upstreamFd = SendConnectToStalledTarget(ts, fd, target);
   ASSERT_NE(upstreamFd, -1);
 
   test::PushEpollWaitAction(test::WaitReturn(1, {test::MakeEvent(upstreamFd, EPOLLOUT)}));
-  EXPECT_EQ(test::recvWithTimeout(fd, 300ms), "");
+  ts.waitForReceivedInput();  // the event injected is processed
+  EXPECT_EQ(test::recvWithTimeout(fd, 1ms), "");
 
   const NativeHandle upstream = target.release(5s);
   const std::string head = RecvConnectResponseHead(fd, 5000ms);
@@ -950,7 +956,7 @@ TEST_F(HttpConnectDefaultConfig, FailureToStopWatchingThePendingClientClosesIt) 
   AllowConnectHost(ts, "127.0.0.1");
   ts.waitForReceivedInput();  // the client is registered: its interests are changed by epoll_ctl(MOD)
   test::g_epoll_ctl_actions.push({-1, ENOMEM});
-  ASSERT_NE(SendConnectToStalledTarget(fd, target), -1);
+  ASSERT_NE(SendConnectToStalledTarget(ts, fd, target), -1);
   EXPECT_EQ(test::recvUntilClosed(fd, 2s), "");
   EXPECT_TRUE(test::WaitForConnectionInProgress(target.port(), false, 2s));
 }
@@ -963,7 +969,7 @@ TEST_F(HttpConnectDefaultConfig, FailureToWatchTheTargetReturns502) {
   AllowConnectHost(ts, "127.0.0.1");
   ts.waitForReceivedInput();  // the client is accepted
   test::PushEpollCtlAddAction({-1, ENOMEM});
-  ASSERT_NE(SendConnectToStalledTarget(fd, target), -1);
+  ASSERT_NE(SendConnectToStalledTarget(ts, fd, target), -1);
   EXPECT_TRUE(test::recvUntilClosed(fd, 2s).starts_with("HTTP/1.1 502"));
   EXPECT_TRUE(test::WaitForConnectionInProgress(target.port(), false, 2s));
 }
@@ -975,7 +981,7 @@ TEST_F(HttpConnectDefaultConfig, FailureToStopWatchingTheConnectedTargetClosesTh
   test::QueueResetGuard epollCtlGuard(test::g_epoll_ctl_actions);
   test::StalledListener target;
   AllowConnectHost(ts, "127.0.0.1");
-  ASSERT_NE(SendConnectToStalledTarget(fd, target), -1);
+  ASSERT_NE(SendConnectToStalledTarget(ts, fd, target), -1);
   // The client watched for its input again, then the target.
   test::g_epoll_ctl_actions.push({0, 0});
   test::g_epoll_ctl_actions.push({-1, ENOMEM});

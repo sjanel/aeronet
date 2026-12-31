@@ -122,23 +122,26 @@ bool ReferenceIsValidUtf8(std::string_view data) {
 // variants get the data masked, and must also leave it entirely unmasked, whatever their verdict.
 // The data is copied to allocations of its exact size, for ASAN to report any access past their end.
 std::string FirstMismatch(std::string_view data, bool expected) {
-  const auto copy = std::make_unique_for_overwrite<char[]>(data.size());
-  std::ranges::copy(data, copy.get());
-  const auto bytes = std::as_bytes(std::span<const char>(copy.get(), data.size()));
+  const auto copy = std::make_unique_for_overwrite<std::byte[]>(data.size());
+  const std::byte* pBytes = copy.get();
+  std::ranges::copy(std::as_bytes(std::span(data)), copy.get());
+  const std::span<const std::byte> bytes(pBytes, data.size());
   const auto maskedCopy = std::make_unique_for_overwrite<std::byte[]>(data.size());
-  const std::span<std::byte> masked(maskedCopy.get(), data.size());
+  std::byte* pMasked = maskedCopy.get();
+  const std::span<std::byte> masked(pMasked, data.size());
   for (const Kernel& kernel : Kernels()) {
     if (kernel.isValid(bytes) != expected) {
       return std::string(kernel.name);
     }
     if (kernel.unmaskAndValidate != nullptr) {
-      for (std::size_t idx = 0; idx < data.size(); ++idx) {
-        masked[idx] = bytes[idx] ^ kKeyBytes[idx % kMaskingKeySize];
+      // Raw pointers and memcmp(): most of the time of these tests in Debug otherwise.
+      for (std::size_t idx = 0, size = data.size(); idx < size; ++idx) {
+        pMasked[idx] = pBytes[idx] ^ kKeyBytes[idx % kMaskingKeySize];
       }
       if (kernel.unmaskAndValidate(masked, TestMaskingKey()) != expected) {
         return std::string(kernel.name) + " (unmask)";
       }
-      if (!std::ranges::equal(masked, bytes)) {
+      if (std::memcmp(pMasked, pBytes, data.size()) != 0) {
         return std::string(kernel.name) + " (unmasked data)";
       }
     }

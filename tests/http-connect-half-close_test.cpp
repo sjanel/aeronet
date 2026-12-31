@@ -178,8 +178,8 @@ test::ReceivedUntilEnd ReceiveUntilEnd(NativeHandle fd) {
   }
 }
 
-// Far above the polls of an idle event loop during a few tenths of a second (one per poll interval of 20 ms), and far
-// below the ones of a busy one (tens of thousands).
+// Far above the polls of an idle event loop during 50 ms (one per poll interval of 20 ms), and far below the ones of a
+// busy one (tens of thousands). A loaded machine may sleep much longer than asked: up to 4 s here.
 constexpr uint32_t kMaxIdlePolls = 200;
 
 }  // namespace
@@ -195,13 +195,13 @@ TEST(HttpConnectHalfClosedTunnel, DoesNotKeepTheEventLoopBusy) {
     const NativeHandle otherFd = clientEndsFirst ? tunnel.targetFd() : tunnel.clientFd();
     ASSERT_TRUE(ShutdownWrite(endedFd));
     EXPECT_TRUE(WaitForEnd(otherFd, 2s));
-    EXPECT_LT(tunnel.countPolls(200ms), kMaxIdlePolls);
+    EXPECT_LT(tunnel.countPolls(50ms), kMaxIdlePolls);
 
     // The other side still sends.
     constexpr std::string_view kLate = "sent-after-the-end-of-the-other-side";
     test::sendAll(otherFd, kLate);
     EXPECT_EQ(test::recvWithTimeout(endedFd, 2000ms, kLate.size()), kLate);
-    EXPECT_LT(tunnel.countPolls(200ms), kMaxIdlePolls);
+    EXPECT_LT(tunnel.countPolls(50ms), kMaxIdlePolls);
 
     // Both sides ended: the tunnel closes, without waiting for them to close their connections.
     ASSERT_TRUE(ShutdownWrite(otherFd));
@@ -221,7 +221,7 @@ TEST(HttpConnectHalfClosedTunnel, EndingOnBothSidesWritesTheLastBytesOfTheTarget
   test::sendAll(tunnel.targetFd(), reply, 5s);
   ASSERT_TRUE(ShutdownWrite(tunnel.targetFd()));
   std::this_thread::sleep_for(50ms);
-  EXPECT_LT(tunnel.countPolls(200ms), kMaxIdlePolls);
+  EXPECT_LT(tunnel.countPolls(50ms), kMaxIdlePolls);
 
   const test::ReceivedUntilEnd received = test::RecvUntilEnd(tunnel.clientFd(), 10s);
   EXPECT_EQ(received.end, test::ReceivedUntilEnd::End::Closed);
@@ -236,7 +236,7 @@ TEST(HttpConnectHalfClosedTunnel, FailureOfTheEndedSideClosesTheTunnel) {
   ASSERT_NO_FATAL_FAILURE(tunnel.open());
   tunnel.closeClient();
   EXPECT_TRUE(WaitForEnd(tunnel.targetFd(), 2s));
-  EXPECT_LT(tunnel.countPolls(200ms), kMaxIdlePolls);
+  EXPECT_LT(tunnel.countPolls(50ms), kMaxIdlePolls);
   test::sendAll(tunnel.targetFd(), "for-a-client-that-left");
   EXPECT_TRUE(tunnel.waitUntilClosed(2s));
 }
@@ -269,7 +269,7 @@ TEST(HttpConnectHalfClosedTunnel, FailureOfTheEndedSideWritesItsLastBytes) {
       if (test::PollSocket(otherFd, EventOut, 0ms) != 0) {
         test::sendAll(otherFd, "y");
       }
-      EXPECT_LT(tunnel.countPolls(200ms), kMaxIdlePolls);
+      EXPECT_LT(tunnel.countPolls(50ms), kMaxIdlePolls);
 
       const test::ReceivedUntilEnd received = ReceiveUntilEnd(otherFd);
       EXPECT_EQ(received.end, test::ReceivedUntilEnd::End::Closed);

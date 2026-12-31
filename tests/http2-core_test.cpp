@@ -29,6 +29,7 @@
 #endif
 
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/clock-test-support.hpp"
 #include "aeronet/compression-config.hpp"
 #include "aeronet/cors-policy.hpp"
 #include "aeronet/encoding.hpp"
@@ -556,12 +557,13 @@ TEST(Http2Core, SlowHandlerDoesNotGetItsOwnResponseSweptAsIdle) {
   static constexpr auto kHandlerDelay = kKeepAlive * 3 / 2;  // outlives the idle window
   static constexpr std::size_t kBodySize = 400000;           // several initial flow-control windows
 
+  const test::TimeSkip timeSkip;
   test::TestServer slowServer(HttpServerConfig{}
                                   .withHttp2(Http2Config{}.withEnableH2c(true))
                                   .withKeepAliveTimeout(kKeepAlive)
                                   .withPollInterval(std::chrono::milliseconds{5}));
   slowServer.router().setPath(http::Method::GET, "/slow-big", [](const HttpRequestView& req) {
-    std::this_thread::sleep_for(kHandlerDelay);
+    test::TimeSkip::Advance(kHandlerDelay);
     return req.makeResponse(http::StatusCodeOK, std::string(kBodySize, 'q'), "application/octet-stream");
   });
 
@@ -964,11 +966,12 @@ TEST(Http2Core, SlowHandlerDoesNotShortenTheIdleTimeOfItsStream) {
   // The rest of the response waits for credit from the end of the handler, not from the reception of its request.
   static constexpr std::chrono::milliseconds kStreamIdleTimeout{100};
   static constexpr std::chrono::milliseconds kHandlerDuration{150};
+  const test::TimeSkip timeSkip;
   test::TestServer server(HttpServerConfig{}
                               .withHttp2(Http2Config{}.withEnableH2c(true).withStreamIdleTimeout(kStreamIdleTimeout))
                               .withKeepAliveTimeout(std::chrono::hours{1}));
   server.router().setPath(http::Method::GET, "/slow-big", [](const HttpRequestView& req) {
-    std::this_thread::sleep_for(kHandlerDuration);
+    test::TimeSkip::Advance(kHandlerDuration);
     return req.makeResponse(std::string(2UL * kDefaultInitialWindowSize, 'q'));
   });
 

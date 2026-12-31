@@ -240,7 +240,7 @@ PollCountingServer::PollCountingServer(HttpServerConfig config)
 
 uint32_t PollCountingServer::countPolls() const {
   const uint32_t nbPollsBefore = _nbPolls.load(std::memory_order_relaxed);
-  std::this_thread::sleep_for(std::chrono::milliseconds{200});
+  std::this_thread::sleep_for(std::chrono::milliseconds{50});
   return _nbPolls.load(std::memory_order_relaxed) - nbPollsBefore;
 }
 

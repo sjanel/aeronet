@@ -40,6 +40,7 @@
 #include "aeronet/chrono-lite.hpp"
 #include "aeronet/client-connection.hpp"
 #include "aeronet/client-protocol.hpp"
+#include "aeronet/clock-test-support.hpp"
 #include "aeronet/close-native-handle.hpp"
 #include "aeronet/compression-test-helpers.hpp"
 #include "aeronet/cookie-jar.hpp"
@@ -2344,9 +2345,10 @@ TEST_F(HttpClientCacheE2ETest, ClearResponseCacheForcesRefetch) {
 }
 
 TEST_F(HttpClientCacheE2ETest, ReleaseUnusedMemoryPrunesOnlyExpiredEntries) {
+  const test::TimeSkip timeSkip;
   HttpClient client(HttpClientConfig{}.withCache(std::chrono::milliseconds{500}));
   EXPECT_EQ(client.get(Url("/a")).value().bodyInMemory(), "a");
-  std::this_thread::sleep_for(std::chrono::milliseconds{600});   // /a expires
+  test::TimeSkip::Advance(std::chrono::milliseconds{600});       // /a expires
   EXPECT_EQ(client.get(Url("/b")).value().bodyInMemory(), "b");  // fresh
   EXPECT_EQ(HttpClientTest::CacheEntries(client), 2U);
   client.releaseUnusedMemory();
@@ -2367,11 +2369,12 @@ TEST_F(HttpClientCacheE2ETest, MaxEntriesEvictsLeastRecentlyRefreshed) {
 }
 
 TEST_F(HttpClientCacheE2ETest, ExpiredEntriesPrunedWhenFull) {
+  const test::TimeSkip timeSkip;
   HttpClient client(HttpClientConfig{}.withCache(std::chrono::milliseconds{150}).withCacheMaxEntries(2));
   (void)client.get(Url("/a")).value();
-  (void)client.get(Url("/b")).value();                          // cache now full (2 entries)
-  std::this_thread::sleep_for(std::chrono::milliseconds{200});  // both entries expire
-  (void)client.get(Url("/counter")).value();  // full -> prune drops both expired, then inserts /counter
+  (void)client.get(Url("/b")).value();                      // cache now full (2 entries)
+  test::TimeSkip::Advance(std::chrono::milliseconds{200});  // both entries expire
+  (void)client.get(Url("/counter")).value();                // full -> prune drops both expired, then inserts /counter
   // /a and /b were pruned, so re-requesting /a hits the server again.
   (void)client.get(Url("/a")).value();
   EXPECT_EQ(_aHits.load(), 2);
