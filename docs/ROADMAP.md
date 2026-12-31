@@ -118,6 +118,7 @@ None of these gains is proven: measure before changing code. An optimization mus
 
 ### Medium priority
 
+- **On Windows, a `CONNECT` tunnel keeps its event loop busy while one side sends and the other does not read**: 56,000 polls in 400 ms over HTTP/1.1, instead of about 15. `TunnelManager` stops reading the sender (`relayPausedByBacklog`), but the poller, level-triggered, reports its input at each poll. `ConnectionIo::unwatchInput()`, already used for the other connections that are not read, should be enough. The tunnels over HTTP/2 stop reading their target the same way, also without flow-control credit: measure them too.
 - **OSS-Fuzz**: fuzz continuously on the infrastructure of Google, once the project meets its [acceptance criteria](https://google.github.io/oss-fuzz/getting-started/accepting-new-projects/). The [fuzz tests](development/testing.md#fuzzing) build as libFuzzer targets (`FUZZTEST_COMPATIBILITY_MODE=libfuzzer`).
 - **Proxy-based fault injection** (Toxiproxy or a small harness): latency, connection cuts, truncation and partial writes on full binaries, without privileges. Nightly, non-blocking for PRs.
 - **Web pages**: a list of allowed origins, fuzzing of the bindings, an out-of-process sandbox (seccomp, landlock).

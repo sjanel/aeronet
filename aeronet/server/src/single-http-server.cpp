@@ -218,10 +218,14 @@ AERONET_ALWAYS_INLINE void SingleHttpServer::handleConnectionEvent(EventLoop::Ev
   }
 #endif
   bool readTrigger = readEvents != 0;
-  // No read tells that the connection of a tunnel endpoint failed after the end of its input: a level-triggered poller
-  // (Windows) would report it at each poll.
-  if (readTrigger && eventState.eofReceived && eventState.isTunneling() && IsConnectionFailed(fd, readEvents)) {
-    if (_ctx.tunnels->handleFailure(cnxIt) == CloseStatus::Close) {
+  // No read tells that the connection failed when its input is not read, or not anymore after its end (a tunnel
+  // endpoint): a level-triggered poller (Windows) would report it at each poll.
+  if (readTrigger && (eventState.isInputUnwatched() || (eventState.eofReceived && eventState.isTunneling())) &&
+      IsConnectionFailed(fd, readEvents)) {
+    if (!eventState.isTunneling()) {
+      eventState.eofReceived = true;  // no input to wait for in a lingering close
+      _ctx.io.closeConnection(cnxIt);
+    } else if (_ctx.tunnels->handleFailure(cnxIt) == CloseStatus::Close) {
       _ctx.io.closeConnection(cnxIt);
     }
     return;
@@ -655,9 +659,11 @@ SingleHttpServer::CloseStatus SingleHttpServer::handleReadableClient(ConnectionI
       // iteration once it used its budget up, or for its file to be loaded.
       assert(pCnx->waitingWritable || pCnx->outputDeferred || pCnx->fileSend.loadProgress.loading != 0);
       pCnx->inputBlockedByOutput = true;
+      _ctx.io.unwatchInput(cnxIt);
       return CloseStatus::Keep;
     }
   }
+  _ctx.io.watchInput(cnxIt);
 
   // A tunnel endpoint relays raw bytes to its peer.
   if (pCnx->isTunneling() || pCnx->tunnelPending) {
@@ -673,6 +679,7 @@ SingleHttpServer::CloseStatus SingleHttpServer::handleReadableClient(ConnectionI
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   if (pCnx->protocolHandler == nullptr && internal::Http1Pipeline::PauseReadingDuringAsyncHandler(*pCnx)) {
+    _ctx.io.unwatchInput(cnxIt);
     return pCnx->canCloseConnectionForDrain() ? CloseStatus::Close : CloseStatus::Keep;
   }
 #endif
@@ -730,11 +737,12 @@ SingleHttpServer::CloseStatus SingleHttpServer::handleReadableClient(ConnectionI
       // its connection right after its requests is only read once their responses are written.
       assert(pCnx->outQueue.empty() && !pCnx->isSendingFile());
       pCnx->eofReceived = true;
-      if (pCnx->hasPendingOutput() || pCnx->isLoadingProtocolFile()) {
-        // HTTP/2 reads on while its output waits for the socket (see ConnectionState::outputBlocksInput()), or for the
-        // disk: its responses are written (flushed below), then it closes. (So is the server preface queued by the TLS
-        // handshake that this read completed.)
+      if (pCnx->hasPendingOutput() || pCnx->isLoadingProtocolFile() || pCnx->isProtocolAwaitingDeferredWork()) {
+        // HTTP/2 reads on while its output waits for the socket (see ConnectionState::outputBlocksInput()), for the
+        // disk or for deferred work: its responses are written (flushed below), then it closes. (So is the server
+        // preface queued by the TLS handshake that this read completed.)
         pCnx->requestDrainAndClose();
+        _ctx.io.unwatchInput(cnxIt);
         break;
       }
       // An orderly EOF only tells that the peer stopped sending: while the kernel still sends with zerocopy, close once

@@ -108,16 +108,37 @@ struct ConnectionState : public ConnectionInfo {
 
   // Tells whether a requested drain close can proceed. Besides buffered output, it waits for the files being loaded,
   // and for the completion of the zerocopy sends: after close, the kernel would still send from their buffers, released
-  // with the connection.
+  // with the connection. After the end of the input, also for the responses that deferred work still prepares.
   [[nodiscard]] bool canCloseConnectionForDrain() const noexcept {
     return isDrainCloseRequested() && !hasPendingOutput() && tunnelOrFileBuffer.empty() && !isSendingFile() &&
-           !hasZerocopySendsInFlight() && !isLoadingProtocolFile();
+           !hasZerocopySendsInFlight() && !isLoadingProtocolFile() &&
+           !(eofReceived && isProtocolAwaitingDeferredWork());
   }
 
   // Tells whether the protocol handler waits for a file to be loaded from the disk: its output then goes on, without
   // any event of the connection.
   [[nodiscard]] bool isLoadingProtocolFile() const noexcept {
     return protocolHandler != nullptr && protocolHandler->isLoadingFile();
+  }
+
+  // Same for the deferred work of its requests in progress, whose responses follow.
+  // NOLINTNEXTLINE(readability-convert-member-functions-to-static) -- non-static to match the build with async handlers
+  [[nodiscard]] bool isProtocolAwaitingDeferredWork() const noexcept {
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+    return protocolHandler != nullptr && protocolHandler->isAwaitingDeferredWork();
+#else
+    return false;
+#endif
+  }
+
+  // Tells whether the input is not watched, being not read for now (see internal::ConnectionIo::unwatchInput()).
+  // NOLINTNEXTLINE(readability-convert-member-functions-to-static) -- non-static to match the Windows build
+  [[nodiscard]] bool isInputUnwatched() const noexcept {
+#ifdef AERONET_WINDOWS
+    return inputUnwatched;
+#else
+    return false;
+#endif
   }
 
   // Tells whether the file being sent waits for the disk, not for the client.
@@ -387,6 +408,9 @@ struct ConnectionState : public ConnectionInfo {
   // Whether zerocopyEnabled is cleared once the kernel reports that it copied the data of a zerocopy send anyway
   // (local peer, device without scatter-gather): ZerocopyMode::Opportunistic.
   bool zerocopyStopOnCopy : 1 {false};
+#elifdef AERONET_WINDOWS
+  // See isInputUnwatched().
+  bool inputUnwatched : 1 {false};
 #endif
 
   // Whether some bytes of the first entry of outQueue were written with MSG_ZEROCOPY by sends not completed yet: it

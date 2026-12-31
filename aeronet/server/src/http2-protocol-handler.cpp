@@ -1074,6 +1074,17 @@ void Http2ProtocolHandler::onInputProcessingException() {
     _completeOutputSize = 0;
   }
   discardPendingOutput();
+#ifdef AERONET_ENABLE_ASYNC_HANDLERS
+  // The responses still to come would follow a frame possibly cut.
+  for (auto it = _streams.begin(); it != _streams.end();) {
+    if (it->second.asyncTask() == nullptr) {
+      ++it;
+    } else {
+      orphanAsyncTask(it->second);
+      it = _streams.erase(it);
+    }
+  }
+#endif
 }
 
 void Http2ProtocolHandler::discardPendingOutput() noexcept {
@@ -1941,7 +1952,11 @@ void Http2ProtocolHandler::dropAsyncTask(std::coroutine_handle<> handle) noexcep
 }
 
 bool Http2ProtocolHandler::hasAsyncWorkInFlight() const noexcept {
-  return !_orphanedAsyncTasks.empty() || std::ranges::any_of(_streams, [](const auto& pair) {
+  return !_orphanedAsyncTasks.empty() || isAwaitingDeferredWork();
+}
+
+bool Http2ProtocolHandler::isAwaitingDeferredWork() const noexcept {
+  return std::ranges::any_of(_streams, [](const auto& pair) {
     const auto* pAsync = pair.second.asyncTask();
     return pAsync != nullptr && pAsync->task.isAwaitingCallback();
   });

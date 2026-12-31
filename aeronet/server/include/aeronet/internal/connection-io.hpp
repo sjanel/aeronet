@@ -94,6 +94,22 @@ class ConnectionIo {
   // failure (logged).
   bool updateReadInterest(ConnectionIt cnxIt);
 
+  // Stops watching the input of a connection that does not read it, until its output is written or its async handler
+  // completes, or not anymore after its end: a level-triggered poller (Windows) would report it at each poll, keeping
+  // the event loop busy. The failure of the connection is still reported. The others report it once: does nothing.
+#ifdef AERONET_WINDOWS
+  void unwatchInput(ConnectionIt cnxIt);
+#else
+  void unwatchInput([[maybe_unused]] ConnectionIt cnxIt) {}
+#endif
+
+  // Watches the input of a connection again, before it is read. Does nothing if it is watched.
+#ifdef AERONET_WINDOWS
+  void watchInput(ConnectionIt cnxIt);
+#else
+  void watchInput([[maybe_unused]] ConnectionIt cnxIt) {}
+#endif
+
   // Forgets the writable interest of a connection (no event loop update).
   void forgetWritableInterest(ConnectionState& state) noexcept {
     if (state.waitingWritable) {

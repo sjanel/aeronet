@@ -186,6 +186,9 @@ class IProtocolHandler {
   /// its connection state) must then be kept until it completes, even after the connection is closed.
   [[nodiscard]] virtual bool hasAsyncWorkInFlight() const noexcept { return false; }
 
+  /// Tells whether some of this work is the one of a request in progress, whose response follows.
+  [[nodiscard]] virtual bool isAwaitingDeferredWork() const noexcept { return false; }
+
   /// Destroys the async task identified by its coroutine handle without resuming it: its connection was closed while
   /// its background work was running, which has now completed.
   virtual void dropAsyncTask([[maybe_unused]] std::coroutine_handle<> handle) noexcept {}

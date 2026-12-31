@@ -56,10 +56,11 @@ constexpr std::size_t kMaxGatheredBuffers = 64;
 static_assert(kMaxGatheredBuffers <= ZeroCopyState::kMaxBuffers);
 
 // The events of a connection watched besides its writability: not its input while the tunnel of its HTTP/1.1 CONNECT
-// request is pending, nothing being read until it is established (see TunnelManager::setHttp1TunnelPending()), nor the
-// end of its input once read, which a level-triggered poller (Windows) would report at each poll.
+// request is pending, nothing being read until it is established (see TunnelManager::setHttp1TunnelPending()), nor
+// while it is not read (see ConnectionIo::unwatchInput()), nor its end once read, which a level-triggered poller
+// (Windows) would report at each poll.
 constexpr EventBmp ReadInterest(const ConnectionState& state) noexcept {
-  if (state.eofReceived) {
+  if (state.eofReceived || state.isInputUnwatched()) {
     return EventEt;
   }
   return (state.tunnelPending ? 0U : EventIn) | EventRdHup | EventEt;
@@ -842,6 +843,27 @@ bool ConnectionIo::updateReadInterest(ConnectionIt cnxIt) {
   return false;
 }
 
+#ifdef AERONET_WINDOWS
+void ConnectionIo::unwatchInput(ConnectionIt cnxIt) {
+  ConnectionState& state = _pCtx->connections.connectionState(cnxIt);
+  if (!state.inputUnwatched) {
+    state.inputUnwatched = true;
+    updateReadInterest(cnxIt);
+  }
+}
+
+void ConnectionIo::watchInput(ConnectionIt cnxIt) {
+  ConnectionState& state = _pCtx->connections.connectionState(cnxIt);
+  if (state.inputUnwatched) {
+    state.inputUnwatched = false;
+    if (!updateReadInterest(cnxIt)) [[unlikely]] {
+      // Failure logged. Its input would not be reported: closed once its output is written.
+      state.requestDrainAndClose();
+    }
+  }
+}
+#endif
+
 // ============================================================================
 // Input
 // ============================================================================
@@ -1002,6 +1024,7 @@ bool ConnectionIo::startLingeringClose(ConnectionIt cnxIt) {
     return false;
   }
   log::debug("fd # {} lingers before its close", fd);
+  watchInput(cnxIt);  // read until its end
   ctx.maintenance.forgetConnectionMaintenance(state);
   if (state.protocolHandler != nullptr) {
     // Its protocol ends here: the tunnels of its HTTP/2 streams close, a WebSocket application gets its end, and its

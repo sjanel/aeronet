@@ -262,6 +262,8 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
 
   /// Tells whether deferred work started by a coroutine of this connection is still running.
   [[nodiscard]] bool hasAsyncWorkInFlight() const noexcept override;
+
+  [[nodiscard]] bool isAwaitingDeferredWork() const noexcept override;
 #endif
 
  private:

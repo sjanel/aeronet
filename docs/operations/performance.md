@@ -167,9 +167,11 @@ A few connections that are all active are served up to 10% slower: a socket that
 
 Microsoft does not document this request, but the event loops of libuv (Node.js), mio (Rust) and wepoll (ZeroMQ) rely on it. It needs no configuration, and there is no fallback to `WSAPoll()`.
 
+This poller is level-triggered: it reports at each poll the input that is not read. The input of a connection is thus not watched while the server does not read it, because its response waits for a slow client or for the disk, or because its async handler runs. A client sending another request or closing its connection meanwhile would otherwise take a whole core.
+
 Urgent data (`MSG_OOB`) is ignored. `WSAPoll()` reported it as input that no read consumed, so that a single byte kept the event loop busy.
 
-Tests: [event-loop-interest_test.cpp](../../aeronet/sys/test/event-loop-interest_test.cpp) (`ReportsTheReadyDescriptorsAmongMany`, `UnreadInputOfSeveralDescriptorsIsReportedAgain`, `UrgentDataIsNotReported`). Benchmark: [event-loop-idle-connections_bench.cpp](../../benchmarks/internal/event-loop-idle-connections_bench.cpp).
+Tests: [event-loop-interest_test.cpp](../../aeronet/sys/test/event-loop-interest_test.cpp) (`ReportsTheReadyDescriptorsAmongMany`, `UnreadInputOfSeveralDescriptorsIsReportedAgain`, `UrgentDataIsNotReported`), [http-paused-input_test.cpp](../../tests/http-paused-input_test.cpp) for the connections that are not read. Benchmark: [event-loop-idle-connections_bench.cpp](../../benchmarks/internal/event-loop-idle-connections_bench.cpp).
 
 ## Writing fast handlers
 
