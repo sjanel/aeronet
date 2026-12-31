@@ -8,16 +8,19 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <initializer_list>
 #include <iterator>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -64,6 +67,7 @@
 #include "aeronet/temp-file.hpp"
 #include "aeronet/test_server_fixture.hpp"
 #include "aeronet/test_util.hpp"
+#include "aeronet/thread-pool-config.hpp"
 #include "aeronet/vector.hpp"
 #include "aeronet/zerocopy-mode.hpp"
 
@@ -2770,6 +2774,281 @@ TEST(Http2Core, PerRouteTimeoutResponseIsSentWithoutWaitingForAnEvent) {
   }
   releaseWork.store(true, std::memory_order_release);
   EXPECT_EQ(status, "408");
+}
+
+namespace {
+
+// Resumes the handlers of requests sent over several streams or connections in a single batch: their deferred work, run
+// by a single thread, completes while the event loop is blocked.
+class Http2DeferredBatch : public ::testing::Test {
+ protected:
+  static HttpServerConfig Config() {
+    return HttpServerConfig{}
+        .withHttp2(Http2Config{}.withEnableH2c(true).withMaxConcurrentStreams(1000))
+        .withThreadPool(ThreadPoolConfig{.maxThreads = 1});
+  }
+
+  // Adds a route whose handler answers with onResumed(), called on the event loop once the deferred work completed.
+  void addRoute(std::string_view path, std::function<HttpResponse()> onResumed) {
+    server.router().setPath(
+        http::Method::GET, path,
+        [this, onResumed = std::move(onResumed)](HttpRequestView& req) -> RequestTask<HttpResponse> {
+          co_await req.deferWork([this] { waitFor(release); });
+          co_return onResumed();
+        });
+  }
+
+  // Completes the deferred work of all the requests received so far, then lets the event loop resume their handlers.
+  void resumeAll() {
+    server.router().setPath(http::Method::GET, "/last", [this](HttpRequestView& req) -> RequestTask<HttpResponse> {
+      co_await req.deferWork([this] {
+        lastStarted = true;
+        waitFor(releaseLast);
+      });
+      co_return HttpResponse("last");
+    });
+    server.router().setPath(http::Method::GET, "/block", blocker.handler());
+    last = test::ClientConnection(server.port());
+    test::sendAll(last.fd(), test::SimpleGetRequest("/last", http::keepalive));
+    server.waitForReceivedInput();
+    blocking = test::ClientConnection(server.port());
+    test::sendAll(blocking.fd(), test::SimpleGetRequest("/block", http::close));
+    blocker.runWhileBlocked([this] {
+      release = true;
+      // Run by the thread after the work of the others, whose completions are then all posted.
+      waitFor(lastStarted);
+    });
+  }
+
+  void TearDown() override {
+    release = true;
+    releaseLast = true;
+  }
+
+  // Returns false after 5 s.
+  static bool waitFor(const std::atomic<bool>& flag) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    while (!flag && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    return flag;
+  }
+
+  std::atomic<bool> release{false};
+  std::atomic<bool> releaseLast{false};
+  std::atomic<bool> lastStarted{false};
+  test::EventLoopBlocker blocker;
+  test::ClientConnection last;
+  test::ClientConnection blocking;
+  test::TestServer server{Config()};
+};
+
+// Requests 'path' on 'nbRequests' streams, received by the server when this function returns.
+void SendRequests(SlowDownload& client, std::string_view path, uint32_t nbRequests) {
+  client.pause = std::chrono::milliseconds{0};
+  for (uint32_t requestPos = 0; requestPos < nbRequests; ++requestPos) {
+    client.h2.queueRequest(1U + (2U * requestPos), http::Method::GET, path, true);
+  }
+  client.h2.roundTrip();
+}
+
+// Reads until 'nbRequests' responses are received, and tells whether they are all 200 with a body of 'bodySize' bytes.
+bool ReceiveAll200(SlowDownload& client, std::size_t nbRequests, std::size_t bodySize) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+  while (!AllAnswered200(client, nbRequests, bodySize) && std::chrono::steady_clock::now() < deadline &&
+         client.read(1)) {
+  }
+  return AllAnswered200(client, nbRequests, bodySize);
+}
+
+}  // namespace
+
+TEST_F(Http2DeferredBatch, ResponsesOfAConnectionAreWrittenTogether) {
+  static constexpr uint32_t kNbRequests = 100;
+  addRoute("/work", [] { return HttpResponse("done"); });
+  SlowDownload client(server.port());
+  SendRequests(client, "/work", kNbRequests);
+
+  const uint64_t nbFlushesBefore = server.server.stats().flushCycles;
+  resumeAll();
+  EXPECT_TRUE(ReceiveAll200(client, kNbRequests, 4));
+  // One, or a few more on a machine slow enough for the longest delay of a response to elapse.
+  EXPECT_LT(server.server.stats().flushCycles - nbFlushesBefore, kNbRequests / 4);
+}
+
+TEST_F(Http2DeferredBatch, ResponsesOfManyConnectionsAreAllWritten) {
+  // More connections than those whose output is written together.
+  static constexpr std::size_t kNbConnections = 70;
+  addRoute("/work", [] { return HttpResponse("done"); });
+  std::vector<std::unique_ptr<SlowDownload>> clients;
+  for (std::size_t clientPos = 0; clientPos < kNbConnections; ++clientPos) {
+    SendRequests(*clients.emplace_back(std::make_unique<SlowDownload>(server.port())), "/work", 1);
+  }
+
+  resumeAll();
+  for (const auto& client : clients) {
+    EXPECT_TRUE(ReceiveAll200(*client, 1, 4));
+  }
+}
+
+TEST_F(Http2DeferredBatch, ResponsesExceedingTheOutputLimitTogetherAreAllSent) {
+  // The output waiting to be written makes room for the next responses, instead of having them answered 503.
+  static constexpr uint32_t kNbRequests = 100;
+  static_assert(kNbRequests * kSmallResponseSize > 4UL * kSmallOutputLimit);
+  server.postConfigUpdate([](HttpServerConfig& config) { config.withMaxOutboundBufferBytes(kSmallOutputLimit); });
+  addRoute("/work", [] { return HttpResponse(std::string(kSmallResponseSize, 's')); });
+  SlowDownload client(server.port());
+  SendRequests(client, "/work", kNbRequests);
+
+  resumeAll();
+  EXPECT_TRUE(ReceiveAll200(client, kNbRequests, kSmallResponseSize));
+}
+
+TEST_F(Http2DeferredBatch, SlowHandlerDoesNotDelayTheResponsesReadyBeforeIt) {
+  // The second handler resumed is slow, and the third one waits for the response of the first one to be received.
+  std::atomic<bool> firstReceived{false};
+  std::atomic<int> nbResumed{0};
+  std::atomic<bool> receivedInTime{false};
+  addRoute("/work", [&] {
+    const int position = ++nbResumed;
+    if (position == 2) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    } else if (position == 3) {
+      receivedInTime = waitFor(firstReceived);
+    }
+    return HttpResponse("done");
+  });
+  SlowDownload client(server.port());
+  SendRequests(client, "/work", 3);
+
+  resumeAll();
+  while (!client.responses[1].ended && client.read(1)) {
+  }
+  firstReceived = client.responses[1].ended;
+  EXPECT_TRUE(ReceiveAll200(client, 3, 4));
+  EXPECT_TRUE(receivedInTime);
+}
+
+TEST_F(Http2DeferredBatch, LargeResponseIsWrittenBeforeTheNextHandlerIsResumed) {
+  // The second handler resumed waits for the response of the first one to be received.
+  static constexpr std::size_t kBodySize = 100000;
+  std::atomic<bool> firstReceived{false};
+  std::atomic<bool> receivedInTime{false};
+  std::atomic<int> nbResumed{0};
+  addRoute("/work", [&] {
+    if (++nbResumed == 2) {
+      receivedInTime = waitFor(firstReceived);
+    }
+    return HttpResponse(std::string(kBodySize, 'b'));
+  });
+  SlowDownload client(server.port());
+  SendRequests(client, "/work", 2);
+
+  resumeAll();
+  while (!client.responses[1].ended && client.read(1)) {
+  }
+  firstReceived = client.responses[1].ended;
+  EXPECT_TRUE(ReceiveAll200(client, 2, kBodySize));
+  EXPECT_TRUE(receivedInTime);
+}
+
+TEST_F(Http2DeferredBatch, ResponseIsWrittenBeforeTheRequestsPipelinedOnAnotherConnection) {
+  // An HTTP/1.1 handler resumed next has a request pipelined behind it, whose handler waits for the HTTP/2 response.
+  std::atomic<bool> received{false};
+  std::atomic<bool> receivedInTime{false};
+  addRoute("/work", [] { return HttpResponse("done"); });
+  server.router().setPath(http::Method::GET, "/wait", [&](const HttpRequestView&) {
+    receivedInTime = waitFor(received);
+    return HttpResponse("waited");
+  });
+  SlowDownload client(server.port());
+  SendRequests(client, "/work", 1);
+  const test::ClientConnection pipelining(server.port());
+  test::sendAll(pipelining.fd(), test::SimpleGetRequest("/work", http::keepalive) + test::SimpleGetRequest("/wait"));
+  server.waitForReceivedInput();
+
+  resumeAll();
+  received = ReceiveAll200(client, 1, 4);
+  EXPECT_TRUE(received);
+  EXPECT_TRUE(test::recvUntilClosed(pipelining.fd()).ends_with("waited"));
+  EXPECT_TRUE(receivedInTime);
+}
+
+// Whether the failed connection lingers or is closed at once, and the size of its responses: the small ones are copied
+// to the same buffer.
+class Http2FailedDeferredBatch
+    : public Http2DeferredBatch,
+      public ::testing::WithParamInterface<std::tuple<std::chrono::milliseconds, std::size_t>> {};
+
+INSTANTIATE_TEST_SUITE_P(LingeringCloseTimeoutAndBodySize, Http2FailedDeferredBatch,
+                         ::testing::Combine(::testing::Values(std::chrono::milliseconds{0},
+                                                              HttpServerConfig{}.lingeringCloseTimeout),
+                                            ::testing::Values(4U, 20000U)));
+
+TEST_P(Http2FailedDeferredBatch, ConnectionClosedByAnExceptionDoesNotAffectTheOthers) {
+  // Closed by its second handler, while the response of its first one waits to be written: only this one is received.
+  const auto [lingeringCloseTimeout, bodySize] = GetParam();
+  server.postConfigUpdate(
+      [timeout = lingeringCloseTimeout](HttpServerConfig& config) { config.withLingeringCloseTimeout(timeout); });
+  std::atomic<int> nbAnswered{0};
+  server.server.setMetricsCallback([&nbAnswered](const SingleHttpServer::RequestMetrics& metrics) {
+    if (metrics.path == "/fail" && ++nbAnswered == 2) {
+      throw std::runtime_error("metrics failure");
+    }
+  });
+  addRoute("/fail", [size = bodySize] { return HttpResponse(std::string(size, 'f')); });
+  addRoute("/work", [] { return HttpResponse("done"); });
+  SlowDownload failing(server.port());
+  SendRequests(failing, "/fail", 2);
+  SlowDownload client(server.port());
+  SendRequests(client, "/work", 2);
+
+  resumeAll();
+  EXPECT_TRUE(ReceiveAll200(client, 2, 4));
+  while (failing.read(1)) {
+  }
+  EXPECT_TRUE(AllAnswered200(failing, 1, bodySize));
+  EXPECT_TRUE(test::WaitForPeerClose(failing.h2.cnx.fd(), std::chrono::milliseconds{2000}));
+}
+
+TEST_F(Http2DeferredBatch, RequestFailingAfterTheBatchIsNotAnswered) {
+  server.server.setMetricsCallback([](const SingleHttpServer::RequestMetrics& metrics) {
+    if (metrics.path == "/fail") {
+      throw std::runtime_error("metrics failure");
+    }
+  });
+  addRoute("/work", [] { return HttpResponse("done"); });
+  server.router().setPath(http::Method::GET, "/fail", [](const HttpRequestView&) { return HttpResponse("done"); });
+  SlowDownload client(server.port());
+  SendRequests(client, "/work", 2);
+  resumeAll();
+  EXPECT_TRUE(ReceiveAll200(client, 2, 4));
+
+  client.h2.sendRequest(5, http::Method::GET, "/fail", true);
+  while (client.read(1)) {
+  }
+  EXPECT_TRUE(AllAnswered200(client, 2, 4));
+}
+
+TEST_F(Http2DeferredBatch, FailedResponseIsNotWrittenAfterThoseThatMadeRoomForIt) {
+  // The first two responses reach the output limit: they are written before the third one, which fails, is queued.
+  static constexpr std::size_t kBodySize = 10000;
+  static_assert(kBodySize < kSmallOutputLimit && 2U * kBodySize > kSmallOutputLimit);
+  server.postConfigUpdate([](HttpServerConfig& config) { config.withMaxOutboundBufferBytes(kSmallOutputLimit); });
+  std::atomic<int> nbAnswered{0};
+  server.server.setMetricsCallback([&nbAnswered](const SingleHttpServer::RequestMetrics& metrics) {
+    if (metrics.path == "/fail" && ++nbAnswered == 3) {
+      throw std::runtime_error("metrics failure");
+    }
+  });
+  addRoute("/fail", [] { return HttpResponse(std::string(kBodySize, 'f')); });
+  SlowDownload client(server.port());
+  SendRequests(client, "/fail", 3);
+
+  resumeAll();
+  while (client.read(1)) {
+  }
+  EXPECT_TRUE(AllAnswered200(client, 2, kBodySize));
 }
 #endif
 

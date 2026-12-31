@@ -1021,13 +1021,15 @@ OutputMemoryRecycler Http2ProtocolHandler::memoryRecycler() noexcept {
 }
 
 bool Http2ProtocolHandler::writePostponedOutput() {
-  if (!_pConnectionState->postponesServedOutput()) {
+  if (!_outputBatched && !_pConnectionState->postponesServedOutput()) {
     return false;
   }
   // The pending sends resume later: they erase streams, that the caller may iterate (see onSweep()).
   _writesWithinRequest = true;
   _pCtx->io.flushOutbound(_pCtx->connections.iterator(_fd));
   _writesWithinRequest = false;
+  // Nothing was queued since the resumption of the async task, if any: the response making room for itself will be.
+  _completeOutputSize = std::min(_completeOutputSize, pendingOutputSize());
   return true;
 }
 
@@ -1054,6 +1056,24 @@ void Http2ProtocolHandler::outputWritten(std::size_t bytesWritten, bool zerocopy
   if (!_pendingSends.empty() && !_connection.hasPendingOutput() && !_writesWithinRequest) {
     flushPendingSends();
   }
+}
+
+void Http2ProtocolHandler::onInputProcessingException() {
+  if (_completeOutputSize != 0) {
+    StringViewBuffer& fragments = _pCtx->sharedBuffers.sv;
+    _connection.getPendingOutputFragments(fragments);
+    for (std::string_view fragment : fragments) {
+      fragment = fragment.substr(0, _completeOutputSize);
+      const std::size_t written = _pConnectionState->transportWrite(fragment).bytesProcessed;
+      _pCtx->stats.totalBytesWrittenFlush += written;
+      _completeOutputSize -= written;
+      if (written != fragment.size() || _completeOutputSize == 0) {
+        break;
+      }
+    }
+    _completeOutputSize = 0;
+  }
+  discardPendingOutput();
 }
 
 void Http2ProtocolHandler::discardPendingOutput() noexcept {
@@ -1887,9 +1907,11 @@ bool Http2ProtocolHandler::resumeAsyncTaskByHandle(std::coroutine_handle<> handl
     return pAsync != nullptr && pAsync->task.runs(handle);
   });
   if (pAsyncIt != _streams.end()) {
+    _completeOutputSize = pendingOutputSize();
     if (pAsyncIt->second.asyncTask()->task.run()) {
       onAsyncTaskCompleted(pAsyncIt);
     }
+    _completeOutputSize = 0;
     return true;
   }
 

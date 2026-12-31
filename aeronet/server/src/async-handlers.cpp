@@ -39,6 +39,7 @@
 #include "aeronet/thread-pool-task.hpp"
 
 #ifdef AERONET_ENABLE_HTTP2
+#include "aeronet/fixedcapacityvector.hpp"
 #include "aeronet/http2-protocol-handler.hpp"
 #endif
 
@@ -339,79 +340,149 @@ void SingleHttpServer::resumeInputAfterAsyncHandler(NativeHandle fd) {
   }
 }
 
-void SingleHttpServer::processAsyncResumptions() {
-  ThreadPoolTaskQueue resumptions = _ctx.updates.take(_ctx.updates.asyncResumptions, _ctx.updates.hasAsyncResumptions);
-  while (!resumptions.empty()) {
-    // Copied: the coroutine frame holding it is destroyed below, or reused by the next work of the coroutine.
-    const DeferredWork work = static_cast<const DeferredWork&>(resumptions.pop());
-    const AsyncResumePoster& poster = work.resumePoster;
-    const auto cnxIt = _ctx.connections.findConnection(poster.connectionFd, poster.connectionGeneration);
-    if (cnxIt == _ctx.connections.end()) {
-      // The connection was closed while the work was running: its coroutine was kept for it, release it now.
-      _ctx.connections.releaseOrphanedAsyncTask(poster.connectionGeneration, work.handle,
-                                                _ctx.config.maxCachedConnections);
-    } else {
-      _ctx.io.serveOrClose(poster.connectionFd, [&] { processAsyncResumption(cnxIt, work); });
+namespace {
+
+struct ConnectionId {
+  NativeHandle fd;
+  uint32_t generation;
+};
+
+// Closes a connection that only waited for its output to be written: without a real timer fd (Windows, macOS), the
+// maintenance may not run often enough to do it.
+void CloseIfDrained(internal::ServerContext& ctx, ConnectionId id) {
+  const auto cnxIt = ctx.connections.findConnection(id.fd, id.generation);
+  if (cnxIt != ctx.connections.end() && ctx.connections.connectionState(cnxIt).canCloseConnectionForDrain()) {
+    ctx.io.closeConnection(cnxIt);
+  }
+}
+
+#ifdef AERONET_ENABLE_HTTP2
+// The HTTP/2 connections with output queued by coroutines resumed together, written once for all of them.
+class Http2OutputBatch {
+ public:
+  explicit Http2OutputBatch(internal::ServerContext& ctx) noexcept : _ctx(ctx) {}
+
+  // Adds the connection of 'handler', whose coroutine was just resumed. To call when isDue() is false: there is then
+  // room for it.
+  void add(internal::ConnectionStorage::ConnectionIt cnxIt, ConnectionId id, http2::Http2ProtocolHandler& handler) {
+    if (!handler.isOutputBatched()) {
+      if (_connections.empty()) {
+        _deadline = std::chrono::steady_clock::now() + kMaxDelay;
+      }
+      _connections.push_back(id);
+      handler.setOutputBatched(true);
+    }
+    if (handler.pendingOutputSize() > internal::ConnectionIo::kMaxBatchedOutputBytes) {
+      _ctx.io.flushOutbound(cnxIt);
     }
   }
-}
 
-void SingleHttpServer::processAsyncResumption(ConnectionIt cnxIt, const DeferredWork& work) {
-  internal::ConnectionStorage& connections = _ctx.connections;
-#ifdef AERONET_ENABLE_HTTP2
-  if (const ConnectionState& state = connections.connectionState(cnxIt);
-      state.protocol == ProtocolType::Http2 && state.protocolHandler != nullptr) {
-    resumeHttp2AsyncHandler(cnxIt, work);
-  } else
+  // Tells whether the output must be written before another coroutine is resumed.
+  [[nodiscard]] bool isDue() const {
+    return !_connections.empty() &&
+           (_connections.size() == kMaxConnections || std::chrono::steady_clock::now() >= _deadline);
+  }
+
+  void write() {
+    for (const ConnectionId id : _connections) {
+      const auto cnxIt = _ctx.connections.findConnection(id.fd, id.generation);
+      if (cnxIt == _ctx.connections.end() || !_ctx.connections.connectionState(cnxIt).protocolHandler) {
+        continue;  // closed by the exception of another coroutine, lingering in the second case
+      }
+      _ctx.io.serveOrClose(id.fd, [this, cnxIt, id] {
+        auto& handler =
+            static_cast<http2::Http2ProtocolHandler&>(*_ctx.connections.connectionState(cnxIt).protocolHandler);
+        handler.setOutputBatched(false);
+        if (handler.hasPendingOutput()) {
+          _ctx.io.flushOutbound(cnxIt);
+        }
+        // The deferred work is not idle time, like a slow synchronous handler (HTTP/1 goes through
+        // tryFlushPendingAsyncResponse instead).
+        _ctx.maintenance.restartKeepAliveIdleWindow(id.fd);
+        CloseIfDrained(_ctx, id);
+      });
+    }
+    _connections.clear();
+  }
+
+ private:
+  static constexpr uint32_t kMaxConnections = 64;
+
+  // Longest time a response waits for the next coroutines, which may be slow, besides the one running at its end.
+  static constexpr std::chrono::milliseconds kMaxDelay{1};
+
+  internal::ServerContext& _ctx;
+  std::chrono::steady_clock::time_point _deadline;
+  FixedCapacityVector<ConnectionId, kMaxConnections> _connections;
+};
 #endif
-  {
-    resumeHttp1AsyncHandler(cnxIt, work);
-  }
 
-  // Close connection immediately if response was sent and drain-and-close is pending.
-  // On platforms without a real timer fd (Windows, macOS), sweep maintenance may not
-  // run often enough, causing Connection: close requests to linger.
-  cnxIt = connections.findConnection(work.resumePoster.connectionFd, work.resumePoster.connectionGeneration);
-  if (cnxIt != connections.end() && connections.connectionState(cnxIt).canCloseConnectionForDrain()) {
-    _ctx.io.closeConnection(cnxIt);
+}  // namespace
+
+void SingleHttpServer::processAsyncResumptions() {
+  ThreadPoolTaskQueue resumptions = _ctx.updates.take(_ctx.updates.asyncResumptions, _ctx.updates.hasAsyncResumptions);
+#ifdef AERONET_ENABLE_HTTP2
+  Http2OutputBatch http2Output(_ctx);
+#endif
+  while (!resumptions.empty()) {
+#ifdef AERONET_ENABLE_HTTP2
+    if (http2Output.isDue()) {
+      http2Output.write();
+    }
+#endif
+    // Copied: the coroutine frame holding it is destroyed below, or reused by the next work of the coroutine.
+    const DeferredWork work = static_cast<const DeferredWork&>(resumptions.pop());
+    const ConnectionId id{.fd = work.resumePoster.connectionFd, .generation = work.resumePoster.connectionGeneration};
+    const auto cnxIt = _ctx.connections.findConnection(id.fd, id.generation);
+    if (cnxIt == _ctx.connections.end()) {
+      // The connection was closed while the work was running: its coroutine was kept for it, release it now.
+      _ctx.connections.releaseOrphanedAsyncTask(id.generation, work.handle, _ctx.config.maxCachedConnections);
+      continue;
+    }
+    _ctx.io.serveOrClose(id.fd, [&] {
+#ifdef AERONET_ENABLE_HTTP2
+      if (const ConnectionState& state = _ctx.connections.connectionState(cnxIt);
+          state.protocol == ProtocolType::Http2 && state.protocolHandler != nullptr) {
+        auto& handler = static_cast<http2::Http2ProtocolHandler&>(*state.protocolHandler);
+        if (handler.resumeAsyncTaskByHandle(work.handle)) {
+          http2Output.add(cnxIt, id, handler);
+        }
+        return;
+      }
+#endif
+      if (resumeHttp1AsyncHandler(cnxIt, work)) {
+#ifdef AERONET_ENABLE_HTTP2
+        if (const ConnectionState& state = _ctx.connections.connectionState(cnxIt);
+            state.readPaused || !state.inBuffer.empty()) {
+          http2Output.write();  // serving the next requests of this connection may take long
+        }
+#endif
+        resumeInputAfterAsyncHandler(id.fd);
+      }
+      CloseIfDrained(_ctx, id);
+    });
   }
+#ifdef AERONET_ENABLE_HTTP2
+  http2Output.write();
+#endif
 }
 
-void SingleHttpServer::resumeHttp1AsyncHandler(ConnectionIt cnxIt, const DeferredWork& work) {
+bool SingleHttpServer::resumeHttp1AsyncHandler(ConnectionIt cnxIt, const DeferredWork& work) {
   // The coroutine frame is kept until its deferred work completes: a coroutine created meanwhile cannot have the same
   // address, the handle identifies it.
   AsyncHandlerState* pAsyncState = _ctx.connections.connectionState(cnxIt).pAsyncHandlerState();
   if (pAsyncState == nullptr || !pAsyncState->task.runs(work.handle)) {
-    return;
+    return false;
   }
   pAsyncState->task.onWorkCompleted();
   if (!pAsyncState->active) {
     // Abandoned (its connection is closing) while the work was running.
     pAsyncState->clear();
-    return;
+    return false;
   }
   _ctx.http1.resumeAsyncHandler(cnxIt);
-  if (!pAsyncState->active) {
-    resumeInputAfterAsyncHandler(work.resumePoster.connectionFd);
-  }
+  return !pAsyncState->active;
 }
-
-#ifdef AERONET_ENABLE_HTTP2
-void SingleHttpServer::resumeHttp2AsyncHandler(ConnectionIt cnxIt, const DeferredWork& work) {
-  // The protocol handler tracks the async state of each stream.
-  auto& handler = static_cast<http2::Http2ProtocolHandler&>(*_ctx.connections.connectionState(cnxIt).protocolHandler);
-  if (!handler.resumeAsyncTaskByHandle(work.handle)) {
-    return;
-  }
-  // Flush any pending output generated by the completed async handler
-  if (handler.hasPendingOutput()) {
-    _ctx.io.flushOutbound(cnxIt);
-  }
-  // The deferred work is not idle time, like a slow synchronous handler (HTTP/1 goes through
-  // tryFlushPendingAsyncResponse instead).
-  _ctx.maintenance.restartKeepAliveIdleWindow(work.resumePoster.connectionFd);
-}
-#endif
 
 void SingleHttpServer::waitForOrphanedAsyncWork() {
   if (!_ctx.lifecycle.isIdle()) {
