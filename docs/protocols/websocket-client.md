@@ -378,7 +378,6 @@ WebSocketClient client(config, httpConfig);
 
 - An unfragmented, uncompressed message is delivered to `onMessage` straight from the receive buffer, without copy. The receive buffer, the reassembly buffer of fragmented messages, the output buffer and the masking keys are reused: a steady stream of messages does not allocate.
 - Frames sent from a callback are written with the others of the same `poll()`, in one write per connection.
-- Over TLS, `SIGPIPE` is blocked around the writes only (OpenSSL writes on the socket itself): a connection that only receives makes no system call for it.
 - A message kept for `receive()` is copied once, into a buffer of its connection reused from message to message, and halved, like the receive buffer, after a large message.
 - A message posted by another thread is copied once into the queue of the client, whose buffers are swapped with those of the thread calling `poll()` (no allocation once they reached their size); only the first post of a batch makes the system call waking `poll()` up.
 - The opening handshakes do not allocate per phase: their request (with its proxy `CONNECT` line) is built once in one buffer, and their receive buffer becomes the one of the connection.

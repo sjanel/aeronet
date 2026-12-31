@@ -38,6 +38,7 @@ SigpipeBlocker::~SigpipeBlocker() {
   if (!_active || --sigpipeBlockerDepth != 0 || !_unblock) {
     return;
   }
+  const int savedErrno = errno;  // the caller may still read the error of its write
   const sigset_t sigpipeSet = SigpipeSet();
   // Discard the SIGPIPE raised while blocked (standard signals do not queue: at most one is pending), so that
   // unblocking does not deliver it.
@@ -48,6 +49,7 @@ SigpipeBlocker::~SigpipeBlocker() {
   } while (ret == -1 && errno == EINTR);
   [[maybe_unused]] const int err = ::pthread_sigmask(SIG_UNBLOCK, &sigpipeSet, nullptr);
   assert(err == 0);  // only fails on invalid arguments
+  errno = savedErrno;
 }
 
 }  // namespace aeronet

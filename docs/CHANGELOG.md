@@ -187,6 +187,8 @@ Found by the new fuzz tests, and by a review of their fixes.
 - **Removing one of several `Content-Encoding` lines keeps the automatic compression disabled**: the body, already encoded, was compressed again under a second `Content-Encoding`. Removing the body now removes all these lines, instead of the last one only. See [Send your own encoding](guides/compression.md#send-your-own-encoding).
 - **HTTP client: a response whose `Content-Encoding` is kept (decompression disabled)**, returned by a handler, is no longer compressed again by the server.
 - **macOS: timeouts shorter than `pollInterval` (500 ms by default) are enforced on time**, as on Linux: `keepAliveTimeout`, `headerReadTimeout`, `bodyReadTimeout` and the TLS `handshakeTimeout` were only checked when a poll timed out, or every `pollInterval` under load. See [Settings](operations/performance.md#settings).
+- **HTTP client: a `ResponseBodySink` writing to a closed pipe or socket no longer raises `SIGPIPE`** on Linux, which terminates the process by default: its write fails with `EPIPE`, and it can stop the transfer. This was the case over `https` only, and not for a response without body. See [Streaming response bodies](modules/http-client.md#streaming-response-bodies).
+- **HTTP client: writing on the connection of an `upgrade()` closed by the server, over TLS or with `Transport::sendFile()`, no longer raises `SIGPIPE`** on Linux: the write fails. See [Protocol upgrades](modules/http-client.md#protocol-upgrades).
 
 ### Performance
 
@@ -224,6 +226,7 @@ Found by the new fuzz tests, and by a review of their fixes.
 - **Decompression takes half the memory**: the decoded bodies of the HTTP client, and those of the requests of a server, kept a second buffer of the same size, only needed by stacked codings. About 12% less CPU to decode a gzip body of 8 MiB.
 - **HTTP client: waits without an event loop**: a client no longer opens an epoll or kqueue descriptor, nor wakes up every 25 ms while it waits for a response, and the first request of a client takes about 6% less CPU (loopback).
 - **HTTP and WebSocket clients: TLS connections read ahead**, as the server ones do: the header and the body of a TLS record are read by one system call instead of two. 4 to 8% less client CPU for responses of 1 KiB to 1 MiB over HTTP/1.1 and HTTP/2 (loopback). A TLS 1.3 session ticket received right behind a response no longer prevents the reuse of its HTTP/1.1 connection. See [Connections](modules/http-client.md#connections).
+- **HTTP and WebSocket clients: 3 fewer system calls per TLS exchange on Linux**, 4 instead of 7 for a small request on a kept connection, and one fewer per connection: `SIGPIPE` is no longer blocked around the writes, sent with `MSG_NOSIGNAL`. 14% less client CPU for a small `GET`, 8% for a body of 64 KiB (loopback).
 - **Closing a connection takes one system call less** on Linux and macOS: about 2% more connections per second with `Connection: close` (Linux, loopback).
 
 ### Others

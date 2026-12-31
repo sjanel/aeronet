@@ -66,6 +66,8 @@
 #include "aeronet/tls-config.hpp"
 #include "aeronet/tls-raii.hpp"
 #include "aeronet/tls-transport.hpp"
+#include "aeronet/transport-result.hpp"
+#include "aeronet/transport.hpp"
 #include "aeronet/upgraded-connection.hpp"
 #include "collecting-body-sink.hpp"
 #include "http-client-test-access.hpp"
@@ -978,13 +980,12 @@ void TlsChunkedEcho(SSL* ssl, std::size_t bodySize) {
 
 }  // namespace
 
-// OpenSSL writes TLS records on the socket itself, without MSG_NOSIGNAL: when the server closes the connection while
-// the request body is still being sent, a write fails with EPIPE and raises SIGPIPE, which terminates the process by
-// default. The client must report an error instead.
+// The socket BIO of OpenSSL raises SIGPIPE, which terminates the process by default, when the server closes the
+// connection while the request body is still being sent. The client must report an error instead.
 TEST(HttpClientTlsSigpipeTest, ServerClosingDuringTheRequestDoesNotRaiseSigpipe) {
   // TLS 1.2 server closing each connection right after its handshake. Its Finished message ends the handshake, so the
   // connection is closed before the client sends its request: the first write of the client meets a closed socket,
-  // which its kernel answers with a reset, and the next one fails with EPIPE (raising SIGPIPE).
+  // which its kernel answers with a reset, and the next one fails with EPIPE.
   RawTlsServer server([](SSL*) {}, TLS1_2_VERSION);
   test::DefaultSigpipeScope sigpipeScope;  // a SIGPIPE reaching the process terminates the test
   HttpClientConfig cfg;
@@ -997,8 +998,39 @@ TEST(HttpClientTlsSigpipeTest, ServerClosingDuringTheRequestDoesNotRaiseSigpipe)
   ASSERT_FALSE(result);
   // The broken connection fails the request at once.
   EXPECT_NE(result.error(), HttpClientErrc::timeout) << ErrcToStr(result.error());
-  EXPECT_FALSE(test::IsSigpipeBlocked());  // the exchange restored the signal mask
-  EXPECT_FALSE(test::IsSigpipePending());
+}
+
+// Same for the next write of the user on the connection of an upgrade, and for the close_notify ending it.
+TEST(HttpClientTlsSigpipeTest, UpgradedConnectionClosedByTheServerDoesNotRaiseSigpipe) {
+  RawTlsServer server([](SSL* ssl) {
+    RecvTlsHead(ssl);
+    EXPECT_TRUE(TlsWrite(ssl, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: tcp\r\nConnection: Upgrade\r\n\r\n"));
+    char byte;
+    std::size_t nbRead = 0;
+    EXPECT_EQ(::SSL_read_ex(ssl, &byte, 1, &nbRead), 1);  // then closes the connection
+  });
+  test::DefaultSigpipeScope sigpipeScope;  // a SIGPIPE reaching the process terminates the test
+  HttpClientConfig cfg;
+  cfg.tlsVerifyPeer = false;  // self-signed server cert
+  HttpClient client(cfg);
+  for (const bool writeAgain : {true, false}) {
+    auto result =
+        client.upgrade(client.makeUpgradeRequest("https://127.0.0.1:" + std::to_string(server.port()) + "/up", "tcp"));
+    ASSERT_TRUE(result) << ErrcToStr(result.error());
+    ASSERT_TRUE(result->connection.valid());
+    Transport& transport = result->connection.transport;
+    // The kernel of the server answers the write following its close with a reset.
+    for (const int event : {POLLRDHUP, POLLHUP}) {  // NOLINT(misc-include-cleaner)
+      ASSERT_EQ(transport.write("x").want, TransportHint::None);
+      pollfd pfd{.fd = result->connection.cnx.fd(),  // NOLINT(misc-include-cleaner)
+                 .events = static_cast<short>(event),
+                 .revents = 0};
+      ASSERT_EQ(::poll(&pfd, 1, 10000), 1);  // NOLINT(misc-include-cleaner)
+    }
+    if (writeAgain) {
+      EXPECT_EQ(transport.write("x").want, TransportHint::Error);
+    }
+  }
 }
 
 // RFC 9112 §6.3: bytes received after the end of a response are never taken for the response to the next request. Here,

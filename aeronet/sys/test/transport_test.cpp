@@ -387,12 +387,16 @@ TEST(PlainTransport, GatherWriteOfLargeFragmentsArrivesInOrder) {
 
 #ifdef AERONET_LINUX
 // Writing to a connection the peer has closed must report an error and never raise SIGPIPE, whose default action
-// terminates the process: every plain transport write path sends with MSG_NOSIGNAL.
+// terminates the process: the plain transport sends with MSG_NOSIGNAL, and blocks the signal around sendfile().
 TEST(PlainTransport, WritesToClosedPeerFailWithoutSigpipe) {
   test::DefaultSigpipeScope sigpipeScope;
 
   const std::string_view fragments[]{"HEAD", "BODY", "TAIL"};
-  for (int writePath = 0; writePath < 3; ++writePath) {
+  test::ScopedTempDir tmpDir("aeronet-transport-closed-peer");
+  test::ScopedTempFile tmp(tmpDir, std::string_view{"payload"});
+  const File file(tmp.filePath().string());
+  ASSERT_TRUE(static_cast<bool>(file));
+  for (int writePath = 0; writePath < 4; ++writePath) {
     int fds[2];
     ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
     BaseFd writeFdGuard(fds[1]);
@@ -404,9 +408,13 @@ TEST(PlainTransport, WritesToClosedPeerFailWithoutSigpipe) {
       result = transport.write("data");
     } else if (writePath == 1) {
       result = transport.write("head", "body");
-    } else {
+    } else if (writePath == 2) {
       result = transport.write(std::span<const std::string_view>(fragments));
+    } else {
+      std::size_t offset = 0;
+      result = transport.sendFile(file, offset, file.size());
     }
+    EXPECT_EQ(LastSystemError(), error::kBrokenPipe) << writePath;
     EXPECT_EQ(result.bytesProcessed, 0U) << writePath;
     EXPECT_EQ(result.want, TransportHint::Error) << writePath;
   }
