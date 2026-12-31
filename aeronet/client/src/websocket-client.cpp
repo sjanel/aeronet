@@ -53,10 +53,6 @@
 #include "transport-io.hpp"
 #include "upgrade-handshake.hpp"
 
-#ifdef AERONET_LINUX
-#include "aeronet/sigpipe-blocker.hpp"
-#endif
-
 #ifdef AERONET_ENABLE_ZLIB
 #include "aeronet/websocket-deflate.hpp"
 #endif
@@ -377,11 +373,6 @@ bool WebSocketConnection::queued(bool ok) {
 }
 
 bool WebSocketConnection::flush() {
-#ifdef AERONET_LINUX
-  // OpenSSL writes on the socket itself, which raises SIGPIPE once the server reset the connection. Only blocked when
-  // writing: a connection that only receives makes no system call for it.
-  const SigpipeBlocker sigpipeBlocker(_transport.isTls() && _handler.pendingOutputSize() != 0);
-#endif
   StringViewBuffer& fragments = _pClient->_fragments;
   _writeWait = TransportHint::None;
   while (_handler.pendingOutputSize() != 0) {

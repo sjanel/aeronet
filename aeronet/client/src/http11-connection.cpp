@@ -39,6 +39,10 @@
 #include "request-head-lines.hpp"
 #include "transport-io.hpp"
 
+#ifdef AERONET_LINUX
+#include "aeronet/sigpipe-blocker.hpp"
+#endif
+
 namespace aeronet::internal {
 
 std::size_t SpliceRequestHeadLines(std::string_view wire, std::size_t headEnd, std::string_view cookies,
@@ -352,6 +356,10 @@ class ClientConnection::Http11RequestWriter {
     if (_transport.supportsSendfile()) {
       // Plain socket: hand the region to the kernel via sendfile(2). The bytes go straight from the page
       // cache to the socket - never copied into user space (mirrors the server's response sendfile path).
+#ifdef AERONET_LINUX
+      // Once for the whole file: each sendFile() would otherwise block SIGPIPE, with three system calls.
+      const SigpipeBlocker sigpipeBlocker;
+#endif
       while (remaining != 0) {
         const TransportResult transportRes = _transport.sendFile(file, fileOffset, remaining);
         if (transportRes.bytesProcessed != 0) {

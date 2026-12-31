@@ -5466,6 +5466,48 @@ TEST(HttpClientSinkE2ETest, StackedContentCodingsAreBufferedThenDelivered) {
   }
 }
 
+#ifdef AERONET_LINUX
+// Writing to a closed pipe fails in both callbacks instead of raising SIGPIPE, which terminates the process by default.
+// The head of a response without body is delivered once its exchange is over.
+TEST(HttpClientSinkE2ETest, WriteToAClosedPipeStopsTheTransferWithoutSigpipe) {
+  class PipeSink final : public ResponseBodySink {
+   public:
+    PipeSink(int fd, bool writeHead) noexcept : _fd(fd), _writeHead(writeHead) {}
+
+    bool onHead(const HttpResponse& head, const ResponseBodyInfo& /*info*/) override {
+      return !_writeHead || write(head.reason());
+    }
+
+    bool onBody(std::string_view chunk) override { return write(chunk); }
+
+   private:
+    [[nodiscard]] bool write(std::string_view data) const { return ::write(_fd, data.data(), data.size()) != -1; }
+
+    int _fd;
+    bool _writeHead;
+  };
+
+  int fds[2];
+  ASSERT_EQ(::pipe(fds), 0);
+  ::close(fds[0]);
+  const BaseFd pipeFd(fds[1]);
+  test::DefaultSigpipeScope sigpipeScope;  // a SIGPIPE reaching the process terminates the test
+  for (const bool hasBody : {true, false}) {
+    RawServer server([hasBody](NativeHandle fd, int) {
+      test::RecvHead(fd);
+      SendAll(fd, hasBody ? "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello" : "HTTP/1.1 204 No Content\r\n\r\n");
+    });
+    HttpClient client;
+    PipeSink sink(pipeFd.fd(), !hasBody);
+    const auto result = client.get(MakeUrl(server.port()), sink);
+    ASSERT_FALSE(result) << hasBody;
+    EXPECT_EQ(result.error(), HttpClientErrc::aborted) << hasBody;
+    EXPECT_FALSE(test::IsSigpipeBlocked()) << hasBody;
+    EXPECT_FALSE(test::IsSigpipePending()) << hasBody;
+  }
+}
+#endif
+
 // A body buffered for a sink without Content-Type is delivered as application/octet-stream, like a streamed one.
 TEST(HttpClientSinkE2ETest, BufferedBodyWithoutContentTypeIsOctetStream) {
   if (test::SupportedEncodings().empty()) {

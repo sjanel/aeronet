@@ -22,6 +22,9 @@
 #include "aeronet/socket-ops.hpp"
 #endif
 #include "aeronet/sendfile.hpp"
+#ifdef AERONET_LINUX
+#include "aeronet/sigpipe-blocker.hpp"
+#endif
 #include "aeronet/system-error.hpp"
 #include "aeronet/transport-result.hpp"
 
@@ -252,6 +255,10 @@ TransportResult SocketTransportState::socketWrite(std::span<const std::string_vi
 }
 
 TransportResult SocketTransportState::socketSendFile(const File& file, std::size_t& offset, std::size_t count) const {
+#ifdef AERONET_LINUX
+  // sendfile() has no MSG_NOSIGNAL. No system call if the thread already has a blocker, as the event loops.
+  const SigpipeBlocker sigpipeBlocker;
+#endif
   TransportResult ret{0, TransportHint::None};
   for (;;) {
     // Sendfile advances `offset` by the number of bytes sent (0 on error / would-block).

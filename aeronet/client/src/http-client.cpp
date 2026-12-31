@@ -333,6 +333,10 @@ HttpClientResult HttpClient::requestProcess(SentRequest& sent, ResponseBodySink*
   // Reset at every request, so that a request interrupted by an exception leaves no sink behind.
   _streamer.beginRequest(sink, _config, _codec);
   if (sink != nullptr) {
+#ifdef AERONET_LINUX
+    // A callback writing to a closed pipe or socket gets EPIPE, and can stop the transfer.
+    const SigpipeBlocker sigpipeBlocker;
+#endif
     HttpClientResult result = requestUncached(sent);
     // A final response received whole (bodyless, or not streamed) is given to the sink now.
     if (result && !_streamer.headDelivered()) {
@@ -837,12 +841,6 @@ HttpClientResult HttpClient::executeAttempt(const HttpRequest& req, ActiveConnec
 HttpClientResult HttpClient::performExchange(SentRequest& sent, bool redirectFollowed,
                                              internal::CookieSiteContext siteContext, AddressSpace minAddressSpace,
                                              AddressSpace& serverAddressSpace) {
-#ifdef AERONET_LINUX
-  // TLS (OpenSSL writes on the socket itself) and file bodies (sendfile()) may raise SIGPIPE if the server resets the
-  // connection, terminating the process by default: keep it pending in this thread during the exchange, then discard
-  // it. Plain in-memory requests are sent with MSG_NOSIGNAL and need no system call for this.
-  const SigpipeBlocker sigpipeBlocker(sent.get().isTlsRequest() || sent.get().hasBodyFile());
-#endif
   const RetryConfig& retry = _config.retry;
   uint32_t attempt = 0;  // backoff retries already consumed (0-based index of the next one)
 
@@ -977,10 +975,6 @@ UpgradedConnection::~UpgradedConnection() { internal::SendCloseNotify(transport)
 HttpUpgradeResult HttpClient::upgrade(HttpRequest&& req) {
   internal::UpgradeHandshake::CheckRequest(req);
   const FlushTelemetryOnExit flushTelemetryOnExit(_telemetry);
-#ifdef AERONET_LINUX
-  // See performExchange().
-  const SigpipeBlocker sigpipeBlocker(req.isTlsRequest());
-#endif
   internal::UpgradeHandshake handshake(std::move(req));
   handshake.run(*this, {});
   req = std::move(handshake.request());  // left as sent

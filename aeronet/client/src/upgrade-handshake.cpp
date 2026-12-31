@@ -40,10 +40,6 @@
 #include "request-head-lines.hpp"
 #include "transport-io.hpp"
 
-#ifdef AERONET_LINUX
-#include "aeronet/sigpipe-blocker.hpp"
-#endif
-
 #ifdef AERONET_ENABLE_OPENSSL
 #include "aeronet/http-client-tls-context.hpp"
 #include "aeronet/temp-const-char-string.hpp"
@@ -183,10 +179,6 @@ void UpgradeHandshake::advance(HttpClient& client, EventBmp events) {
 }
 
 void UpgradeHandshake::proceed(HttpClient& client, bool readable) {
-#ifdef AERONET_LINUX
-  // OpenSSL writes on the socket itself, which raises SIGPIPE once the server reset the connection.
-  const SigpipeBlocker sigpipeBlocker(_request.isTlsRequest());
-#endif
   if (readable && _phase == Phase::WriteRequest) {
     // The server answered before reading the whole request (a refusal such as a 413 or a 431, which ends the attempt
     // without writing the rest), or closed the connection.
