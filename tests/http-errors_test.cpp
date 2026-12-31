@@ -1305,6 +1305,9 @@ TEST(HttpStaticFileLoad, UnknownPathIsLookedUpThenAnswered) {
   const std::string largeContent(200000, 'l');
   test::ScopedTempFile largeFile(tmpDir, largeContent);
   std::filesystem::create_symlink(largeFile.filePath(), tmpDir.dirPath() / "large-link");
+  test::ScopedTempDir outsideDir;
+  test::ScopedTempFile secret(outsideDir, "secret");
+  std::filesystem::create_symlink(secret.filePath(), tmpDir.dirPath() / "link-outside");
   test::TestServer localTs(HttpServerConfig{});
   localTs.router().setDefault(StaticFileHandler(tmpDir.dirPath()));
   localTs.router().setPath(http::Method::GET, "/end", [](const HttpRequestView&) { return HttpResponse("end"); });
@@ -1312,7 +1315,7 @@ TEST(HttpStaticFileLoad, UnknownPathIsLookedUpThenAnswered) {
   std::string requests;
   const std::string filename = tmp.filename();
   for (const std::string_view name : {"never-looked-up"sv, "never-looked-up"sv, "neither/"sv, "link"sv, "link/"sv,
-                                      std::string_view(filename), "large-link"sv, "end"sv}) {
+                                      std::string_view(filename), "large-link"sv, "link-outside"sv, "end"sv}) {
     requests.append(Format("GET /{} HTTP/1.1\r\nhost: x\r\n\r\n", name));
   }
   test::sendAll(client.fd(), requests);
@@ -1321,7 +1324,7 @@ TEST(HttpStaticFileLoad, UnknownPathIsLookedUpThenAnswered) {
   for (std::size_t pos = 0; (pos = resp.find("HTTP/1.1 ", pos)) != std::string::npos; pos += 12U) {
     statuses.append(resp, pos + 9U, 4U);
   }
-  EXPECT_EQ(statuses, "404 404 404 200 404 200 200 200 ");
+  EXPECT_EQ(statuses, "404 404 404 200 404 200 200 404 200 ");
   EXPECT_EQ(test::countOccurrences(resp, "\r\n\r\ncontent"), 2);
   EXPECT_TRUE(resp.contains("\r\n\r\n" + largeContent)) << resp.size();
 }

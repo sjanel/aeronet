@@ -733,12 +733,21 @@ TEST(HttpResponseDataTest, VectorGrowthKeepsPayloads) {
   }
 }
 
-// With and without waiting for the disk: these files are in the page cache.
+// With and without waiting for the disk.
 class InlineFilePayloadTest : public ::testing::TestWithParam<bool> {};
 
 INSTANTIATE_TEST_SUITE_P(MayWaitForDisk, InlineFilePayloadTest, ::testing::Bool());
 
-TEST_P(InlineFilePayloadTest, ReadsItsSliceAfterTheMessage) {
+// The same for files in the page cache, which Windows cannot tell (see FilePayloadNotKnownToBeLoadedIsKept).
+class InlineCachedFilePayloadTest : public ::testing::TestWithParam<bool> {};
+
+#ifdef AERONET_WINDOWS
+INSTANTIATE_TEST_SUITE_P(MayWaitForDisk, InlineCachedFilePayloadTest, ::testing::Values(true));
+#else
+INSTANTIATE_TEST_SUITE_P(MayWaitForDisk, InlineCachedFilePayloadTest, ::testing::Bool());
+#endif
+
+TEST_P(InlineCachedFilePayloadTest, ReadsItsSliceAfterTheMessage) {
   const bool mayWaitForDisk = GetParam();
   test::ScopedTempDir tmpDir;
   test::ScopedTempFile tmp(tmpDir, "0123456789");
@@ -751,7 +760,7 @@ TEST_P(InlineFilePayloadTest, ReadsItsSliceAfterTheMessage) {
   EXPECT_EQ(data.remainingSize(), 9U);
 }
 
-TEST_P(InlineFilePayloadTest, GrowsTheBufferOfTheMessage) {
+TEST_P(InlineCachedFilePayloadTest, GrowsTheBufferOfTheMessage) {
   const bool mayWaitForDisk = GetParam();
   // Larger than the room left by the payload object: the buffer grows, the message bytes kept.
   std::string content(64UL << 10U, 'f');
@@ -776,7 +785,7 @@ TEST_P(InlineFilePayloadTest, WithoutBytesOnlyDropsIt) {
   EXPECT_EQ(data.retainedSize(), 4U);
 }
 
-TEST_P(InlineFilePayloadTest, OfAShorterFileKeepsTheBytesRead) {
+TEST_P(InlineCachedFilePayloadTest, OfAShorterFileKeepsTheBytesRead) {
   const bool mayWaitForDisk = GetParam();
   // The file shrank since its length was taken.
   test::ScopedTempDir tmpDir;
@@ -806,6 +815,19 @@ TEST(HttpMessageDataTest, FilePayloadNotKnownToBeLoadedIsKept) {
     EXPECT_EQ(data.inlineFilePayload(true), HttpMessageData::FileInlining::Complete);
     EXPECT_EQ(data.firstBuffer(), "Head34567");
   }
+}
+#elifdef AERONET_WINDOWS
+// The system cannot tell whether the file is in the page cache.
+TEST(HttpMessageDataTest, FilePayloadNotKnownToBeLoadedIsKept) {
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, "0123456789");
+  HttpMessageData data(RawChars("Head"), HttpPayload(FilePayload{File(tmp.filePath().string()), 3, 5}));
+  EXPECT_EQ(data.inlineFilePayload(false), HttpMessageData::FileInlining::NotLoaded);
+  ASSERT_TRUE(data.hasFilePayload());
+  EXPECT_EQ(data.firstBuffer(), "Head");
+
+  EXPECT_EQ(data.inlineFilePayload(true), HttpMessageData::FileInlining::Complete);
+  EXPECT_EQ(data.firstBuffer(), "Head34567");
 }
 #endif
 

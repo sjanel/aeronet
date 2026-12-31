@@ -1,5 +1,6 @@
 #include "aeronet/recent-file-loads.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -37,10 +38,11 @@ void RecentFileLoads::add(const File& file, std::size_t offset, std::size_t leng
     }
   }
   const uint64_t hash = HashRegion(file, offset, length);
-  _entries[hash % kNbEntries] = {
-      .checksum = static_cast<uint32_t>(hash >> 32U),
-      .expirySecs = ToSeconds(now + kDuration),
-  };
+  const auto checksum = static_cast<uint32_t>(hash >> 32U);
+  // Its own entry if it has one, otherwise the one that expires first.
+  *std::ranges::min_element(candidates(hash), {}, [checksum](const Entry& entry) {
+    return entry.checksum == checksum ? 0U : entry.expirySecs;
+  }) = {.checksum = checksum, .expirySecs = ToSeconds(now + kDuration)};
 }
 
 bool RecentFileLoads::contains(const File& file, std::size_t offset, std::size_t length,
@@ -49,8 +51,10 @@ bool RecentFileLoads::contains(const File& file, std::size_t offset, std::size_t
     return false;
   }
   const uint64_t hash = HashRegion(file, offset, length);
-  const Entry entry = _entries[hash % kNbEntries];
-  return entry.checksum == static_cast<uint32_t>(hash >> 32U) && ToSeconds(now) < entry.expirySecs;
+  return std::ranges::any_of(
+      candidates(hash), [checksum = static_cast<uint32_t>(hash >> 32U), nowSecs = ToSeconds(now)](const Entry& entry) {
+        return entry.checksum == checksum && nowSecs < entry.expirySecs;
+      });
 }
 
 }  // namespace aeronet::internal

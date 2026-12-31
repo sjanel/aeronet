@@ -3940,6 +3940,33 @@ TEST(HttpStreaming, ClientNotReadingItsFileDoesNotBlockTheOthers) {
   EXPECT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
 }
 
+// The regions of a large file, loaded one by one in the background where the page cache may not hold them, are sent in
+// order, then the next response. The second time, they were loaded recently.
+TEST(HttpStreaming, FileOfSeveralRegionsIsSentInOrder) {
+  std::string payload((5UL << 19U) + 7U, '\0');
+  for (std::size_t pos = 0; pos < payload.size(); ++pos) {
+    payload[pos] = static_cast<char>('a' + ((pos >> 12U) % 26U));
+  }
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, payload);
+  ts.router().setPath(http::Method::GET, "/regions", [path = tmp.filePath().string()](const HttpRequestView& req) {
+    return req.makeResponse().file(File(path));
+  });
+  ts.router().setPath(http::Method::GET, "/after-regions",
+                      [](const HttpRequestView& req) { return req.makeResponse(http::StatusCodeOK, "served"); });
+
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    test::ClientConnection client(ts.port());
+    test::sendAll(client.fd(), test::SimpleGetRequest("/regions", http::keepalive) +
+                                   test::SimpleGetRequest("/after-regions", http::close));
+    const std::string resp = test::recvUntilClosed(client.fd());
+    const std::size_t bodyPos = resp.find(http::DoubleCRLF) + http::DoubleCRLF.size();
+    ASSERT_GT(resp.size(), bodyPos + payload.size()) << attempt;
+    EXPECT_TRUE(std::string_view(resp).substr(bodyPos, payload.size()) == payload) << attempt;
+    EXPECT_TRUE(resp.ends_with("\r\n\r\nserved")) << attempt;
+  }
+}
+
 TEST(HttpStreaming, WriteBodyAndTrailersShouldFailIfSendFileIsUsed) {
   constexpr std::string_view kPayload = "file body";
   test::ScopedTempDir tmpDir;

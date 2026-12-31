@@ -21,6 +21,9 @@
 #elifdef AERONET_WINDOWS
 #include <io.h>
 #include <windows.h>
+
+#include <memory>
+#include <new>
 #endif
 
 #include <algorithm>
@@ -41,6 +44,7 @@
 #include "aeronet/log-escape.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/mime-mappings.hpp"
+#include "aeronet/socket-ops.hpp"
 #include "aeronet/system-error-message.hpp"
 #include "aeronet/system-error.hpp"
 #include "aeronet/time-constants.hpp"
@@ -333,6 +337,9 @@ std::size_t File::readLoadedAt([[maybe_unused]] std::span<std::byte> dst,
     }
   }
   return totalRead;
+#elifdef AERONET_WINDOWS
+  errno = _fd ? EOPNOTSUPP : EBADF;
+  return kNotLoaded;
 #else
   errno = ENOSYS;
   return kNotLoaded;
@@ -357,30 +364,45 @@ File::LoadState File::loadState([[maybe_unused]] std::size_t offset,
   };
   const LoadState state = byteState(offset);
   return state == LoadState::Loaded && length > kMaxGroupSize ? byteState(offset + length - 1U) : state;
+#elifdef AERONET_WINDOWS
+  // An overlapped ReadFile() does not tell it either: it is pending even if the bytes are in the page cache, and
+  // cancelling it waits for the disk.
+  return LoadState::Unknown;
 #else
   return LoadState::Loaded;
 #endif
 }
 
-void File::load([[maybe_unused]] std::size_t offset, [[maybe_unused]] std::size_t length) const noexcept {
+void File::load(std::size_t offset, std::size_t length) const noexcept {
+  assert(_fd);
 #ifdef AERONET_LINUX
   (void)::posix_fadvise(_fd.fd(), static_cast<off_t>(offset), static_cast<off_t>(4U * length), POSIX_FADV_WILLNEED);
 #endif
-#ifdef AERONET_POSIX
   // Reading is the only way to wait for the pages.
+#ifdef AERONET_WINDOWS
+  // Without the read-ahead requested above on Linux, the size of the reads counts: a file of 300 KB takes 30% less time
+  // than by 64 KiB. Too large for the stack.
+  const std::size_t bufSize = std::min(length, std::size_t{512} << 10U);
+  const std::unique_ptr<char[]> pBuf(new (std::nothrow) char[bufSize]);
+  char* buf = pBuf.get();
+  if (buf == nullptr) [[unlikely]] {
+    return;
+  }
+#else
   char buf[32UL << 10U];
+  static constexpr std::size_t bufSize = sizeof(buf);
+#endif
   while (length != 0) {
-    const auto readResult = ::pread(_fd.fd(), buf, std::min(sizeof(buf), length), static_cast<off_t>(offset));
-    if (readResult <= 0) {
-      if (readResult == -1 && errno == error::kInterrupted) {
+    const int64_t nbRead = ReadOffset(_fd.fd(), buf, std::min(bufSize, length), offset);
+    if (nbRead <= 0) {
+      if (nbRead == -1 && LastSystemError() == error::kInterrupted) {
         continue;
       }
       break;
     }
-    offset += static_cast<std::size_t>(readResult);
-    length -= static_cast<std::size_t>(readResult);
+    offset += static_cast<std::size_t>(nbRead);
+    length -= static_cast<std::size_t>(nbRead);
   }
-#endif
 }
 
 std::string_view File::detectedContentType() const {

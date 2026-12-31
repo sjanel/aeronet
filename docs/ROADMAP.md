@@ -99,7 +99,7 @@ None of these gains is proven: measure before changing code. An optimization mus
 
 #### CPU and memory
 
-- **Files still read from the disk by the event loop** (see [Files read from the disk](operations/performance.md#files-read-from-the-disk)): their bytes on macOS and Windows, where `File::loadState()` could be `Unknown` as on overlayfs (on Windows, `File::load()` has to be written), and their opening on the network file systems asking their server each time (NFS), which `RESOLVE_CACHED` does not always detect. Measure both first.
+- **Files still read from the disk by the event loop** (see [Files read from the disk](operations/performance.md#files-read-from-the-disk)): their bytes on macOS, where `File::loadState()` could be `Unknown` as on Windows, and their opening on Windows (3.8 ms for the first one of a new file, most likely scanned by the antivirus) and on the network file systems asking their server each time (NFS), which `RESOLVE_CACHED` does not always detect. Measure them first.
 - **Content cache of the static file handler**: an opt-in, bounded in-memory cache of the hot small files, validated by a `stat()`. A prototype served 45% more requests per second for files of 1 KiB on one core, 25% more for 64 KiB. It costs memory in each event loop (the handler is copied in each of them) on top of the page cache, and must not keep a file modified within the clock tick of its modification time.
 - **`Content-Length` getting shorter** moves the body (`bodyInlineSet()`, `bodyInlineAppend()`, direct compression). Measure how often, then consider leading zeroes or trailing spaces.
 - **Missing benchmark**: fragmented and compressed WebSocket messages, end to end.

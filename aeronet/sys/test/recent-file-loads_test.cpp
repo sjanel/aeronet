@@ -57,6 +57,32 @@ TEST(RecentFileLoads, IsBounded) {
   EXPECT_LT(nbFound, 10000U);
 }
 
+// Few of the regions in use replace each other, and one loaded again and again replaces none.
+TEST(RecentFileLoads, KeepsMostOfTheRegionsInUse) {
+  test::ScopedTempDir tmpDir;
+  test::ScopedTempFile tmp(tmpDir, "content");
+  const File file(tmp.filePath().string());
+  const auto now = std::chrono::steady_clock::now();
+  RecentFileLoads loads;
+  static constexpr std::size_t kNbRegions = 2000;
+  const auto nbFound = [&file, &loads, now] {
+    std::size_t ret = 0;
+    for (std::size_t offset = 0; offset < kNbRegions; ++offset) {
+      ret += loads.contains(file, offset, 1, now) ? 1U : 0U;
+    }
+    return ret;
+  };
+  for (std::size_t offset = 0; offset < kNbRegions; ++offset) {
+    loads.add(file, offset, 1, now);
+  }
+  const std::size_t nbKept = nbFound();
+  EXPECT_GT(nbKept, kNbRegions * 95U / 100U);
+  for (int count = 0; count < 100; ++count) {
+    loads.add(file, kNbRegions - 1U, 1, now + std::chrono::seconds{1});
+  }
+  EXPECT_EQ(nbFound(), nbKept);
+}
+
 #if AERONET_WANT_MALLOC_OVERRIDES
 // Without memory, the region is loaded again.
 TEST(RecentFileLoads, IgnoresTheRegionWithoutMemory) {

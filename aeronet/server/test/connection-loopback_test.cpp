@@ -26,15 +26,18 @@
 #include "aeronet/request-task.hpp"
 #endif
 
-#ifdef AERONET_LINUX
-#include <cstdint>
-
+#ifndef AERONET_MACOS
 #include "aeronet/file-load-progress.hpp"
 #include "aeronet/file-loader-test-support.hpp"
 #include "aeronet/file-payload.hpp"
 #include "aeronet/file.hpp"
-#include "aeronet/system-error.hpp"
 #include "aeronet/temp-file.hpp"
+#endif
+
+#ifdef AERONET_LINUX
+#include <cstdint>
+
+#include "aeronet/system-error.hpp"
 #include "aeronet/vector.hpp"
 
 #define AERONET_WANT_SENDFILE_PREAD_OVERRIDES
@@ -409,6 +412,34 @@ TEST_F(FileSendLoopbackTest, RegionLoadedAheadDoesNotKeepAStalledClient) {
 
   sweepAfterKeepAliveTimeout();
   EXPECT_TRUE(loop.closed());
+}
+#endif
+
+#ifdef AERONET_WINDOWS
+// The system cannot tell whether the page cache holds a file: the event loop reads none of its bytes before a
+// background thread loaded them. They are then sent without another load for a while.
+TEST(ConnectionLoopbackTest, FileIsLoadedOnceBeforeItIsSent) {
+  static constexpr std::size_t kRegionSize = internal::FileLoadProgress::kRegionSize;
+  ScopedTempDir tmpDir;
+  const ScopedTempFile file(tmpDir, std::string(2U * kRegionSize, 'f'));
+  const auto makePayload = [path = file.filePath().string()] {
+    return FilePayload{.file = File(path), .offset = 0, .length = 2U * kRegionSize};
+  };
+  ConnectionLoopback loop;
+  ConnectionState& state = loop.state();
+  state.attachFilePayload(makePayload());
+  loop.flush();
+  EXPECT_TRUE(state.isFileSendWaitingForDisk());
+  EXPECT_EQ(state.fileSend.filePayload.offset, 0U);
+
+  const FileRequesters requesters = TakeLoaded(*loop.ctx.fileLoader, 1);
+  ASSERT_EQ(requesters.size(), 1U);
+  EXPECT_TRUE(state.fileSend.loadProgress.complete(requesters.front().offset));
+  loop.flush();
+  EXPECT_GT(state.fileSend.filePayload.offset, 0U);
+
+  internal::FileLoadProgress progress;
+  EXPECT_EQ(loop.ctx.loadedFileBytes(makePayload(), progress, kRegionSize, loop.fd(), 0), kRegionSize);
 }
 #endif
 

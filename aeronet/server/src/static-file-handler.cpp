@@ -1025,7 +1025,7 @@ struct StaticFileHandler::Loaded {
   }
 
   File file;                       // the requested one, or the index file of the requested directory
-  bool hasNoLink{false};           // see OpenTarget()
+  bool hasNoLink{false};           // see OpenTarget(), or whether its real path may be served
   bool isUnknown{false};           // whether only wasLoaded() can tell that the regions are loaded
   vector<RangeSelection> regions;  // of the file
   DirectoryListingResult listing;  // of the requested directory
@@ -1138,6 +1138,8 @@ void StaticFileHandler::load(const HttpRequestView& request, Loaded& loaded) con
     }
     return;
   }
+  // Refused, it is checked again by serve(), which logs the reason.
+  loaded.hasNoLink = loaded.hasNoLink || isRealPathServable(target.view(), &file, /*logRefusal=*/false);
 
   // The file may be served whole despite its Range header.
   const bool isReadWhole = file.size() <= _config.inlineFileThresholdBytes;
