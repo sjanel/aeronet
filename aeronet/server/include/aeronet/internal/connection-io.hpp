@@ -69,6 +69,10 @@ class ConnectionIo {
   // acknowledges it. A streamed response is not batched: its writes would wait for the end of its handler.
   void batchOutputOf(ConnectionState* pState) noexcept { _pOutputBatch = pState; }
 
+  // Largest output batched for a connection: a response that would exceed it is written right away, along with the
+  // batched ones.
+  static constexpr std::size_t kMaxBatchedOutputBytes = std::size_t{64} << 10U;
+
   // Enable / disable the writable interest (EPOLLOUT) of a connection, updating ConnectionState::waitingWritable.
   // Return true on success, false on failure: the output of the connection is then dropped and it closes.
   bool enableWritableInterest(ConnectionIt cnxIt);
@@ -276,10 +280,6 @@ class ConnectionIo {
   // shuts down its write side and keeps it open, discarding its input, until the client closes it or
   // lingeringCloseTimeout elapsed. Returns true if the connection lingers.
   bool startLingeringClose(ConnectionIt cnxIt);
-
-  // Largest output batched for a connection by queueData() (see batchOutputOf()): a response that would exceed it is
-  // written right away, along with the batched ones.
-  static constexpr std::size_t kMaxBatchedOutputBytes = std::size_t{64} << 10U;
 
 #ifdef AERONET_LINUX
   // A server stops using MSG_ZEROCOPY for this long after a send failed with ENOBUFS, or until one of its sends

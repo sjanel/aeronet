@@ -137,6 +137,10 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// Also drops the rest of the responses, that nothing can send anymore, and stops waiting for the files being loaded.
   void discardPendingOutput() noexcept override;
 
+  /// Writes the output queued before the async task whose resumption threw, if any, as far as the socket takes it, then
+  /// discards the rest.
+  void onInputProcessingException() override;
+
   /// Ends every stream without another frame, as the connection fails: its transport closes, or its GOAWAY for a
   /// connection error is its last frame (RFC 9113 §5.4.1). The tunnels fail (RFC 9113 §8.5), the targets still being
   /// resolved or connected are abandoned, the rest of the responses is dropped, and the deferred work of the streams
@@ -246,6 +250,11 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// The coroutine of a task whose stream was closed meanwhile is destroyed instead (it was kept for its work).
   /// @return true if a matching task was found and resumed, false otherwise.
   bool resumeAsyncTaskByHandle(std::coroutine_handle<> handle);
+
+  /// Whether the server will write the output queued by the resumed tasks later, with the one of other tasks.
+  [[nodiscard]] bool isOutputBatched() const noexcept { return _outputBatched; }
+
+  void setOutputBatched(bool batched) noexcept { _outputBatched = batched; }
 
   /// Destroy the async task identified by its coroutine handle without resuming it: its connection was closed while its
   /// deferred work was running.
@@ -360,8 +369,9 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   /// See onOutputWritten(), 'zerocopySent' telling whether it was written with MSG_ZEROCOPY.
   void outputWritten(std::size_t bytesWritten, bool zerocopySent);
 
-  /// Writes the output postponed while the input is served (see ConnectionState::postponesServedOutput()) as far as the
-  /// socket takes it, to make room for a request before refusing it. Returns false if there is none.
+  /// Writes the output postponed while the input is served (see ConnectionState::postponesServedOutput()), or batched
+  /// (see isOutputBatched()), as far as the socket takes it, to make room for a request before refusing it. Returns
+  /// false if there is none.
   bool writePostponedOutput();
 
   /// Gets the memory of the payloads written: retained by the connection of the handler while the kernel may still read
@@ -672,6 +682,12 @@ class Http2ProtocolHandler final : public IProtocolHandler, private EventSink {
   // Whether the output is written while a request is served, by a streaming handler or writePostponedOutput() (see
   // onOutputWritten()).
   bool _writesWithinRequest{false};
+
+  // See isOutputBatched().
+  bool _outputBatched{false};
+
+  // Size of the output queued before the async task being resumed (see onInputProcessingException()), 0 without one.
+  std::size_t _completeOutputSize{0};
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
   // Async tasks of closed streams whose deferred work is still running: destroyed when it completes.

@@ -9,7 +9,8 @@
 // The same pipelined requests through an async handler: one that completes right away, whose time per request must not
 // depend on the size of the batch either, and one suspending on deferred work (a thread per request). With a compressed
 // body received with its head, the connection of the suspended handler takes over the buffer of the decompression
-// (shared by the connections), that the next compressed request grows again.
+// (shared by the connections), that the next compressed request grows again. Also the deferred ones on the streams of
+// an HTTP/2 connection, whose responses are written together.
 //
 // Responses made with HttpRequestView::makeResponse() for bodies of several sizes, one at a time or pipelined: the
 // buffers of the sent responses are reused.
@@ -43,6 +44,15 @@
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
 #include "aeronet/request-task.hpp"
+#endif
+
+#ifdef AERONET_ENABLE_HTTP2
+#include <span>
+
+#include "aeronet/hpack.hpp"
+#include "aeronet/http2-frame-types.hpp"
+#include "aeronet/http2-frame.hpp"
+#include "aeronet/raw-bytes.hpp"
 #endif
 
 #ifdef AERONET_ENABLE_ZLIB
@@ -89,6 +99,9 @@ class PipelineFixture : public benchmark::Fixture {
     if (state.range(1) != 0) {
       config.withTcpNoDelay();
     }
+#ifdef AERONET_ENABLE_HTTP2
+    config.http2.withMaxStreamsPerConnection(std::numeric_limits<uint32_t>::max());
+#endif
     server = std::make_unique<SingleHttpServer>(std::move(config));
     server->router().setDefault([](const HttpRequestView&) { return HttpResponse("OK"); });
     server->router().setPath(http::Method::GET, "/body", [this](const HttpRequestView& req) {
@@ -183,6 +196,64 @@ class PipelineFixture : public benchmark::Fixture {
     state.SetItemsProcessed(state.iterations() * static_cast<int64_t>(nbRequests));
     state.SetBytesProcessed(state.iterations() * static_cast<int64_t>(batch.size()));
   }
+
+#ifdef AERONET_ENABLE_HTTP2
+  // Argument 0: the number of requests sent at once, each on its own stream of an HTTP/2 connection.
+  void runMultiplexed(benchmark::State& state, std::string_view path) {
+    const auto nbRequests = static_cast<uint32_t>(state.range(0));
+    http2::HpackEncoder encoder(0, 0);
+    RawBytes block;
+    encoder.encode(block, ":method", "GET");
+    encoder.encode(block, ":scheme", "http");
+    encoder.encode(block, ":authority", "localhost");
+    encoder.encode(block, ":path", path);
+
+    RawBytes output;
+    output.append(std::as_bytes(std::span<const char>(http2::kConnectionPreface)));
+    http2::WriteSettingsFrame(output, {});
+    http2::WriteSettingsAckFrame(output);
+    http2::WriteWindowUpdateFrame(output, 0, http2::kMaxWindowSize - http2::kDefaultInitialWindowSize);
+
+    uint32_t streamId = 1;
+    std::string input;
+    for ([[maybe_unused]] auto iter : state) {
+      for (uint32_t requestPos = 0; requestPos < nbRequests; ++requestPos, streamId += 2) {
+        http2::WriteFrame(output, http2::FrameType::Headers, http2::ComputeHeaderFrameFlags(true, true), streamId,
+                          static_cast<uint32_t>(block.size()));
+        output.append(block);
+      }
+      test::sendAll(client->fd(), {reinterpret_cast<const char*>(output.data()), output.size()}, 5s);
+      output.clear();
+      for (uint32_t nbEnded = 0; nbEnded < nbRequests;) {
+        if (test::RecvAppend(client->fd(), input, std::size_t{1} << 16U) <= 0) {
+          state.SkipWithError("responses not received");
+          return;
+        }
+        nbEnded += eraseWholeFrames(input);
+      }
+    }
+    state.SetItemsProcessed(state.iterations() * static_cast<int64_t>(nbRequests));
+  }
+
+  // Erases the frames received whole, and returns the number of DATA frames ending a response.
+  static uint32_t eraseWholeFrames(std::string& input) {
+    uint32_t nbEnded = 0;
+    std::size_t pos = 0;
+    while (input.size() - pos >= http2::FrameHeader::kSize) {
+      const http2::FrameHeader header =
+          http2::ParseFrameHeader(std::as_bytes(std::span<const char>(input).subspan(pos)));
+      if (input.size() - pos < http2::FrameHeader::kSize + header.length()) {
+        break;
+      }
+      pos += http2::FrameHeader::kSize + header.length();
+      if (header.type() == http2::FrameType::Data && header.hasFlag(http2::FrameFlags::DataEndStream)) {
+        ++nbEnded;
+      }
+    }
+    input.erase(0, pos);
+    return nbEnded;
+  }
+#endif
 
   // Argument 0: the number of requests sent at once, each on its own connection. Argument 2: the number of connections.
   void runOnEachConnection(benchmark::State& state) {
@@ -281,6 +352,16 @@ BENCHMARK_REGISTER_F(PipelineFixture, PipelinedDeferredGet)
     ->ArgsProduct({{1, 8}, {1}})
     ->ArgNames({"batch", "nodelay"})
     ->UseRealTime();
+
+#ifdef AERONET_ENABLE_HTTP2
+BENCHMARK_DEFINE_F(PipelineFixture, MultiplexedDeferredGet)(benchmark::State& state) {
+  runMultiplexed(state, "/deferred");
+}
+BENCHMARK_REGISTER_F(PipelineFixture, MultiplexedDeferredGet)
+    ->ArgsProduct({{1, 8, 100}, {1}})
+    ->ArgNames({"streams", "nodelay"})
+    ->UseRealTime();
+#endif
 #endif
 
 #if defined(AERONET_ENABLE_ASYNC_HANDLERS) && defined(AERONET_ENABLE_ZLIB)

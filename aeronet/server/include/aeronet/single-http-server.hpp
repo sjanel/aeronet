@@ -529,13 +529,10 @@ class SingleHttpServer {
   // Processes the deferred work completed by background threads: resumes its coroutines, or releases the ones kept for
   // closed connections.
   void processAsyncResumptions();
-  void processAsyncResumption(ConnectionIt cnxIt, const DeferredWork& work);
 
-  // Resume the coroutine of a completed deferred work, on its open connection.
-  void resumeHttp1AsyncHandler(ConnectionIt cnxIt, const DeferredWork& work);
-#ifdef AERONET_ENABLE_HTTP2
-  void resumeHttp2AsyncHandler(ConnectionIt cnxIt, const DeferredWork& work);
-#endif
+  // Resumes the coroutine of a completed deferred work, on its open HTTP/1 connection. Returns true once its request is
+  // answered: resumeInputAfterAsyncHandler() is then to be called.
+  bool resumeHttp1AsyncHandler(ConnectionIt cnxIt, const DeferredWork& work);
 
   // Waits until the deferred work run for closed connections completed (no-op while the event loop runs).
   void waitForOrphanedAsyncWork();
