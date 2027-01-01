@@ -1057,6 +1057,123 @@ TEST(HttpClientHttp2TransportTest, WriteFailureAfterTheResponseOnlyDropsTheConne
   EXPECT_FALSE(connection.keepAlive());
 }
 
+// Without keep-alive, or after a GOAWAY, the connection is closed right after a complete response: the acknowledgment
+// of the SETTINGS received with it is not sent.
+TEST(HttpClientHttp2TransportTest, ClosedConnectionDoesNotAcknowledgeTheSettings) {
+  RawBytes goAway;
+  http2::WriteGoAwayFrame(goAway, 1, http2::ErrorCode::NoError, http2::ErrorMsg::NoError);
+  for (const bool keepAlive : {false, true}) {
+    for (const bool withGoAway : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "keep-alive: " << keepAlive << ", GOAWAY: " << withGoAway);
+      HttpClientConfig config;
+      config.withHttpVersion(HttpVersionMode::Http2);
+      config.keepAlive = keepAlive;
+      HttpClient client(config);
+      HttpRequest req = MakeFinalizedHttp2Request(client);
+      ByteStreamTransport transport(ServerWindows(1U << 20U) + (withGoAway ? ToString(goAway) : std::string()) +
+                                    ResponseFrames({}, "last"));
+      internal::ClientConnection connection(config);
+      bool requestSent = false;
+
+      const auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+
+      ASSERT_TRUE(result) << ErrcToStr(result.error());
+      EXPECT_EQ(result->bodyInMemory(), "last");
+      const bool kept = keepAlive && !withGoAway;
+      EXPECT_EQ(connection.keepAlive(), kept);
+      EXPECT_EQ(transport.writeSizes().size(), kept ? 2U : 1U);  // the request, then the acknowledgment
+    }
+  }
+}
+
+// A response received with the connection, before the request is written, does not prevent its sending, even on a
+// connection closed right after.
+TEST(HttpClientHttp2TransportTest, ResponseReceivedWithTheConnectionDoesNotDropTheRequest) {
+  RawBytes goAway;
+  http2::WriteGoAwayFrame(goAway, 1, http2::ErrorCode::NoError, http2::ErrorMsg::NoError);
+  for (const bool keepAlive : {false, true}) {
+    for (const bool withGoAway : {false, true}) {
+      for (const std::size_t bodySize : {0UL, 100000UL}) {
+        SCOPED_TRACE(testing::Message() << "keep-alive: " << keepAlive << ", GOAWAY: " << withGoAway << ", body of "
+                                        << bodySize << " bytes");
+        HttpClientConfig config;
+        config.withHttpVersion(HttpVersionMode::Http2);
+        config.keepAlive = keepAlive;
+        HttpClient client(config);
+        auto req = client.makeRequest(http::Method::POST, "http://example.test/upload");
+        if (bodySize != 0) {
+          req.body(PatternBody(bodySize), "text/plain");
+        }
+        ByteStreamTransport transport({});
+        internal::ClientConnection connection(
+            config,
+            ServerWindows(1U << 20U) + (withGoAway ? ToString(goAway) : std::string()) + ResponseFrames({}, "early"));
+        bool requestSent = false;
+
+        const auto result =
+            connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+
+        ASSERT_TRUE(result) << ErrcToStr(result.error());
+        EXPECT_EQ(result->bodyInMemory(), "early");
+        EXPECT_TRUE(requestSent);
+        EXPECT_TRUE(transport.written().starts_with(http2::kConnectionPreface));
+        EXPECT_EQ(connection.keepAlive(), keepAlive && !withGoAway);
+      }
+    }
+  }
+}
+
+// A stream is still reset on a connection closed right after: the server learns why its response, or the upload, stops.
+TEST(HttpClientHttp2TransportTest, ClosedConnectionStillResetsItsStream) {
+  using Mode = LoopbackHttp2Transport::ResponseMode;
+  struct Case {
+    Mode mode;
+    HttpClientErrc error;
+    http2::ErrorCode resetCode;
+  };
+  for (const Case& testCase : {
+           Case{Mode::EarlyResponse, HttpClientErrc::noError, http2::ErrorCode::NoError},
+           Case{Mode::LongerThanContentLength, HttpClientErrc::malformedResponse, http2::ErrorCode::ProtocolError},
+           Case{Mode::LargeBody, HttpClientErrc::responseTooLarge, http2::ErrorCode::Cancel},
+       }) {
+    SCOPED_TRACE(static_cast<int>(testCase.mode));
+    HttpClientConfig config;
+    config.withHttpVersion(HttpVersionMode::Http2);
+    config.keepAlive = false;
+    config.maxResponseBytes = 10000;
+    HttpClient client(config);
+    auto req = client.makeRequest(http::Method::POST, "http://example.test/upload");
+    req.body(std::string(1UL << 20U, 'x'), "application/octet-stream");
+    LoopbackHttp2Transport transport(config.http2, testCase.mode);
+    internal::ClientConnection connection(config);
+    bool requestSent = false;
+
+    const auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+
+    EXPECT_EQ(result ? HttpClientErrc::noError : result.error(), testCase.error);
+    EXPECT_TRUE(transport.sawReset());
+    EXPECT_EQ(transport.resetCode(), testCase.resetCode);
+    EXPECT_FALSE(connection.keepAlive());
+  }
+
+  // A field section that the HPACK decoder rejects: the reset is queued by the connection itself.
+  HttpClientConfig config;
+  config.withHttpVersion(HttpVersionMode::Http2);
+  config.keepAlive = false;
+  HttpClient client(config);
+  HttpRequest req = MakeFinalizedHttp2Request(client);
+  ScriptedHttp2Transport transport("X-Upper", "v", /*inTrailers=*/false, /*endStream=*/false);
+  internal::ClientConnection connection(config);
+  bool requestSent = false;
+  const auto result = connection.exchange(client, transport, kInvalidHandle, req, SteadyClock::now(), requestSent);
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error(), HttpClientErrc::malformedResponse);
+  RawBytes reset;
+  http2::WriteRstStreamFrame(reset, 1, http2::ErrorCode::ProtocolError);
+  EXPECT_TRUE(transport.written().ends_with(ToString(reset)));
+  EXPECT_FALSE(connection.keepAlive());
+}
+
 // The DATA still arriving on a stream that was reset is not taken for the body of the next response, even behind its
 // head.
 TEST(HttpClientHttp2TransportTest, LateDataOfAResetStreamIsNotTheBodyOfTheNextResponse) {
@@ -1315,7 +1432,11 @@ class StalledWriteTransport final : public TransportBackend<StalledWriteTranspor
     return {data.size(), TransportHint::None};
   }
 
-  [[nodiscard]] TransportResult write(std::string_view data) const noexcept {
+  TransportResult write(std::string_view data) noexcept {
+    if (_writesBeforeStall != 0) {
+      --_writesBeforeStall;
+      return {data.size(), TransportHint::None};
+    }
     if (_nextRead < _reads.size() || _afterReads == TransportHint::WriteReady) {
       return {0, TransportHint::WriteReady};
     }
@@ -1325,6 +1446,9 @@ class StalledWriteTransport final : public TransportBackend<StalledWriteTranspor
   // What the writes give once the reads are over: they still stall (WriteReady, the default), fail (Error) or succeed
   // (None).
   void setWritesAfterReads(TransportHint hint) noexcept { _afterReads = hint; }
+
+  // The first 'nbWrites' writes succeed.
+  void setWritesBeforeStall(uint32_t nbWrites) noexcept { _writesBeforeStall = nbWrites; }
 
   // The frames are held by the transport, like the records that TLS read ahead: no readiness of the socket signals
   // them.
@@ -1336,6 +1460,7 @@ class StalledWriteTransport final : public TransportBackend<StalledWriteTranspor
   vector<std::string> _reads;
   TransportHint _afterReads{TransportHint::WriteReady};
   uint32_t _nextRead{0};
+  uint32_t _writesBeforeStall{0};
   bool _readsHeld{false};
 };
 
@@ -1422,6 +1547,44 @@ TEST(HttpClientHttp2TransportTest, ExchangeEndingDuringTheLastWriteDoesNotWaitFo
       EXPECT_EQ(result->bodyInMemory(), "early");
       EXPECT_EQ(connection.keepAlive(), then == Then::WritesResume);
     }
+  }
+}
+
+// A GOAWAY received while the last frames of the client wait for the transport, after a complete response, prevents the
+// reuse of the connection.
+TEST(HttpClientHttp2TransportTest, GoAwayReceivedDuringTheLastWriteDropsTheConnection) {
+  const test::RawServer server([](NativeHandle fd, int) {
+    test::WaitReadable(fd, 5000);  // sends nothing, until the client closes the connection
+  });
+  for (const bool withGoAway : {false, true}) {
+    SCOPED_TRACE(withGoAway ? "GOAWAY" : "SETTINGS");
+    StalledWriteTransport transport;
+    RawBytes response;
+    http2::WriteSettingsFrame(response, std::span<const http2::SettingsEntry>{});
+    response.append(std::as_bytes(std::span<const char>(ResponseFrames({}, "complete"))));
+    transport.addRead(response);
+    RawBytes last;
+    if (withGoAway) {
+      http2::WriteGoAwayFrame(last, 1, http2::ErrorCode::NoError, http2::ErrorMsg::NoError);
+    } else {
+      http2::WriteSettingsFrame(last, std::span<const http2::SettingsEntry>{});
+    }
+    transport.addRead(last);
+    transport.setReadsHeld();
+    transport.setWritesBeforeStall(1);  // the request, then the acknowledgment of the SETTINGS stalls
+    transport.setWritesAfterReads(TransportHint::None);
+    const test::ClientConnection socket(server.port());
+    HttpClient client = MakeHttp2Client();  // destroyed before the socket that its event loop watches
+    HttpRequest req = MakeFinalizedHttp2Request(client);
+    internal::ClientConnection connection(client.config());
+    bool requestSent = false;
+
+    const auto result = connection.exchange(client, transport, socket.fd(), req,
+                                            SteadyClock::now() + std::chrono::seconds{2}, requestSent);
+
+    ASSERT_TRUE(result) << ErrcToStr(result.error());
+    EXPECT_EQ(result->bodyInMemory(), "complete");
+    EXPECT_EQ(connection.keepAlive(), !withGoAway);
   }
 }
 

@@ -1058,7 +1058,13 @@ HttpClientResult ClientConnection::exchangeForHttp2(HttpClient& client, Transpor
 
   // A refused stream drops the connection: its refusal is usually tied to it (its server at an output or stream limit),
   // and a request sent again right away on it would most likely be refused again.
-  _keepAlive = exchange.finalizeStream(streamErr) && engine.reusable() && !streamRefused;
+  const bool keepConnection = config.keepAlive && engine.reusable() && !streamRefused;
+  if (!keepConnection && streamErr == HttpClientErrc::noError && requestSent) {
+    // Closed right after a complete response: the pending SETTINGS ACK or WINDOW_UPDATE is not worth a system call. The
+    // request itself is pending when its response came with the connection.
+    engine.conn().discardPendingOutput();
+  }
+  _keepAlive = exchange.finalizeStream(streamErr) && keepConnection && engine.reusable();
   if (streamErr != HttpClientErrc::noError) {
     return std::unexpected(streamErr);
   }
