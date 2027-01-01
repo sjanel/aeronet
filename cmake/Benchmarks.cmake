@@ -359,7 +359,7 @@ if(AERONET_ENABLE_HTTP_CLIENT)
   # HttpClient against a loopback server thread (Linux sockets).
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     AeronetAddProjectBenchmark(http-client-request_bench ${AERONET_BENCH_ROOT}/internal/http-client-request_bench.cpp
-                               LIBRARIES aeronet_client
+                               LIBRARIES aeronet_client $<TARGET_NAME_IF_EXISTS:aeronet_http2>
                                FOLDER "benchmarks/internal")
     if(AERONET_ENABLE_HTTP_SERVER AND AERONET_ENABLE_HTTP2)
       AeronetAddProjectBenchmark(http-client-download_bench

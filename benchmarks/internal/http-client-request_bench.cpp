@@ -6,8 +6,8 @@
 // have an inline body of state.range(0) bytes (0: a GET), or a captured one, and a small response. The responses are
 // the ones of a GET, with a body of state.range(0) bytes, in chunks of state.range(1) bytes for the chunked ones.
 // 'FreshClient' makes each request with a new client, whose buffers are empty. 'Cookie' adds a cookie of the jar to
-// each request, 'NoReuse' the "close" option, on a new connection each time. 'Verb' calls get() or post(), which build
-// the request, and 'Headers' sends a request with 10 more headers.
+// each request, 'NoReuse' the "close" option, on a new connection each time, and 'Http2NoReuse' does the same over
+// HTTP/2. 'Verb' calls get() or post(), which build the request, and 'Headers' sends a request with 10 more headers.
 
 #include <benchmark/benchmark.h>
 #include <netinet/in.h>
@@ -23,6 +23,15 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+
+#ifdef AERONET_ENABLE_HTTP2
+#include <span>
+
+#include "aeronet/client-protocol.hpp"
+#include "aeronet/http2-frame-types.hpp"
+#include "aeronet/http2-frame.hpp"
+#include "aeronet/raw-bytes.hpp"
+#endif
 
 #include "aeronet/base-fd.hpp"
 #include "aeronet/http-client-config.hpp"
@@ -133,7 +142,8 @@ class CountingServer {
         }
         requestSize = headEnd + aeronet::http::DoubleCRLF.size() + _bodySize;
       }
-      if (nbReceived == requestSize) {
+      // The preface of HTTP/2 passes for a head: the frames received with it, the ones of the request, are answered.
+      if (nbReceived >= requestSize) {
         nbReceived = 0;
         // Blocking: sent whole, unless the connection fails.
         if (::send(acceptFd.fd(), _response.data(), _response.size(), MSG_NOSIGNAL) <= 0) {
@@ -318,6 +328,33 @@ void BM_NoReuseRequest(benchmark::State& state) {
   SendRequests(state, client, MakeBenchRequest(client, server.url(), bodySize, BodyKind::Inline), true);
 }
 
+#ifdef AERONET_ENABLE_HTTP2
+// The frames answering the first request of a connection, sent at once: the settings of the server, and a response with
+// a body of 2 bytes.
+std::string Http2Response() {
+  namespace http2 = aeronet::http2;
+  static constexpr std::byte kStatusOk[]{std::byte{0x88}};  // ":status: 200" in the static table of HPACK
+  static constexpr std::byte kBody[]{std::byte{'y'}, std::byte{'y'}};
+  aeronet::RawBytes frames;
+  http2::WriteSettingsFrame(frames, {});
+  http2::WriteSettingsAckFrame(frames);
+  http2::WriteFrame(frames, http2::FrameType::Headers, http2::FrameFlags::HeadersEndHeaders, 1, sizeof(kStatusOk));
+  frames.append(std::span<const std::byte>(kStatusOk));
+  http2::WriteFrame(frames, http2::FrameType::Data, http2::FrameFlags::DataEndStream, 1, sizeof(kBody));
+  frames.append(std::span<const std::byte>(kBody));
+  return {reinterpret_cast<const char*>(frames.data()), frames.size()};
+}
+
+void BM_Http2NoReuseRequest(benchmark::State& state) {
+  CountingServer server(0, Http2Response(), false);
+  HttpClientConfig config;
+  config.keepAlive = false;
+  config.withHttpVersion(aeronet::HttpVersionMode::Http2);
+  HttpClient client(std::move(config));
+  SendRequests(state, client, MakeBenchRequest(client, server.url(), 0, BodyKind::Inline), true);
+}
+#endif
+
 void BM_HeadersRequest(benchmark::State& state) {
   const auto bodySize = static_cast<std::size_t>(state.range(0));
   CountingServer server(bodySize);
@@ -342,6 +379,9 @@ BENCHMARK(BM_CookieRequest)
     ->Arg(1UL << 20U)
     ->UseRealTime();
 BENCHMARK(BM_NoReuseRequest)->Arg(0)->Arg(1UL << 16U)->Arg(1UL << 20U)->UseRealTime();
+#ifdef AERONET_ENABLE_HTTP2
+BENCHMARK(BM_Http2NoReuseRequest)->UseRealTime();
+#endif
 BENCHMARK(RunVerbs)
     ->Name("BM_Verb")
     ->Arg(0)

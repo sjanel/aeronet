@@ -2942,6 +2942,9 @@ class Http2DeferredBatch : public ::testing::Test {
   std::atomic<bool> release{false};
   std::atomic<bool> releaseLast{false};
   std::atomic<bool> lastStarted{false};
+  // When the first and the last handlers were resumed, for the tests that set them.
+  std::atomic<std::chrono::steady_clock::time_point> firstResumed;
+  std::atomic<std::chrono::steady_clock::time_point> lastResumed;
   test::EventLoopBlocker blocker;
   test::ClientConnection last;
   test::ClientConnection blocking;
@@ -2970,15 +2973,24 @@ bool ReceiveAll200(SlowDownload& client, std::size_t nbRequests, std::size_t bod
 
 TEST_F(Http2DeferredBatch, ResponsesOfAConnectionAreWrittenTogether) {
   static constexpr uint32_t kNbRequests = 100;
-  addRoute("/work", [] { return HttpResponse("done"); });
+  addRoute("/work", [this] {
+    lastResumed = std::chrono::steady_clock::now();
+    if (firstResumed.load() == std::chrono::steady_clock::time_point{}) {
+      firstResumed = lastResumed.load();
+    }
+    return HttpResponse("done");
+  });
   SlowDownload client(server.port());
   SendRequests(client, "/work", kNbRequests);
 
   const uint64_t nbFlushesBefore = server.server.stats().flushCycles;
   resumeAll();
   EXPECT_TRUE(ReceiveAll200(client, kNbRequests, 4));
-  // One, or a few more on a machine slow enough for the longest delay of a response to elapse.
-  EXPECT_LT(server.server.stats().flushCycles - nbFlushesBefore, kNbRequests / 4);
+  const uint64_t nbFlushes = server.server.stats().flushCycles - nbFlushesBefore;
+  const auto resumedFor =
+      std::chrono::duration_cast<std::chrono::milliseconds>(lastResumed.load() - firstResumed.load());
+  // A response waits at most 1 ms for the next ones: one write, and one more per millisecond on a slow machine.
+  EXPECT_LE(nbFlushes, static_cast<uint64_t>(resumedFor.count()) + 1U);
 }
 
 TEST_F(Http2DeferredBatch, ResponsesOfManyConnectionsAreAllWritten) {
