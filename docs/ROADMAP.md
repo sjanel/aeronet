@@ -107,7 +107,6 @@ None of these gains is proven: measure before changing code. An optimization mus
 
 #### Network and platform
 
-- **TLS server: write the records with `send()`** (Linux, without kTLS): the socket `BIO` of OpenSSL calls `write()`, about 0.25 µs slower per record. The clients already have such a write `BIO` (`http-client-tls-context.cpp`).
 - **HTTP/2 client without keep-alive**: skip the flush of `Http2Exchange::finalizeStream()` when the connection is closed right after it, a system call per request.
 - **HTTP/2 client idle-reuse vetting syscalls (`prepareForReuse`)**: `Http2ClientEngine::prepareForReuse()` runs `IsConnectionStale(fd)` (`recv(MSG_PEEK | MSG_DONTWAIT)`) on every pooled HTTP/2 request - even microseconds after the previous exchange - and after draining idle control frames (such as the server's `SETTINGS ACK` arriving after Request 1) runs a second trailing `IsConnectionStale(fd)` after `ReadAppend()` returned `ReadReady` (`EAGAIN`). Skip the trailing `MSG_PEEK` on `PlainTransport` (where `ReadReady` already proves `EAGAIN`, unlike `TlsTransport`'s unclean-EOF mapping), and benchmark gating the pre-send `MSG_PEEK` on idle age for idempotent requests (which `performExchange()` already retries transparently on an unanswered close).
 - **Linux `io_uring` backend**: stopped after its measurements, no gain on keep-alive on cloud CPUs ([design notes](#linux-io_uring-backend-design-study)).

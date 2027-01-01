@@ -3,6 +3,8 @@
 
 #include <atomic>
 
+#include "aeronet/tls-socket-bio.hpp"
+
 // These counters are used by tests in http-tls-handshake_test.cpp.
 std::atomic<int> g_aeronetTestFailNextSslNew{0};             // NOLINT(misc-use-internal-linkage)
 std::atomic<int> g_aeronetTestFailNextSslSetFd{0};           // NOLINT(misc-use-internal-linkage)
@@ -28,7 +30,7 @@ extern "C" SSL* AeronetSslNew(SSL_CTX* ctx) {
 }
 
 extern "C" int AeronetSslSetFd(SSL* ssl, int fd) {
-  return ShouldFail(g_aeronetTestFailNextSslSetFd) ? 0 : ::SSL_set_fd(ssl, fd);
+  return ShouldFail(g_aeronetTestFailNextSslSetFd) ? 0 : aeronet::SetNoSignalFd(ssl, fd);
 }
 
 extern "C" int AeronetSslSetAcceptState(SSL* ssl) {

@@ -8,11 +8,6 @@
 #include <wincrypt.h>
 #endif
 
-#ifdef AERONET_LINUX
-#include <openssl/bio.h>
-#include <sys/socket.h>
-#endif
-
 #include <openssl/ssl.h>
 #include <openssl/tls1.h>
 #include <openssl/types.h>
@@ -21,8 +16,6 @@
 #include <openssl/x509v3.h>
 
 #include <algorithm>
-#include <cstddef>
-#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
@@ -41,6 +34,7 @@
 #include "aeronet/tls-context.hpp"
 #include "aeronet/tls-pem.hpp"
 #include "aeronet/tls-raii.hpp"
+#include "aeronet/tls-socket-bio.hpp"
 #include "aeronet/tls-transport.hpp"
 #include "aeronet/transport.hpp"
 #include "transport-io.hpp"
@@ -169,46 +163,6 @@ void ConfigureTrustStore(SSL_CTX* pCTX, const HttpClientConfig& cfg) {
   }
 }
 
-#ifdef AERONET_LINUX
-// Write of a BIO sending like the socket BIO of OpenSSL, but with MSG_NOSIGNAL: once the server reset the connection,
-// it fails with EPIPE without raising SIGPIPE.
-int SendNoSignal(BIO* bio, const char* data, int len) {
-  const auto fd = static_cast<int>(reinterpret_cast<std::intptr_t>(::BIO_get_data(bio)));
-  const auto nbSent = static_cast<int>(::send(fd, data, static_cast<std::size_t>(len), MSG_NOSIGNAL));
-  BIO_clear_retry_flags(bio);
-  if (nbSent <= 0 && ::BIO_sock_should_retry(nbSent) != 0) {
-    BIO_set_retry_write(bio);
-  }
-  return nbSent;
-}
-
-// The only control operation that OpenSSL needs from it is the flush ending each handshake flight.
-long ControlNoSignal([[maybe_unused]] BIO* bio, int oper, [[maybe_unused]] long larg, [[maybe_unused]] void* parg) {
-  return oper == BIO_CTRL_FLUSH ? 1 : 0;
-}
-
-template <class T>
-T* CheckAllocated(T* ptr) {
-  if (ptr == nullptr) {
-    throw HttpClientException("OpenSSL allocation failed");
-  }
-  return ptr;
-}
-
-BIO* NewNoSignalBio(NativeHandle fd) {
-  // Never freed: an UpgradedConnection of the user may be destroyed after the static objects.
-  static const BIO_METHOD* const kMethod = [] {
-    BIO_METHOD* pMethod = CheckAllocated(::BIO_meth_new(BIO_TYPE_SOURCE_SINK, "aeronet client socket"));
-    ::BIO_meth_set_write(pMethod, &SendNoSignal);
-    ::BIO_meth_set_ctrl(pMethod, &ControlNoSignal);
-    return pMethod;
-  }();
-  BIO* bio = CheckAllocated(::BIO_new(kMethod));
-  ::BIO_set_data(bio, reinterpret_cast<void*>(std::intptr_t{fd}));  // NOLINT(performance-no-int-to-ptr)
-  return bio;
-}
-#endif
-
 }  // namespace
 
 bool LoadExistingCaBundles(void* sslCtx, std::span<const char* const> caFiles, std::span<const char* const> caDirs) {
@@ -305,12 +259,7 @@ HttpClientTlsContext::HttpClientTlsContext(const HttpClientConfig& cfg) {
   if (http1Only && ::SSL_set_alpn_protos(ssl.get(), kAlpnHttp11, sizeof(kAlpnHttp11)) != 0) {
     throw HttpClientException("Failed to set TLS ALPN protocols");
   }
-#ifdef AERONET_LINUX
-  ::SSL_set0_wbio(ssl.get(), NewNoSignalBio(fd));
-  if (::SSL_set_rfd(ssl.get(), fd) != 1) {
-#else
-  if (::SSL_set_fd(ssl.get(), static_cast<int>(fd)) != 1) {
-#endif
+  if (SetNoSignalFd(ssl.get(), static_cast<int>(fd)) != 1) {
     throw HttpClientException("SSL_set_fd failed");
   }
   // OpenSSL SNI / verification APIs need a null-terminated host string.
