@@ -9,6 +9,7 @@
 #include "aeronet/http-constants.hpp"
 #include "aeronet/http-method.hpp"
 #include "aeronet/http-request.hpp"
+#include "aeronet/native-handle.hpp"
 #include "aeronet/raw-chars.hpp"
 
 namespace aeronet {
@@ -26,6 +27,11 @@ class HttpClientTest {
       nb += bucket.size();
     }
     return nb;
+  }
+
+  // Socket of the pooled idle connection that the next request to the only origin of the pool gets.
+  static NativeHandle IdleConnectionFd(const HttpClient& client) {
+    return client._idle.begin()->second.back().cnx.fd();
   }
 
   static constexpr std::size_t kMaxCopiedBodySize = HttpClient::kMaxCopiedBodySize;

@@ -107,9 +107,9 @@ class ClientConnection {
   [[nodiscard]] bool keepAlive() const noexcept { return _keepAlive; }
 
   // Whether the most recent exchange failed because the server closed (or reset) the connection before any byte of the
-  // response: no byte over HTTP/1.1, no HEADERS of the stream over HTTP/2, whose server may also refuse the stream (see
-  // refused()). A server closing a persistent connection (its idle timeout) when the request reaches it does so (RFC
-  // 9112 §9.3.1).
+  // response: no byte over HTTP/1.1, no HEADERS of the stream over HTTP/2, whose server may also break the protocol,
+  // which closes the connection, or refuse the stream (see refused()). A server closing a persistent connection (its
+  // idle timeout) when the request reaches it does so (RFC 9112 §9.3.1).
   [[nodiscard]] bool closedUnanswered() const noexcept { return _unanswered != Unanswered::No; }
 
   // Whether the server refused the request of the most recent exchange before any HEADERS of its response, which tells

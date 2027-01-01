@@ -107,7 +107,6 @@ None of these gains is proven: measure before changing code. An optimization mus
 
 #### Network and platform
 
-- **HTTP/2 client idle-reuse vetting syscalls (`prepareForReuse`)**: `Http2ClientEngine::prepareForReuse()` runs `IsConnectionStale(fd)` (`recv(MSG_PEEK | MSG_DONTWAIT)`) on every pooled HTTP/2 request - even microseconds after the previous exchange - and after draining idle control frames (such as the server's `SETTINGS ACK` arriving after Request 1) runs a second trailing `IsConnectionStale(fd)` after `ReadAppend()` returned `ReadReady` (`EAGAIN`). Skip the trailing `MSG_PEEK` on `PlainTransport` (where `ReadReady` already proves `EAGAIN`, unlike `TlsTransport`'s unclean-EOF mapping), and benchmark gating the pre-send `MSG_PEEK` on idle age for idempotent requests (which `performExchange()` already retries transparently on an unanswered close).
 - **Linux `io_uring` backend**: stopped after its measurements, no gain on keep-alive on cloud CPUs ([design notes](#linux-io_uring-backend-design-study)).
 - **Client reconnection latency**: a bounded DNS cache and TLS session reuse, once resolver, TCP and handshake times are measured apart.
 - **PGO / BOLT**: evaluate against Release + IPO, as an opt-in build recipe.

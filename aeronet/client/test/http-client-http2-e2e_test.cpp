@@ -73,6 +73,7 @@
 #include "aeronet/vector.hpp"
 #include "collecting-body-sink.hpp"
 #include "first-read-recording-transport.hpp"
+#include "http-client-test-access.hpp"
 #include "raw-test-server.hpp"
 
 #ifdef AERONET_ENABLE_ASYNC_HANDLERS
@@ -1500,7 +1501,7 @@ TEST(HttpClientHttp2TransportTest, InputEndingOrBreakingTheProtocolStopsAStalled
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error(), breaksProtocol ? HttpClientErrc::malformedResponse : HttpClientErrc::connectionClosed);
     EXPECT_FALSE(requestSent);
-    EXPECT_EQ(connection.closedUnanswered(), !breaksProtocol);
+    EXPECT_TRUE(connection.closedUnanswered());
   }
 }
 
@@ -3360,6 +3361,109 @@ TEST(HttpClientHttp2E2ETest, RequestRefusedOnNewConnectionUsesTheRetryBudget) {
       EXPECT_EQ(nbConnections.load(std::memory_order_relaxed), 2);
     }
     EXPECT_EQ(nbEchoed.load(std::memory_order_relaxed), maxAttempts == 1U ? 0 : 1);
+  }
+}
+
+namespace {
+
+// Serves the h2c connection 'fd' of a raw server: answers its first request only, then reads until the client closes
+// the connection. Returns the number of requests received.
+int RespondToTheFirstRequest(NativeHandle fd) {
+  std::string input;
+  char buf[4096];
+  while (test::WaitReadable(fd, 5000)) {
+    const auto nbRead = ::recv(fd, buf, static_cast<int>(sizeof(buf)), 0);
+    if (nbRead <= 0) {
+      break;
+    }
+    if (input.empty()) {
+      const std::string response = ServerWindows(1U << 20U) + ResponseFrames({}, "ok");
+      SendAll(fd, std::as_bytes(std::span<const char>(response)));
+    }
+    input.append(buf, static_cast<std::size_t>(nbRead));
+  }
+  if (!input.starts_with(http2::kConnectionPreface)) {
+    ADD_FAILURE() << "no connection preface";
+    return 0;
+  }
+  int nbRequests = 0;
+  std::span<const std::byte> frames = std::as_bytes(std::span<const char>(input));
+  for (std::size_t skipped = http2::kConnectionPreface.size(); skipped + http2::FrameHeader::kSize <= frames.size();) {
+    frames = frames.subspan(skipped);
+    const http2::FrameHeader header = http2::ParseFrameHeader(frames);
+    nbRequests += header.type() == http2::FrameType::Headers ? 1 : 0;
+    skipped = http2::FrameHeader::kSize + header.length();
+  }
+  return nbRequests;
+}
+
+}  // namespace
+
+// The server drains or closes a connection right after a response, or breaks the protocol. An idempotent request
+// without body made at once does not check the connection: it is sent there, then again on a new connection. Another
+// request, or a later one, is only sent on the new connection.
+TEST(HttpClientHttp2E2ETest, IdempotentRequestMadeAtOnceSkipsTheCheckOfItsConnection) {
+  RawBytes goAway;
+  http2::WriteGoAwayFrame(goAway, 1, http2::ErrorCode::NoError, http2::ErrorMsg::NoError);
+  RawBytes invalidFrame;
+  http2::WriteFrame(invalidFrame, http2::FrameType::Data, 0, /*streamId=*/0, 0);
+  struct Case {
+    std::string_view name;
+    http::Method method;
+    std::string_view body;
+    std::span<const std::byte> sent;  // by the server behind its response, the end of its output if empty
+    std::chrono::milliseconds idleTime;
+    int nbRequests;  // received on the first connection
+  };
+  for (const Case& testCase : {
+           Case{"GET, GOAWAY", http::Method::GET, {}, goAway, std::chrono::milliseconds{0}, 2},
+           Case{"GET, end of output", http::Method::GET, {}, {}, std::chrono::milliseconds{0}, 2},
+           Case{"GET, invalid frame", http::Method::GET, {}, invalidFrame, std::chrono::milliseconds{0}, 2},
+           Case{"PUT with a body, GOAWAY", http::Method::PUT, "body", goAway, std::chrono::milliseconds{0}, 1},
+           Case{"POST, GOAWAY", http::Method::POST, {}, goAway, std::chrono::milliseconds{0}, 1},
+           Case{"later GET, GOAWAY", http::Method::GET, {}, goAway, std::chrono::milliseconds{5}, 1},
+       }) {
+    SCOPED_TRACE(testCase.name);
+    // Several attempts: this thread may be descheduled for longer than the idle time without check.
+    int nbRequests = 0;
+    for (int attempt = 0; attempt < 10 && nbRequests != testCase.nbRequests; ++attempt) {
+      std::atomic<NativeHandle> firstFd{kInvalidHandle};
+      std::atomic<int> nbFirstRequests{0};
+      const test::RawServer server([&firstFd, &nbFirstRequests](NativeHandle fd, int idx) {
+        if (idx == 0) {
+          firstFd.store(fd);
+          nbFirstRequests.store(RespondToTheFirstRequest(fd));  // before the next connection is accepted
+        } else {
+          RespondToTheFirstRequest(fd);
+        }
+      });
+      HttpClient client = MakeHttp2Client();  // maxAttempts = 1: no backoff retry
+      HttpRequest req = client.makeRequest(testCase.method, "http://127.0.0.1:" + std::to_string(server.port()) + "/");
+      if (!testCase.body.empty()) {
+        req.body(testCase.body);
+      }
+      ASSERT_EQ(client.request(req).value().bodyInMemory(), "ok");
+      if (testCase.sent.empty()) {
+        ASSERT_TRUE(ShutdownWrite(firstFd.load()));
+      } else {
+        SendAll(firstFd.load(), testCase.sent);
+      }
+      // The loopback of macOS delivers the bytes after the send returned.
+      ASSERT_TRUE(test::WaitReadable(HttpClientTest::IdleConnectionFd(client), 5000));
+      if (testCase.idleTime.count() != 0) {
+        std::this_thread::sleep_for(testCase.idleTime);
+      }
+
+      const auto second = client.request(req);
+
+      EXPECT_TRUE(second) << ErrcToStr(second.error());
+      if (!second) {
+        break;
+      }
+      EXPECT_EQ(second->bodyInMemory(), "ok");
+      nbRequests = nbFirstRequests.load();
+    }
+    EXPECT_EQ(nbRequests, testCase.nbRequests);
   }
 }
 
