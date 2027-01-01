@@ -105,6 +105,10 @@ struct CookieChain {
 
 namespace {
 
+// Idle time below which a pooled HTTP/2 connection is reused for an idempotent request without body, without checking
+// it. The system call saved only matters between requests sent back to back.
+constexpr std::chrono::milliseconds kMaxUncheckedIdleTime{1};
+
 void FinalizeConfig(HttpClientConfig& config) {
   // Bake the resolved default Accept-Encoding into the per-request global headers so every request the
   // client builds advertises it (a per-request Accept-Encoding header still overrides it, since header()
@@ -623,8 +627,18 @@ std::expected<HttpClient::ActiveConnection, HttpClientErrc> HttpClient::acquireC
         // does not force a reconnect, while GOAWAY (even partial), close, and malformed frames are rejected before any
         // new request byte is sent. The final raw probe catches EOF and errors, and data that raced in after the
         // protocol drain is drained too.
-        const bool reusable = conn.proto.isHttp2() ? conn.proto.prepareForReuse(conn.transport, conn.cnx.fd())
-                                                   : !IsConnectionStale(conn.cnx.fd());
+        // An idempotent HTTP/2 request following the previous one at once skips this check: the exchange processes the
+        // same frames, and performExchange() sends the request again if the server refused it, closed the connection or
+        // broke the protocol. Not with a body, which would be uploaded twice, nor over HTTP/1.1, where the excess bytes
+        // of a faulty response would be taken for the next one.
+        bool reusable;
+        if (conn.proto.isHttp2()) {
+          reusable = (now - conn.idleSince < kMaxUncheckedIdleTime && http::IsIdempotent(req.method()) &&
+                      req.bodyLength() == 0) ||
+                     conn.proto.prepareForReuse(conn.transport, conn.cnx.fd());
+        } else {
+          reusable = !IsConnectionStale(conn.cnx.fd());
+        }
         if (reusable && conn.proto.canTakeAnotherStream()) {
           conn.reused = true;
           return conn;

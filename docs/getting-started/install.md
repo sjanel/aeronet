@@ -16,7 +16,7 @@ This document centralizes how to build, install, and consume **aeronet**.
 | GCC | 13.x | GCC 12 may lack some C++23 pieces |
 | MSVC | 17.x (VS 2022) | Windows builds; C++23 `/std:c++latest` |
 | Apple Clang | Xcode 15+ | macOS builds |
-| OpenSSL (opt) | 1.1.1 / 3.x | For TLS (HTTPS) support |
+| OpenSSL (opt) | 3.0+ | For TLS (HTTPS) support; enforced at configure time |
 | spdlog (opt) | 1.11+ | Logging; header-only usage |
 | glaze (opt) | 8.4+ | JSON / YAML support (`AERONET_ENABLE_GLAZE`); 9.0.0 when fetched |
 | lexbor (opt) | 3.0+ | HTML parsing (`AERONET_ENABLE_HTML`); 3.0.1 when fetched |

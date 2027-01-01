@@ -1040,13 +1040,14 @@ HttpClientResult ClientConnection::exchangeForHttp2(HttpClient& client, Transpor
       streamErr = streamer.error();
     }
   }
-  // The server closed or reset the connection, or refused the stream, before any HEADERS of the response (see
-  // closedUnanswered() and refused()).
+  // The server closed or reset the connection, broke the protocol, or refused the stream, before any HEADERS of the
+  // response (see closedUnanswered() and refused()).
   const bool streamRefused = engine.failure() == Failure::StreamRefused;
   if (!engine.headersSeen()) {
     if (ioErr == HttpClientErrc::noError && streamRefused) {
       _unanswered = Unanswered::Refused;
-    } else if (ioErr == HttpClientErrc::connectionClosed || ioErr == HttpClientErrc::writeError) {
+    } else if (ioErr == HttpClientErrc::connectionClosed || ioErr == HttpClientErrc::writeError ||
+               ioErr == HttpClientErrc::malformedResponse) {
       _unanswered = Unanswered::Closed;
     }
   }

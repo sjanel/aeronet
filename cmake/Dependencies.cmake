@@ -209,6 +209,18 @@ if(AERONET_ENABLE_SPDLOG)
   )
 endif()
 
+# No version in the call: the CMake packages of OpenSSL 4 and of Conan refuse a request for 3.0, and find_package() would
+# silently fall back to another OpenSSL. Before the other dependencies, which may define the OpenSSL targets.
+if(AERONET_ENABLE_OPENSSL AND NOT TARGET OpenSSL::SSL)
+  find_package(OpenSSL REQUIRED)
+  # Set by the packages and by the FindOpenSSL module, respectively.
+  foreach(_openssl_version IN ITEMS "${OpenSSL_VERSION}" "${OPENSSL_VERSION}")
+    if(_openssl_version AND _openssl_version VERSION_LESS 3.0)
+      message(FATAL_ERROR "[aeronet] OpenSSL 3.0 or later is required, found ${_openssl_version}")
+    endif()
+  endforeach()
+endif()
+
 # Compression libraries (optional, isolated like TLS). Detect BEFORE building core targets so
 # compile definitions propagate correctly to aeronet library sources.
 if(AERONET_ENABLE_ZLIB AND NOT AERONET_ENABLE_ZLIBNG)
