@@ -4,6 +4,8 @@
 #include <openssl/ssl.h>
 #include <openssl/types.h>
 
+#include "aeronet/tls-socket-bio.hpp"
+
 #if defined(__GNUC__) || defined(__clang__)
 #define AERONET_TLS_WEAK __attribute__((weak))
 #else
@@ -12,7 +14,10 @@
 
 extern "C" AERONET_TLS_WEAK SSL* AeronetSslNew(SSL_CTX* ctx) { return ::SSL_new(ctx); }
 
-extern "C" AERONET_TLS_WEAK int AeronetSslSetFd(SSL* ssl, int fd) { return ::SSL_set_fd(ssl, fd); }
+extern "C" AERONET_TLS_WEAK int AeronetSslSetFd(SSL* ssl, int fd) {
+  // The kernel only encrypts the writes of the socket BIO of OpenSSL (kTLS send).
+  return (::SSL_get_options(ssl) & SSL_OP_ENABLE_KTLS) != 0 ? ::SSL_set_fd(ssl, fd) : aeronet::SetNoSignalFd(ssl, fd);
+}
 
 extern "C" AERONET_TLS_WEAK int AeronetSslSetAcceptState(SSL* ssl) {
   ::SSL_set_accept_state(ssl);

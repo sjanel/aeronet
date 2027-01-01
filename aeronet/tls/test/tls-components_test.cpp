@@ -55,6 +55,7 @@
 #include "aeronet/log-capture.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/sigpipe-test-helpers.hpp"
 #include "aeronet/socket-ops.hpp"
 #include "aeronet/sys-test-support.hpp"
 #include "aeronet/system-error.hpp"
@@ -68,7 +69,9 @@
 #include "aeronet/tls-info.hpp"
 #include "aeronet/tls-ktls.hpp"
 #include "aeronet/tls-metrics.hpp"
+#include "aeronet/tls-openssl-callouts.hpp"
 #include "aeronet/tls-raii.hpp"
+#include "aeronet/tls-socket-bio.hpp"
 #include "aeronet/tls-ticket-key-store.hpp"
 #include "aeronet/tls-transport.hpp"
 #include "aeronet/transport-result.hpp"
@@ -157,7 +160,7 @@ struct SslTestPair {
     }
     serverFd = BaseFd(fds[0]);
     clientFd = BaseFd(fds[1]);
-    if (::SSL_set_fd(serverSsl.get(), serverFd.fd()) != 1) {
+    if (AeronetSslSetFd(serverSsl.get(), serverFd.fd()) != 1) {
       throw std::runtime_error("Failed to set server SSL fd");
     }
     if (::SSL_set_fd(clientSsl.get(), clientFd.fd()) != 1) {
@@ -2534,6 +2537,29 @@ TEST(TlsTransportTest, TwoBufferWriteDeliversBothBuffers) {
   EXPECT_EQ(DrainClient(pair.clientSsl.get()), head + body + head);
 }
 
+TEST(TlsTransportTest, WriteToADepartedPeerFailsWithoutSigpipe) {
+  SslTestPair pair({"http/1.1"}, {"http/1.1"});
+  ASSERT_TRUE(PerformHandshake(pair));
+  TlsTransport transport(std::move(pair.serverSsl));
+  pair.clientFd.close();
+
+  test::DefaultSigpipeScope sigpipeScope;  // a SIGPIPE reaching the process terminates the test
+  const auto res = transport.write("response");
+  EXPECT_EQ(res.bytesProcessed, 0U);
+  EXPECT_EQ(res.want, TransportHint::Error);
+}
+
+// Without kTLS, the server writes its records itself. The kernel only encrypts those of the socket BIO of OpenSSL.
+TEST(TlsSocketBioTest, ServerUsesTheSocketBioOfOpenSslWithKtlsOnly) {
+  for (const auto ktlsMode : {TLSConfig::KtlsMode::Disabled, TLSConfig::KtlsMode::Opportunistic}) {
+    TLSConfig cfg = MakeTlsConfig({}, false);
+    cfg.withKtlsMode(ktlsMode);
+    const SslTestPair pair(std::move(cfg), {});
+    EXPECT_EQ(::SSL_get_rfd(pair.serverSsl.get()), pair.serverFd.fd());
+    EXPECT_EQ(::SSL_get_wfd(pair.serverSsl.get()), ktlsMode == TLSConfig::KtlsMode::Disabled ? -1 : pair.serverFd.fd());
+  }
+}
+
 TEST(TlsTransportTest, KtlsSendWritesInClearOnTheSocket) {
   TcpLoopbackPair tcp;
   TLSConfig cfg = MakeTlsConfig({"h2"}, false);
@@ -3482,6 +3508,16 @@ TEST(TlsContextTest, ContextOptionsPrioritizeChachaForClientsPreferringIt) {
 }
 
 #if AERONET_WANT_MALLOC_OVERRIDES
+
+TEST(TlsSocketBioTest, AllocationFailureThrows) {
+  SslTestPair pair({}, {});
+  {
+    test::FailAllAllocationsGuard guard;
+    EXPECT_THROW(SetNoSignalFd(pair.serverSsl.get(), pair.serverFd.fd()), std::bad_alloc);
+  }
+  // The connection keeps its BIOs.
+  EXPECT_TRUE(PerformHandshake(pair));
+}
 
 TEST(TlsContextTest, TlsContextBadAlloc) {
   auto certKey = CertKeyCache::Get().localhost;

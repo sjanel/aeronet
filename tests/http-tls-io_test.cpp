@@ -666,7 +666,7 @@ TEST(HttpTlsBasic, RequestFollowedByCloseNotifyIsAnswered) {
 
 #ifdef AERONET_POSIX
 // A client that leaves while its response is being sent: once its kernel answered the first TLS records with a reset,
-// the next write OpenSSL makes on the socket fails with EPIPE and raises SIGPIPE, which terminates the process by
+// the next write of a record fails with EPIPE, and raises SIGPIPE unless prevented, which terminates the process by
 // default. The server must survive it.
 TEST(HttpTlsBasic, ResponseToDepartedClientDoesNotRaiseSigpipe) {
   const std::string payload(4UL << 20U, 't');  // more than the socket buffers: several writes
