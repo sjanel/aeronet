@@ -20,7 +20,6 @@
 #include <string_view>
 
 #include "aeronet/ascii-whitespace-tokens-iterator.hpp"
-#include "aeronet/cookie-jar.hpp"
 #include "aeronet/html-document.hpp"
 #include "aeronet/html-element.hpp"
 #include "aeronet/small-vector.hpp"
@@ -1353,8 +1352,7 @@ JSValue GetCookie(JSContext* pCtx, lxb_dom_node_t* pDocument) {
   if (!IsPageDocument(pCtx, pDocument)) {
     return NewString(pCtx, {});
   }
-  const Page& page = Page::Of(pCtx);
-  return NewString(pCtx, page.session().http.cookieJar().documentCookie(page.url()));
+  return NewString(pCtx, Page::Of(pCtx).broker().documentCookie());
 }
 
 JSValue SetCookie(JSContext* pCtx, lxb_dom_node_t* pDocument, JSValueConst value) {
@@ -1362,12 +1360,9 @@ JSValue SetCookie(JSContext* pCtx, lxb_dom_node_t* pDocument, JSValueConst value
   if (cookie.failed()) {
     return JS_EXCEPTION;
   }
-  if (!IsPageDocument(pCtx, pDocument)) {
-    return JS_UNDEFINED;
+  if (IsPageDocument(pCtx, pDocument)) {
+    Page::Of(pCtx).broker().setDocumentCookie(cookie.view());
   }
-  const Page& page = Page::Of(pCtx);
-  // A refused cookie is ignored, as browsers do.
-  static_cast<void>(page.session().http.cookieJar().setDocumentCookie(page.url(), cookie.view()));
   return JS_UNDEFINED;
 }
 

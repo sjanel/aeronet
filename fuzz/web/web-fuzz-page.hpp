@@ -46,17 +46,17 @@ inline WebClientConfig PageConfig() {
 
 // Gives 'session' the bytecode of the prelude, compiled once: its compilation takes half of the setup of a page.
 inline void UseCompiledPrelude(internal::WebSession& session) {
-  static const internal::WebSession& compiled = [] -> const internal::WebSession& {
+  static const internal::CompiledScripts& compiled = [] -> const internal::CompiledScripts& {
     static internal::WebSession first(PageConfig());
     internal::Page page(first, kPageUrl, http::StatusCodeOK, {}, "text/html", AddressSpace::Public);
     // One global of each lazy part.
     static_cast<void>(page.evaluate("[fetch, matchMedia, DOMParser, Intl].length", std::chrono::seconds{10}));
-    return first;
+    return first.compiled;
   }();
-  session.preludeBytecode.assign(compiled.preludeBytecode.data(), compiled.preludeBytecode.size());
+  session.compiled.prelude.assign(compiled.prelude.data(), compiled.prelude.size());
   for (std::size_t part = 0; part < internal::kNbLazyPreludes; ++part) {
-    const RawBytes& bytecode = compiled.lazyPreludeBytecode[part];
-    session.lazyPreludeBytecode[part].assign(bytecode.data(), bytecode.size());
+    const RawBytes& bytecode = compiled.lazyPreludes[part];
+    session.compiled.lazyPreludes[part].assign(bytecode.data(), bytecode.size());
   }
 }
 

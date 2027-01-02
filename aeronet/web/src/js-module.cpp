@@ -14,17 +14,16 @@
 #include <utility>
 
 #include "aeronet/http-client.hpp"
-#include "aeronet/http-constants.hpp"
 #include "aeronet/http-request.hpp"
 #include "aeronet/log.hpp"
 #include "aeronet/string-trim.hpp"
 #include "aeronet/web-client-config.hpp"
-#include "cors.hpp"
 #include "html-encoding.hpp"
 #include "html-node-ops.hpp"
 #include "js-engine.hpp"
 #include "js-network.hpp"
 #include "module-map.hpp"
+#include "page-request.hpp"
 #include "page.hpp"
 #include "request-queue.hpp"
 #include "script-queue.hpp"
@@ -180,7 +179,7 @@ ModuleCode FetchModuleCode(Page& page, std::string_view name) {
   ModuleMap& modules = page.modules();
 
   // The root of a module script is counted by the page.
-  if ((!modules.atRoot() || !modules.topLevel()) && !page.requests().admit(page.session().config.maxRequests)) {
+  if ((!modules.atRoot() || !modules.topLevel()) && !page.requests().admit(page.config().maxRequests)) {
     return std::unexpected("the scripts of the document exceed WebClientConfig::maxRequests");
   }
 
@@ -189,9 +188,12 @@ ModuleCode FetchModuleCode(Page& page, std::string_view name) {
     return std::unexpected("the HTTP client does not support its URL");
   }
 
-  RequestQueue::Request request =
-      ScriptRequest(page, url, RequestMode::Cors, modules.credentials(), modules.referrer());
-  const FetchResult response = Fetch(page, request);
+  const PageFetchResult response = page.broker().fetch({
+      .url = url,
+      .referrerUrl = modules.referrer(),
+      .credentials = modules.credentials(),
+      .destination = PageRequest::Destination::Script,
+  });
   if (!response) {
     return std::unexpected(response.error());
   }
@@ -200,19 +202,18 @@ ModuleCode FetchModuleCode(Page& page, std::string_view name) {
     return std::unexpected("its response is not a success");
   }
 
-  const std::string_view contentType = response->headerValueOrEmpty(http::ContentType);
+  const std::string_view contentType = response->contentType();
   if (!IsJavaScriptMimeType(TrimOws(contentType.substr(0, contentType.find(';'))))) {
     return std::unexpected("its Content-Type is not a JavaScript MIME type");
   }
 
-  // Its base URL, with the fragment of its name, which the requests drop.
-  const std::string_view responseUrl = RequestUrl(page.urlResolver(), request.http, name.substr(url.size()));
-  if (responseUrl != name) {
-    modules.addRedirected(name, responseUrl);
+  if (!response->redirectedUrl().empty()) {
+    // Its base URL, with the fragment of its name, which the requests drop.
+    modules.addRedirected(name, response->redirectedUrl(), name.substr(url.size()));
   }
 
   // The code of a module is UTF-8 (HTML "fetch a single module script"), whatever its Content-Type says.
-  std::string_view body = response->bodyInMemory();
+  std::string_view body = response->body();
   if (body.starts_with(kUtf8Bom)) {
     body.remove_prefix(kUtf8Bom.size());
   }
@@ -296,7 +297,7 @@ ModuleTarget ResolveModuleTarget(Page& page, std::string_view baseName, std::str
   if (!IsHttpUrl(name)) {
     return {{}, FetchError(page, name, "only http and https URLs can be fetched"), true};
   }
-  if (!page.session().allows(name)) {
+  if (!page.broker().allows(name)) {
     return {{}, FetchError(page, name, "its origin is not in WebClientConfig::allowedOrigins"), true};
   }
   if (const ModuleMap::FailedModule* pFailed = modules.failed(name)) {

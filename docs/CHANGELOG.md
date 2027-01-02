@@ -31,6 +31,7 @@ All notable changes to aeronet are documented in this file.
 
 ### Bug fixes
 
+- **Web pages: the `Referer` of an external script or a module follows its redirects**: a script redirected to another origin sent it the full URL of the document instead of its origin, and a redirected module the URL of the document instead of that of the importing module.
 - **A connection closing once its response is written no longer stays open for another `keepAliveTimeout`** when its client reads so slowly that the maintenance of the server writes the last bytes.
 - **`maxBodyBytes` bounds the body of the requests redirected by `TrailingSlashPolicy::Redirect`** over HTTP/1.1: a client could make the server buffer a body of any size. See [Per-route options](guides/routing.md#per-route-options).
 - **An async handler awaiting the body of an HTTP/2 request that has none is answered**: `co_await req.bodyAwaitable()` or `readBodyAsync()` never resumed for a `GET`, and `readBody()` threw. See [HTTP/2 handlers](protocols/http2.md#handlers).

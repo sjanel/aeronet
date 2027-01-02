@@ -4,15 +4,15 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <type_traits>
 
 #include "aeronet/amc-type-traits.hpp"
 #include "aeronet/http-client.hpp"
-#include "aeronet/http-request.hpp"
+#include "aeronet/http-method.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/vector.hpp"
 #include "cors.hpp"
 #include "memory-budget.hpp"
+#include "page-request.hpp"
 
 namespace aeronet::internal {
 
@@ -21,19 +21,24 @@ namespace aeronet::internal {
 // JavaScript callback of its response, freed with it. Their native memory is counted in the budget of the page.
 class RequestQueue {
  public:
-  // A request of a script, ready to send.
+  // A copy of a request, with the JavaScript callback of its response.
   struct Request {
-    using trivially_relocatable = std::bool_constant<amc::is_trivially_relocatable_v<HttpRequest> &&
-                                                     amc::is_trivially_relocatable_v<RawChars32>>::type;
+    using trivially_relocatable = amc::is_trivially_relocatable<RawChars>::type;
 
-    HttpRequest http;        // with the headers of the script, and its Accept, Origin and Referer
-    RawChars32 corsHeaders;  // the Access-Control-Request-Headers of its preflight: sorted names separated by ','
-    JSValue callback;        // called with the response, owned by the queue until taken
-    std::size_t memory;      // counted in the budget of the page while queued
+    // Without callback. Throws std::bad_alloc on memory exhaustion.
+    explicit Request(const PageRequest& request);
+
+    // Valid as long as the characters.
+    [[nodiscard]] PageRequest view() const noexcept;
+
+    RawChars chars;    // the URL, the URL of the referrer, the headers, then the body, of the sizes below
+    JSValue callback;  // owned by the queue until taken
+    std::size_t urlSize;
+    std::size_t referrerUrlSize;
+    std::size_t headersSize;
+    http::Method method;
     RequestMode mode;
     RequestCredentials credentials;
-    bool crossOrigin;  // its URL, or one of its redirects, is not of the origin of the document
-    bool redirected;   // a redirect was followed
   };
 
   RequestQueue(JSContext* pCtx, MemoryBudget& memory) noexcept : _pCtx(pCtx), _pMemory(&memory) {}
@@ -54,9 +59,9 @@ class RequestQueue {
     return true;
   }
 
-  // Queues 'request', whose callback is 'callback' (a new reference is kept) and whose memory is request.memory.
-  // Returns its id (positive), 0 when the page cannot hold it (nothing queued).
-  [[nodiscard]] int32_t add(Request request, JSValueConst callback);
+  // Queues a copy of 'request', whose callback is 'callback' (a new reference is kept). Returns its id (positive), 0
+  // when the page cannot hold it (nothing queued).
+  [[nodiscard]] int32_t add(const PageRequest& request, JSValueConst callback);
 
   // Removes the request 'id' if not sent yet.
   void cancel(int32_t id) noexcept;
@@ -73,6 +78,9 @@ class RequestQueue {
     Request request;
     int32_t id;
   };
+
+  // The native memory of a request of 'charsSize' characters.
+  static std::size_t Memory(std::size_t charsSize) noexcept;
 
   vector<Pending> _pending;
   JSContext* _pCtx;

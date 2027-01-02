@@ -160,7 +160,8 @@ class ModuleMap {
   // The URL of the response of the module named 'name' when a redirect led to it, its base URL, empty otherwise.
   [[nodiscard]] std::string_view redirectedUrl(std::string_view name) const noexcept;
 
-  void addRedirected(std::string_view name, std::string_view url);
+  // The module named 'name' was redirected to 'url', whose fragment is 'fragment' (empty or starting with '#').
+  void addRedirected(std::string_view name, std::string_view url, std::string_view fragment);
 
   // 'str' null-terminated in a buffer of the map, valid until the next call.
   [[nodiscard]] const char* terminated(std::string_view str);

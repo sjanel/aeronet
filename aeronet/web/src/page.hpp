@@ -16,17 +16,15 @@
 #include "aeronet/html-document.hpp"
 #include "aeronet/html-element.hpp"
 #include "aeronet/http-client.hpp"
-#include "aeronet/http-request.hpp"
-#include "aeronet/http-response.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/internal/web-session.hpp"
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/timedef.hpp"
+#include "aeronet/web-client-config.hpp"
 #include "aeronet/web-client.hpp"
 #include "aeronet/web-constants.hpp"
 #include "aeronet/web-page.hpp"
 #include "document-base.hpp"
-#include "document-url.hpp"
 #include "form-controls.hpp"
 #include "html-node-ops.hpp"
 #include "js-dom.hpp"
@@ -35,6 +33,7 @@
 #include "memory-budget.hpp"
 #include "module-map.hpp"
 #include "node-iterators.hpp"
+#include "page-broker.hpp"
 #include "rejection-tracker.hpp"
 #include "request-queue.hpp"
 #include "script-queue.hpp"
@@ -48,39 +47,6 @@ namespace aeronet::internal {
 // The time 'timeout' after now, the latest time point when that is beyond it (max() means no timeout), now for a
 // negative timeout.
 [[nodiscard]] SteadyClock::time_point DeadlineIn(std::chrono::milliseconds timeout) noexcept;
-
-// The URL of the last request sent for 'request' (after the redirects followed), with 'fragment' (never sent, empty or
-// starting with '#'), serialized by 'resolver': valid until its next resolution.
-[[nodiscard]] std::string_view RequestUrl(UrlResolver& resolver, const HttpRequest& request, std::string_view fragment);
-
-// The redirects of a document or of a classic script: followed to the origins that the session allows (see
-// WebClientConfig::allowedOrigins). The requests of the scripts and the modules have more rules (see Fetch()).
-struct RedirectFilter {
-  // The PageRequestContext::RedirectHook of the request, with its RedirectFilter as 'pFilter'.
-  static bool OnRedirect(void* pFilter, HttpRequest& req, const HttpResponse& redirect,
-                         HttpRequest::RedirectOutcome outcome);
-
-  const WebSession& session;
-  bool refused{};  // the response is a redirect not followed: that of another origin
-};
-
-// The link of a page to its session, which counts its pages (WebSession::livePages): their WebClient cannot move.
-class SessionLink {
- public:
-  explicit SessionLink(WebSession& session) noexcept : _session(session) { ++session.livePages; }
-
-  SessionLink(const SessionLink&) = delete;
-  SessionLink& operator=(const SessionLink&) = delete;
-  SessionLink(SessionLink&&) = delete;
-  SessionLink& operator=(SessionLink&&) = delete;
-
-  ~SessionLink() { --_session.livePages; }
-
-  [[nodiscard]] WebSession& session() const noexcept { return _session; }
-
- private:
-  WebSession& _session;
-};
 
 // The CSS selector at which the page loop stops (NavigateOptions::untilSelector), checked again only after a change of
 // the document.
@@ -147,7 +113,10 @@ class Page {
 
   // --- State, for WebPage and the bindings ---
 
-  [[nodiscard]] WebSession& session() const noexcept { return _session.session(); }
+  [[nodiscard]] const WebClientConfig& config() const noexcept { return _config; }
+
+  // The requests, the cookies and the storage of the page.
+  [[nodiscard]] PageBroker& broker() noexcept { return _broker; }
 
   [[nodiscard]] JSContext* context() const noexcept { return _engine.context(); }
 
@@ -155,7 +124,7 @@ class Page {
 
   [[nodiscard]] lxb_dom_node* documentNode() const noexcept { return _pDocumentNode; }
 
-  [[nodiscard]] std::string_view url() const noexcept { return _url.view(); }
+  [[nodiscard]] std::string_view url() const noexcept { return _broker.documentUrl().view(); }
 
   // The file name of a script of the document (an inline one, a string timer) prepared now, null-terminated: url() (see
   // ScriptNames). Valid as long as the page.
@@ -167,11 +136,7 @@ class Page {
   }
 
   // The origin of the URL of the page ("https://example.com:8443"), the key of its storage.
-  [[nodiscard]] std::string_view origin() const noexcept { return _url.origin(); }
-
-  // The address space of the server of the document: its requests and navigations reach only the servers of this
-  // address space or of a more public one (see PageRequestContext::addressSpace).
-  [[nodiscard]] AddressSpace addressSpace() const noexcept { return _addressSpace; }
+  [[nodiscard]] std::string_view origin() const noexcept { return _broker.documentUrl().origin(); }
 
   // The base URL of the document: that of its <base href>, url() without one. Valid until the next call after a change
   // of the document.
@@ -308,7 +273,7 @@ class Page {
   // Counts the 'size' bytes of the code of a script about to run in WebClientConfig::maxScriptBytes: false, nothing
   // counted, when they exceed it with those of the scripts run before.
   [[nodiscard]] bool admitScriptBytes(std::size_t size) noexcept {
-    return _scripts.admit(size, session().config.maxScriptBytes);
+    return _scripts.admit(size, config().maxScriptBytes);
   }
 
   // 'code' (null-terminated at its size) compiled as a classic script, or as a module for 'module' (its imports
@@ -378,9 +343,6 @@ class Page {
 
   // The buffer of the bindings that decode text (TextDecoder, the bodies of the responses), reused.
   [[nodiscard]] RawChars& textBuffer() noexcept { return _textBuffer; }
-
-  // The area of the origin of the page in 'areas', the localStorage or sessionStorage of its session.
-  [[nodiscard]] StorageAreas::Area& storage(StorageAreas& areas) const { return areas.area(origin()); }
 
  private:
   // A step of the page loop: microtasks, then the stop checks.
@@ -507,9 +469,10 @@ class Page {
   static void TrackRejection(JSContext* pCtx, JSValueConst promise, JSValueConst reason, bool isHandled,
                              void* pPage) noexcept;
 
-  SessionLink _session;  // first: the page is counted by its session until it is destroyed
+  const WebClientConfig& _config;
+  CompiledScripts& _compiled;  // of the session
+  PageBroker _broker;
   HtmlDocument _document;
-  DocumentUrl _url;
   BaseElement _base;
   RawChars32 _pendingNavigation;
   UncaughtErrors _errors;
@@ -529,7 +492,6 @@ class Page {
   http::StatusCode _status;
   StopReason _stopReason{StopReason::StateReached};
   ReadyState _readyState{ReadyState::Loading};
-  AddressSpace _addressSpace;
   bool _hasInertDocuments{false};
 
   // Last: destroyed first, with every JavaScript value, before the document whose nodes the wrappers point to.

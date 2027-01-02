@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cstdint>
 #include <string_view>
+#include <utility>
 
 #include "aeronet/http-client.hpp"
 #include "aeronet/memory-utils-sv.hpp"
@@ -124,8 +125,11 @@ std::string_view ModuleMap::redirectedUrl(std::string_view name) const noexcept 
   return it == _redirected.end() ? std::string_view{} : std::string_view(it->url);
 }
 
-void ModuleMap::addRedirected(std::string_view name, std::string_view url) {
-  _redirected.emplace_back(RawChars32(name), RawChars32(url));
+void ModuleMap::addRedirected(std::string_view name, std::string_view url, std::string_view fragment) {
+  RawChars32 fullUrl(url.size() + fragment.size());
+  fullUrl.unchecked_append(url);
+  fullUrl.unchecked_append(fragment);
+  _redirected.emplace_back(RawChars32(name), std::move(fullUrl));
 }
 
 const char* ModuleMap::terminated(std::string_view str) { return AssignTerminated(_terminated, str).data(); }

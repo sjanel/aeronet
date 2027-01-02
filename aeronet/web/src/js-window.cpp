@@ -22,12 +22,12 @@
 #include "aeronet/string-trim.hpp"
 #include "aeronet/toupperlower.hpp"
 #include "aeronet/url-encode.hpp"
-#include "aeronet/vector.hpp"
 #include "aeronet/web-client-config.hpp"
 #include "js-dom.hpp"
 #include "js-engine.hpp"
 #include "js-prelude.hpp"
 #include "node-iterators.hpp"
+#include "page-broker.hpp"
 #include "page.hpp"
 #include "web-url.hpp"
 
@@ -162,79 +162,51 @@ const JSCFunctionListEntry kLocationFunctions[]{
 
 // --- Storage ---
 
-// The area of the page in the storage of 'self' (localStorage or sessionStorage): null, with the TypeError of an
-// illegal invocation thrown, when 'self' is not one of them.
-StorageAreas::Area* StorageOf(JSContext* pCtx, JSValueConst self) {
-  Page& page = Page::Of(pCtx);
+// The objects localStorage and sessionStorage point to their element.
+constexpr StorageType kStorageTypes[]{StorageType::Local, StorageType::Session};
+
+// The type of the storage 'self' (an element of kStorageTypes): null, with the TypeError of an illegal invocation
+// thrown, when 'self' is not one.
+const StorageType* StorageTypeOf(JSContext* pCtx, JSValueConst self) noexcept {
   JSClassID classId = 0;
-  void* pAreas = JS_GetAnyOpaque(self, &classId);
-  if (pAreas != &page.session().localStorage && pAreas != &page.session().sessionStorage) {
-    ThrowIllegalInvocation(pCtx);
-    return nullptr;
+  const void* pOpaque = JS_GetAnyOpaque(self, &classId);
+  for (const StorageType& type : kStorageTypes) {
+    if (&type == pOpaque) {
+      return &type;
+    }
   }
-  return &page.storage(*static_cast<StorageAreas*>(pAreas));
+  ThrowIllegalInvocation(pCtx);
+  return nullptr;
 }
 
-// The method 'Fn' of a Storage, called with its area.
-template <JSValue (*Fn)(JSContext*, StorageAreas::Area&, int, JSValueConst*)>
+const StorageArea& StorageOf(JSContext* pCtx, StorageType type) { return Page::Of(pCtx).broker().storage(type); }
+
+// The method 'Fn' of a Storage, called with its type.
+template <JSValue (*Fn)(JSContext*, StorageType, int, JSValueConst*)>
 JSValue StorageMethod(JSContext* pCtx, JSValueConst self, int argc, JSValueConst* argv) {
-  StorageAreas::Area* pArea = StorageOf(pCtx, self);
-  return pArea == nullptr ? JS_EXCEPTION : Fn(pCtx, *pArea, argc, argv);
+  const StorageType* pType = StorageTypeOf(pCtx, self);
+  return pType == nullptr ? JS_EXCEPTION : Fn(pCtx, *pType, argc, argv);
 }
 
-// The getter 'Fn' of a Storage, called with its area.
-template <JSValue (*Fn)(JSContext*, const StorageAreas::Area&)>
-JSValue StorageGetter(JSContext* pCtx, JSValueConst self) {
-  const StorageAreas::Area* pArea = StorageOf(pCtx, self);
-  return pArea == nullptr ? JS_EXCEPTION : Fn(pCtx, *pArea);
-}
-
-using StorageItemIt = vector<StorageAreas::Item>::iterator;
-
-// The first item of 'area', sorted by key, whose key is not less than 'key'.
-StorageItemIt LowerBound(StorageAreas::Area& area, std::string_view key) noexcept {
-  return std::ranges::lower_bound(area.items, key, {}, &StorageAreas::Item::key);
-}
-
-StorageItemIt FindItem(StorageAreas::Area& area, std::string_view key) noexcept {
-  const StorageItemIt itemIt = LowerBound(area, key);
-  return itemIt == area.items.end() || itemIt->key() == key ? itemIt : area.items.end();
-}
-
-// Sets the item 'key' of 'area' to 'value'. Returns false, with the exception pending, beyond the quota.
-bool StoreItem(JSContext* pCtx, StorageAreas::Area& area, std::string_view key, std::string_view value) {
-  const StorageItemIt itemIt = LowerBound(area, key);
-  const bool exists = itemIt != area.items.end() && itemIt->key() == key;
-  const std::size_t oldBytes = exists ? itemIt->key().size() + itemIt->value().size() : 0;
-  const std::size_t bytes = area.bytes - oldBytes + key.size() + value.size();
-  if (bytes > StorageAreas::kMaxBytesPerOrigin) {
-    JS_ThrowDOMException(pCtx, "QuotaExceededError", "The quota of the storage of this origin is exceeded");
-    return false;
+// Sets the item 'key' of the storage 'type' to 'value'. Returns false, with the exception pending, beyond the quota.
+bool StoreItem(JSContext* pCtx, StorageType type, std::string_view key, std::string_view value) {
+  if (Page::Of(pCtx).broker().setStorageItem(type, key, value)) {
+    return true;
   }
-  if (exists) {
-    itemIt->setValue(value);
-  } else {
-    area.items.emplace(itemIt, key, value);
-  }
-  area.bytes = static_cast<uint32_t>(bytes);
-  return true;
+  JS_ThrowDOMException(pCtx, "QuotaExceededError", "The quota of the storage of this origin is exceeded");
+  return false;
 }
 
-void EraseItem(StorageAreas::Area& area, StorageItemIt itemIt) {
-  area.bytes -= static_cast<uint32_t>(itemIt->key().size() + itemIt->value().size());
-  area.items.erase(itemIt);
-}
-
-JSValue GetItem(JSContext* pCtx, StorageAreas::Area& area, int argc, JSValueConst* argv) {
+JSValue GetItem(JSContext* pCtx, StorageType type, int argc, JSValueConst* argv) {
   const JsArgument key(pCtx, argc, argv, 0);
   if (key.failed()) {
     return JS_EXCEPTION;
   }
-  const StorageItemIt itemIt = FindItem(area, key.view());
-  return itemIt == area.items.end() ? JS_NULL : NewString(pCtx, itemIt->value());
+  const StorageArea::Item* pItem = StorageOf(pCtx, type).find(key.view());
+  return pItem == nullptr ? JS_NULL : NewString(pCtx, pItem->value());
 }
 
-JSValue SetItem(JSContext* pCtx, StorageAreas::Area& area, int argc, JSValueConst* argv) {
+JSValue SetItem(JSContext* pCtx, StorageType type, int argc, JSValueConst* argv) {
   const JsArgument key(pCtx, argc, argv, 0);
   if (key.failed()) {
     return JS_EXCEPTION;
@@ -243,44 +215,43 @@ JSValue SetItem(JSContext* pCtx, StorageAreas::Area& area, int argc, JSValueCons
   if (value.failed()) {
     return JS_EXCEPTION;
   }
-  return StoreItem(pCtx, area, key.view(), value.view()) ? JS_UNDEFINED : JS_EXCEPTION;
+  return StoreItem(pCtx, type, key.view(), value.view()) ? JS_UNDEFINED : JS_EXCEPTION;
 }
 
-JSValue RemoveItem(JSContext* pCtx, StorageAreas::Area& area, int argc, JSValueConst* argv) {
+JSValue RemoveItem(JSContext* pCtx, StorageType type, int argc, JSValueConst* argv) {
   const JsArgument key(pCtx, argc, argv, 0);
   if (key.failed()) {
     return JS_EXCEPTION;
   }
-  const StorageItemIt itemIt = FindItem(area, key.view());
-  if (itemIt != area.items.end()) {
-    EraseItem(area, itemIt);
-  }
+  Page::Of(pCtx).broker().removeStorageItem(type, key.view());
   return JS_UNDEFINED;
 }
 
-JSValue Clear(JSContext* /*pCtx*/, StorageAreas::Area& area, int /*argc*/, JSValueConst* /*argv*/) {
-  area.items.clear();
-  area.bytes = 0;
+JSValue Clear(JSContext* pCtx, StorageType type, int /*argc*/, JSValueConst* /*argv*/) {
+  Page::Of(pCtx).broker().clearStorage(type);
   return JS_UNDEFINED;
 }
 
-JSValue Key(JSContext* pCtx, StorageAreas::Area& area, int argc, JSValueConst* argv) {
+JSValue Key(JSContext* pCtx, StorageType type, int argc, JSValueConst* argv) {
   int64_t index = 0;
   if (argc > 0 && JS_ToInt64(pCtx, &index, argv[0]) < 0) {
     return JS_EXCEPTION;
   }
+  const std::span<const StorageArea::Item> items = StorageOf(pCtx, type).items();
   // NOLINTNEXTLINE(modernize-use-integer-sign-comparison)
-  return index >= 0 && static_cast<uint64_t>(index) < area.items.size()
-             ? NewString(pCtx, area.items[static_cast<vector<StorageAreas::Item>::size_type>(index)].key())
+  return index >= 0 && static_cast<uint64_t>(index) < items.size()
+             ? NewString(pCtx, items[static_cast<std::size_t>(index)].key())
              : JS_NULL;
 }
 
-JSValue GetStorageLength(JSContext* pCtx, const StorageAreas::Area& area) {
-  return JS_NewInt64(pCtx, static_cast<int64_t>(area.items.size()));
+JSValue GetStorageLength(JSContext* pCtx, JSValueConst self) {
+  const StorageType* pType = StorageTypeOf(pCtx, self);
+  return pType == nullptr ? JS_EXCEPTION
+                          : JS_NewInt64(pCtx, static_cast<int64_t>(StorageOf(pCtx, *pType).items().size()));
 }
 
 const JSCFunctionListEntry kStorageFunctions[]{
-    JS_CGETSET_DEF("length", &JsGetter<StorageGetter<GetStorageLength>>, nullptr),
+    JS_CGETSET_DEF("length", &JsGetter<GetStorageLength>, nullptr),
     JS_CFUNC_DEF("getItem", 1, &JsMethod<StorageMethod<GetItem>>),
     JS_CFUNC_DEF("setItem", 2, &JsMethod<StorageMethod<SetItem>>),
     JS_CFUNC_DEF("removeItem", 1, &JsMethod<StorageMethod<RemoveItem>>),
@@ -297,9 +268,9 @@ int HasPrototypeProperty(JSContext* pCtx, JSValueConst self, JSAtom atom) {
   return JS_HasProperty(pCtx, prototype.get(), atom);
 }
 
-// Whether the property 'atom' of the storage 'self' is an item of 'area': 1 with 'itemIt' set to it, 0 when not, -1 on
+// Whether the property 'atom' of the storage 'self' of 'type' is an item: 1 with 'pItem' set to it, 0 when not, -1 on
 // failure with the exception pending.
-int FindNamedItem(JSContext* pCtx, JSValueConst self, JSAtom atom, StorageAreas::Area& area, StorageItemIt& itemIt) {
+int FindNamedItem(JSContext* pCtx, JSValueConst self, JSAtom atom, StorageType type, const StorageArea::Item*& pItem) {
   const AtomKey key(pCtx, atom);
   if (key.symbol()) {
     return 0;
@@ -307,7 +278,7 @@ int FindNamedItem(JSContext* pCtx, JSValueConst self, JSAtom atom, StorageAreas:
   if (key.failed()) {
     return -1;
   }
-  if (FindItem(area, key.view()) == area.items.end()) {
+  if (StorageOf(pCtx, type).find(key.view()) == nullptr) {
     return 0;
   }
   const int hidden = HasPrototypeProperty(pCtx, self, atom);
@@ -315,17 +286,17 @@ int FindNamedItem(JSContext* pCtx, JSValueConst self, JSAtom atom, StorageAreas:
     return hidden < 0 ? -1 : 0;
   }
   // Looked up again: a prototype which is a Proxy ran a script.
-  itemIt = FindItem(area, key.view());
-  return itemIt == area.items.end() ? 0 : 1;
+  pItem = StorageOf(pCtx, type).find(key.view());
+  return pItem == nullptr ? 0 : 1;
 }
 
 int GetStorageProperty(JSContext* pCtx, JSPropertyDescriptor* pDesc, JSValueConst self, JSAtom atom) {
-  StorageItemIt itemIt{};
-  const int found = FindNamedItem(pCtx, self, atom, *StorageOf(pCtx, self), itemIt);
+  const StorageArea::Item* pItem = nullptr;
+  const int found = FindNamedItem(pCtx, self, atom, *StorageTypeOf(pCtx, self), pItem);
   if (found <= 0 || pDesc == nullptr) {
     return found;
   }
-  const JSValue value = NewString(pCtx, itemIt->value());
+  const JSValue value = NewString(pCtx, pItem->value());
   if (JS_IsException(value)) {
     return -1;
   }
@@ -337,17 +308,21 @@ int GetStorageProperty(JSContext* pCtx, JSPropertyDescriptor* pDesc, JSValueCons
 }
 
 int GetStoragePropertyNames(JSContext* pCtx, JSPropertyEnum** ppNames, uint32_t* pSize, JSValueConst self) {
-  const StorageAreas::Area& area = *StorageOf(pCtx, self);
-  const auto capacity = static_cast<uint32_t>(area.items.size());
+  const StorageType type = *StorageTypeOf(pCtx, self);
+  const std::size_t capacity = StorageOf(pCtx, type).items().size();
   auto* pNames =
       static_cast<JSPropertyEnum*>(js_malloc(pCtx, std::max<std::size_t>(capacity, 1) * sizeof(JSPropertyEnum)));
   if (pNames == nullptr) {
     return -1;
   }
   uint32_t size = 0;
-  // The items can change: a prototype which is a Proxy runs a script for each name.
-  for (uint32_t pos = 0; pos < area.items.size() && size < capacity; ++pos) {
-    const JsValue name(pCtx, NewString(pCtx, area.items[pos].key()));
+  for (std::size_t pos = 0; size < capacity; ++pos) {
+    // Read again: a prototype which is a Proxy runs a script for each name, which can change the items.
+    const std::span<const StorageArea::Item> items = StorageOf(pCtx, type).items();
+    if (pos >= items.size()) {
+      break;
+    }
+    const JsValue name(pCtx, NewString(pCtx, items[pos].key()));
     const JSAtom atom = JS_IsException(name.get()) ? JS_ATOM_NULL : JS_ValueToAtom(pCtx, name.get());
     const int hidden = atom == JS_ATOM_NULL ? -1 : HasPrototypeProperty(pCtx, self, atom);
     if (hidden == 0) {
@@ -366,11 +341,11 @@ int GetStoragePropertyNames(JSContext* pCtx, JSPropertyEnum** ppNames, uint32_t*
 }
 
 int DeleteStorageProperty(JSContext* pCtx, JSValueConst self, JSAtom atom) {
-  StorageAreas::Area& area = *StorageOf(pCtx, self);
-  StorageItemIt itemIt{};
-  const int found = FindNamedItem(pCtx, self, atom, area, itemIt);
+  const StorageType type = *StorageTypeOf(pCtx, self);
+  const StorageArea::Item* pItem = nullptr;
+  const int found = FindNamedItem(pCtx, self, atom, type, pItem);
   if (found > 0) {
-    EraseItem(area, itemIt);
+    Page::Of(pCtx).broker().removeStorageItem(type, pItem->key());
   }
   return found < 0 ? -1 : 1;
 }
@@ -397,7 +372,7 @@ int DefineStorageProperty(JSContext* pCtx, JSValueConst self, JSAtom atom, JSVal
   if (text.failed()) {
     return -1;
   }
-  return StoreItem(pCtx, *StorageOf(pCtx, self), key.view(), text.view()) ? 1 : -1;
+  return StoreItem(pCtx, *StorageTypeOf(pCtx, self), key.view(), text.view()) ? 1 : -1;
 }
 
 const JSClassExoticMethods kStorageMethods{
@@ -879,13 +854,8 @@ bool InstallLocation(Page& page) {
   return true;
 }
 
-struct NamedStorage {
-  const char* name;
-  StorageAreas* pAreas;
-};
-
-// Defines localStorage and sessionStorage: objects of one class, which point to the StorageAreas of the session.
-bool InstallStorages(JSContext* pCtx, JSValueConst global, WebSession& session) {
+// Defines localStorage and sessionStorage: objects of one class, which point to their element of kStorageTypes.
+bool InstallStorages(JSContext* pCtx, JSValueConst global) {
   const JSClassID storageClass = NewClass(pCtx, "Storage", &kStorageMethods);
   if (storageClass == 0) {
     return false;
@@ -895,16 +865,14 @@ bool InstallStorages(JSContext* pCtx, JSValueConst global, WebSession& session) 
     return false;
   }
   JS_SetClassProto(pCtx, storageClass, prototype.release());
-  for (const NamedStorage storage : {
-           NamedStorage{"localStorage", &session.localStorage},
-           NamedStorage{"sessionStorage", &session.sessionStorage},
-       }) {
+  for (const StorageType& type : kStorageTypes) {
     JsValue object(pCtx, JS_NewObjectClass(pCtx, storageClass));
     if (JS_IsException(object.get())) {
       return false;
     }
-    SetOpaque(object.get(), storage.pAreas);
-    if (!Define(pCtx, global, storage.name, object.release(), JS_PROP_ENUMERABLE)) {
+    SetOpaque(object.get(), const_cast<StorageType*>(&type));  // only read
+    const char* name = type == StorageType::Local ? "localStorage" : "sessionStorage";
+    if (!Define(pCtx, global, name, object.release(), JS_PROP_ENUMERABLE)) {
       return false;
     }
   }
@@ -948,11 +916,10 @@ JSValue NewPreludeNatives(Page& page) {
 
 JSValue InstallWindow(Page& page) {
   JSContext* pCtx = page.context();
-  WebSession& session = page.session();
   const JsValue global(pCtx, JS_GetGlobalObject(pCtx));
   if (!InstallWindowMembers(pCtx, global.get()) || !InstallLocation(page) ||
-      !Define(pCtx, global.get(), "navigator", NewNavigator(pCtx, session.config), JS_PROP_ENUMERABLE) ||
-      !InstallStorages(pCtx, global.get(), session) || !InstallIntlMethods(pCtx, global.get())) {
+      !Define(pCtx, global.get(), "navigator", NewNavigator(pCtx, page.config()), JS_PROP_ENUMERABLE) ||
+      !InstallStorages(pCtx, global.get()) || !InstallIntlMethods(pCtx, global.get())) {
     return JS_EXCEPTION;
   }
   return NewPreludeNatives(page);

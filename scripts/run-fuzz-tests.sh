@@ -24,20 +24,24 @@ trap 'rm -rf "$logs_dir"' EXIT
 # than 10 s or a process above 2 GiB fails it. With the default quarantine of AddressSanitizer (256 MiB of freed blocks),
 # the zlib states of the WebSocket tests alone reach this limit, and the tests run about half as fast. The stack limit is
 # 256 KiB instead of 128: glaze bounds the nesting of a JSON document at 256 levels, which takes about 130 KiB with
-# AddressSanitizer and the coverage instrumentation.
+# AddressSanitizer and the coverage instrumentation. The scripts of the web tests may use 4 MiB (fuzz::PageConfig()),
+# beyond which the page throws a RangeError: only the stack that exceeds it fails them, within the 8 MiB of the thread.
 # shellcheck disable=SC2317 # called by xargs
 fuzz_one() {
-  local exe test name corpus log
+  local exe test name corpus log stack_limit_kb=256
   IFS=$'\t' read -r exe test <<<"$1"
   name=$(basename "$exe")
   corpus="$corpus_dir/$name/$test"
   log="$logs_dir/$name.$test.log"
   mkdir -p "$corpus"
+  if [[ "$name" == web-* ]]; then
+    stack_limit_kb=6144
+  fi
   if FUZZTEST_TESTSUITE_IN_DIR="$corpus" FUZZTEST_TESTSUITE_OUT_DIR="$corpus" FUZZTEST_REPRODUCERS_OUT_DIR="$crash_dir" \
     ASAN_OPTIONS="quarantine_size_mb=32${ASAN_OPTIONS:+:$ASAN_OPTIONS}" \
     UBSAN_OPTIONS='halt_on_error=1 abort_on_error=1 print_stacktrace=1' \
     "$exe" --corpus_database= --fuzz="$test" --fuzz_for="$duration" --time_limit_per_input=10s --rss_limit_mb=2048 \
-    --stack_limit_kb=256 \
+    --stack_limit_kb="$stack_limit_kb" \
     >"$log" 2>&1; then
     echo "PASSED $name $test ($(find "$corpus" -type f | wc -l) corpus inputs)"
   else

@@ -722,7 +722,7 @@ TEST(WebClientTest, StorageOfEachOrigin) {
   WebPage second = test::Navigate(client, Page("<p>second</p>"));
   EXPECT_EQ(test::Eval(second, "[localStorage.getItem('k'), localStorage.getItem('n'), sessionStorage.length]"),
             R"(["w","1",1])");
-  EXPECT_EQ(test::Eval(second, "localStorage.removeItem('k'); localStorage.removeItem('none'); localStorage.key(0)"),
+  EXPECT_EQ(test::Eval(second, "['k', 'a', 'none'].forEach(key => localStorage.removeItem(key)); localStorage.key(0)"),
             R"("n")");
   // Another origin has its own.
   WebPage other = test::Navigate(client, test::PageUrl(gServer, "<p>", "localhost"));

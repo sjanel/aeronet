@@ -29,6 +29,7 @@
 #include "aeronet/web-client-config.hpp"
 #include "aeronet/web-page.hpp"
 #include "html-node-ops.hpp"
+#include "page-broker.hpp"
 #include "page.hpp"
 #include "web-url.hpp"
 
@@ -38,6 +39,28 @@ namespace {
 
 // The Accept header of the navigation requests of browsers.
 constexpr std::string_view kDocumentAccept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+
+// The redirects of a document: followed to the origins that the session allows (see WebClientConfig::allowedOrigins).
+struct RedirectFilter {
+  // The PageRequestContext::RedirectHook of the request, with its RedirectFilter as 'pFilter'.
+  static bool OnRedirect(void* pFilter, HttpRequest& req, const HttpResponse& /*redirect*/,
+                         HttpRequest::RedirectOutcome /*outcome*/) {
+    RedirectFilter& filter = *static_cast<RedirectFilter*>(pFilter);
+    if (filter.session.config.allowedOrigins.empty()) {
+      return true;
+    }
+    const std::string_view url = internal::RequestUrl(filter.resolver, req, {});
+    filter.refused = !internal::AllowsRedirect(filter.session, req, url);
+    if (filter.refused) {
+      log::warn("Redirect to {} not followed: its origin is not in WebClientConfig::allowedOrigins", url);
+    }
+    return !filter.refused;
+  }
+
+  const internal::WebSession& session;
+  internal::UrlResolver& resolver;
+  bool refused{};  // the response is a redirect not followed: that of another origin
+};
 
 // Loads the document of 'url', requested by something of 'addressSpace' (see PageRequestContext::addressSpace).
 std::expected<std::unique_ptr<internal::Page>, WebErrc> LoadPage(internal::WebSession& session,
@@ -60,11 +83,11 @@ std::expected<std::unique_ptr<internal::Page>, WebErrc> LoadPage(internal::WebSe
   const std::size_t hash = url.find('#');
   RawChars32 fragment(hash == std::string_view::npos ? std::string_view{} : url.substr(hash));
   AddressSpace serverAddressSpace = addressSpace;
-  internal::RedirectFilter filter{session};
+  RedirectFilter filter{session, resolver};
   const PageRequestContext context{
       .pFragment = &fragment,
       .pAddressSpace = &serverAddressSpace,
-      .onRedirect = &internal::RedirectFilter::OnRedirect,
+      .onRedirect = &RedirectFilter::OnRedirect,
       .pRedirectData = &filter,
       .addressSpace = addressSpace,
       .allowLessPublicRedirects = session.config.allowLessPublicRedirects,
@@ -182,7 +205,7 @@ std::expected<WebPage, WebErrc> WebClient::navigate(std::string_view url, const 
       return std::unexpected(WebErrc::tooManyNavigations);
     }
     target = page.takeNavigation();
-    requester = page.addressSpace();
+    requester = page.broker().addressSpace();
     log::debug("Navigation from {} to {}", page.url(), std::string_view(target));
   }
 }
