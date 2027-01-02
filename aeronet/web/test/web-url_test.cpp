@@ -1,3 +1,5 @@
+#include "../src/web-url.hpp"
+
 #include <gtest/gtest.h>
 
 #include <string_view>
@@ -31,6 +33,20 @@ TEST(WebUrlTest, DocumentUrlSameOrigin) {
   EXPECT_FALSE(url.isSameOrigin(""));
   // A host that extends the one of the origin.
   EXPECT_FALSE(DocumentUrl("https://example.com/").isSameOrigin("https://example.com.evil/"));
+}
+
+TEST(WebUrlTest, MatchesOrigin) {
+  EXPECT_TRUE(MatchesOrigin("https://example.com", "https://example.com"));
+  EXPECT_FALSE(MatchesOrigin("https://example.com:8443", "https://example.com"));
+  EXPECT_FALSE(MatchesOrigin("http://example.com", "https://example.com"));
+  EXPECT_FALSE(MatchesOrigin("", "https://example.com"));
+  EXPECT_TRUE(MatchesOrigin("https://a.example.com", "https://*.example.com"));
+  EXPECT_TRUE(MatchesOrigin("https://a.b.example.com", "https://*.example.com"));
+  EXPECT_FALSE(MatchesOrigin("https://example.com", "https://*.example.com"));
+  EXPECT_FALSE(MatchesOrigin("https://.example.com", "https://*.example.com"));
+  EXPECT_FALSE(MatchesOrigin("http://aa.example.com", "https://*.example.com"));
+  EXPECT_FALSE(MatchesOrigin("https://a.example.com:8443", "https://*.example.com"));
+  EXPECT_TRUE(MatchesOrigin("https://a.example.com:8443", "https://*.example.com:8443"));
 }
 
 }  // namespace

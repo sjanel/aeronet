@@ -343,10 +343,10 @@ constexpr bool IsSimpleRange(std::string_view value) noexcept {
 }
 
 // Whether fetch() accepts a request of 'method' (named 'methodName') to 'url' in 'mode'. Returns false, with a
-// TypeError thrown, for an unsupported method or URL, an unsafe method in the no-cors mode, another origin in the
-// same-origin mode, or a body with GET or HEAD.
-bool ValidateRequestPolicy(JSContext* pCtx, http::Method method, std::string_view methodName, std::string_view url,
-                           RequestMode mode, bool crossOrigin, bool hasBody) noexcept {
+// TypeError thrown, for an unsupported method or URL, an origin that the pages of 'session' cannot request, an unsafe
+// method in the no-cors mode, another origin in the same-origin mode, or a body with GET or HEAD.
+bool ValidateRequestPolicy(JSContext* pCtx, const WebSession& session, http::Method method, std::string_view methodName,
+                           std::string_view url, RequestMode mode, bool crossOrigin, bool hasBody) noexcept {
   if (method == http::kMethodInvalid || method == http::Method::CONNECT || method == http::Method::TRACE) {
     JS_ThrowTypeError(pCtx, "aeronet: the HTTP method '%.*s' is not supported", static_cast<int>(methodName.size()),
                       methodName.data());
@@ -354,6 +354,11 @@ bool ValidateRequestPolicy(JSContext* pCtx, http::Method method, std::string_vie
   }
   if (!IsHttpUrl(url) || !HttpRequest::IsValidUrl(url)) {
     JS_ThrowTypeError(pCtx, "aeronet: only http and https URLs can be fetched, not '%.*s'",
+                      static_cast<int>(url.size()), url.data());
+    return false;
+  }
+  if (!session.allows(url)) {
+    JS_ThrowTypeError(pCtx, "Failed to fetch '%.*s': its origin is not in WebClientConfig::allowedOrigins",
                       static_cast<int>(url.size()), url.data());
     return false;
   }
@@ -472,7 +477,8 @@ JSValue MakeRequest(JSContext* pCtx, JSValueConst* argv, RequestUse use, JSValue
   const http::Method method = http::ParseMethodStr(methodArg.view());
   const auto requestMode = static_cast<RequestMode>(mode);
   const std::string_view body = bodyBytes.view();
-  if (!ValidateRequestPolicy(pCtx, method, methodArg.view(), url, requestMode, crossOrigin, !body.empty())) {
+  if (!ValidateRequestPolicy(pCtx, page.session(), method, methodArg.view(), url, requestMode, crossOrigin,
+                             !body.empty())) {
     return JS_EXCEPTION;
   }
 
@@ -582,6 +588,9 @@ bool OnRedirect(void* pData, HttpRequest& req, const HttpResponse& redirect, Htt
 
   // Valid until the next resolution.
   const std::string_view url = RequestUrl(page.urlResolver(), req, {});
+  if (!page.session().allows(url)) {
+    return chain.refuse("redirected to an origin that is not in WebClientConfig::allowedOrigins");
+  }
   const bool crossOriginUrl = !IsOfOrigin(url, origin);
   if (crossOriginUrl && request.mode == RequestMode::SameOrigin) {
     return chain.refuse("redirected to another origin in the same-origin mode");

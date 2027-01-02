@@ -63,8 +63,8 @@ jobs:
             -D AERONET_ENABLE_OPENTELEMETRY=OFF \
             -D AERONET_ENABLE_PROTOBUF=OFF \
             -D AERONET_ENABLE_GLAZE=ON \
-            -D AERONET_ENABLE_HTML=OFF \
-            -D AERONET_ENABLE_JS=OFF
+            -D AERONET_ENABLE_HTML=ON \
+            -D AERONET_ENABLE_JS=ON
 
       - name: Build
         run: cmake --build build --target aeronet-fuzz-tests --parallel

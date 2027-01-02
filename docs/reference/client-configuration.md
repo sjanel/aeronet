@@ -117,6 +117,7 @@ With OpenSSL, the client verifies peer certificate chains and hostnames by defau
 | Field | Default | Behavior |
 | --- | --- | --- |
 | `http` | `HttpClientConfig{}` | The HTTP client of the documents and their scripts. |
+| `allowedOrigins` | `[]` | The only origins requested for the pages (documents, scripts, modules, requests of the scripts, redirects), all of them when empty: `https://example.com`, or `https://*.example.com` for its subdomains. A document of another origin fails with `WebErrc::originNotAllowed`. See [Allowed origins](../modules/web.md#allowed-origins). |
 | `maxScriptMemory` | 256 MiB | Memory limit of the JavaScript heap of a page, and apart, of the native memory that its scripts make it hold (the DOM content they add, the output of `document.write()`, their timers): an allocation beyond it throws an out of memory error in the script. Must not be 0. Too small a limit for the setup of a page makes `navigate()` throw. |
 | `maxScriptStackSize` | 1 MiB | Native stack used by the scripts: a deeper recursion throws a `RangeError`. Must not be 0, and must stay below the free stack of the thread calling `navigate()` and `evaluate()` (1 MiB for the main thread of a Windows executable, unless linked with `/STACK`). Too small a limit for the setup of a page makes `navigate()` throw. |
 | `maxScriptBytes` | 32 MiB | Total size of the scripts (inline and external) that a document runs: the next ones are skipped, each reported in `uncaughtErrors()`. 0 runs no script. |

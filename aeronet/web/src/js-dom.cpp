@@ -458,18 +458,24 @@ const char* DocumentChildError(const lxb_dom_node_t* pDocument, const lxb_dom_no
   return DocumentElementInsertionError(pDocument, pChild, pReplaced);
 }
 
-// The reason why pNode cannot be inserted among the children of pParent before pChild (null: after the last one), or
-// in place of pChild when 'replace', null if it can: the DOM "ensure pre-insertion validity" (and its variant of
-// "replace a child") for an HTML document, the parent of pChild being checked by the callers.
-const char* InsertionError(const lxb_dom_node_t* pParent, const lxb_dom_node_t* pNode, const lxb_dom_node_t* pChild,
-                           bool replace) noexcept {
-  const bool intoDocument = IsDocument(pParent);
-  if (!IsElement(pParent) && !intoDocument && pParent->type != LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT) {
+// The reason why pNode cannot be inserted among the children of pParent, wherever it is among them, null if it can: the
+// first two steps of the DOM "ensure pre-insertion validity", before the check of the parent of the reference child.
+const char* ParentError(const lxb_dom_node_t* pParent, const lxb_dom_node_t* pNode) noexcept {
+  if (!IsElement(pParent) && !IsDocument(pParent) && pParent->type != LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT) {
     return "This node type cannot have children";
   }
   if (IsHostIncludingInclusiveAncestor(pNode, pParent)) {
     return "The new child is an inclusive ancestor of the parent";
   }
+  return nullptr;
+}
+
+// The reason why pNode cannot be inserted among the children of pParent before its child pChild (null: after the last
+// one), or in place of pChild when 'replace', null if it can: the last steps of the DOM "ensure pre-insertion validity"
+// (and of its variant of "replace a child") for an HTML document.
+const char* InsertionError(const lxb_dom_node_t* pParent, const lxb_dom_node_t* pNode, const lxb_dom_node_t* pChild,
+                           bool replace) noexcept {
+  const bool intoDocument = IsDocument(pParent);
   const bool doctype = pNode->type == LXB_DOM_NODE_TYPE_DOCUMENT_TYPE;
   if (IsDocument(pNode) || (intoDocument && IsTextNode(pNode)) || (!intoDocument && doctype)) {
     return "This node cannot be inserted here";
@@ -480,11 +486,24 @@ const char* InsertionError(const lxb_dom_node_t* pParent, const lxb_dom_node_t* 
   return nullptr;
 }
 
+// The NotFoundError of a node that is not a child of the 'this' of 'function'.
+void ThrowNotAChild(JSContext* pCtx, const char* function) noexcept {
+  JS_ThrowDOMException(pCtx, "NotFoundError", "%s: the node is not a child of this node", function);
+}
+
 // Whether pNode can be inserted among the children of pParent before pChild, or in place of pChild when 'replace' (see
-// InsertionError()): if not, throws the HierarchyRequestError of the reason.
+// ParentError() and InsertionError()): if not, throws the HierarchyRequestError of the reason, or a NotFoundError when
+// pChild is not a child of pParent.
 bool CheckInsertion(JSContext* pCtx, const lxb_dom_node_t* pParent, const lxb_dom_node_t* pNode,
                     const lxb_dom_node_t* pChild, bool replace) noexcept {
-  const char* pError = InsertionError(pParent, pNode, pChild, replace);
+  const char* pError = ParentError(pParent, pNode);
+  if (pError == nullptr) {
+    if (pChild != nullptr && pChild->parent != pParent) {
+      ThrowNotAChild(pCtx, replace ? "replaceChild" : "insertBefore");
+      return false;
+    }
+    pError = InsertionError(pParent, pNode, pChild, replace);
+  }
   if (pError != nullptr) {
     JS_ThrowDOMException(pCtx, "HierarchyRequestError", "%s", pError);
   }
@@ -526,17 +545,6 @@ bool Insert(JSContext* pCtx, lxb_dom_node_t* pParent, lxb_dom_node_t* pNode, lxb
   return CheckInsertion(pCtx, pParent, pNode, pReference, false) && Move(Page::Of(pCtx), pParent, pNode, pReference);
 }
 
-// The node argument argv[index] of 'function', a child of pParent: null, with the error thrown, when it is not one.
-lxb_dom_node_t* ChildArgument(JSContext* pCtx, int argc, JSValueConst* argv, int index, const lxb_dom_node_t* pParent,
-                              const char* function) noexcept {
-  lxb_dom_node_t* pChild = NodeArgument(pCtx, argc, argv, index, function);
-  if (pChild != nullptr && pChild->parent != pParent) {
-    JS_ThrowDOMException(pCtx, "NotFoundError", "%s: the node is not a child of this node", function);
-    return nullptr;
-  }
-  return pChild;
-}
-
 JSValue AppendChild(JSContext* pCtx, lxb_dom_node_t* pParent, int argc, JSValueConst* argv) {
   lxb_dom_node_t* pNode = NodeArgument(pCtx, argc, argv, 0, "appendChild");
   return pNode != nullptr && Insert(pCtx, pParent, pNode, nullptr) ? JS_DupValue(pCtx, argv[0]) : JS_EXCEPTION;
@@ -552,7 +560,7 @@ JSValue InsertBefore(JSContext* pCtx, lxb_dom_node_t* pParent, int argc, JSValue
   }
   lxb_dom_node_t* pReference = nullptr;
   if (!IsNullNodeArgument(argc, argv, 1)) {
-    pReference = ChildArgument(pCtx, argc, argv, 1, pParent, "insertBefore");
+    pReference = NodeArgument(pCtx, argc, argv, 1, "insertBefore");
     if (pReference == nullptr) {
       return JS_EXCEPTION;
     }
@@ -561,8 +569,12 @@ JSValue InsertBefore(JSContext* pCtx, lxb_dom_node_t* pParent, int argc, JSValue
 }
 
 JSValue RemoveChild(JSContext* pCtx, lxb_dom_node_t* pParent, int argc, JSValueConst* argv) {
-  lxb_dom_node_t* pChild = ChildArgument(pCtx, argc, argv, 0, pParent, "removeChild");
+  lxb_dom_node_t* pChild = NodeArgument(pCtx, argc, argv, 0, "removeChild");
   if (pChild == nullptr) {
+    return JS_EXCEPTION;
+  }
+  if (pChild->parent != pParent) {
+    ThrowNotAChild(pCtx, "removeChild");
     return JS_EXCEPTION;
   }
   Page& page = Page::Of(pCtx);
@@ -576,7 +588,7 @@ JSValue ReplaceChild(JSContext* pCtx, lxb_dom_node_t* pParent, int argc, JSValue
   if (pNode == nullptr) {
     return JS_EXCEPTION;
   }
-  lxb_dom_node_t* pChild = ChildArgument(pCtx, argc, argv, 1, pParent, "replaceChild");
+  lxb_dom_node_t* pChild = NodeArgument(pCtx, argc, argv, 1, "replaceChild");
   if (pChild == nullptr || !CheckInsertion(pCtx, pParent, pNode, pChild, true)) {
     return JS_EXCEPTION;
   }

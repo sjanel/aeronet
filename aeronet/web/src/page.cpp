@@ -171,6 +171,22 @@ std::string_view RequestUrl(UrlResolver& resolver, const HttpRequest& request, s
   return resolver.resolve({}, {target, fragment});  // absolute-form, sent to a forward proxy
 }
 
+bool RedirectFilter::OnRedirect(void* pFilter, HttpRequest& req, const HttpResponse& /*redirect*/,
+                                HttpRequest::RedirectOutcome /*outcome*/) {
+  RedirectFilter& filter = *static_cast<RedirectFilter*>(pFilter);
+  if (filter.session.config.allowedOrigins.empty()) {
+    return true;
+  }
+  // Its own resolver: the URL of a script being fetched can view the buffer of the one of its page.
+  UrlResolver resolver;
+  const std::string_view url = RequestUrl(resolver, req, {});
+  filter.refused = !filter.session.allows(url);
+  if (filter.refused) {
+    log::warn("Redirect to {} not followed: its origin is not in WebClientConfig::allowedOrigins", url);
+  }
+  return !filter.refused;
+}
+
 SteadyClock::time_point DeadlineIn(std::chrono::milliseconds timeout) noexcept {
   const SteadyClock::time_point now = SteadyClock::now();
   if (timeout <= std::chrono::milliseconds::zero()) {
@@ -511,6 +527,10 @@ bool Page::fetchScript(std::string_view url, std::string_view charset, RequestCr
     log::debug("[js {}] script {} not fetched: the HTTP client does not support its URL", this->url(), url);
     return false;
   }
+  if (!session().allows(url)) {
+    log::debug("[js {}] script {} not fetched: its origin is not in WebClientConfig::allowedOrigins", this->url(), url);
+    return false;
+  }
   HttpClient& http = session().http;
   const std::string_view referrer = ReferrerOf(this->url(), origin(), url);
   // With room for its headers: no reallocation.
@@ -520,8 +540,11 @@ bool Page::fetchScript(std::string_view url, std::string_view charset, RequestCr
     request.headerAddLine("referer", referrer);
   }
   // A subresource of the document: the SameSite cookies are those of its site.
+  RedirectFilter filter{session()};
   const PageRequestContext context{
       .documentUrl = this->url(),
+      .onRedirect = &RedirectFilter::OnRedirect,
+      .pRedirectData = &filter,
       .credentials = credentials,
       .addressSpace = _addressSpace,
       .allowLessPublicRedirects = session().config.allowLessPublicRedirects,

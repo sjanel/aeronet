@@ -283,6 +283,11 @@ TEST_F(WebDomTest, InsertionErrors) {
   EXPECT_EQ(errorName("root.appendChild(document)"), R"("HierarchyRequestError")");
   EXPECT_EQ(errorName("root.insertBefore(document.createElement('p'), first.firstChild)"), R"("NotFoundError")");
   EXPECT_EQ(errorName("root.removeChild(first.firstChild)"), R"("NotFoundError")");
+  // The parent and its ancestors are checked before the reference child, the kind of the node after it.
+  EXPECT_EQ(errorName("first.insertBefore(root, document.body)"), R"("HierarchyRequestError")");
+  EXPECT_EQ(errorName("first.firstChild.replaceChild(document.createElement('p'), root)"),
+            R"("HierarchyRequestError")");
+  EXPECT_EQ(errorName("root.replaceChild(document.firstChild, first.firstChild)"), R"("NotFoundError")");
   EXPECT_EQ(errorName("root.replaceChild(document.createElement('p'), first.firstChild)"), R"("NotFoundError")");
   EXPECT_EQ(errorName("root.replaceChild(root, first)"), R"("HierarchyRequestError")");
   EXPECT_EQ(errorName("root.appendChild({})"), R"("TypeError")");

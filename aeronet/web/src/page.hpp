@@ -17,6 +17,7 @@
 #include "aeronet/html-element.hpp"
 #include "aeronet/http-client.hpp"
 #include "aeronet/http-request.hpp"
+#include "aeronet/http-response.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/internal/web-session.hpp"
 #include "aeronet/raw-chars.hpp"
@@ -51,6 +52,17 @@ namespace aeronet::internal {
 // The URL of the last request sent for 'request' (after the redirects followed), with 'fragment' (never sent, empty or
 // starting with '#'), serialized by 'resolver': valid until its next resolution.
 [[nodiscard]] std::string_view RequestUrl(UrlResolver& resolver, const HttpRequest& request, std::string_view fragment);
+
+// The redirects of a document or of a classic script: followed to the origins that the session allows (see
+// WebClientConfig::allowedOrigins). The requests of the scripts and the modules have more rules (see Fetch()).
+struct RedirectFilter {
+  // The PageRequestContext::RedirectHook of the request, with its RedirectFilter as 'pFilter'.
+  static bool OnRedirect(void* pFilter, HttpRequest& req, const HttpResponse& redirect,
+                         HttpRequest::RedirectOutcome outcome);
+
+  const WebSession& session;
+  bool refused{};  // the response is a redirect not followed: that of another origin
+};
 
 // The link of a page to its session, which counts its pages (WebSession::livePages): their WebClient cannot move.
 class SessionLink {

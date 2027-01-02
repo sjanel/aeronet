@@ -48,6 +48,10 @@ std::expected<std::unique_ptr<internal::Page>, WebErrc> LoadPage(internal::WebSe
     log::warn("Document {} not requested: the HTTP client does not support its URL", url);
     return std::unexpected(WebErrc::invalidUrl);
   }
+  if (!session.allows(url)) {
+    log::warn("Document {} not requested: its origin is not in WebClientConfig::allowedOrigins", url);
+    return std::unexpected(WebErrc::originNotAllowed);
+  }
   // With room for its Accept header: no reallocation.
   HttpRequest request = session.http.makeRequest(kDocumentAccept.size() + 16U, http::Method::GET, url)
                             .header(http::Accept, kDocumentAccept);
@@ -56,9 +60,12 @@ std::expected<std::unique_ptr<internal::Page>, WebErrc> LoadPage(internal::WebSe
   const std::size_t hash = url.find('#');
   RawChars32 fragment(hash == std::string_view::npos ? std::string_view{} : url.substr(hash));
   AddressSpace serverAddressSpace = addressSpace;
+  internal::RedirectFilter filter{session};
   const PageRequestContext context{
       .pFragment = &fragment,
       .pAddressSpace = &serverAddressSpace,
+      .onRedirect = &internal::RedirectFilter::OnRedirect,
+      .pRedirectData = &filter,
       .addressSpace = addressSpace,
       .allowLessPublicRedirects = session.config.allowLessPublicRedirects,
   };
@@ -68,9 +75,24 @@ std::expected<std::unique_ptr<internal::Page>, WebErrc> LoadPage(internal::WebSe
     return std::unexpected(result.error() == HttpClientErrc::addressBlocked ? WebErrc::addressBlocked
                                                                             : WebErrc::requestFailed);
   }
+  if (filter.refused) {
+    return std::unexpected(WebErrc::originNotAllowed);
+  }
   return std::make_unique<internal::Page>(session, internal::RequestUrl(resolver, request, fragment), result->status(),
                                           result->bodyInMemory(), result->headerValueOrEmpty(http::ContentType),
                                           serverAddressSpace);
+}
+
+// Whether 'origin' is an entry of WebClientConfig::allowedOrigins: an http or https origin that the HTTP client can
+// request, as the URL parser serializes it, whose only '*' can be the first label of its host.
+bool IsOriginPattern(internal::UrlResolver& resolver, std::string_view origin) {
+  const std::string_view url = resolver.resolve({}, origin);
+  if (!internal::IsHttpUrl(url) || !HttpRequest::IsValidUrl(url) || internal::OriginOf(url) != origin) {
+    return false;
+  }
+  const std::size_t star = origin.rfind('*');
+  return star == std::string_view::npos ||
+         (star == origin.find("//") + 2U && star + 1U < origin.size() && origin[star + 1U] == '.');
 }
 
 WebClientConfig Validated(WebClientConfig config) {
@@ -103,6 +125,14 @@ void WebClientConfig::validate() const {
   }
   if (maxTimerDelay < std::chrono::milliseconds::zero()) {
     throw std::invalid_argument("WebClientConfig::maxTimerDelay must not be negative");
+  }
+  internal::UrlResolver resolver;
+  for (const std::string_view origin : allowedOrigins) {
+    if (!IsOriginPattern(resolver, origin)) {
+      throw std::invalid_argument("WebClientConfig::allowedOrigins: '" + std::string(origin) +
+                                  "' is not a serialized origin (https://example.com, https://example.com:8443 or "
+                                  "https://*.example.com)");
+    }
   }
 }
 
