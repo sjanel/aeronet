@@ -53,6 +53,11 @@ namespace aeronet::internal {
 // starting with '#'), serialized by 'resolver': valid until its next resolution.
 [[nodiscard]] std::string_view RequestUrl(UrlResolver& resolver, const HttpRequest& request, std::string_view fragment);
 
+// Whether the pages of 'session' can follow a redirect to 'req', whose URL serialized by the URL parser is 'url': its
+// origin is allowed (see WebSession::allows()), and the HTTP client requests the host of this origin. It requests the
+// host of a Location as it is written: "%65xample.com", "example.com" for the URL parser, is another name.
+[[nodiscard]] bool AllowsRedirect(const WebSession& session, const HttpRequest& req, std::string_view url) noexcept;
+
 // The redirects of a document or of a classic script: followed to the origins that the session allows (see
 // WebClientConfig::allowedOrigins). The requests of the scripts and the modules have more rules (see Fetch()).
 struct RedirectFilter {

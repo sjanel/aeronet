@@ -171,6 +171,17 @@ std::string_view RequestUrl(UrlResolver& resolver, const HttpRequest& request, s
   return resolver.resolve({}, {target, fragment});  // absolute-form, sent to a forward proxy
 }
 
+bool AllowsRedirect(const WebSession& session, const HttpRequest& req, std::string_view url) noexcept {
+  if (session.config.allowedOrigins.empty()) {
+    return true;
+  }
+  std::string_view host = SplitUrl(url).hostname;
+  if (host.starts_with('[')) {
+    host = host.substr(1, host.size() - 2U);
+  }
+  return CaseInsensitiveEqual(req.host(), host) && session.allows(url);
+}
+
 bool RedirectFilter::OnRedirect(void* pFilter, HttpRequest& req, const HttpResponse& /*redirect*/,
                                 HttpRequest::RedirectOutcome /*outcome*/) {
   RedirectFilter& filter = *static_cast<RedirectFilter*>(pFilter);
@@ -180,7 +191,7 @@ bool RedirectFilter::OnRedirect(void* pFilter, HttpRequest& req, const HttpRespo
   // Its own resolver: the URL of a script being fetched can view the buffer of the one of its page.
   UrlResolver resolver;
   const std::string_view url = RequestUrl(resolver, req, {});
-  filter.refused = !filter.session.allows(url);
+  filter.refused = !AllowsRedirect(filter.session, req, url);
   if (filter.refused) {
     log::warn("Redirect to {} not followed: its origin is not in WebClientConfig::allowedOrigins", url);
   }
@@ -679,6 +690,13 @@ void Page::runInsertedScript(const ScriptQueue::InsertedScript& script) {
     setCode(script.text);
     // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage)
     runInlineModule(script.pScript, setCodeFilename(script.url).data(), script.credentials);
+    return;
+  }
+  // Checked before it counts, as the requests refused before they are sent do not.
+  if (!session().allows(script.url)) {
+    log::debug("[js {}] inserted script {} not fetched: its origin is not in WebClientConfig::allowedOrigins", url(),
+               script.url);
+    dispatchEvent(script.pScript, "error", false);
     return;
   }
   if (!_requests.admit(session().config.maxRequests)) {

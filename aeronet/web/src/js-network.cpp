@@ -588,7 +588,7 @@ bool OnRedirect(void* pData, HttpRequest& req, const HttpResponse& redirect, Htt
 
   // Valid until the next resolution.
   const std::string_view url = RequestUrl(page.urlResolver(), req, {});
-  if (!page.session().allows(url)) {
+  if (!AllowsRedirect(page.session(), req, url)) {
     return chain.refuse("redirected to an origin that is not in WebClientConfig::allowedOrigins");
   }
   const bool crossOriginUrl = !IsOfOrigin(url, origin);

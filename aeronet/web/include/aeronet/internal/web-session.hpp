@@ -151,8 +151,8 @@ class ScriptCache {
 struct WebSession {
   explicit WebSession(WebClientConfig cfg);
 
-  // Whether the pages can request 'url', a serialized http or https URL without user information (see
-  // WebClientConfig::allowedOrigins).
+  // Whether the pages can request the origin of 'url', a serialized URL (see WebClientConfig::allowedOrigins): false
+  // for one that is not of an http or https URL, or that has user information, unless every origin is allowed.
   [[nodiscard]] bool allows(std::string_view url) const noexcept;
 
   WebClientConfig config;

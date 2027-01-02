@@ -214,18 +214,22 @@ TEST_F(WebAllowedOriginsTest, RequestsOfTheScripts) {
                                  R"(,"NetworkError","xhr","text"])");
 }
 
-// The requests refused before they are sent do not count in WebClientConfig::maxRequests.
+// The requests refused before they are sent do not count in WebClientConfig::maxRequests: those of fetch(), import()
+// and of the inserted scripts, classic and module.
 TEST_F(WebAllowedOriginsTest, RefusedRequestsAreNotCounted) {
   WebClientConfig config = Config({test::ServerUrl(gServer)});
   config.maxRequests = 1;
   WebClient limited(config);
-  const std::string other = test::ServerUrl(gOther);
-  WebPage page = test::Navigate(
-      limited,
-      test::PageUrl(gServer, "<script>fetch(" + Quoted(other + "/text") + ").catch(() => import(" +
-                                 Quoted(ScriptUrl(gOther, "0")) +
-                                 ")).catch(() => fetch('/text')).then(r => r.text()).then(t => { out = t; })</script>"),
-      {.until = LoadState::NetworkIdle});
+  const std::string otherScript = Quoted(ScriptUrl(gOther, "0"));
+  const std::string html =
+      "<script>const refused = type => new Promise(done => { const s = document.createElement('script'); s.type = "
+      "type; "
+      "s.onerror = done; s.src = " +
+      otherScript + "; document.head.append(s); }); fetch(" + Quoted(test::ServerUrl(gOther) + "/text") +
+      ").catch(() => import(" + otherScript +
+      ")).catch(() => refused('')).then(() => refused('module')).then(() => fetch('/text')).then(r => r.text(), e => "
+      "e.message).then(t => { out = t; })</script>";
+  WebPage page = test::Navigate(limited, test::PageUrl(gServer, html), {.until = LoadState::NetworkIdle});
   EXPECT_EQ(test::Eval(page, "out"), R"("text")");
 }
 
@@ -264,6 +268,29 @@ TEST(WebAllowedOriginsWildcardTest, Subdomains) {
        }) {
     EXPECT_EQ(client.navigate(std::string(origin) + "/html").error(), WebErrc::originNotAllowed) << origin;
   }
+}
+
+// The HTTP client requests the host of a Location as it is written: one that only the URL parser reads as an allowed
+// host is refused. The test server is the forward proxy, which would receive the request.
+TEST(WebAllowedOriginsWildcardTest, RedirectToAnEncodedHost) {
+  WebClientConfig config = Config({"http://example.invalid", "http://[::1]"});
+  config.http.withProxy(test::ServerUrl(gServer));
+  WebClient client(config);
+  const auto redirect = [](std::string_view target) {
+    return "http://example.invalid/redirect?to=" + test::PercentEncode(target);
+  };
+  const std::string encodedHost = "http://%65xample.invalid";
+  EXPECT_EQ(client.navigate(redirect(encodedHost + "/html")).error(), WebErrc::originNotAllowed);
+  EXPECT_TRUE(client.navigate(redirect("http://EXAMPLE.invalid/html")));
+  EXPECT_TRUE(client.navigate("http://[::1]/redirect?to=" + test::PercentEncode("http://[::1]/html")));
+
+  const std::string html = "<script>log = []</script><script src='" +
+                           redirect(encodedHost + test::ScriptPath("log.push('run')")) +
+                           "' onerror='log.push(\"error\")'></script><script>fetch(" +
+                           Quoted(redirect(encodedHost + "/text")) + ").catch(e => log.push(e.message))</script>";
+  WebPage page = test::Navigate(client, "http://example.invalid/html?src=" + test::PercentEncode(html),
+                                {.until = LoadState::NetworkIdle});
+  EXPECT_EQ(test::Log(page), R"(["error","redirected to an origin that is not in WebClientConfig::allowedOrigins"])");
 }
 
 }  // namespace
