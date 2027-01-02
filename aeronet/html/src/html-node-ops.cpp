@@ -25,6 +25,7 @@
 #include "aeronet/html-element.hpp"
 #include "aeronet/memory-utils-sv.hpp"
 #include "aeronet/raw-chars.hpp"
+#include "aeronet/tolower-str.hpp"
 #include "aeronet/vector.hpp"
 #include "html-node-access.hpp"
 #include "html-tree-walk.hpp"
@@ -38,7 +39,13 @@ namespace {
 // allocation failures of its URL parser.
 lxb_url_t* ParseUrl(lxb_url_parser_t* pParser, const lxb_url_t* pBase, std::string_view input) {
   lxb_url_parser_clean(pParser);
-  return lxb_url_parse(pParser, pBase, Chars(input), input.size());
+  lxb_url_t* pUrl = lxb_url_parse(pParser, pBase, Chars(input), input.size());
+  // lexbor leaves the case of a host with a percent-encoded character: "http://%45xample.com" has another origin.
+  if (pUrl != nullptr && pUrl->host.type == LXB_URL_HOST_TYPE_DOMAIN && input.contains('%')) {
+    lexbor_str_t& domain = pUrl->host.u.domain;
+    tolower(reinterpret_cast<char*>(domain.data), domain.length);
+  }
+  return pUrl;
 }
 
 // Whether pNode is the contents of a template (a document fragment out of the tree, whose host is the template).

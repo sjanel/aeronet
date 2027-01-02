@@ -48,6 +48,8 @@ enum class WebErrc : uint8_t {
   addressBlocked,      // the server of a document is less public than allowed: than WebClientConfig::addressSpace for
                        // the URL given to navigate(), than the page for its navigations, than the server of a redirect
                        // for its Location (see WebClientConfig::addressSpace)
+  originNotAllowed,    // the URL of a document, or of one of its redirects, is of an origin out of
+                       // WebClientConfig::allowedOrigins: it was not requested
 };
 
 [[nodiscard]] constexpr std::string_view ErrcToStr(WebErrc errc) noexcept {
@@ -60,6 +62,8 @@ enum class WebErrc : uint8_t {
       return "too many navigations";
     case WebErrc::addressBlocked:
       return "server of the document less public than allowed";
+    case WebErrc::originNotAllowed:
+      return "origin of the document not allowed";
     default:
       return "unknown error";
   }

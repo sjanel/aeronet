@@ -14,6 +14,7 @@
 #include "aeronet/raw-chars.hpp"
 #include "aeronet/vector.hpp"
 #include "aeronet/web-client-config.hpp"
+#include "web-url.hpp"
 
 namespace aeronet::internal {
 
@@ -106,5 +107,12 @@ StorageAreas::Area& StorageAreas::area(std::string_view origin) {
 
 WebSession::WebSession(WebClientConfig cfg)
     : config(WithCookies(std::move(cfg))), http(config.http), scripts(config.maxScriptCacheBytes) {}
+
+bool WebSession::allows(std::string_view url) const noexcept {
+  return config.allowedOrigins.empty() ||
+         std::ranges::any_of(config.allowedOrigins, [origin = OriginOf(url)](std::string_view allowed) {
+           return MatchesOrigin(origin, allowed);
+         });
+}
 
 }  // namespace aeronet::internal

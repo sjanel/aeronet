@@ -151,6 +151,10 @@ class ScriptCache {
 struct WebSession {
   explicit WebSession(WebClientConfig cfg);
 
+  // Whether the pages can request 'url', a serialized http or https URL without user information (see
+  // WebClientConfig::allowedOrigins).
+  [[nodiscard]] bool allows(std::string_view url) const noexcept;
+
   WebClientConfig config;
   HttpClient http;
   // The prelude compiled by the first page (see PreludeSource()), read back by the next ones: its compilation took 3/4

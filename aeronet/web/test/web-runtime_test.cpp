@@ -29,6 +29,7 @@
 #include <glaze/json/write.hpp>
 
 #include "aeronet/address-space.hpp"
+#include "aeronet/concatenated-strings.hpp"
 #include "aeronet/glaze-round-trip.hpp"
 #include "aeronet/web-client-config-glaze.hpp"
 #endif
@@ -683,6 +684,7 @@ TEST(WebRuntimeTest, ErrorCodes) {
   EXPECT_EQ(ErrcToStr(WebErrc::requestFailed), "request of the document failed");
   EXPECT_EQ(ErrcToStr(WebErrc::tooManyNavigations), "too many navigations");
   EXPECT_EQ(ErrcToStr(WebErrc::addressBlocked), "server of the document less public than allowed");
+  EXPECT_EQ(ErrcToStr(WebErrc::originNotAllowed), "origin of the document not allowed");
   EXPECT_EQ(ErrcToStr(std::bit_cast<WebErrc>(uint8_t{0xFF})), "unknown error");
 }
 
@@ -753,6 +755,16 @@ TEST(WebRuntimeTest, AddressSpaceNamesOfTheConfig) {
   WebClientConfig read;
   EXPECT_TRUE(glz::read_json(read, std::string_view(R"({"addressSpace":"intranet"})")));
   EXPECT_TRUE(glz::read_json(read, std::string_view(R"({"addressSpace":"Public"})")));
+}
+
+TEST(WebRuntimeTest, AllowedOriginsOfTheConfig) {
+  static constexpr std::string_view kOrigins = R"("allowedOrigins":["https://example.com","https://*.example.net"])";
+  WebClientConfig config;
+  ASSERT_FALSE(glz::read_json(config, "{" + std::string(kOrigins) + "}"));
+  EXPECT_EQ(config.allowedOrigins, (ConcatenatedStrings32{"https://example.com", "https://*.example.net"}));
+  EXPECT_NO_THROW(config.validate());
+  const std::string json = glz::write_json(config).value_or("");
+  EXPECT_TRUE(json.contains(kOrigins)) << json;
 }
 #endif
 

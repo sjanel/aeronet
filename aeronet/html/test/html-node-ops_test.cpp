@@ -92,6 +92,9 @@ TEST(HtmlResolveUrlTest, Serialization) {
   EXPECT_EQ(ResolveUrl({}, "https://example.com:8443/é"), "https://example.com:8443/%C3%A9");
   EXPECT_EQ(ResolveUrl({}, "https://bücher.example/"), "https://xn--bcher-kva.example/");
   EXPECT_EQ(ResolveUrl({}, "http://[::1]:8080/"), "http://[::1]:8080/");
+  // A percent-encoded host is in lower case too, the rest of the URL keeps its case.
+  EXPECT_EQ(ResolveUrl({}, "https://%45XAMPLE.com/A%41"), "https://example.com/A%41");
+  EXPECT_EQ(ResolveUrl("https://%45xample.com/", "/A"), "https://example.com/A");
 }
 
 TEST(HtmlResolveUrlTest, InvalidUrls) {

@@ -89,3 +89,13 @@ if(AERONET_ENABLE_WEBSOCKET)
                           LIBRARIES aeronet_websocket aeronet_http aeronet_basic_test_support)
   endif()
 endif()
+
+if(AERONET_ENABLE_JS)
+  # The pages are internal to the web library, with the nodes of their documents and the values of their scripts.
+  foreach(_target IN ITEMS web-bindings_fuzz web-dom_fuzz web-url_fuzz)
+    aeronet_add_fuzz_test(${_target} web/${_target}.cpp
+                          LIBRARIES aeronet_web $<COMPILE_ONLY:qjs> $<COMPILE_ONLY:${AERONET_LEXBOR_TARGET}>)
+    target_include_directories(${_target} PRIVATE ${PROJECT_SOURCE_DIR}/aeronet/web/src
+                                                  ${PROJECT_SOURCE_DIR}/aeronet/html/src)
+  endforeach()
+endif()

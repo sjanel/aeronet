@@ -118,7 +118,7 @@ None of these gains is proven: measure before changing code. An optimization mus
 - **On Windows, a `CONNECT` tunnel keeps its event loop busy while one side sends and the other does not read**: 56,000 polls in 400 ms over HTTP/1.1, instead of about 15. `TunnelManager` stops reading the sender (`relayPausedByBacklog`), but the poller, level-triggered, reports its input at each poll. `ConnectionIo::unwatchInput()`, already used for the other connections that are not read, should be enough. The tunnels over HTTP/2 stop reading their target the same way, also without flow-control credit: measure them too.
 - **OSS-Fuzz**: fuzz continuously on the infrastructure of Google, once the project meets its [acceptance criteria](https://google.github.io/oss-fuzz/getting-started/accepting-new-projects/). The [fuzz tests](development/testing.md#fuzzing) build as libFuzzer targets (`FUZZTEST_COMPATIBILITY_MODE=libfuzzer`).
 - **Proxy-based fault injection** (Toxiproxy or a small harness): latency, connection cuts, truncation and partial writes on full binaries, without privileges. Nightly, non-blocking for PRs.
-- **Web pages**: a list of allowed origins, fuzzing of the bindings, an out-of-process sandbox (seccomp, landlock).
+- **Web pages**: an out-of-process sandbox (seccomp, landlock). A prototype ran a page (parsing, scripts, timers) in a forked process limited to 13 system calls, without file nor socket. What is left to design is what it asks its parent: the requests, the cookies, the storage and the resulting document.
 
 ### Low priority
 
@@ -210,7 +210,13 @@ To propose upstream (aeronet works around them):
 - `lxb_css_parser_init` leaks its tokenizer on a later failure;
 - attribute lookup is linear per element, and name tables never grow and hash without a seed ([parsing limits](modules/html.md#parsing-limits));
 - `lxb_html_interface_clone()` truncates fragments and CDATA sections, copies `user` pointers and loses qualified names;
-- `lxb_dom_character_data_replace()` writes its null terminator past the buffer when the new data has exactly its capacity.
+- `lxb_dom_character_data_replace()` writes its null terminator past the buffer when the new data has exactly its capacity;
+- the URL parser leaves the case of a host with a percent-encoded character (`http://%41bc/`).
+
+To propose upstream (no workaround, only the path of some URLs differs from browsers):
+
+- `http://h//é` loses its empty first segment (`lxb_url_path_fast_path()`, when a character of the path must be encoded);
+- the two characters after an invalid `%` in a path are not read: `/a%/../b` keeps its dot segment.
 
 When a release has the master fixes:
 

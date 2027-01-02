@@ -35,11 +35,11 @@ using FetchResult = std::expected<HttpResponse, const char*>;
 [[nodiscard]] RequestQueue::Request ScriptRequest(Page& page, std::string_view url, RequestMode mode,
                                                   RequestCredentials credentials, std::string_view referrerUrl);
 
-// Sends 'request' of 'page' with the rules of the Fetch Standard: the CORS preflights it needs, at its URL and after a
-// redirect to another origin, the rules of each redirect (see PageRequestContext::onRedirect), and the CORS check of
-// the final response of a request to another origin in the cors mode. request.http ends at the URL of the final
-// response, and request.crossOrigin and request.redirected tell what the redirects did. Throws std::bad_alloc on
-// memory exhaustion.
+// Sends 'request' of 'page', whose URL is of an origin that the session allows, with the rules of the Fetch Standard:
+// the CORS preflights it needs, at its URL and after a redirect to another origin, the rules of each redirect (see
+// PageRequestContext::onRedirect), only to the origins that the session allows, and the CORS check of the final
+// response of a request to another origin in the cors mode. request.http ends at the URL of the final response, and
+// request.crossOrigin and request.redirected tell what the redirects did. Throws std::bad_alloc on memory exhaustion.
 [[nodiscard]] FetchResult Fetch(Page& page, RequestQueue::Request& request);
 
 }  // namespace aeronet::internal

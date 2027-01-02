@@ -296,6 +296,9 @@ ModuleTarget ResolveModuleTarget(Page& page, std::string_view baseName, std::str
   if (!IsHttpUrl(name)) {
     return {{}, FetchError(page, name, "only http and https URLs can be fetched"), true};
   }
+  if (!page.session().allows(name)) {
+    return {{}, FetchError(page, name, "its origin is not in WebClientConfig::allowedOrigins"), true};
+  }
   if (const ModuleMap::FailedModule* pFailed = modules.failed(name)) {
     const JSValue error = pFailed->stopped() ? StoppedError(pCtx, name) : JS_DupValue(pCtx, pFailed->error);
     return {{}, error, pFailed->fetchFailure};

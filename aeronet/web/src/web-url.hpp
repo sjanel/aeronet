@@ -76,6 +76,18 @@ constexpr std::string_view OriginOf(std::string_view url) noexcept {
   return url.substr(0, url.find_first_of("/?#", authorityPos));
 }
 
+// Whether 'origin' is the origin 'allowed', or for an 'allowed' with a '*' as first label of its host
+// ("https://*.example.com"), that of a subdomain of the host behind, at any depth.
+constexpr bool MatchesOrigin(std::string_view origin, std::string_view allowed) noexcept {
+  const std::size_t star = allowed.find('*');
+  if (star == std::string_view::npos) {
+    return origin == allowed;
+  }
+  // The '*' stands for a label at least: "https://.example.com" does not match.
+  return origin.size() >= allowed.size() && origin.starts_with(allowed.substr(0, star)) &&
+         origin.ends_with(allowed.substr(star + 1U));
+}
+
 // 'url' without its fragment.
 constexpr std::string_view WithoutFragment(std::string_view url) noexcept { return url.substr(0, url.find('#')); }
 

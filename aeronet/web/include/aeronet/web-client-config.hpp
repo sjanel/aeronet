@@ -5,6 +5,7 @@
 
 #include "aeronet/address-space.hpp"
 #include "aeronet/chrono-lite.hpp"
+#include "aeronet/concatenated-strings.hpp"
 #include "aeronet/http-client-config.hpp"
 
 namespace aeronet {
@@ -12,13 +13,22 @@ namespace aeronet {
 // Configuration of a WebClient. It is an aggregate, reflected by glaze (see web-client-config-glaze.hpp).
 // The limits bound what the scripts of a page can do in the process: std::numeric_limits<T>::max() means no limit.
 struct WebClientConfig {
-  // Throws std::invalid_argument if a field is invalid: a zero memory or stack limit, a negative maxTimerDelay, or an
-  // invalid http configuration.
+  // Throws std::invalid_argument if a field is invalid: a zero memory or stack limit, a negative maxTimerDelay, an
+  // entry of allowedOrigins that is not an origin, or an invalid http configuration.
   void validate() const;
 
   // Configuration of the HTTP client that fetches the documents and their scripts. Its cookies are always enabled,
   // with the default limits of HttpClientConfig::Cookies when http.cookies is disabled: pages expect them.
   HttpClientConfig http{};
+
+  // The only origins that the client requests for its pages, every origin when empty: the URL given to navigate(), the
+  // navigations of the pages, their scripts and modules, the requests of their scripts, and each redirect. An entry is
+  // an origin as browsers serialize it ("https://example.com", "http://localhost:8080": lower case, without default
+  // port nor path), or the origins of the subdomains of a host at any depth, without the host itself
+  // ("https://*.example.com"). A document of another origin fails with WebErrc::originNotAllowed, the other requests as
+  // network errors, before the resolution of their host name.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  ConcatenatedStrings32 allowedOrigins{};
 
   // Maximum memory of the JavaScript heap of a page, in bytes, and apart, of the native memory that its scripts make it
   // hold (the DOM content they add, the output of document.write(), their timers): an allocation beyond it throws an
