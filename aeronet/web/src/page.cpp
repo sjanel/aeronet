@@ -24,15 +24,9 @@
 #include "aeronet/address-space.hpp"
 #include "aeronet/cctype.hpp"
 #include "aeronet/chrono-lite.hpp"
-#include "aeronet/client-connection.hpp"
 #include "aeronet/html-document.hpp"
 #include "aeronet/html-element.hpp"
-#include "aeronet/http-client-error.hpp"
 #include "aeronet/http-client.hpp"
-#include "aeronet/http-constants.hpp"
-#include "aeronet/http-method.hpp"
-#include "aeronet/http-request.hpp"
-#include "aeronet/http-response.hpp"
 #include "aeronet/http-status-code.hpp"
 #include "aeronet/internal/web-session.hpp"
 #include "aeronet/log.hpp"
@@ -56,6 +50,8 @@
 #include "js-prelude.hpp"
 #include "js-window.hpp"
 #include "memory-budget.hpp"
+#include "page-broker.hpp"
+#include "page-request.hpp"
 #include "rejection-tracker.hpp"
 #include "request-queue.hpp"
 #include "script-queue.hpp"
@@ -111,9 +107,6 @@ void ThrowInvalidUrl(JSContext* pCtx, std::string_view input) noexcept {
   JS_ThrowDOMException(pCtx, "SyntaxError", "Invalid URL '%.*s'", static_cast<int>(input.size()), input.data());
 }
 
-// The size of the Accept and Referer headers of the request of a script, besides the value of its Referer.
-constexpr std::size_t kScriptHeadersSize = 32;
-
 // The credentials of the request of a script whose crossorigin attribute is 'crossOrigin' (HTML "CORS settings
 // attribute"): those of a no-cors request without the attribute, "use-credentials" includes them too, any other value
 // (anonymous) only for its own origin.
@@ -162,42 +155,6 @@ class RunningScript {
 
 }  // namespace
 
-std::string_view RequestUrl(UrlResolver& resolver, const HttpRequest& request, std::string_view fragment) {
-  const std::string_view target = request.target();
-  assert(!target.contains('#'));  // the HTTP client strips the fragments, of the redirects too
-  if (target.starts_with('/')) {  // origin-form, "/" for an empty path
-    return resolver.resolve({}, {request.scheme(), "://", request.hostHeaderValue(), target, fragment});
-  }
-  return resolver.resolve({}, {target, fragment});  // absolute-form, sent to a forward proxy
-}
-
-bool AllowsRedirect(const WebSession& session, const HttpRequest& req, std::string_view url) noexcept {
-  if (session.config.allowedOrigins.empty()) {
-    return true;
-  }
-  std::string_view host = SplitUrl(url).hostname;
-  if (host.starts_with('[')) {
-    host = host.substr(1, host.size() - 2U);
-  }
-  return CaseInsensitiveEqual(req.host(), host) && session.allows(url);
-}
-
-bool RedirectFilter::OnRedirect(void* pFilter, HttpRequest& req, const HttpResponse& /*redirect*/,
-                                HttpRequest::RedirectOutcome /*outcome*/) {
-  RedirectFilter& filter = *static_cast<RedirectFilter*>(pFilter);
-  if (filter.session.config.allowedOrigins.empty()) {
-    return true;
-  }
-  // Its own resolver: the URL of a script being fetched can view the buffer of the one of its page.
-  UrlResolver resolver;
-  const std::string_view url = RequestUrl(resolver, req, {});
-  filter.refused = !AllowsRedirect(filter.session, req, url);
-  if (filter.refused) {
-    log::warn("Redirect to {} not followed: its origin is not in WebClientConfig::allowedOrigins", url);
-  }
-  return !filter.refused;
-}
-
 SteadyClock::time_point DeadlineIn(std::chrono::milliseconds timeout) noexcept {
   const SteadyClock::time_point now = SteadyClock::now();
   if (timeout <= std::chrono::milliseconds::zero()) {
@@ -227,13 +184,13 @@ bool SelectorWatch::changedAndMatches(lxb_dom_node_t* pDocumentNode, const Check
 
 Page::Page(WebSession& session, std::string_view url, http::StatusCode status, std::string_view html,
            std::string_view contentType, AddressSpace addressSpace)
-    : _session(session),
+    : _config(session.config),
+      _compiled(session.compiled),
+      _broker(session, url, addressSpace),
       _document(HtmlNodeAccess::ParseWithScripting(html, contentType)),
-      _url(url),
       _memory(session.config.maxScriptMemory),
       _pDocumentNode(HtmlNodeAccess::Node(_document)),
       _status(status),
-      _addressSpace(addressSpace),
       _engine(JsLimits{session.config.maxScriptMemory, session.config.maxScriptStackSize}),
       _timers(_engine.context(), _memory, session.config.maxTimerDelay.count(), session.config.maxIntervalRuns) {
   std::ranges::fill(_lazyParts, JS_UNDEFINED);
@@ -260,7 +217,7 @@ void Page::elementCreated(lxb_dom_node_t* pElement) {
 void Page::setUrl(std::string_view url) {
   // A <base href> set before is resolved against the former URL: 'url' was resolved against its URL.
   assert(!_base.changed());
-  _url.assign(url);
+  _broker.setDocumentUrl(url);
 }
 
 void Page::installBindings() {
@@ -288,9 +245,8 @@ bool Page::tryInstallBindings() {
   if (JS_IsException(_natives.get()) || !InstallNetwork(pCtx, _natives.get())) {
     return false;
   }
-  const WebClientConfig& config = session().config;
-  const JsValue prelude(pCtx, PreludeFunction(pCtx, PreludeSource(), "aeronet:prelude", session().preludeBytecode,
-                                              JsLimits{config.maxScriptMemory, config.maxScriptStackSize}));
+  const JsValue prelude(pCtx, PreludeFunction(pCtx, PreludeSource(), "aeronet:prelude", _compiled.prelude,
+                                              JsLimits{config().maxScriptMemory, config().maxScriptStackSize}));
   if (JS_IsException(prelude.get())) {
     return false;
   }
@@ -318,10 +274,9 @@ JSValueConst Page::lazyPart(LazyPrelude part) {
     return _lazyParts[index];
   }
   JSContext* pCtx = context();
-  const WebClientConfig& config = session().config;
   const JsValue function(
-      pCtx, PreludeFunction(pCtx, LazyPreludeSource(part), LazyPreludeName(part), session().lazyPreludeBytecode[index],
-                            JsLimits{config.maxScriptMemory, config.maxScriptStackSize}));
+      pCtx, PreludeFunction(pCtx, LazyPreludeSource(part), LazyPreludeName(part), _compiled.lazyPreludes[index],
+                            JsLimits{config().maxScriptMemory, config().maxScriptStackSize}));
   if (JS_IsException(function.get())) {
     return JS_EXCEPTION;
   }
@@ -401,7 +356,7 @@ bool Page::replaceUrl(std::string_view input) {
     return false;
   }
 
-  if (!_url.isSameOrigin(url)) {
+  if (!_broker.documentUrl().isSameOrigin(url)) {
     JS_ThrowDOMException(context(), "SecurityError", "The URL '%.*s' is not of the origin of the document",
                          static_cast<int>(url.size()), url.data());
     return false;
@@ -533,45 +488,28 @@ std::string_view Page::setCodeFilename(std::string_view filename) {
 }
 
 bool Page::fetchScript(std::string_view url, std::string_view charset, RequestCredentials credentials) {
-  // A valid URL that the HTTP client cannot request: not http or https, with user info, port 0, a too long target...
-  if (!HttpRequest::IsValidUrl(url)) {
-    log::debug("[js {}] script {} not fetched: the HTTP client does not support its URL", this->url(), url);
-    return false;
-  }
-  if (!session().allows(url)) {
-    log::debug("[js {}] script {} not fetched: its origin is not in WebClientConfig::allowedOrigins", this->url(), url);
-    return false;
-  }
-  HttpClient& http = session().http;
-  const std::string_view referrer = ReferrerOf(this->url(), origin(), url);
-  // With room for its headers: no reallocation.
-  HttpRequest request =
-      http.makeRequest(referrer.size() + kScriptHeadersSize, http::Method::GET, url).header(http::Accept, "*/*");
-  if (!referrer.empty()) {
-    request.headerAddLine("referer", referrer);
-  }
-  // A subresource of the document: the SameSite cookies are those of its site.
-  RedirectFilter filter{session()};
-  const PageRequestContext context{
-      .documentUrl = this->url(),
-      .onRedirect = &RedirectFilter::OnRedirect,
-      .pRedirectData = &filter,
+  const PageRequest request{
+      .url = WithoutFragment(url),
+      .referrerUrl = this->url(),
+      .mode = RequestMode::NoCors,
       .credentials = credentials,
-      .addressSpace = _addressSpace,
-      .allowLessPublicRedirects = session().config.allowLessPublicRedirects,
+      .destination = PageRequest::Destination::Script,
   };
-  const HttpClientResult result = http.requestUpdating(request, context);
-  if (!result) {
-    log::debug("[js {}] script {} not fetched: {}", this->url(), url, ErrcToStr(result.error()));
+  if (const std::string refusal = _broker.refusal(request); !refusal.empty()) {
+    log::debug("[js {}] script {} not fetched: {}", this->url(), url, refusal);
     return false;
   }
-  if (result->status() < 200 || result->status() >= 300) {
-    log::debug("[js {}] script {} not run: status {}", this->url(), url, result->status());
+  const PageFetchResult response = _broker.fetch(request);
+  if (!response) {
+    log::debug("[js {}] script {} not fetched: {}", this->url(), url, response.error());
+    return false;
+  }
+  if (response->status() < 200 || response->status() >= 300) {
+    log::debug("[js {}] script {} not run: status {}", this->url(), url, response->status());
     return false;
   }
   // Decoded as browsers decode classic scripts: QuickJS-ng only reads UTF-8.
-  setCode(DecodeScript(result->bodyInMemory(), result->headerValueOrEmpty(http::ContentType), charset,
-                       _document.encoding(), _code));
+  setCode(DecodeScript(response->body(), response->contentType(), charset, _document.encoding(), _code));
   return true;
 }
 
@@ -693,13 +631,13 @@ void Page::runInsertedScript(const ScriptQueue::InsertedScript& script) {
     return;
   }
   // Checked before it counts, as the requests refused before they are sent do not.
-  if (!session().allows(script.url)) {
+  if (!_broker.allows(script.url)) {
     log::debug("[js {}] inserted script {} not fetched: its origin is not in WebClientConfig::allowedOrigins", url(),
                script.url);
     dispatchEvent(script.pScript, "error", false);
     return;
   }
-  if (!_requests.admit(session().config.maxRequests)) {
+  if (!_requests.admit(config().maxRequests)) {
     log::debug("[js {}] inserted script not fetched: the document made WebClientConfig::maxRequests requests", url());
     dispatchEvent(script.pScript, "error", false);
     return;
@@ -754,7 +692,7 @@ void Page::runExternalScript(lxb_dom_node_t* pScript, std::string_view url, std:
 }
 
 bool Page::admitCode(std::string_view name) {
-  if (_scripts.admit(_code.size(), session().config.maxScriptBytes)) {
+  if (admitScriptBytes(_code.size())) {
     return true;
   }
   reportError(std::string("aeronet: script ")
@@ -785,7 +723,7 @@ bool Page::runCode(lxb_dom_node_t* pScript, const char* filename, bool parserIns
 }
 
 JsValue Page::evalScript(std::string_view code, const char* filename) {
-  if (!session().scripts.caches(code.size())) {
+  if (!_compiled.scripts.caches(code.size())) {
     return _engine.eval(code, filename);
   }
   JsValue compiled = compileScript(code, filename, false);
@@ -799,7 +737,7 @@ JsValue Page::compileScript(std::string_view code, const char* filename, bool mo
   JSContext* pCtx = context();
   // The JS_EVAL_* flags are distinct bits of signed int macros: added rather than or-ed (bugprone-signed-bitwise).
   const int flags = (module ? JS_EVAL_TYPE_MODULE : JS_EVAL_TYPE_GLOBAL) + JS_EVAL_FLAG_COMPILE_ONLY;
-  ScriptCache& cache = session().scripts;
+  ScriptCache& cache = _compiled.scripts;
   if (!cache.caches(code.size())) {
     return {pCtx, JS_Eval(pCtx, code.data(), code.size(), filename, flags)};
   }
@@ -965,7 +903,7 @@ Page::Outcome Page::run(std::string_view selector, LoadState until, SteadyClock:
   }
 
   end = drainTimers(refresh.delay);
-  if (end == TaskEnd::Continue && refresh.delay > 0 && refresh.delay <= session().config.maxTimerDelay.count()) {
+  if (end == TaskEnd::Continue && refresh.delay > 0 && refresh.delay <= config().maxTimerDelay.count()) {
     _pendingNavigation = std::move(refresh.url);
     return outcome(TaskEnd::Navigate);
   }

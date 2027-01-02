@@ -17,8 +17,8 @@
 
 namespace aeronet::internal {
 
-// The localStorage or the sessionStorage of the origins visited by a WebClient, in memory.
-class StorageAreas {
+// The localStorage or the sessionStorage of an origin: its items, sorted by key.
+class StorageArea {
  public:
   // An item: its key followed by its value, in one buffer.
   class Item {
@@ -37,26 +37,50 @@ class StorageAreas {
     uint32_t _keySize;
   };
 
-  // The items of an origin, sorted by key.
-  struct Area {
-    using trivially_relocatable = std::bool_constant<amc::is_trivially_relocatable_v<RawChars32> &&
-                                                     amc::is_trivially_relocatable_v<vector<Item>>>::type;
+  using trivially_relocatable = std::bool_constant<amc::is_trivially_relocatable_v<RawChars32> &&
+                                                   amc::is_trivially_relocatable_v<vector<Item>>>::type;
 
-    RawChars32 origin;
-    vector<Item> items;
-    uint32_t bytes{};  // of the keys and values, bounded by kMaxBytesPerOrigin
-  };
+  // The quota of the browsers, for the keys and values.
+  static constexpr uint32_t kMaxBytes = uint32_t{5} << 20U;
 
-  using trivially_relocatable = amc::is_trivially_relocatable<vector<Area>>::type;
+  explicit StorageArea(std::string_view origin) : _origin(origin) {}
 
-  // The quota of the browsers.
-  static constexpr uint32_t kMaxBytesPerOrigin = uint32_t{5} << 20U;
+  [[nodiscard]] std::string_view origin() const noexcept { return _origin; }
 
-  // The area of 'origin', created empty on first use.
-  Area& area(std::string_view origin);
+  [[nodiscard]] std::span<const Item> items() const noexcept { return {_items.data(), _items.size()}; }
+
+  // The item of 'key', null if absent.
+  [[nodiscard]] const Item* find(std::string_view key) const noexcept;
+
+  // Sets the item of 'key' to 'value'. Returns false, nothing changed, beyond the quota.
+  [[nodiscard]] bool set(std::string_view key, std::string_view value);
+
+  // Removes the item of 'key' ('key' can be a view of it), if any.
+  void remove(std::string_view key);
+
+  void clear() noexcept;
 
  private:
-  vector<Area> _areas;
+  // The position of the first item whose key is not less than 'key'.
+  [[nodiscard]] vector<Item>::size_type lowerBound(std::string_view key) const noexcept;
+
+  RawChars32 _origin;
+  vector<Item> _items;
+  uint32_t _bytes{};  // of the keys and values
+};
+
+enum class StorageType : uint8_t { Local, Session };
+
+// The localStorage or the sessionStorage of the origins visited by a WebClient, in memory.
+class StorageAreas {
+ public:
+  using trivially_relocatable = amc::is_trivially_relocatable<vector<StorageArea>>::type;
+
+  // The area of 'origin', created empty on first use.
+  StorageArea& area(std::string_view origin);
+
+ private:
+  vector<StorageArea> _areas;
 };
 
 // The bytecode of the scripts compiled by the pages of a WebClient, read back by the next pages that run the same
@@ -147,6 +171,17 @@ class ScriptCache {
   uint32_t _readings{};  // the reads in progress (see Reading)
 };
 
+// What the pages of a WebClient compiled, read back by the next ones. Written by the process, so safe to read.
+struct CompiledScripts {
+  // The prelude compiled by the first page (see PreludeSource()): its compilation took 3/4 of the setup of a page
+  // (180 us instead of 760 us for a small document, Release).
+  RawBytes prelude;
+  // Its lazy parts (network, view, Intl), each compiled by the first page that uses one of its globals (see
+  // LazyPreludeSource()).
+  RawBytes lazyPreludes[kNbLazyPreludes];
+  ScriptCache scripts;
+};
+
 // The state of a WebClient that its pages share. The pages point to it: the client cannot move while it has some.
 struct WebSession {
   explicit WebSession(WebClientConfig cfg);
@@ -157,14 +192,7 @@ struct WebSession {
 
   WebClientConfig config;
   HttpClient http;
-  // The prelude compiled by the first page (see PreludeSource()), read back by the next ones: its compilation took 3/4
-  // of the setup of a page (180 us instead of 760 us for a small document, Release). Written by the process, so safe
-  // to read.
-  RawBytes preludeBytecode;
-  // The lazy parts of the prelude (network, view, Intl), each compiled by the first page that uses one of its
-  // globals (see LazyPreludeSource()).
-  RawBytes lazyPreludeBytecode[kNbLazyPreludes];
-  ScriptCache scripts;
+  CompiledScripts compiled;
   StorageAreas localStorage;
   StorageAreas sessionStorage;
   uint32_t livePages{};  // the pages of the session not destroyed yet

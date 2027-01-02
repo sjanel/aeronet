@@ -1,4 +1,4 @@
-// Cost of the JavaScript runtime of a WebClient page, without HTTP:
+// Cost of the JavaScript runtime of a WebClient page, without HTTP but for its last group:
 //   the setup of a page (QuickJS-ng runtime and context, parsing, DOM and window bindings, prelude), with the engine
 //   alone, for the first page of a WebClient, which compiles the prelude, and with the first use of the lazy parts of
 //   the prelude (network APIs, observers and media queries, Intl);
@@ -8,7 +8,8 @@
 //   the bindings that convert or build strings (storage, tagName, URL reflection, location and history, character
 //   data), the formats of Intl, XMLHttpRequest.send(), the overhead of WebPage::evaluate(), timers run by the page
 //   loop, and document.write();
-//   a large inline script compiled at each load, against the same script read back from the script cache.
+//   a large inline script compiled at each load, against the same script read back from the script cache;
+//   the requests of the scripts to a loopback server, whose CPU time is not counted (fetch(), XMLHttpRequest).
 #include <benchmark/benchmark.h>
 
 #include <chrono>
@@ -26,6 +27,14 @@
 #include "aeronet/web-client.hpp"
 #include "js-engine.hpp"
 #include "page.hpp"
+
+#ifdef AERONET_ENABLE_HTTP_SERVER
+#include "aeronet/http-constants.hpp"
+#include "aeronet/http-method.hpp"
+#include "aeronet/http-request-view.hpp"
+#include "aeronet/http-server-config.hpp"
+#include "aeronet/test_server_fixture.hpp"
+#endif
 
 namespace aeronet {
 
@@ -302,6 +311,48 @@ BENCHMARK(BM_LargeScriptCompiled);
 
 void BM_LargeScriptFromCache(benchmark::State& state) { RunLargeScript(state, std::size_t{64} << 20U); }
 BENCHMARK(BM_LargeScriptFromCache);
+
+#ifdef AERONET_ENABLE_HTTP_SERVER
+
+constexpr int kPageRequests = 200;
+
+// A page whose inline script runs 'statement', which makes a request to the server of the page ('body' is a string of
+// state.range(0) bytes), kPageRequests times, loaded until they are all answered: its setup is a small part of the
+// time.
+void RunRequests(benchmark::State& state, std::string_view statement) {
+  HttpServerConfig serverConfig;
+  serverConfig.withMaxRequestsPerConnection(std::numeric_limits<uint32_t>::max());
+  test::TestServer server(serverConfig);
+  const auto answer = [](const HttpRequestView& req) {
+    return req.makeResponse(R"({"price":42})", http::ContentTypeApplicationJson);
+  };
+  server.router().setPath(http::Method::GET | http::Method::POST, "/api", answer);
+
+  internal::WebSession session{WebClientConfig{}};
+  const std::string url = "http://127.0.0.1:" + std::to_string(server.port()) + "/";
+  const std::string html = std::string(kSmallPage) + "<script>const body = 'x'.repeat(" +
+                           std::to_string(state.range(0)) + "); for (let i = 0; i < " + std::to_string(kPageRequests) +
+                           "; ++i) { " + std::string(statement) + "; }</script>";
+  for ([[maybe_unused]] auto iter : state) {
+    internal::Page page(session, url, http::StatusCodeOK, html, "text/html", AddressSpace::Loopback);
+    internal::Page::Outcome outcome = page.run({}, LoadState::NetworkIdle, SteadyClock::time_point::max());
+    benchmark::DoNotOptimize(outcome);
+  }
+  state.SetItemsProcessed(state.iterations() * kPageRequests);
+}
+
+void BM_FetchGet(benchmark::State& state) { RunRequests(state, "fetch('/api')"); }
+BENCHMARK(BM_FetchGet)->Arg(0);
+
+void BM_FetchPost(benchmark::State& state) { RunRequests(state, "fetch('/api', {method: 'POST', body})"); }
+BENCHMARK(BM_FetchPost)->Arg(64)->Arg(65536);
+
+void BM_SyncXmlHttpRequest(benchmark::State& state) {
+  RunRequests(state, "{ const xhr = new XMLHttpRequest(); xhr.open('GET', '/api', false); xhr.send(); }");
+}
+BENCHMARK(BM_SyncXmlHttpRequest)->Arg(0);
+
+#endif
 
 }  // namespace
 

@@ -223,6 +223,9 @@ if(AERONET_ENABLE_JS)
                              FOLDER "benchmarks/internal")
   target_include_directories(web-page_bench PRIVATE
                              ${PROJECT_SOURCE_DIR}/aeronet/web/src ${PROJECT_SOURCE_DIR}/aeronet/html/src)
+  if(AERONET_ENABLE_HTTP_SERVER)
+    target_link_libraries(web-page_bench PRIVATE aeronet_server aeronet_test_support)
+  endif()
 endif()
 
 AeronetAddProjectBenchmark(http-message-construct_bench ${AERONET_BENCH_INTERNAL_HTTP_MESSAGE_CONSTRUCT}

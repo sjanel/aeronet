@@ -259,12 +259,31 @@ TEST(WebNetworkTest, FetchSendsTheBodyAndHeadersOfTheScript) {
             R"(["POST","application/json","{\"x\":1}"],["DELETE",null,""],["PATCH","text/plain;charset=UTF-8","p"]])");
 }
 
+// A large body is sent without copy: also queued, synchronously, and again after a redirect and its preflight.
+TEST(WebNetworkTest, LargeBodies) {
+  WebClient client(Config());
+  EXPECT_EQ(Out(client, "const other = '" + SameSiteUrl("") + R"(';
+    const big = 'abcdefgh'.repeat(1 << 13);
+    const sent = url => fetch(url, { method: 'POST', body: big, headers: { 'content-type': 'text/x' } })
+      .then(r => r.json()).then(r => r.body === big && r.headers['content-type'] === 'text/x');
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api', false);
+    xhr.send(big);
+    Promise.all([
+      JSON.parse(xhr.responseText).body === big,
+      sent('/api'),
+      sent('/redirect?status=307&to=' + encodeURIComponent(other + '/api?acao=*&acah=content-type')),
+    ]).then(results => { out = results; }))"),
+            "[true,true,true]");
+}
+
 // The headers that only the browser sets are ignored; Accept and Referer are set as browsers do.
 TEST(WebNetworkTest, FetchHeaders) {
   WebClient client(Config());
   const std::string out = Out(client, R"(fetch('/api#fragment', { headers: [['X-Test', ' a '], ['x-test', 'b'],
       ['Cookie', 'forged=1'], ['Host', 'evil.example'], ['Origin', 'http://evil.example'], ['Sec-Fetch-Mode', 'x'],
-      ['Proxy-Authorization', 'x'], ['X-HTTP-Method-Override', 'TRACE'], ['X-Method-Override', 'PATCH']] })
+      ['Proxy-Authorization', 'x'], ['X-HTTP-Method-Override', 'TRACE'], ['X-Method-Override', 'PATCH'],
+      ['Content-Type', 'text/x']] })
     .then(r => r.json()).then(e => { out = e.headers; }))");
   EXPECT_TRUE(out.contains(R"("x-test":"a, b")")) << out;
   EXPECT_TRUE(out.contains(R"("accept":"*/*")")) << out;
@@ -277,6 +296,7 @@ TEST(WebNetworkTest, FetchHeaders) {
            R"("sec-fetch-mode":)",
            R"("proxy-authorization":)",
            R"("x-http-method-override":)",
+           R"("content-type":)",  // without body
        }) {
     EXPECT_FALSE(out.contains(forbidden)) << forbidden << " in " << out;
   }
@@ -1098,10 +1118,10 @@ TEST(WebNetworkTest, OpaqueResponses) {
     fetch(api, { mode: 'no-cors', method: 'POST', body: 'b' }).then(async r => {
       out = [r.type, r.status, r.ok, r.statusText, r.url, [...r.headers], await r.text()];
       out.push(await errorOf({ mode: 'no-cors', method: 'PUT' }),
-        await errorOf({ mode: 'no-cors', headers: { 'X-A': '1' } }));
+        await errorOf({ mode: 'no-cors', headers: { 'X-A': '1', 'X-B': '2' } }));
     }))"),
             R"(["opaque",0,false,"","",[],"","aeronet: the method 'PUT' is not allowed in the no-cors mode",)"
-            R"("aeronet: a no-cors request only takes CORS-safelisted headers, not 'x-a'"])");
+            R"("aeronet: a no-cors request only takes CORS-safelisted headers, not 'x-a,x-b'"])");
 }
 
 // A response of another origin shows its safelisted headers, and those it exposes. Set-Cookie never shows.
@@ -1221,6 +1241,14 @@ TEST(WebNetworkTest, SameSiteCookiesOfTheSubresources) {
                 R"(","strict=1; lax=1; none=1; plain=1","","none=1; plain=1","none=1; plain=1","none=1; plain=1"])");
   // A subresource of another site sets no SameSite=Strict or Lax cookie.
   EXPECT_EQ(jar.cookieHeader(CrossSiteUrl("/")), "strict=1; lax=1; none=1; plain=1; xnone=1");
+}
+
+// The Referer of an external script follows its redirects: the origin of the document only for another one.
+TEST(WebNetworkTest, RefererOfARedirectedScript) {
+  WebClient client(Config());
+  const std::string redirect = "/redirect?to=" + test::PercentEncode(SameSiteUrl("/cookies.js"));
+  WebPage page = test::Navigate(client, test::PageUrl(gServer, "<script src='" + redirect + "'></script>"));
+  EXPECT_EQ(test::Eval(page, "scriptReferer"), '"' + Url("/") + '"');
 }
 
 #ifdef AERONET_ENABLE_OPENSSL

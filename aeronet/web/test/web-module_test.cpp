@@ -609,6 +609,15 @@ TEST_F(WebModuleTest, RefererOfTheModuleRequests) {
   EXPECT_TRUE(page.uncaughtErrors().empty()) << page.uncaughtErrors()[0];
 }
 
+// Also after a redirect: still that of the importing module.
+TEST_F(WebModuleTest, RefererOfARedirectedModule) {
+  WebClient client(Config());
+  const std::string redirect = "/m/redirect.js?to=" + test::PercentEncode(Module("target.js", "", "&echo=1"));
+  const std::string importer = Module(
+      "importer.js", "import { referer } from '" + redirect + "'; log.push(referer === import.meta.url || referer)");
+  EXPECT_EQ(LogOf(client, "<script>log = []</script><script type=module src='" + importer + "'></script>"), "[true]");
+}
+
 TEST_F(WebModuleTest, RedirectedModules) {
   WebClient client(Config());
   const std::string target = Module("real/a.js", "import { b } from './b.js" + Src("export const b = 'b'") +
